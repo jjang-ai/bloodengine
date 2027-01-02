@@ -115,6 +115,7 @@ Median of $\ge 3$ warmup-discarded runs with `0-ULP` greedy parity. See **[`docs
 
 - **33+ Model Families & 35+ Weight Formats:** Llama 3/4, Qwen 2.5/3/3.5/4, DeepSeek V2/V3/V4/V4.1, Gemma 2/3/4, Mistral, MiniCPM, OLMoE, Hy4.1, Ling-3.3, Kimi-K3.1, GLM-5.4, Liquid LFM2/3, Bonsai — plus all **31 GGUF v3 codecs** (with standalone `.gguf` auto-tokenizer), `JANG`/`JANGH`/`JANGT`/`JANGHT`, `EXL3`, `NVFP4`, `MXFP4/8`, `FP8`, `Compressed-Tensors`, `GPTQ`, `AWQ`, and `NF4` ([`docs/FORMATS-AND-MODELS.md`](docs/FORMATS-AND-MODELS.md)).
 - **5-Door HTTP/1.1 + SSE Server (`< 10 ms` bind):** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos`, `/v1/audio/*`), Anthropic (`/v1/messages`, `count_tokens`), Ollama (`/api/chat`, `/api/generate`, `/api/ps`, `/api/embed`), plus `/v1/rerank`, `/v1/decisions`, `/metrics`, `/health`.
+- **Chat reads text only for now:** a picture, sound or video sent with a chat message gets an error instead of a made-up answer. Making pictures, video and speech has its own endpoints.
 - **Production Runtime:** `B=1..64` continuous batching, real GPU `logprobs`, tool calling & reasoning parsers, strict JSON Schema decoding, complete samplers (`DRY`, `XTC`, `min_p`, `typical_p`, `TFS`), 10M context, pure-SSD prefix caching (`0 MiB` page-cache bloat), 3-tier Strata SSD MoE offloading, and `0-ULP` adaptive SpecDec (`DFlash2`, `DFly2`, `DSpark`, `MTP`, `Eagle-3`, `SAM`).
 
 ---

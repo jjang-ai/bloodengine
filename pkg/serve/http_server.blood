@@ -78,6 +78,8 @@ pub struct HttpServerConfig {
     /// Chats the loaded engine keeps apart at once (`be_engine_v2_batch_slots`). Further requests wait their turn.
     pub engine_batch_slots: u32 = 16u32,
     pub allow_stub_placeholders: bool = false,
+    /// The engine gets the media of a request, not only its text. No backend does so far.
+    pub engine_reads_media: bool = false,
     pub allowed_media_dir: str = "",
     pub prefer_fused_decode_logprobs: bool = false,
     pub chat_template: str = "",
@@ -1352,6 +1354,11 @@ pub fn HttpServerState.attach_tokenizer_from_model_path(
 /// Returns `true` when a non-zero live native engine handle is attached.
 pub fn HttpServerState.has_live_engine(state: HttpServerState) -> bool {
     state.engine_handle != 0u64
+}
+
+/// Returns `true` when a chat may hold pictures. A loaded engine has to read them, not only its text.
+priv fn HttpServerState.shows_media(state: HttpServerState) -> bool {
+    state.config.has_vision && (state.config.engine_reads_media || !state.has_live_engine())
 }
 
 /// Returns `true` when a `LoadedTokenizer` is attached.
@@ -3258,6 +3265,13 @@ priv fn extract_inference_request(
         return .Err(.InvalidRequest { message: "request body is empty", param: "body" })
     }
     let multimodal = extract_multimodal_envelope_with_local_root(body, state.config.allowed_media_dir)?
+    // No engine call carries media yet. Without this the model would answer about a picture it never got.
+    if state.has_live_engine() && !state.config.engine_reads_media && !multimodal.attachments.is_empty() {
+        return .Err(.InvalidRequest {
+            message: "this server can't show pictures, sound or video to the model yet; send the request without them",
+            param: "messages",
+        })
+    }
     let cur = std.json.Cursor.new(body)
     let k = cur.kind() catch {
         std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid JSON body", param: "body" }) }
@@ -8470,7 +8484,7 @@ priv fn handle_health(state: HttpServerState) -> HttpResponse {
     let model = std.json.encode(state.config.model_id)
     let st_enc = std.json.encode(state.server_state)
     let live = state.engine_handle != 0u64
-    let body = "{\"status\":${st_enc},\"state\":${st_enc},\"schema_version\":${state.schema_version},\"model\":${model},\"live_engine\":${live},\"backend\":${m_name},\"kv_precision\":${kv_p},\"phys_footprint_bytes\":${state.last_phys_footprint_bytes},\"active_requests\":${state.active_requests},\"total_requests\":${state.total_requests},\"client_disconnects\":${state.client_disconnects},\"total_tokens_generated\":${state.total_tokens_generated},\"metal\":{\"backend\":${m_name},\"kv_precision\":${kv_p}},\"capabilities\":{\"chat\":${live},\"completions\":${live},\"responses\":${live},\"anthropic\":${live},\"ollama\":${live},\"tokenize\":true,\"embeddings\":${state.config.has_embedder},\"rerank\":${state.config.has_reranker},\"vision\":${state.config.has_vision},\"audio\":${state.config.has_audio},\"stt\":${state.config.has_audio},\"tts\":${state.config.has_tts},\"voice\":${state.config.has_audio && state.config.has_tts},\"image_generation\":${state.config.has_image_gen},\"image_edit\":${state.config.has_image_gen},\"video_generation\":${state.config.has_video_gen},\"decisions\":${state.config.has_decisions}},\"cache\":{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"ssd_prefix_saves\":${state.ssd_prefix_saves},\"ssd_prefix_loads\":${state.ssd_prefix_loads},\"ssd_read_bytes\":${state.total_ssd_read_bytes},\"ssd_write_bytes\":${state.total_ssd_write_bytes}},\"specdec\":{\"accept_rate\":${state.specdec_accept_rate}}}"
+    let body = "{\"status\":${st_enc},\"state\":${st_enc},\"schema_version\":${state.schema_version},\"model\":${model},\"live_engine\":${live},\"backend\":${m_name},\"kv_precision\":${kv_p},\"phys_footprint_bytes\":${state.last_phys_footprint_bytes},\"active_requests\":${state.active_requests},\"total_requests\":${state.total_requests},\"client_disconnects\":${state.client_disconnects},\"total_tokens_generated\":${state.total_tokens_generated},\"metal\":{\"backend\":${m_name},\"kv_precision\":${kv_p}},\"capabilities\":{\"chat\":${live},\"completions\":${live},\"responses\":${live},\"anthropic\":${live},\"ollama\":${live},\"tokenize\":true,\"embeddings\":${state.config.has_embedder},\"rerank\":${state.config.has_reranker},\"vision\":${state.shows_media()},\"audio\":${state.config.has_audio},\"stt\":${state.config.has_audio},\"tts\":${state.config.has_tts},\"voice\":${state.config.has_audio && state.config.has_tts},\"image_generation\":${state.config.has_image_gen},\"image_edit\":${state.config.has_image_gen},\"video_generation\":${state.config.has_video_gen},\"decisions\":${state.config.has_decisions}},\"cache\":{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"ssd_prefix_saves\":${state.ssd_prefix_saves},\"ssd_prefix_loads\":${state.ssd_prefix_loads},\"ssd_read_bytes\":${state.total_ssd_read_bytes},\"ssd_write_bytes\":${state.total_ssd_write_bytes}},\"specdec\":{\"accept_rate\":${state.specdec_accept_rate}}}"
     json_response(200u16, body)
 }
 
@@ -10107,7 +10121,7 @@ priv fn handle_ollama_show(state: HttpServerState, req: HttpRequest) -> HttpResp
     if resolve_server_reasoning_syntax_for_state(state, model) != .Disabled {
         caps.push(",\"thinking\"")
     }
-    if state.config.has_vision {
+    if state.shows_media() {
         caps.push(",\"vision\"")
     }
     if state.config.has_audio {
