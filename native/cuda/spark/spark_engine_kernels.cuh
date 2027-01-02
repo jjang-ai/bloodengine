@@ -3687,6 +3687,28 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_bf16(
     }
 }
 
+/* Unpacks positions [t0, t0 + n) of a TQ4 cache slot to BF16, [pos, KVH, HD] from position 0, so that reading a prompt
+ * can use the tensor-core kernels for BF16 chat memory. 8 groups of 32 a block. */
+static __global__ __launch_bounds__(256, 4) void k_eng_tq4_unpack_bf16(
+    const uint32_t* __restrict__ k_cache, const float* __restrict__ k_scale,
+    const uint32_t* __restrict__ v_cache, const float* __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out,
+    uint32_t t0, uint32_t n, uint32_t num_kv_heads, uint32_t head_dim, uint32_t max_seq, uint32_t slot)
+{
+    BE_PDL_ENTRY();
+    const size_t   per_pos = static_cast<size_t>(num_kv_heads) * (head_dim >> 5u);
+    const size_t   i       = static_cast<size_t>(blockIdx.x) * 8u + (threadIdx.x >> 5u);
+    const uint32_t lane    = threadIdx.x & 31u;
+    if (i >= static_cast<size_t>(n) * per_pos) return;
+    const size_t   out = static_cast<size_t>(t0) * per_pos + i;
+    const size_t   grp = static_cast<size_t>(slot) * max_seq * per_pos + out;
+    const uint32_t w   = lane >> 3u, sh = (lane & 7u) * 4u;
+    const float kq = static_cast<float>(static_cast<int>((k_cache[grp * 4u + w] >> sh) & 15u) - 8) * k_scale[grp];
+    const float vq = static_cast<float>(static_cast<int>((v_cache[grp * 4u + w] >> sh) & 15u) - 8) * v_scale[grp];
+    k_out[out * 32u + lane] = __float2bfloat16_rn(warp_fwht32(kq, lane));
+    v_out[out * 32u + lane] = __float2bfloat16_rn(warp_fwht32(vq, lane));
+}
+
 /* Unified Causal GQA/MQA SDPA for Compact TQ4 (FWHT32 4-bit) KV (supports Case-B & SWA circular ring!) */
 static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_tq4(
     const float* __restrict__ q,

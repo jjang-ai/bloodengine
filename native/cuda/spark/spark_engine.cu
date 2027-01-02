@@ -4336,6 +4336,23 @@ struct be_engine {
     float *d_agate = nullptr, *d_attn = nullptr, *d_o = nullptr;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_down = nullptr;
     float *d_xhad = nullptr;
+    /* A TQ4 cache unpacked for one reading pass (K, then V); shared by all layers, made at the first such pass. */
+    __nv_bfloat16* d_tq4_bf16 = nullptr;
+    size_t         tq4_bf16_cap = 0; /* values of K; V starts here */
+    __nv_bfloat16* ensure_tq4_bf16(uint32_t positions, uint32_t max_seq, size_t per_pos) {
+        const size_t need = static_cast<size_t>(positions) * per_pos;
+        if (need <= tq4_bf16_cap) return d_tq4_bf16;
+        if (positions > max_seq) return nullptr;
+        const size_t want  = per_pos * std::min<size_t>(max_seq, std::max<size_t>(8192u, static_cast<size_t>(positions) * 2u));
+        const size_t bytes = 2u * want * sizeof(__nv_bfloat16);
+        const uint64_t avail = read_memavailable_kb() * 1024ULL;
+        if (avail > 0ULL && avail < bytes + (4ULL << 30)) return nullptr;
+        if (d_tq4_bf16) cudaFree(d_tq4_bf16);
+        d_tq4_bf16 = nullptr; tq4_bf16_cap = 0;
+        if (cudaMalloc(&d_tq4_bf16, bytes) != cudaSuccess) { d_tq4_bf16 = nullptr; return nullptr; }
+        tq4_bf16_cap = want;
+        return d_tq4_bf16;
+    }
     float *d_exl3_yh = nullptr;
     size_t exl3_yh_cap = 0;
     float *d_unit_norm = nullptr; /* [256] neutral weight vector for weightless QK-norm in mega prefill */
@@ -8034,13 +8051,47 @@ static bool forward_causal_internal(
                             M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot, kv_ring_arg);
                         e->cur_launches++;
                     }
-                    k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                        e->d_q, reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
-                        reinterpret_cast<const uint32_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
-                        M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
-                        max_seq, slot, attn_scale, e->attn_softcap, win,
-                        e->q_head_start, eff_gqa_arg, kv_ring_arg);
-                    e->cur_launches++;
+                    bool ran_tc = false;
+#ifdef BE_HAS_CUBLASLT
+                    /* Reading: unpack what this pass can see to BF16 once, then use the tensor-core kernel. */
+                    if (M >= 17u && !e->exact_prefill_parity && !d_start_pos && !ring_pf_wraps && !e->kv_replicated_all_ranks && (HD == 64u || HD == 128u || HD == 256u)) {
+                        using namespace bloodengine::spark::prefill;
+                        const size_t   per_pos = static_cast<size_t>(e->kv_heads_loc) * HD;
+                        const size_t   tot_q   = static_cast<size_t>(M) * e->q_heads_loc * HD;
+                        const uint32_t t0      = (win > 0u && start_pos + 1u > win) ? (start_pos + 1u - win) : 0u;
+                        const uint32_t n       = start_pos + M - t0;
+                        __nv_bfloat16* d_kv    = e->ensure_tq4_bf16(start_pos + M, layer_kv_cap, per_pos);
+                        __nv_bfloat16* d_q_bf  = d_kv ? e->fp8_pf.ensure_q_bf16(tot_q) : nullptr;
+                        if (d_q_bf) {
+                            __nv_bfloat16* d_vv = d_kv + e->tq4_bf16_cap;
+                            k_eng_tq4_unpack_bf16<<<static_cast<unsigned>((n * per_pos + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                                reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
+                                reinterpret_cast<const uint32_t*>(lv_cache), lv_scale,
+                                d_kv, d_vv, t0, n, e->kv_heads_loc, HD, layer_kv_cap, slot);
+                            k_eng_f32_to_bf16<<<static_cast<unsigned>((tot_q + 255ULL) / 256ULL), 256, 0, e->stream>>>(e->d_q, d_q_bf, tot_q);
+                            const dim3 tc_grid((M + 15u) >> 4u, e->kv_heads_loc * ((e->q_heads_loc / e->kv_heads_loc + 3u) >> 2u));
+                            auto run_tc = [&](auto kernel) {
+                                kernel<<<tc_grid, 128, 0, e->stream>>>(
+                                    d_q_bf, d_kv, nullptr, d_vv, nullptr, gate_ptr, e->d_attn,
+                                    M, e->q_heads_loc, e->kv_heads_loc, start_pos, layer_kv_cap, 0u, attn_scale, e->attn_softcap, win);
+                            };
+                            if (HD == 64u)       run_tc(k_spark_tc_flash_prefill<64, false>);
+                            else if (HD == 128u) run_tc(k_spark_tc_flash_prefill<128, false>);
+                            else                 run_tc(k_spark_tc_flash_prefill<256, false>);
+                            e->cur_launches += 3u;
+                            ran_tc = true;
+                        }
+                    }
+#endif
+                    if (!ran_tc) {
+                        k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
+                            e->d_q, reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
+                            reinterpret_cast<const uint32_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
+                            M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
+                            max_seq, slot, attn_scale, e->attn_softcap, win,
+                            e->q_head_start, eff_gqa_arg, kv_ring_arg);
+                        e->cur_launches++;
+                    }
                 }
             }
             e->prof_mark(be_engine::PB_QKV);
@@ -12405,6 +12456,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     cudaFree(e->d_agate); cudaFree(e->d_attn); cudaFree(e->d_o);
     cudaFree(e->d_gate); cudaFree(e->d_up); cudaFree(e->d_act); cudaFree(e->d_down);
     if (e->d_xhad) cudaFree(e->d_xhad);
+    if (e->d_tq4_bf16) cudaFree(e->d_tq4_bf16);
     if (e->d_exl3_yh) cudaFree(e->d_exl3_yh);
     if (e->d_xq8) cudaFree(e->d_xq8);
     if (e->d_xsc) cudaFree(e->d_xsc);
