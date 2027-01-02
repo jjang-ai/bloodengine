@@ -615,6 +615,22 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     0u8
 }
 
+/// `inspect` and `plan`: `--help` and `-h` print the usage, any other argument is a file path.
+priv fn run_inspect_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = args[0]
+    let usage = "usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>"
+    if args.len() < 2 {
+        write_line(usage)?
+        return 2u8
+    }
+    if args[1] == "--help" || args[1] == "-h" {
+        write_line(usage)?
+        write_line("Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
+        return 0u8
+    }
+    run_inspect(args[1])?
+}
+
 priv fn parse_csv_i32(csv: str) -> Vec<i32> {
     let out: Vec<i32> = []
     let raw: [u8] = csv
@@ -680,6 +696,7 @@ pub struct CliRunConfig {
     pub rank: u32,
     pub peer: str,
     pub port: u32,
+    pub roce_port: u32,
     pub fabric: str,
     pub direct_io: bool,
     pub cuda_graph: bool,
@@ -721,6 +738,14 @@ priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
         "0" | "off" | "false" | "no" => false,
         "1" | "on" | "true" | "yes" => true,
         _ => fallback,
+    }
+}
+
+/// Whether `BE_EMULATE_NO_NAX` is on, by the same rules as `be_metal_env_truthy` in the Metal engine.
+priv fn no_nax_env_on(raw: str) -> bool {
+    match raw {
+        "" | "0" | "false" | "FALSE" | "no" | "NO" => false,
+        _ => true,
     }
 }
 
@@ -847,6 +872,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         rank: 0u32,
         peer: "",
         port: if is_serve { 8080u32 } else { 29520u32 },
+        roce_port: 29520u32,
         fabric: "auto",
         direct_io: true,
         cuda_graph: true,
@@ -1125,8 +1151,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 cfg.max_batch = if b == 0u32 { 1u32 } else { b }
                 cfg.max_batch_explicit = true
             },
-            "--tp" => {
-                if !has_next { return .Err("missing value for --tp") }
+            "--tp" | "--tp-world-size" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 let w = parse_u32_or(args[i], 1u32)
                 cfg.tp = if w == 0u32 { 1u32 } else { w }
@@ -1137,20 +1163,30 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 let d = parse_u32_or(args[i], 1u32)
                 cfg.dcp = if d == 0u32 { 1u32 } else { d }
             },
-            "--rank" => {
-                if !has_next { return .Err("missing value for --rank") }
+            "--rank" | "--tp-rank" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.rank = parse_u32_or(args[i], 0u32)
             },
-            "--peer" => {
-                if !has_next { return .Err("missing value for --peer") }
+            "--peer" | "--peers" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.peer = args[i].clone()
+            },
+            "--roce-port" => {
+                if !has_next { return .Err("missing value for --roce-port") }
+                i += 1u64
+                let rp = parse_u32_or(args[i], 29520u32)
+                cfg.roce_port = if rp == 0u32 || rp > 65535u32 { 29520u32 } else { rp }
             },
             "--port" => {
                 if !has_next { return .Err("missing value for --port") }
                 i += 1u64
-                cfg.port = parse_u32_or(args[i], if is_serve { 8080u32 } else { 29520u32 })
+                let p = parse_u32_or(args[i], if is_serve { 8080u32 } else { 29520u32 })
+                cfg.port = p
+                if !is_serve && p > 0u32 && p <= 65535u32 {
+                    cfg.roce_port = p
+                }
             },
             "--fabric" => {
                 if !has_next { return .Err("missing value for --fabric") }
@@ -1333,6 +1369,10 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             return .Err("missing required --model <path>")
         }
     }
+    // The Metal engine also reads this variable itself, so the printed settings have to count it.
+    if no_nax_env_on(std.sys.Env.var("BE_EMULATE_NO_NAX") ?? "") {
+        cfg.emulate_no_nax = true
+    }
     .Ok(cfg)
 }
 
@@ -1347,6 +1387,11 @@ pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
 
 /// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
 pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRuntimeConfigV2 {
+    build_metal_runtime_config_with_peer(cfg, 0u64)
+}
+
+/// Map `CliRunConfig` into `BeRuntimeConfigV2` with an optional pinned `peer_host` C-string pointer in `reserved_ptrs[0]`.
+pub fn build_metal_runtime_config_with_peer(cfg: CliRunConfig, peer_host_ptr: u64) -> bloodengine.metal.BeRuntimeConfigV2 {
     let kv_mode: u32 = match cfg.kv_cache {
         "int8" | "q8" | "q8_0" => bloodengine.metal.BE_KV_MODE_INT8,
         "fp8" => bloodengine.metal.BE_KV_MODE_FP8,
@@ -1433,13 +1478,13 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         draft_k: cfg.draft_k,
         flags: flags,
         reserved0: if cfg.tp > 1u32 { bloodengine.cuda.spark.pack_spark_topology_v2(cfg.tp, cfg.rank, cfg.dcp) } else { 0u32 },
-        reserved1: if cfg.tp > 1u32 { cfg.port } else { 0u32 },
+        reserved1: if cfg.tp > 1u32 { cfg.roce_port } else { 0u32 },
         model_dir_ptr: 0u64,
         draft_dir_ptr: 0u64,
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
+        reserved_ptrs: [peer_host_ptr, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
@@ -1853,7 +1898,7 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts.weight_mode = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
     opts.tp_world_size = cfg.tp
     opts.tp_rank = cfg.rank
-    opts.port = cfg.port
+    opts.port = cfg.roce_port
     opts.max_context = cfg.max_context
     opts.max_batch_size = cfg.max_batch
     opts.use_cuda_graph = if cfg.cuda_graph { 1u32 } else { 0u32 }
@@ -3016,6 +3061,23 @@ priv fn format_native_decision_stdout_json(
     out
 }
 
+/// Validates that `bytes` begins with an ISO BMFF `ftyp` MP4/MOV box header so
+/// raw float32 frame dumps can never be silently served as an `.mp4` container.
+pub fn is_valid_mp4_container(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 {
+        return false
+    }
+    if bytes[4u64] != 102u8 || bytes[5u64] != 116u8 || bytes[6u64] != 121u8 || bytes[7u64] != 112u8 {
+        return false
+    }
+    let box_sz: u64 =
+        (bytes[0u64].to_u64() << 24u64) |
+        (bytes[1u64].to_u64() << 16u64) |
+        (bytes[2u64].to_u64() << 8u64) |
+        bytes[3u64].to_u64()
+    box_sz == 0u64 || (box_sz >= 12u64 && box_sz <= bytes.len())
+}
+
 /// Dispatch a `MediaExecCmd` directly to a native BloodEngine media binary via `std.sys.Process.run`
 /// (explicit argv with zero shell invocation, guaranteed `TempDir` cleanup via `defer`, and clean
 /// `.Unavailable` fallback whenever no matching binary exists on disk).
@@ -3239,6 +3301,13 @@ pub fn dispatch_native_media_cmd(
                     e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read video output: ${e}" } },
                 }
                 if !bytes.is_empty() {
+                    if !is_valid_mp4_container(bytes) {
+                        return .Error {
+                            status: 500u16,
+                            code: "media_invalid_mp4_container",
+                            message: "video diffusion binary '${bin}' wrote non-MP4 payload into out.mp4 (missing ISO BMFF ftyp header; refusing to serve raw float32 bytes as MP4)",
+                        }
+                    }
                     let b64 = std.enc.base64_str(bytes, .Standard)
                     let body = "{\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(eff_m)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}"
                     return .OkJson { json: body }
@@ -3791,15 +3860,42 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         }
         let loaded = (cfg.backend != "vulkan" && bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib)) || load_vulkan_engine(cfg)
         if loaded {
-            let rt_cfg = build_metal_runtime_config(cfg)
             let paths = build_metal_v2_paths(cfg)
-            if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
+            let created_handle: Result<bloodengine.metal.MetalEngineV2Handle, bloodengine.metal.MetalError> = provide { std.mem.Arena } {
+                let peer_ptr: u64 = if !cfg.peer.is_empty() {
+                    let c_peer_res = try std.ffi.CStr.from_str(cfg.peer)
+                    if c_peer_res is .Ok(c_peer) { c_peer.as_ptr() } else { 0u64 }
+                } else {
+                    0u64
+                }
+                let rt_cfg = build_metal_runtime_config_with_peer(cfg, peer_ptr)
+                try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)
+            }
+            if created_handle is .Ok(handle) {
                 let label = bloodengine.metal.loaded_engine_v2_label()
                 if state.config.metal_backend_name == "CPU/ControlPlane" && !label.is_empty() && label != "None" {
                     state.config.metal_backend_name = label.clone()
                 }
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
+                if cfg.tp > 1u32 && cfg.rank > 0u32 {
+                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary(cfg)} phys_footprint=${fp})")
+                    if worker_banner is .Err(io_err) {
+                        handle.destroy()
+                        let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                        fail io_err
+                    }
+                    let worker_rc: u8 = match try handle.await_step(0x574F524B45525632u64) {
+                        .Ok(_) => 0u8,
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("BloodEngine Multi-Node Serve Worker rank=${cfg.rank}/${cfg.tp} exited with RoCE error")
+                            1u8
+                        },
+                    }
+                    handle.destroy()
+                    let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                    return worker_rc
+                }
                 state.attach_live_engine(handle.raw)
                 state.config.prefer_fused_decode_logprobs = true
                 // The engine may keep fewer chats apart than the server can connect; the rest wait their turn.
@@ -3877,6 +3973,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  bloodengine run --model <path> [flags]    Run native end-to-end GPU inference (standardized docs/CLI-FLAGS.md)")?
     write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
     write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
+    write_line("  bloodengine --version                     Print the release this program was built as")?
     write_line("")?
     write_line("Standardized Runtime Flags (Shared Across Metal, CUDA Spark, and CUDA Blackwell):")?
     write_line("  --model <path>                  Model directory or .gguf file")?
@@ -3906,7 +4003,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?
     write_line("  --spec-parity                   Verify strict 0-ULP AR == SpecDec greedy parity")?
     write_line("  --max-batch <N> (--batch)       Maximum concurrent sequences (1 CLI / 16 serve)")?
-    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--port/--fabric")?
+    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--roce-port/--port/--fabric")?
     write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
@@ -3950,15 +4047,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "selftest" => run_selftest()?,
             "serve" => run_serve_command(args)?,
             "run" => run_native_generate(args)?,
-            "inspect" | "plan" => {
-                if args.len() < 2 {
-                    write_line("usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>")?
-                    return 2u8
-                }
-                run_inspect(args[1])?
-            },
+            "inspect" | "plan" => run_inspect_command(args)?,
             "-h" | "--help" | "help" => {
                 print_help()?
+                0u8
+            },
+            "-V" | "--version" | "version" => {
+                write_line(format_version_line(BLOODENGINE_VERSION))?
                 0u8
             },
             _ => {

@@ -26,6 +26,7 @@
 #include "../include/be_expert_offload.h"
 #include "../include/be_mflashkv_mac.h"
 #include "../include/be_metal_aot.h"
+#include "../include/be_swa_ring.h"
 #include "../include/bloodengine_engine_abi.h"
 #include "be_metal_imp_exec.h"
 #include "../common/be_ct_scales.h"
@@ -3018,7 +3019,7 @@ kernel void be_m_gdn_step(
 }
 
 /* 5. Mac Default Q8_0 (INT8) KV Cache Append & Zero-Dequant GQA SDPA */
-struct KvAppendP { uint M; uint start_pos; uint kvh; uint hd; uint max_seq; };
+struct KvAppendP { uint M; uint start_pos; uint kvh; uint hd; uint max_seq; uint kv_ring_mask; };
 kernel void be_m_kv_append_q8(
     device const float *k_src [[buffer(0)]],
     device const float *v_src [[buffer(1)]],
@@ -3037,7 +3038,7 @@ kernel void be_m_kv_append_q8(
     uint pos = p.start_pos + m;
     if (pos >= p.max_seq) return;
     ulong src_o = (ulong(m) * p.kvh + kvh) * p.hd + g * 32u + lane;
-    ulong dst_h = ulong(pos) * p.kvh + kvh;
+    ulong dst_h = ulong(pos & p.kv_ring_mask) * p.kvh + kvh;
     ulong dst_o = dst_h * p.hd + g * 32u + lane;
     ulong dst_s = dst_h * gph + g;
 
@@ -3056,7 +3057,7 @@ kernel void be_m_kv_append_q8(
     if (lane == 0) v_scale[dst_s] = vsc;
 }
 
-struct SdpaP { uint M; uint start_pos; uint qh; uint kvh; uint hd; float scale; float softcap; uint window; uint has_gate; };
+struct SdpaP { uint M; uint start_pos; uint qh; uint kvh; uint hd; float scale; float softcap; uint window; uint has_gate; uint has_sink; uint kv_ring_mask; };
 kernel void be_m_sdpa_q8(
     device const float *q [[buffer(0)]],
     device const int8_t *k_cache [[buffer(1)]],
@@ -3099,7 +3100,7 @@ kernel void be_m_sdpa_q8(
     float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
     float m_max = -INFINITY, l_sum = 0.0f;
     for (uint t = t0; t < seq; t++) {
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         ulong kb = kh * p.hd, sb = kh * gph;
         float dotv = 0.0f;
         if (gph >  0u) dotv = fma(q0,  float(k_cache[kb +  0u * 32u + lane]) * k_scale[sb +  0u], dotv);
@@ -3167,11 +3168,13 @@ struct TreeSdpaMetaM {
 struct FastSdpaPM {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate; uint has_sink;
+    uint kv_ring_mask;
 };
 struct SplitSdpaPM {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate;
     uint num_splits; uint has_sink; uint block_size; uint flags;
+    uint kv_ring_mask;
 };
 
 kernel void be_m_sdpa_q8_tree_exact(
@@ -3226,7 +3229,7 @@ kernel void be_m_sdpa_q8_tree_exact(
 
     for (uint t = t0 + sg; t < eff_seq; t += 4u) {
         uint pt = (tm.is_tree != 0u && t >= p.start_pos) ? sAncPhys[t - p.start_pos] : t;
-        ulong kh = ulong(pt) * p.kvh + kvh;
+        ulong kh = ulong(pt & p.kv_ring_mask) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -3367,7 +3370,7 @@ kernel void be_m_sdpa_q8_tree_split_part(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         uint pt = (tm.is_tree != 0u && t >= p.start_pos) ? sAncPhys[t - p.start_pos] : t;
-        ulong kh = ulong(pt) * p.kvh + kvh;
+        ulong kh = ulong(pt & p.kv_ring_mask) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -3507,7 +3510,7 @@ kernel void be_m_sdpa_q8_tree_split_gqa_part(
             uint c4 = idx - b * hd4;
             uint t = tb + b;
             uint pt = (tm.is_tree != 0u && t >= p.start_pos) ? sAncPhys[t - p.start_pos] : t;
-            ulong kh = ulong(pt) * p.kvh + kvh;
+            ulong kh = ulong(pt & p.kv_ring_mask) * p.kvh + kvh;
             *(threadgroup char4 *)(&sK[b][c4 * 4u]) = *(device const char4 *)(k_cache + kh * p.hd + c4 * 4u);
             *(threadgroup char4 *)(&sV[b][c4 * 4u]) = *(device const char4 *)(v_cache + kh * p.hd + c4 * 4u);
         }
@@ -3517,7 +3520,7 @@ kernel void be_m_sdpa_q8_tree_split_gqa_part(
             uint g = tid - b * gph;
             uint t = tb + b;
             uint pt = (tm.is_tree != 0u && t >= p.start_pos) ? sAncPhys[t - p.start_pos] : t;
-            ulong kh = ulong(pt) * p.kvh + kvh;
+            ulong kh = ulong(pt & p.kv_ring_mask) * p.kvh + kvh;
             sKs[b][g] = k_scale[kh * gph + g];
             sVs[b][g] = v_scale[kh * gph + g];
         }
@@ -9224,6 +9227,9 @@ struct MetalLayer {
     id<MTLBuffer> k_cache = nil, v_cache = nil, k_scale = nil, v_scale = nil;
     float rope_theta = 10000.0f, rope_scale = 1.0f, rope_mscale = 1.0f;
     uint32_t window = 0;
+    uint32_t kv_ring_len = 0u;
+    uint32_t kv_ring_mask = be_swa::kLinearRingMask;
+    inline uint32_t kv_seq_cap(uint32_t max_seq) const { return be_swa::effective_seq_cap(kv_ring_len, max_seq); }
 };
 
 #include "metal_exl3.h"
@@ -19554,10 +19560,10 @@ kernel void be_m5_nax_bf16_coop(
                 }
                 BeTreeVerifyMetaHost st_tm = {};
                 id<MTLComputePipelineState> st_kva = mk("be_m_kv_append_q8");
-                struct { uint32_t M, sp, kvh, hd, ms; } kva_p = { SM, 0u, SKV, SHD, SM };
-                struct { uint32_t M, sp, kvh, hd, ms, te; } kve_p = { SM, 0u, SKV, SHD, SM, SM };
-                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs; } sd_p = { SM, 0u, SQ, SKV, SHD, 1.0f / sqrtf((float)SHD), 0.0f, 0u, 0u, 0u };
-                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flg; } sp_p = { SM, 0u, SQ, SKV, SHD, 1.0f / sqrtf((float)SHD), 0.0f, 0u, 0u, 1u, 0u, 64u, 0u };
+                struct { uint32_t M, sp, kvh, hd, ms, mask; } kva_p = { SM, 0u, SKV, SHD, SM, be_swa::kLinearRingMask };
+                struct { uint32_t M, sp, kvh, hd, ms, te, mask; } kve_p = { SM, 0u, SKV, SHD, SM, SM, be_swa::kLinearRingMask };
+                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, mask; } sd_p = { SM, 0u, SQ, SKV, SHD, 1.0f / sqrtf((float)SHD), 0.0f, 0u, 0u, 0u, be_swa::kLinearRingMask };
+                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flg, mask; } sp_p = { SM, 0u, SQ, SKV, SHD, 1.0f / sqrtf((float)SHD), 0.0f, 0u, 0u, 1u, 0u, 64u, 0u, be_swa::kLinearRingMask };
                 {
                     id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     [enc setComputePipelineState:st_kva];
@@ -19949,8 +19955,8 @@ kernel void be_m5_nax_bf16_coop(
                     id<MTLBuffer> b_out_ref = [dev newBufferWithLength:(size_t)vM * vQh * vHd * 4u options:MTLResourceStorageModeShared];
                     id<MTLBuffer> b_out_v4  = [dev newBufferWithLength:(size_t)vM * vQh * vHd * 4u options:MTLResourceStorageModeShared];
                     id<MTLBuffer> b_v4_dum  = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } vssp = {
-                        vM, vSp, vQh, vKvh, vHd, 1.0f / sqrtf((float)vHd), 0.0f, 0u, 0u, vNsp, 0u, vBs, 0u
+                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } vssp = {
+                        vM, vSp, vQh, vKvh, vHd, 1.0f / sqrtf((float)vHd), 0.0f, 0u, 0u, vNsp, 0u, vBs, 0u, be_swa::kLinearRingMask
                     };
                     BeTreeVerifyMetaHost vtm = {};
                     id<MTLCommandBuffer> cbv = [queue commandBuffer];
@@ -20212,8 +20218,8 @@ kernel void be_m5_nax_bf16_coop(
                         id<MTLBuffer> b_out_tr = [dev newBufferWithLength:(size_t)tM * tQh * tHd * 4u options:MTLResourceStorageModeShared];
                         id<MTLBuffer> b_out_ar = [dev newBufferWithLength:(size_t)1u * tQh * tHd * 4u options:MTLResourceStorageModeShared];
                         id<MTLBuffer> b_tdum = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } tsp = {
-                            tM, tSp, tQh, tKvh, tHd, 1.0f / sqrtf((float)tHd), 0.0f, 0u, 0u, tNsp, 0u, tBs, 0u
+                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } tsp = {
+                            tM, tSp, tQh, tKvh, tHd, 1.0f / sqrtf((float)tHd), 0.0f, 0u, 0u, tNsp, 0u, tBs, 0u, be_swa::kLinearRingMask
                         };
                         auto asp = tsp; asp.M = 1u; asp.sp = tSp + 2u;
                         BeTreeVerifyMetaHost trm_off = {};
@@ -20406,8 +20412,8 @@ kernel void be_m5_nax_bf16_coop(
                     id<MTLBuffer> b_o0  = [dev newBufferWithLength:(size_t)fM * fQh * fHd * 4u options:MTLResourceStorageModeShared];
                     id<MTLBuffer> b_o1  = [dev newBufferWithLength:(size_t)fM * fQh * fHd * 4u options:MTLResourceStorageModeShared];
                     id<MTLBuffer> b_dum = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } fssp = {
-                        fM, fSp, fQh, fKvh, fHd, 1.0f / sqrtf((float)fHd), 0.0f, 0u, 0u, fNsp, 0u, fBs, 0u
+                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } fssp = {
+                        fM, fSp, fQh, fKvh, fHd, 1.0f / sqrtf((float)fHd), 0.0f, 0u, 0u, fNsp, 0u, fBs, 0u, be_swa::kLinearRingMask
                     };
                     BeTreeVerifyMetaHost ftm = {};
                     id<MTLCommandBuffer> cbf = [queue commandBuffer];
@@ -21584,6 +21590,11 @@ kernel void be_m5_nax_bf16_coop(
             }
             const bool gguf_use_expert_offload = (expert_offload != "off") && (expert_offload_pct > 0u) && (num_experts > 0u);
             if (gguf_use_expert_offload) exp_store_ready = true;
+            const bool no_swa_ring_gguf = (getenv("BE_NO_SWA_RING") != nullptr && atoi(getenv("BE_NO_SWA_RING")) != 0);
+            const uint64_t swa_ws_gguf = [dev recommendedMaxWorkingSetSize];
+            uint32_t swa_max_m_gguf = (swa_ws_gguf >= (48ULL << 30)) ? 2048u : ((swa_ws_gguf >= (24ULL << 30)) ? 1024u : 512u);
+            if (prefill_chunk_arg >= 64u && prefill_chunk_arg <= 2048u) swa_max_m_gguf = prefill_chunk_arg;
+            if (const char* em_s = getenv("BE_MAX_M")) { uint32_t v = (uint32_t)atoi(em_s); if (v >= 64u && v <= 2048u) swa_max_m_gguf = v; }
             auto load_gguf_one_layer = [&](const std::string& lp, uint32_t li, MetalLayer& ly, bool is_mtp_ly) -> bool {
                 ly.rope_theta = theta; ly.window = swa_win;
                 if (!is_mtp_ly && is_gguf_muse) {
@@ -21905,12 +21916,11 @@ kernel void be_m5_nax_bf16_coop(
                         ly.tq4_hm_active = (ly.k_tq4_hm != nil && ly.v_tq4_hm != nil);
                         kv_bytes += 2u * hm_bytes;
                     } else {
-                        /* SWA linear-index audit (Issue #293): All 15+ target KV write/SDPA/NAX-FA/M3-SDPA
-                         * and prefix-cache kernels currently address k_cache/v_cache linearly by [0..max_seq-1]
-                         * rather than modulo ring-window. Keep linear max_seq sizing until Wave 44 converts
-                         * every SWA kernel & prefix IOV to `% kv_ring_len` with GPU parity gating. */
-                        size_t kv_db = (size_t)max_batch * max_seq * l_kvh * kv_d_bph(l_hd);
-                        size_t kv_sb = (size_t)max_batch * max_seq * l_kvh * kv_s_bph(l_hd);
+                        ly.kv_ring_len = be_swa::compute_ring_len(ly.window, max_seq, swa_max_m_gguf, no_swa_ring_gguf || is_mtp_ly || (ly.qsa_k_cache != nil));
+                        ly.kv_ring_mask = be_swa::compute_ring_mask(ly.kv_ring_len);
+                        const uint32_t kv_seq_cap = ly.kv_seq_cap(max_seq);
+                        size_t kv_db = (size_t)max_batch * kv_seq_cap * l_kvh * kv_d_bph(l_hd);
+                        size_t kv_sb = (size_t)max_batch * kv_seq_cap * l_kvh * kv_s_bph(l_hd);
                         ly.k_cache = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_db), MTLResourceStorageModeShared);
                         ly.v_cache = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_db), MTLResourceStorageModeShared);
                         ly.k_scale = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_sb), MTLResourceStorageModeShared);
@@ -23853,6 +23863,8 @@ kernel void be_m5_nax_bf16_coop(
                         ly.k_tq4_hm = layers[ly.cla_kv_src].k_tq4_hm;
                         ly.v_tq4_hm = layers[ly.cla_kv_src].v_tq4_hm;
                         ly.tq4_hm_active = layers[ly.cla_kv_src].tq4_hm_active;
+                        ly.kv_ring_len = layers[ly.cla_kv_src].kv_ring_len;
+                        ly.kv_ring_mask = layers[ly.cla_kv_src].kv_ring_mask;
                     } else if (want_tq4_hm_env && !is_inkling2 && num_loops == 1u && ly.kind == 0u && !ly.no_attn &&
                                ly.attn_sinks == nil && ly.window == 0u && (l_hd == 64u || l_hd == 128u || l_hd == 256u)) {
                         const size_t hm_bytes = (size_t)l_kvh * max_seq * (size_t)be_tq4_row_bytes(l_hd);
@@ -23861,9 +23873,18 @@ kernel void be_m5_nax_bf16_coop(
                         ly.tq4_hm_active = (ly.k_tq4_hm != nil && ly.v_tq4_hm != nil);
                         kv_bytes += 2u * hm_bytes;
                     } else {
+                        const bool no_swa_ring_sf = (getenv("BE_NO_SWA_RING") != nullptr && atoi(getenv("BE_NO_SWA_RING")) != 0);
+                        const uint64_t swa_ws_sf = [dev recommendedMaxWorkingSetSize];
+                        uint32_t swa_max_m_sf = (swa_ws_sf >= (48ULL << 30)) ? 2048u : ((swa_ws_sf >= (24ULL << 30)) ? 1024u : 512u);
+                        if (prefill_chunk_arg >= 64u && prefill_chunk_arg <= 2048u) swa_max_m_sf = prefill_chunk_arg;
+                        if (const char* em_s = getenv("BE_MAX_M")) { uint32_t v = (uint32_t)atoi(em_s); if (v >= 64u && v <= 2048u) swa_max_m_sf = v; }
+                        const bool has_qsa_sf = (!no_qsa && (mtl_has_any(ts, sa_p + ".indexer.index_qk_proj") || mtl_has_any(ts, sa_p + ".indexer.q_proj")));
+                        ly.kv_ring_len = be_swa::compute_ring_len(ly.window, max_seq, swa_max_m_sf, no_swa_ring_sf || is_mtp_ly || has_qsa_sf);
+                        ly.kv_ring_mask = be_swa::compute_ring_mask(ly.kv_ring_len);
+                        const uint32_t kv_seq_cap = ly.kv_seq_cap(max_seq);
                         const uint32_t kv_slices = (ly.is_inkling2_ly && ly.ink_is_loop) ? ink_num_passes : num_loops;
-                        size_t kv_db = (size_t)kv_slices * max_batch * max_seq * l_kvh * (ly.is_inkling2_ly ? (size_t)l_hd : kv_d_bph(l_hd));
-                        size_t kv_sb = (size_t)kv_slices * max_batch * max_seq * l_kvh * (ly.is_inkling2_ly ? ((size_t)(l_hd >> 5u) * 4u) : kv_s_bph(l_hd));
+                        size_t kv_db = (size_t)kv_slices * max_batch * kv_seq_cap * l_kvh * (ly.is_inkling2_ly ? (size_t)l_hd : kv_d_bph(l_hd));
+                        size_t kv_sb = (size_t)kv_slices * max_batch * kv_seq_cap * l_kvh * (ly.is_inkling2_ly ? ((size_t)(l_hd >> 5u) * 4u) : kv_s_bph(l_hd));
                         ly.k_cache = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_db), MTLResourceStorageModeShared);
                         ly.v_cache = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_db), MTLResourceStorageModeShared);
                         ly.k_scale = mtl_new_buffer_checked(dev, std::max<size_t>(64u, kv_sb), MTLResourceStorageModeShared);
@@ -26533,6 +26554,7 @@ struct BeG4FaQ8P {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate; uint has_sink;
     uint is_sparse; uint comp_ratio; uint budget_blks; uint pad;
+    uint kv_ring_mask;
 };
 struct BeG4FaD512Base {
     half KV_sh[4][32 * 40]; /* 10,240 B (0..10239) */
@@ -26638,7 +26660,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             threadgroup half4 *dst = (threadgroup half4 *)(&u.b.KV_sh[kv_q][kv_r * 40u + kv_h * 16u]);
             if (kv_r < blk) {
                 uint da = kv_q * 128u + cp * 32u;
-                ulong kh = ulong(t0 + kv_r) * p.kvh + kvh;
+                ulong kh = ulong((t0 + kv_r) & p.kv_ring_mask) * p.kvh + kvh;
                 float ksc = k_scale[kh * 16u + (da >> 5u)];
                 uint4 u0 = *(device const uint4 *)(k_cache + kh * 512u + da + kv_h * 16u);
                 dst[0] = half4(clamp(float4(as_type<char4>(u0.x)) * ksc, -65504.0f, 65504.0f));
@@ -26726,7 +26748,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             threadgroup half4 *dst = (threadgroup half4 *)(&u.b.KV_sh[kv_q][kv_r * 40u + kv_h * 16u]);
             if (kv_r < blk) {
                 uint da = kv_q * 128u + cp * 32u;
-                ulong kh = ulong(t0 + kv_r) * p.kvh + kvh;
+                ulong kh = ulong((t0 + kv_r) & p.kv_ring_mask) * p.kvh + kvh;
                 float vsc = v_scale[kh * 16u + (da >> 5u)];
                 uint4 u0 = *(device const uint4 *)(v_cache + kh * 512u + da + kv_h * 16u);
                 dst[0] = half4(clamp(float4(as_type<char4>(u0.x)) * vsc, -65504.0f, 65504.0f));
@@ -26821,6 +26843,29 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         if (const char* em = getenv("BE_MAX_M")) {
             uint32_t v = (uint32_t)atoi(em);
             if (v >= 64u && v <= 2048u) max_m = v;
+        }
+        {
+            uint32_t n_swa_ring = 0u;
+            uint64_t swa_saved_b = 0ULL;
+            for (const auto& ly : layers) {
+                if (ly.kv_ring_len > 0u) {
+                    ++n_swa_ring;
+                    if (ly.kv_ring_len > ly.window) {
+                        const uint32_t max_safe_m = ly.kv_ring_len - ly.window;
+                        if (max_m > max_safe_m) max_m = std::max<uint32_t>(64u, max_safe_m);
+                    }
+                    if (ly.cla_kv_src < 0 && max_seq > ly.kv_ring_len) {
+                        const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
+                        const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
+                        const size_t bpt = (size_t)l_kvh * (ly.is_inkling2_ly ? ((size_t)l_hd + (size_t)(l_hd >> 5u) * 4u) : (kv_d_bph(l_hd) + kv_s_bph(l_hd)));
+                        swa_saved_b += 2ULL * (uint64_t)num_loops * max_batch * (uint64_t)(max_seq - ly.kv_ring_len) * bpt;
+                    }
+                }
+            }
+            if (n_swa_ring > 0u) {
+                fprintf(stderr, "METAL_SWA_RING: %u/%u layers ring-capped (max_m=%u, saved %.2f GiB KV RAM; BE_NO_SWA_RING=1 disables)\n",
+                        n_swa_ring, L, max_m, (double)swa_saved_b / (1024.0 * 1024.0 * 1024.0));
+            }
         }
         uint32_t max_qh_ly = QH, max_mla_qh = QH, max_hd_ly = HD, max_kvh_ly = KVH, max_kda_d = 0u, max_lat_d = 0u, max_m2_in = 0u, max_m2_cdim = 0u, max_m2_din = 0u, max_m2_ngds = 0u, max_m2_nh = 0u;
         bool has_abs_mla = false, has_ihc = (ihc_global_mode != 0u), has_jt_dn = false, has_any_valres = false;
@@ -31005,7 +31050,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const bool attn_want_bf = (M >= 64u) && (H & 3u) == 0u &&
                                               ((ly.kind == 0 && can_1pass_aff_bf16(ly.q, M)) ||
                                                (ly.kind == 1 && (can_1pass_aff_bf16(ly.gdn_qkv, M) || gdn_a_bf_sm || gdn_b_bf_sm)));
-                    const bool attn_skip_f32 = (M >= 64u) &&
+                    // Fused GDN A/B reads b_norm directly, even for BF16 weights. The
+                    // BF16 and INT8 copies used by QKV and Z cannot replace that input.
+                    const bool attn_skip_f32 = (M >= 64u) && !can_fused_gdn_ab_pre &&
                                                ((attn_want_bf && (attn_bf_qsa_all || attn_bf_gdn_all)) ||
                                                 ((attn_want != 0u) &&
                                                  ((ly.kind == 0 && !ly.has_valres && !ly.has_msa_indexer &&
@@ -32279,7 +32326,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_THR(&hot_imp, MTLSizeMake(M * QH * HD, 1, 1), MTLSizeMake(256, 1, 1));
                     conc_barrier(enc);
 
-                    struct { uint32_t M, sp, kvh, hd, ms; } kvp = { M, start_pos, KVH, HD, max_seq };
+                    struct { uint32_t M, sp, kvh, hd, ms, mask; } kvp = { M, start_pos, KVH, HD, max_seq, be_swa::kLinearRingMask };
                     BE_ENC_PSO(&hot_imp, p_kva);
                     BE_ENC_BUF(&hot_imp, b_k, 0, 0); BE_ENC_BUF(&hot_imp, b_v, 0, 1);
                     BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 2); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 3);
@@ -32297,8 +32344,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const bool can_mla_m3_fa = !can_mla_nax_fa && (M >= 17u) &&
                         (((HD == 64u || HD == 128u || HD == 256u) && nax_eng.p_m3_sdpa_q8_mma) ||
                          (HD == 512u && nax_eng.p_m3_sdpa_q8_mma_d512));
-                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs; } msp_fa = {
-                        M, start_pos, QH, KVH, HD, eff_attn_scale, attn_softcap, 0u, 0u, 0u
+                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, mask; } msp_fa = {
+                        M, start_pos, QH, KVH, HD, eff_attn_scale, attn_softcap, 0u, 0u, 0u, be_swa::kLinearRingMask
                     };
                     if (can_mla_nax_fa) {
                         id<MTLComputePipelineState> p_fa =
@@ -32354,8 +32401,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
                     const uint32_t l_rdim = ly.rope_dim_ly ? ly.rope_dim_ly : rope_dim;
                     const uint32_t l_gph = l_hd >> 5u;
-                    const size_t ly_base_tok = ((size_t)(loop_base / L) * max_batch + (is_batch ? 0u : single_slot)) * max_seq;
-                    if (ly.hd_ly || ly.kvh_ly) {
+                    const uint32_t ly_seq_cap = ly.kv_seq_cap(max_seq);
+                    const size_t ly_base_tok = ((size_t)(loop_base / L) * max_batch + (is_batch ? 0u : single_slot)) * ly_seq_cap;
+                    if (ly.hd_ly || ly.kvh_ly || ly.kv_ring_len > 0u) {
                         kv_d_off = (NSUInteger)(ly_base_tok * l_kvh * kv_d_bph(l_hd));
                         kv_s_off = (NSUInteger)(ly_base_tok * l_kvh * kv_s_bph(l_hd));
                     }
@@ -32675,12 +32723,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             uint32_t M, qh, kvh, hd, rdim, sp, ms;
                             float eps; uint32_t uo, fqg, hqn, hkn, qkf;
                             float th, sc, msc; uint32_t hinv;
-                            uint32_t hmr, mri, st, sh, sw, wqh;
+                            uint32_t hmr, mri, st, sh, sw, wqh, mask;
                         } mqp = {
                             M, QH, l_kvh, l_hd, l_rdim, 0u, max_seq,
                             eps, unit_off, ly.fused_q_gate ? 1u : 0u, ly.q_norm ? 1u : 0u, ly.k_norm ? 1u : 0u, mega_qkf,
                             ly.rope_theta, ly.rope_scale, ly.rope_mscale, ly.rope_inv ? 1u : 0u,
-                            0u, 0u, 0u, 0u, 0u, 0u
+                            0u, 0u, 0u, 0u, 0u, 0u, ly.kv_ring_mask
                         };
                         BE_ENC_PSO(&hot_imp, nax_eng.p_mega_qkv_prep_rag);
                         BE_ENC_BUF(&hot_imp, (ly.fused_q_gate ? b_attn : b_q), 0, 0);
@@ -32700,12 +32748,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         BE_ENC_TG(&hot_imp, MTLSizeMake(QH + l_kvh, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                         conc_barrier(enc);
                         if (kv_cache_mode == BE_KV_FP8 || kv_cache_mode == BE_KV_TQ4) {
-                            const size_t sl_db = (size_t)max_seq * l_kvh * kv_d_bph(l_hd);
-                            const size_t sl_sb = (size_t)max_seq * l_kvh * kv_s_bph(l_hd);
+                            const size_t sl_db = (size_t)ly_seq_cap * l_kvh * kv_d_bph(l_hd);
+                            const size_t sl_sb = (size_t)ly_seq_cap * l_kvh * kv_s_bph(l_hd);
                             BE_ENC_PSO(&hot_imp, (kv_cache_mode == BE_KV_TQ4 ? nax_eng.p_kv_tq4_write : nax_eng.p_kv_fp8_write));
                             for (uint32_t bi = 0u; bi < batch_meta->B; ++bi) {
                                 uint32_t sl_id = batch_meta->slot_id[bi], sl_pos = batch_meta->pos[bi];
-                                struct { uint32_t M, sp, kvh, hd, ms, te; } kvp2 = { 1u, sl_pos, l_kvh, l_hd, max_seq, sl_pos + 1u };
+                                struct { uint32_t M, sp, kvh, hd, ms, te, mask; } kvp2 = { 1u, sl_pos, l_kvh, l_hd, max_seq, sl_pos + 1u, ly.kv_ring_mask };
                                 NSUInteger row_off = (NSUInteger)bi * l_kvh * l_hd * 4u;
                                 NSUInteger d_sl = kv_d_off + (NSUInteger)(sl_id * sl_db);
                                 NSUInteger s_sl = kv_s_off + (NSUInteger)(sl_id * sl_sb);
@@ -32736,12 +32784,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             uint32_t M, qh, kvh, hd, rdim, sp, ms;
                             float eps; uint32_t uo, fqg, hqn, hkn, qkf;
                             float th, sc, msc; uint32_t hinv;
-                            uint32_t hmr, mri, st, sh, sw, wqh;
+                            uint32_t hmr, mri, st, sh, sw, wqh, mask;
                         } mqp = {
                             M, QH, l_kvh, l_hd, l_rdim, start_pos, max_seq,
                             eps, unit_off, ly.fused_q_gate ? 1u : 0u, ly.q_norm ? 1u : 0u, ly.k_norm ? 1u : 0u, mqp_qkf,
                             ly.rope_theta, ly.rope_scale, ly.rope_mscale, ly.rope_inv ? 1u : 0u,
-                            0u, 0u, 0u, 0u, 0u, want_q_gqa ? 3u : (want_qhm ? 1u : 0u)
+                            0u, 0u, 0u, 0u, 0u, want_q_gqa ? 3u : (want_qhm ? 1u : 0u), ly.kv_ring_mask
                         };
                         BE_ENC_PSO(&hot_imp, nax_eng.p_mega_qkv_prep);
                         BE_ENC_BUF(&hot_imp, (ly.fused_q_gate ? b_attn : b_q), 0, 0);
@@ -32765,7 +32813,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         q_half_gqa_ready = want_q_gqa;
                         q_half_hm_ready = want_qhm;
                         if (kv_cache_mode != BE_KV_INT8) {
-                            struct { uint32_t M, sp, kvh, hd, ms, te; } kvp2 = { M, start_pos, l_kvh, l_hd, max_seq, start_pos + M };
+                            struct { uint32_t M, sp, kvh, hd, ms, te, mask; } kvp2 = { M, start_pos, l_kvh, l_hd, max_seq, start_pos + M, ly.kv_ring_mask };
                             if (kv_cache_mode == BE_KV_TQ4 && ly.tq4_hm_active && ly.k_tq4_hm && ly.v_tq4_hm && p_kv_tq4_write_contig) {
                                 /* Wave 21F: Head-Major TQ4_H32 [kvh, max_seq, 3*D/4] KV Write (0 DRAM cache-line waste!) */
                                 BE_ENC_PSO(&hot_imp, p_kv_tq4_write_contig);
@@ -32857,7 +32905,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
 
                         if (!is_shared_kv) {
                             if (kv_cache_mode != BE_KV_INT8) {
-                                struct { uint32_t M, sp, kvh, hd, ms, te; } kvp2 = { M, start_pos, l_kvh, l_hd, max_seq, start_pos + M };
+                                struct { uint32_t M, sp, kvh, hd, ms, te, mask; } kvp2 = { M, start_pos, l_kvh, l_hd, max_seq, start_pos + M, ly.kv_ring_mask };
                                 if (kv_cache_mode == BE_KV_TQ4 && ly.tq4_hm_active && ly.k_tq4_hm && ly.v_tq4_hm && p_kv_tq4_write_contig) {
                                     BE_ENC_PSO(&hot_imp, p_kv_tq4_write_contig);
                                     BE_ENC_BUF(&hot_imp, b_k, 0, 0); BE_ENC_BUF(&hot_imp, b_v, 0, 1);
@@ -32882,7 +32930,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     BE_ENC_BYTES(&hot_imp, &kvp2, sizeof(kvp2), 4);
                                 }
                             } else {
-                                struct { uint32_t M, sp, kvh, hd, ms; } kvp = { M, start_pos, l_kvh, l_hd, max_seq };
+                                struct { uint32_t M, sp, kvh, hd, ms, mask; } kvp = { M, start_pos, l_kvh, l_hd, max_seq, ly.kv_ring_mask };
                                 BE_ENC_PSO(&hot_imp, p_kva);
                                 BE_ENC_BUF(&hot_imp, b_k, 0, 0); BE_ENC_BUF(&hot_imp, b_v, 0, 1);
                                 BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 2); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 3);
@@ -32981,8 +33029,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const bool has_ag = ly.fused_q_gate || (ly.agate.kind != 0 && ly.gate_mode != 2u);
                     const uint32_t has_sk = ly.attn_sinks ? 1u : 0u;
                     id<MTLBuffer> sk_buf = ly.attn_sinks ? ly.attn_sinks : b_dummy;
-                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs; } sp = {
-                        M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk
+                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, mask; } sp = {
+                        M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, ly.kv_ring_mask
                     };
                     if (has_msa_idx_run) {
                         uint32_t tot_k = start_pos + M;
@@ -33057,8 +33105,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         }
                         if (qsa_split) {
                             conc_barrier(enc);
-                            struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } msp = {
-                                M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, qsa_nsp, has_sk, 0u, mtp.loaded ? 2u : 0u
+                            struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } msp = {
+                                M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, qsa_nsp, has_sk, 0u, mtp.loaded ? 2u : 0u, be_swa::kLinearRingMask
                             };
                             BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_split_merge);
                             BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 0);
@@ -33088,8 +33136,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             uint32_t bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
                             uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
                             uint32_t sflags = (kv_cache_mode == BE_KV_TQ4) ? 1u : 0u;
-                            struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } ssp = {
-                                M, 0u, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, sflags
+                            struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } ssp = {
+                                M, 0u, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, sflags, ly.kv_ring_mask
                             };
                             BE_ENC_PSO(&hot_imp, p_rag_split);
                             BE_ENC_BUF(&hot_imp, b_q, 0, 0);
@@ -33128,8 +33176,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             const bool allow_inc_deq = (!is_batch && num_loops == 1u && ly.cla_kv_src < 0 && start_pos > 0u &&
                                                         (getenv("BE_NO_KV_DEQ_CACHE") == nullptr || atoi(getenv("BE_NO_KV_DEQ_CACHE")) == 0));
                             if (allow_inc_deq) {
-                                const size_t ly_q8_el = (size_t)max_seq * l_kvh * l_hd;
-                                const size_t ly_q8_sc = (size_t)max_seq * l_kvh * l_gph * 4u;
+                                const size_t ly_q8_el = (size_t)ly_seq_cap * l_kvh * l_hd;
+                                const size_t ly_q8_sc = (size_t)ly_seq_cap * l_kvh * l_gph * 4u;
                                 const uint64_t all_ly_q8 = (uint64_t)L * 2ULL * (ly_q8_el + ly_q8_sc);
                                 const uint64_t host_cap = (host_ram_early > 0ULL) ? host_ram_early : (64ULL << 30);
                                 if (ly.kv_deq_k == nil && all_ly_q8 <= (host_cap / 4ULL)) {
@@ -33150,7 +33198,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 }
                             }
                             if (t_end > t_lo) {
-                                struct { uint32_t M, sp, kvh, hd, ms, te; } dqp = { t_end - t_lo, t_lo, l_kvh, l_hd, max_seq, t_end };
+                                struct { uint32_t M, sp, kvh, hd, ms, te, mask; } dqp = { t_end - t_lo, t_lo, l_kvh, l_hd, max_seq, t_end, ly.kv_ring_mask };
                                 if (kv_cache_mode == BE_KV_TQ4 && ly.tq4_hm_active && ly.k_tq4_hm && ly.v_tq4_hm && p_kv_tq4_hm_deq_q8) {
                                     BE_ENC_PSO(&hot_imp, p_kv_tq4_hm_deq_q8);
                                     BE_ENC_BUF(&hot_imp, ly.k_tq4_hm, 0, 0); BE_ENC_BUF(&hot_imp, ly.v_tq4_hm, 0, 1);
@@ -33198,9 +33246,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                                attn_softcap <= 0.0f && nax_eng.p_nax_fa_d256_sparse_qsa != nil && ly.qsa_comp == 4u);
                                 if (use_nax_qsa_d256) {
                                     uint32_t q_slice_pad = (m0 == 0u && n == M) ? 0u : (M | (m0 << 16u));
-                                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } qfn = {
+                                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad, mask; } qfn = {
                                         n, start_pos + m0, QH, l_kvh, 256u, l_attn_sc, attn_softcap, 0u, has_ag ? 1u : 0u, has_sk,
-                                        1u, ly.qsa_comp, qsa_b_blks, q_slice_pad
+                                        1u, ly.qsa_comp, qsa_b_blks, q_slice_pad, be_swa::kLinearRingMask
                                     };
                                     BE_ENC_PSO(&hot_imp, nax_eng.p_nax_fa_d256_sparse_qsa);
                                     BE_ENC_BUF(&hot_imp, b_q_half, 0, 0);
@@ -33250,8 +33298,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (use_d256_v2) {
                                 const bool fa_h16_out = (fa_h16_pipe && norm_is_h16);
                                 const uint32_t hs_flags = has_sk | (fa_h16_out ? (2u | (has_ag ? 4u : 0u)) : 0u);
-                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
-                                    M, start_pos, QH, l_kvh, 256u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, hs_flags, 0u, 1u, 0u, 0u
+                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad, mask; } dfp = {
+                                    M, start_pos, QH, l_kvh, 256u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, hs_flags, 0u, 1u, 0u, 0u, ly.kv_ring_mask
                                 };
                                 BE_ENC_PSO(&hot_imp, (attn_softcap <= 0.0f ? nax_eng.p_nax_fa_d256_causal_fast : nax_eng.p_nax_fa_d256_bq2s4));
                                 BE_ENC_BUF(&hot_imp, b_q_half, 0, 0);
@@ -33263,8 +33311,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 BE_ENC_BYTES(&hot_imp, &dfp, sizeof(dfp), 9); BE_ENC_BUF(&hot_imp, sk_buf, 0, 10);
                                 BE_ENC_TG(&hot_imp, MTLSizeMake((M * fa_gqa + 31u) / 32u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                             } else if (use_d128_reg) {
-                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
-                                    M, start_pos, QH, l_kvh, 128u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u
+                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad, mask; } dfp = {
+                                    M, start_pos, QH, l_kvh, 128u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u, ly.kv_ring_mask
                                 };
                                 BE_ENC_PSO(&hot_imp, nax_eng.p_nax_fa_d128_reg);
                                 BE_ENC_BUF(&hot_imp, b_q_half, 0, 0);
@@ -33275,8 +33323,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 BE_ENC_BYTES(&hot_imp, &dfp, sizeof(dfp), 7); BE_ENC_BUF(&hot_imp, sk_buf, 0, 8);
                                 BE_ENC_TG(&hot_imp, MTLSizeMake((M * fa_gqa + 63u) / 64u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                             } else if (use_d512_gqa) {
-                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
-                                    M, start_pos, QH, l_kvh, 512u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u
+                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad, mask; } dfp = {
+                                    M, start_pos, QH, l_kvh, 512u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u, ly.kv_ring_mask
                                 };
                                 if (is_gemma4_model && p_g4_fa_d512_bq32 != nil) {
                                     BE_ENC_PSO(&hot_imp, p_g4_fa_d512_bq32);
@@ -33415,8 +33463,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
                         uint32_t gqa = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
                         uint32_t sflags = (kv_cache_mode == BE_KV_TQ4) ? 1u : 0u;
-                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } ssp = {
-                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, sflags
+                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } ssp = {
+                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, sflags, ly.kv_ring_mask
                         };
                         if (kv_cache_mode == BE_KV_TQ4) {
                             const bool use_tq4_gqa = nax_eng.p_sdpa_tq4_split_gqa_part && l_hd <= 256u &&
@@ -33497,8 +33545,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         uint32_t bs = choose_sdpa_split_bs(eff_span, false);
                         if (eff_span < 2048u && bs > 128u) bs = 128u;
                         uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
-                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } ssp = {
-                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, 0u, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u
+                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } ssp = {
+                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, 0u, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u, ly.kv_ring_mask
                         };
                         BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_q8_tree_verify4_gated);
                         BE_ENC_BUF(&hot_imp, b_q, 0, 0);
@@ -33565,8 +33613,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
                         }
                         uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
-                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } ssp = {
-                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u
+                        struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } ssp = {
+                            M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u, ly.kv_ring_mask
                         };
                         if (use_verify4) {
                             BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_q8_verify4);
@@ -40629,8 +40677,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
                     const uint32_t l_gph = l_hd >> 5u;
                     const size_t slice_idx = (size_t)(ly.ink_is_loop ? pass_slot : 0u) * max_batch + (size_t)single_slot;
-                    const NSUInteger kv_d_off_i = (NSUInteger)(slice_idx * max_seq * l_kvh * l_hd);
-                    const NSUInteger kv_s_off_i = (NSUInteger)(slice_idx * max_seq * l_kvh * l_gph * 4u);
+                    const uint32_t ly_seq_cap_i = ly.kv_seq_cap(max_seq);
+                    const NSUInteger kv_d_off_i = (NSUInteger)(slice_idx * ly_seq_cap_i * l_kvh * l_hd);
+                    const NSUInteger kv_s_off_i = (NSUInteger)(slice_idx * ly_seq_cap_i * l_kvh * l_gph * 4u);
                     const uint32_t sc_hist = (ly.ink_sconv_k > 1u) ? (ly.ink_sconv_k - 1u) : 1u;
                     const NSUInteger sc_off = (NSUInteger)(slice_idx * sc_hist * (l_kvh * l_hd) * 4u);
                     const uint32_t pc_hist = (ly.ink_post_conv_k > 1u) ? (ly.ink_post_conv_k - 1u) : 1u;
@@ -40741,7 +40790,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
 
                     /* 4. Q8_0 KV append (per-pass slice) + Relative-Bias + Per-Token-Sink + Sigmoid-Gate SDPA */
                     {
-                        struct { uint32_t M, sp, kvh, hd, ms; } kvp = { M, start_pos, l_kvh, l_hd, max_seq };
+                        struct { uint32_t M, sp, kvh, hd, ms, mask; } kvp = { M, start_pos, l_kvh, l_hd, max_seq, ly.kv_ring_mask };
                         BE_ENC_PSO(&hot_imp, p_kva);
                         BE_ENC_BUF(&hot_imp, b_k, 0, 0); BE_ENC_BUF(&hot_imp, b_v, 0, 1);
                         BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off_i, 2); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off_i, 3);
@@ -40755,7 +40804,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         ly.k_cache, kv_d_off_i, ly.k_scale, kv_s_off_i,
                         ly.v_cache, ly.v_scale, b_ink_sinks, b_ag, b_attn,
                         M, start_pos, QH, l_kvh, l_hd, ly.ink_d_rel, ly.ink_rel_extent,
-                        ly.window, 1.0f / sqrtf((float)l_hd)); cnt_disp();
+                        ly.window, 1.0f / sqrtf((float)l_hd), ly.kv_ring_mask); cnt_disp();
                     conc_barrier(enc);
                     inv_i8(b_attn);
 
@@ -43127,17 +43176,22 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     } else if ((ly.kind == 0 || ly.kind == 3) && ly.cla_kv_src < 0 && ly.k_cache && ly.v_cache && ly.k_scale && ly.v_scale) {
                         const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
                         const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
-                        const size_t db = (ly.kind == 3) ? (size_t)l_hd : kv_d_bph(l_hd);
-                        const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
-                        const size_t d_off = base_tok * l_kvh * db;
-                        const size_t s_off = base_tok * l_kvh * sb;
-                        const size_t per_d = (size_t)t_cnt * l_kvh * db;
-                        const size_t per_s = (size_t)t_cnt * l_kvh * sb;
-                        iovs.push_back({ (uint8_t*)[ly.k_cache contents] + d_off, per_d });
-                        iovs.push_back({ (uint8_t*)[ly.v_cache contents] + d_off, per_d });
-                        if (per_s > 0u) {
-                            iovs.push_back({ (uint8_t*)[ly.k_scale contents] + s_off, per_s });
-                            iovs.push_back({ (uint8_t*)[ly.v_scale contents] + s_off, per_s });
+                        const size_t db = (ly.kind == 3) ? (size_t)l_hd : (ly.is_inkling2_ly ? (size_t)l_hd : kv_d_bph(l_hd));
+                        const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : (ly.is_inkling2_ly ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd));
+                        const uint32_t ly_seq_cap = ly.kv_seq_cap(max_seq);
+                        const size_t slot_base_tok = ((size_t)loop_idx * max_batch + sl) * ly_seq_cap;
+                        const be_swa::RingExtents rex = be_swa::split_ring_extents(t_lo, t_cnt, ly.kv_ring_len, ly.kv_ring_mask);
+                        auto push_ring_buf = [&](id<MTLBuffer> buf, size_t bpt) {
+                            if (bpt == 0u) return;
+                            uint8_t* bp = (uint8_t*)[buf contents];
+                            if (rex.len0 > 0u) iovs.push_back({ bp + (slot_base_tok + rex.off0) * bpt, (size_t)rex.len0 * bpt });
+                            if (rex.len1 > 0u) iovs.push_back({ bp + (slot_base_tok + rex.off1) * bpt, (size_t)rex.len1 * bpt });
+                        };
+                        push_ring_buf(ly.k_cache, (size_t)l_kvh * db);
+                        push_ring_buf(ly.v_cache, (size_t)l_kvh * db);
+                        if (sb > 0u) {
+                            push_ring_buf(ly.k_scale, (size_t)l_kvh * sb);
+                            push_ring_buf(ly.v_scale, (size_t)l_kvh * sb);
                         }
                     }
                 }
@@ -43304,25 +43358,34 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     } else if ((ly.kind == 0 || ly.kind == 3) && ly.cla_kv_src < 0 && !ly.tq4_hm_active && ly.k_cache && ly.v_cache) {
                         const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
                         const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
-                        if (ly.kind != 3 && kv_cache_mode == BE_KV_BF16) {
-                            const size_t off16 = base_tok * l_kvh * l_hd;
-                            const size_t n16 = (size_t)t_cnt * l_kvh * l_hd;
-                            if (!be_slab_is_finite_bf16((const uint16_t*)[ly.k_cache contents] + off16, n16)) return false;
-                            if (!be_slab_is_finite_bf16((const uint16_t*)[ly.v_cache contents] + off16, n16)) return false;
-                        } else if (ly.k_scale && ly.v_scale) {
-                            const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
-                            if (sb > 0u) {
-                                const size_t s_off = base_tok * l_kvh * sb;
-                                const size_t per_s = (size_t)t_cnt * l_kvh * sb;
-                                if (ly.kind == 3 || kv_cache_mode == BE_KV_INT8) {
-                                    if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 4u)) return false;
-                                    if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 4u)) return false;
-                                } else {
-                                    if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 2u)) return false;
-                                    if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 2u)) return false;
+                        const uint32_t ly_seq_cap = ly.kv_seq_cap(max_seq);
+                        const size_t slot_base_tok = ((size_t)loop_idx * max_batch + sl) * ly_seq_cap;
+                        const be_swa::RingExtents rex = be_swa::split_ring_extents(t_lo, t_cnt, ly.kv_ring_len, ly.kv_ring_mask);
+                        auto chk_ext = [&](uint32_t r_off, uint32_t r_len) -> bool {
+                            if (r_len == 0u) return true;
+                            const size_t seg_tok = slot_base_tok + r_off;
+                            if (ly.kind != 3 && !ly.is_inkling2_ly && kv_cache_mode == BE_KV_BF16) {
+                                const size_t off16 = seg_tok * l_kvh * l_hd;
+                                const size_t n16 = (size_t)r_len * l_kvh * l_hd;
+                                if (!be_slab_is_finite_bf16((const uint16_t*)[ly.k_cache contents] + off16, n16)) return false;
+                                if (!be_slab_is_finite_bf16((const uint16_t*)[ly.v_cache contents] + off16, n16)) return false;
+                            } else if (ly.k_scale && ly.v_scale) {
+                                const size_t sb = (ly.kind == 3 || ly.is_inkling2_ly) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
+                                if (sb > 0u) {
+                                    const size_t s_off = seg_tok * l_kvh * sb;
+                                    const size_t per_s = (size_t)r_len * l_kvh * sb;
+                                    if (ly.kind == 3 || ly.is_inkling2_ly || kv_cache_mode == BE_KV_INT8) {
+                                        if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 4u)) return false;
+                                        if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 4u)) return false;
+                                    } else {
+                                        if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 2u)) return false;
+                                        if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 2u)) return false;
+                                    }
                                 }
                             }
-                        }
+                            return true;
+                        };
+                        if (!chk_ext(rex.off0, rex.len0) || !chk_ext(rex.off1, rex.len1)) return false;
                     }
                 }
             }
@@ -43525,6 +43588,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             if (zero_kv && mtp.loaded) {
                 mtp.reset_kv();
+                mtp_depth_ctrl.reset(mtp_depth_ctrl.seed_depth, mtp_depth_ctrl.max_depth);
                 if (mtp.b_h_last) memset([mtp.b_h_last contents], 0, [mtp.b_h_last length]);
                 for (auto& ml : mtp.layers) {
                     if (ml.k_cache) memset([ml.k_cache contents], 0, [ml.k_cache length]);
@@ -43604,12 +43668,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         } else if ((ly.kind == 0 || ly.kind == 3) && ly.cla_kv_src < 0 && ly.k_cache && ly.v_cache) {
                             const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
                             const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
-                            const size_t db = (ly.kind == 3) ? (size_t)l_hd : kv_d_bph(l_hd);
-                            const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
-                            const size_t d_sz = (size_t)max_seq * l_kvh * db;
-                            const size_t s_sz = (size_t)max_seq * l_kvh * sb;
-                            const size_t d_off = base_tok * l_kvh * db;
-                            const size_t s_off = base_tok * l_kvh * sb;
+                            const size_t db = (ly.kind == 3 || ly.is_inkling2_ly) ? (size_t)l_hd : kv_d_bph(l_hd);
+                            const size_t sb = (ly.kind == 3 || ly.is_inkling2_ly) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
+                            const uint32_t ly_seq_cap = ly.kv_seq_cap(max_seq);
+                            const size_t ly_base_sl = ((size_t)loop_idx * max_batch + sl) * ly_seq_cap;
+                            const size_t d_sz = (size_t)ly_seq_cap * l_kvh * db;
+                            const size_t s_sz = (size_t)ly_seq_cap * l_kvh * sb;
+                            const size_t d_off = ly_base_sl * l_kvh * db;
+                            const size_t s_off = ly_base_sl * l_kvh * sb;
                             memset((uint8_t*)[ly.k_cache contents] + d_off, 0, d_sz);
                             memset((uint8_t*)[ly.v_cache contents] + d_off, 0, d_sz);
                             if (ly.k_scale && s_sz > 0u) memset((uint8_t*)[ly.k_scale contents] + s_off, 0, s_sz);
@@ -43634,6 +43700,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (dfly2.loaded) dfly2.ctrl = BeMetalDFly2Ctrl();
                 if (mtp.loaded) {
                     mtp.reset_kv();
+                    mtp_depth_ctrl.reset(mtp_depth_ctrl.seed_depth, mtp_depth_ctrl.max_depth);
                     if (mtp.b_h_last) memset([mtp.b_h_last contents], 0, [mtp.b_h_last length]);
                     for (auto& ml : mtp.layers) {
                         if (ml.k_cache) memset([ml.k_cache contents], 0, [ml.k_cache length]);
@@ -44458,10 +44525,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
                     const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
                     const uint32_t db = (uint32_t)kv_d_bph(l_hd), sb = (uint32_t)kv_s_bph(l_hd);
+                    const uint32_t ly_seq_cap = ly.kv_seq_cap(max_seq);
                     for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
-                        const NSUInteger kv_d_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * db;
-                        const NSUInteger kv_s_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * sb;
-                        struct { uint32_t nc, sp, kvh, db, sb; } kcp = { n_commit, kv_compact_pos, l_kvh, db, sb };
+                        const NSUInteger kv_d_off = (NSUInteger)loop_idx * (size_t)max_batch * (size_t)ly_seq_cap * l_kvh * db;
+                        const NSUInteger kv_s_off = (NSUInteger)loop_idx * (size_t)max_batch * (size_t)ly_seq_cap * l_kvh * sb;
+                        struct { uint32_t nc, sp, kvh, db, sb, mask; } kcp = { n_commit, kv_compact_pos, l_kvh, db, sb, ly.kv_ring_mask };
                         [renc setComputePipelineState:nax_eng.p_kv_compact_path];
                         [renc setBuffer:ly.k_cache offset:kv_d_off atIndex:0];
                         [renc setBuffer:ly.k_scale offset:kv_s_off atIndex:1];
@@ -44472,7 +44540,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         [renc dispatchThreadgroups:MTLSizeMake(l_kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                     if (ly.qsa_k_cache != nil) {
-                        struct { uint32_t nc, sp, kvh, db, sb; } qcp = { n_commit, kv_compact_pos, ly.qsa_kvh, ly.qsa_k_stride() * 2u, 0xFFFFFFFFu };
+                        struct { uint32_t nc, sp, kvh, db, sb, mask; } qcp = { n_commit, kv_compact_pos, ly.qsa_kvh, ly.qsa_k_stride() * 2u, 0xFFFFFFFFu, be_swa::kLinearRingMask };
                         [renc setComputePipelineState:nax_eng.p_kv_compact_path];
                         [renc setBuffer:ly.qsa_k_cache offset:0 atIndex:0];
                         [renc setBuffer:b_dummy offset:0 atIndex:1];

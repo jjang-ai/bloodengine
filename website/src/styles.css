@@ -497,7 +497,7 @@ code, pre, .mono { font-family: var(--font-mono); }
 .metric-cell strong em { font-style: normal; color: var(--crimson-2); }
 
 /* Hero Telemetry HUD */
-.hero-hud { padding: 16px; background: rgba(13, 14, 22, 0.92); }
+.hero-hud { display: grid; min-width: 0; padding: 16px; background: rgba(13, 14, 22, 0.92); }
 .hud-top {
   display: flex;
   align-items: center;
@@ -512,9 +512,9 @@ code, pre, .mono { font-family: var(--font-mono); }
   font-weight: 600;
   color: var(--ink-2);
 }
-.hud-tabs { display: flex; gap: 4px; }
+.hud-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
 .hud-tab {
-  height: 26px;
+  min-height: 26px;
   padding: 0 9px;
   font-size: 12px;
   font-weight: 500;
@@ -523,8 +523,11 @@ code, pre, .mono { font-family: var(--font-mono); }
   border-radius: 3px;
 }
 .hud-tab.active { color: #fff; border-color: var(--crimson); background: var(--crimson-soft); }
-.hud-panel { display: none; }
-.hud-panel.active { display: block; }
+/* The bus sizes the shared row. Longer terminal output scrolls inside it. */
+.hud-panel { grid-area: 2 / 1; min-width: 0; visibility: hidden; }
+.hud-panel.active { visibility: visible; }
+.hud-panel:not([data-hud-panel="bus"]) { contain: size; min-height: 0; }
+.hud-panel .term-box { height: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .hud-bus-svg { width: 100%; height: auto; display: block; }
 .pulse-trace, .pulse-trace--cyan, .pulse-trace--mint, .pulse-trace--amb {
@@ -534,13 +537,25 @@ code, pre, .mono { font-family: var(--font-mono); }
 @keyframes traceFlow { to { stroke-dashoffset: -36; } }
 
 .hud-stream {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   margin-top: 10px;
   padding: 10px 12px;
   background: var(--code-bg);
   border: 1px solid var(--line-dim);
   border-radius: 4px;
 }
+/* Reserve the tallest header and token rows even while a reading is hidden. */
+.hud-reading { display: contents; visibility: hidden; }
+.hud-reading.active { visibility: inherit; }
+.hud-stream .hud-stream-tokens { grid-area: 2 / 1; align-content: start; }
+.hud-stream .htok { white-space: nowrap; }
+.hud-stream-head b { color: #fff; }
+.hud-stream-head span { color: var(--mint); }
 .hud-stream-head {
+  grid-area: 1 / 1;
+  align-self: center;
+  overflow-wrap: anywhere;
   display: flex;
   justify-content: space-between;
   gap: 8px;
@@ -1124,6 +1139,7 @@ code, pre, .mono { font-family: var(--font-mono); }
 }
 .contrib-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -1338,4 +1354,15 @@ code, pre, .mono { font-family: var(--font-mono); }
   .nav-gh-label, .brand-ver, .lang-pill { display: none; }
   .rf-row { grid-template-columns: 1fr 1fr 64px; }
   .rf-reg { display: none; }
+}
+
+/* Phones: counts get their own line under the name (42px avatar + 12px gap) */
+@media (max-width: 560px) {
+  .contrib-head { flex-direction: column; gap: 6px; }
+  .contrib-counts {
+    flex-flow: row wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    margin-left: 54px;
+  }
 }

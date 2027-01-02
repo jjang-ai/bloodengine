@@ -673,6 +673,7 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                     needs_compact = true
                 } else {
                     sched.slots.phase_code[i] = 1u8
+                    sched.slots.flags[i] = sched.slots.flags[i] & (0xFFFFu16 ^ SLOT_FLAG_IS_VL)
                     active += 1u32
                     decode_slots += 1u32
                     greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
@@ -709,6 +710,7 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                                 needs_compact = true
                             } else {
                                 sched.slots.phase_code[i] = 1u8
+                                sched.slots.flags[i] = sched.slots.flags[i] & (0xFFFFu16 ^ SLOT_FLAG_IS_VL)
                             }
                         }
                     }
@@ -1526,6 +1528,7 @@ pub fn BatchScheduler.plan_next_step_aligned(
                     needs_compact = true
                 } else {
                     sched.slots.phase_code[i] = 1u8
+                    sched.slots.flags[i] = sched.slots.flags[i] & (0xFFFFu16 ^ SLOT_FLAG_IS_VL)
                     active += 1u32
                     decode_slots += 1u32
                     greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
@@ -1588,6 +1591,7 @@ pub fn BatchScheduler.plan_next_step_aligned(
                                 needs_compact = true
                             } else {
                                 sched.slots.phase_code[i] = 1u8
+                                sched.slots.flags[i] = sched.slots.flags[i] & (0xFFFFu16 ^ SLOT_FLAG_IS_VL)
                             }
                         }
                     }
@@ -2337,4 +2341,16 @@ pub fn BatchScheduler.hot_telemetry(sched: BatchScheduler) -> BatchSchedulerHotT
         coalesced_followers: sched.coalesced_followers,
         total_promised_sibling_bytes: sched.total_promised_sibling_bytes,
     }
+}
+
+/// Read-only accessor for active slot flags (`SLOT_FLAG_*`).
+@inline
+pub fn BatchScheduler.slot_flags_at(sched: BatchScheduler, idx: u64) -> u16 {
+    if idx < sched.slots.flags.len() { sched.slots.flags[idx] } else { 0u16 }
+}
+
+/// Read-only accessor for active slot phase code (`0=Prefill`, `1=Decode`).
+@inline
+pub fn BatchScheduler.slot_phase_at(sched: BatchScheduler, idx: u64) -> u8 {
+    if idx < sched.slots.phase_code.len() { sched.slots.phase_code[idx] } else { 255u8 }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synthetic Q8_0 GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
+"""Synthetic Q8_0 GGUF Qwen2/Qwen3 compatibility vs exact dequantized FP64 reference.
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q8_models_test.py path/to/libbloodengine_vulkan.so
+python3 vulkan_gguf_q8_models_test.py path/to/libbloodengine_vulkan.so [--qwen2]
 """
 import ctypes as C
 import os
@@ -25,21 +25,23 @@ def string(s):
 
 def make_gguf(path, model):
     cfg = model.config
+    arch = cfg.model_type
+    head_dim = getattr(cfg,"head_dim",cfg.hidden_size//cfg.num_attention_heads)
     meta = {
-        "general.architecture": (8, "qwen3"),
+        "general.architecture": (8, arch),
         "general.file_type": (4, 7),
         "general.alignment": (4, 32),
-        "qwen3.embedding_length": (4, cfg.hidden_size),
-        "qwen3.block_count": (4, cfg.num_hidden_layers),
-        "qwen3.attention.head_count": (4, cfg.num_attention_heads),
-        "qwen3.attention.head_count_kv": (4, cfg.num_key_value_heads),
-        "qwen3.attention.key_length": (4, cfg.head_dim),
-        "qwen3.attention.value_length": (4, cfg.head_dim),
-        "qwen3.rope.dimension_count": (4, cfg.head_dim),
-        "qwen3.feed_forward_length": (4, cfg.intermediate_size),
-        "qwen3.context_length": (4, cfg.max_position_embeddings),
-        "qwen3.attention.layer_norm_rms_epsilon": (6, cfg.rms_norm_eps),
-        "qwen3.rope.freq_base": (6, 10000.0),
+        arch + ".embedding_length": (4, cfg.hidden_size),
+        arch + ".block_count": (4, cfg.num_hidden_layers),
+        arch + ".attention.head_count": (4, cfg.num_attention_heads),
+        arch + ".attention.head_count_kv": (4, cfg.num_key_value_heads),
+        arch + ".attention.key_length": (4, head_dim),
+        arch + ".attention.value_length": (4, head_dim),
+        arch + ".rope.dimension_count": (4, head_dim),
+        arch + ".feed_forward_length": (4, cfg.intermediate_size),
+        arch + ".context_length": (4, cfg.max_position_embeddings),
+        arch + ".attention.layer_norm_rms_epsilon": (6, cfg.rms_norm_eps),
+        arch + ".rope.freq_base": (6, 1000000.0 if arch == "qwen2" else 10000.0),
     }
     front = {"model.embed_tokens.weight": "token_embd.weight",
              "model.norm.weight": "output_norm.weight", "lm_head.weight": "output.weight"}
@@ -47,6 +49,7 @@ def make_gguf(path, model):
               "post_attention_layernorm.weight": "ffn_norm.weight",
               "self_attn.q_norm.weight": "attn_q_norm.weight",
               "self_attn.k_norm.weight": "attn_k_norm.weight",
+              "self_attn.q_proj.bias": "attn_q.bias", "self_attn.k_proj.bias": "attn_k.bias", "self_attn.v_proj.bias": "attn_v.bias",
               "self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight": "attn_k.weight",
               "self_attn.v_proj.weight": "attn_v.weight", "self_attn.o_proj.weight": "attn_output.weight",
               "mlp.gate_proj.weight": "ffn_gate.weight", "mlp.up_proj.weight": "ffn_up.weight",
@@ -96,17 +99,19 @@ def make_gguf(path, model):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2,3) or (len(sys.argv)==3 and sys.argv[2]!="--qwen2"):
         raise SystemExit(__doc__)
+    qwen2 = len(sys.argv)==3
+    arch = "qwen2" if qwen2 else "qwen3"
     m.lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
     torch.set_num_threads(min(4, torch.get_num_threads()))
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
         for tied in (True, False):
             model, vocab = m.build(tmp / ("hf-tied" if tied else "hf-untied"),
-                                  dict(model_type="qwen3", head_dim=32, rope_theta=10000.0,
-                                       tie_word_embeddings=tied))
-            gguf = tmp / ("qwen3-tied.gguf" if tied else "qwen3-untied.gguf")
+                                  dict(model_type=arch, head_dim=32, rope_theta=1000000.0 if qwen2 else 10000.0,
+                                       tie_word_embeddings=tied, **(dict(hidden_size=128,num_attention_heads=4) if qwen2 else {})))
+            gguf = tmp / (arch+"-tied.gguf" if tied else arch+"-untied.gguf")
             make_gguf(gguf, model)
             worst, words = 0.0, 0
             with m.Engine(gguf, context=8192, prefix_mode=1) as engine:
@@ -125,7 +130,7 @@ def main():
                     words += len(want)
                     print(f"tied={tied} length={n} words={words} max error={worst:.6g}", flush=True)
             assert worst < 2e-3, f"Q8_0 FP64 mismatch: {worst}"
-    print("48/48 greedy words and full-vocabulary FP64 checks passed")
+    print(f"{arch}: 48/48 greedy words and full-vocabulary FP64 checks passed")
 
 
 if __name__ == "__main__":

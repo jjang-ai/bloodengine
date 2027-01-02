@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Synthetic mixed Q4_K/Q6_K GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
+"""Synthetic mixed Q4_K/Q6_K, Q5_K/Q6_K, Q5_0/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so
+python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q6-only] [--q5] [--q50]
 """
+import argparse
 import ctypes as C
 import os
 from pathlib import Path
@@ -23,11 +24,11 @@ def string(s):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def make_gguf(path, model):
+def make_gguf(path, model, q5=False, q6_only=False, q50=False):
     cfg = model.config
     meta = {
         "general.architecture": (8, "qwen3"),
-        "general.file_type": (4, 15),
+        "general.file_type": (4, 8 if q50 else 18 if q6_only else 17 if q5 else 15),
         "general.alignment": (4, 32),
         "qwen3.embedding_length": (4, cfg.hidden_size),
         "qwen3.block_count": (4, cfg.num_hidden_layers),
@@ -67,7 +68,7 @@ def make_gguf(path, model):
                 assert weight.shape[1] % 256 == 0
                 blocks = weight.numel() // 256
                 # Mixed Q6_K for embedding and V/down; Q4_K for the other matrices.
-                use_q6 = any(x in name for x in ("embed_tokens", "v_proj", "down_proj", "lm_head"))
+                use_q6 = q6_only or any(x in name for x in (("embed_tokens", "lm_head") if q50 else ("embed_tokens", "v_proj", "down_proj", "lm_head")))
                 if use_q6:
                     q = rng.integers(0, 64, size=(blocks, 256), dtype=np.uint8)
                     sc = rng.integers(-128, 128, size=(blocks, 16), dtype=np.int16).astype(np.int8)
@@ -84,8 +85,17 @@ def make_gguf(path, model):
                     data = np.concatenate([ql, qh, sc.view(np.uint8), d.view(np.uint8).reshape(-1,2)],axis=1).tobytes()
                     values = (q.astype(np.float64).reshape(-1,16,16) - 32) * sc[...,None] * d.astype(np.float64)[:,None,None]
                     ty = 14
+                elif q50:
+                    blocks = weight.numel() // 32
+                    q = rng.integers(0,32,size=(blocks,32),dtype=np.uint8)
+                    d = rng.uniform(-0.015,0.015,size=blocks).astype("<f2")
+                    high = np.packbits(q >> 4, axis=-1, bitorder="little")
+                    low = (q[:,:16] & 15) | ((q[:,16:] & 15) << 4)
+                    data = np.concatenate([d.view(np.uint8).reshape(-1,2),high,low],axis=1).tobytes()
+                    values = (q.astype(np.float64)-16) * d.astype(np.float64)[:,None]
+                    ty = 6
                 else:
-                    q = rng.integers(0, 16, size=(blocks, 8, 32), dtype=np.uint8)
+                    q = rng.integers(0, 32 if q5 else 16, size=(blocks, 8, 32), dtype=np.uint8)
                     sc = rng.integers(0, 64, size=(blocks, 8), dtype=np.uint8)
                     mn = rng.integers(0, 64, size=(blocks, 8), dtype=np.uint8)
                     d = rng.uniform(0.0001, 0.0003, size=blocks).astype("<f2")
@@ -94,10 +104,13 @@ def make_gguf(path, model):
                     packed[:,:4] = sc[:,:4] | ((sc[:,4:] >> 4) << 6)
                     packed[:,4:8] = mn[:,:4] | ((mn[:,4:] >> 4) << 6)
                     packed[:,8:] = (sc[:,4:] & 15) | ((mn[:,4:] & 15) << 4)
-                    qs = (q[:,::2] | (q[:,1::2] << 4)).reshape(-1,128)
-                    data = np.concatenate([d.view(np.uint8).reshape(-1,2),dm.view(np.uint8).reshape(-1,2),packed,qs],axis=1).tobytes()
+                    qs = ((q[:,::2]&15) | ((q[:,1::2]&15) << 4)).reshape(-1,128)
+                    high = np.zeros((blocks,32),dtype=np.uint8)
+                    if q5:
+                        for g in range(8): high |= (q[:,g] >> 4) << g
+                    data = np.concatenate([d.view(np.uint8).reshape(-1,2),dm.view(np.uint8).reshape(-1,2),packed] + ([high] if q5 else []) + [qs],axis=1).tobytes()
                     values = q.astype(np.float64) * sc[...,None] * d.astype(np.float64)[:,None,None] - mn[...,None] * dm.astype(np.float64)[:,None,None]
-                    ty = 12
+                    ty = 13 if q5 else 12
                 weight.copy_(torch.from_numpy(values.reshape(tuple(weight.shape))))
             else:
                 f = weight.float()
@@ -121,10 +134,11 @@ def make_gguf(path, model):
     path.write_bytes(header + payload)
 
 
-def main():
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
-    m.lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
+def run_quant(library, quant):
+    q6_only = quant == "Q6_K"
+    q5 = quant == "Q5_K_M"
+    q50 = quant == "Q5_0"
+    m.lib = C.CDLL(str(Path(library).resolve()))
     torch.set_num_threads(min(4, torch.get_num_threads()))
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
@@ -133,7 +147,7 @@ def main():
                                   dict(model_type="qwen3", hidden_size=256, intermediate_size=512, num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=2, head_dim=32, rope_theta=10000.0,
                                        tie_word_embeddings=tied))
             gguf = tmp / ("qwen3-tied.gguf" if tied else "qwen3-untied.gguf")
-            make_gguf(gguf, model)
+            make_gguf(gguf, model, q5=q5, q6_only=q6_only, q50=q50)
             worst, words = 0.0, 0
             with m.Engine(gguf, context=8192, prefix_mode=1) as engine:
                 for n in (1, 2, 137, 317, 1025, 4097):
@@ -150,8 +164,24 @@ def main():
                         last = token
                     words += len(want)
                     print(f"tied={tied} length={n} words={words} max error={worst:.6g}", flush=True)
-            assert worst < 2e-3, f"Q4_K_M FP64 mismatch: {worst}"
-    print("48/48 greedy words and full-vocabulary FP64 checks passed")
+            assert worst < 2e-3, f"{quant} FP64 mismatch: {worst}"
+    print(f"{quant}: 48/48 greedy words and full-vocabulary FP64 checks passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library")
+    parser.add_argument("--q6-only", action="store_true")
+    parser.add_argument("--q5", action="store_true")
+    parser.add_argument("--q50", action="store_true")
+    args = parser.parse_args()
+    quants = [name for selected, name in (
+        (args.q6_only, "Q6_K"),
+        (args.q5, "Q5_K_M"),
+        (args.q50, "Q5_0"),
+    ) if selected]
+    for quant in quants or ["Q4_K_M"]:
+        run_quant(args.library, quant)
 
 
 if __name__ == "__main__":

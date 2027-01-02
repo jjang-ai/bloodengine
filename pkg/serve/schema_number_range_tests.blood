@@ -1,0 +1,176 @@
+namespace bloodengine.serve
+
+/// How far a reply under this schema gets with `text`, byte by byte as the writing model is held to it.
+priv fn taken(schema: str, text: str) -> u64 {
+    let .Ok(c) = CompiledJsonSchema.compile(schema) else { return 999u64 }
+    let fsm = CompiledJsonSchemaFsm.new(c, false)
+    let n: u64 = 0u64
+    for b in std.bytes.of_str(text) {
+        if fsm.step_byte(c, b) == .Error { return n }
+        n += 1u64
+    }
+    n
+}
+
+priv fn all_taken(schema: str, text: str) -> bool { taken(schema, text) == text.len() }
+
+priv fn checks(schema: str, value: str) -> bool {
+    let .Ok(c) = CompiledJsonSchema.compile(schema) else { return false }
+    validate_json_against_compiled_schema(c, std.bytes.of_str(value))
+}
+
+test "a number stops where no value of its range starts like it" {
+    let two = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":100,\"maximum\":200}]}}"
+    for ok in ["[3,", "[150,", "[200]", "[1,", "[10", "[2,"] { assert all_taken(two, ok) }
+    assert taken(two, "[50") == 2u64 && taken(two, "[7") == 1u64 && taken(two, "[0") == 1u64 && taken(two, "[-") == 1u64
+    assert taken(two, "[201") == 3u64 && taken(two, "[21") == 2u64 && taken(two, "[1000") == 4u64
+    assert all_taken(two, "[12") && taken(two, "[12,") == 3u64
+    let one = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-20,\"exclusiveMaximum\":0}}"
+    assert all_taken(one, "[-20,-1,-7]") && taken(one, "[-21") == 3u64 && taken(one, "[3") == 1u64 && taken(one, "[0") == 1u64
+}
+
+test "decimals and exponents keep to the range while they are written" {
+    let s = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0.3,\"maximum\":1.5}}"
+    assert all_taken(s, "[0.3,1.5,1.0,0.999]") && taken(s, "[0.2") == 3u64 && taken(s, "[1.6") == 3u64 && taken(s, "[2") == 1u64 && taken(s, "[1.51") == 4u64
+    assert all_taken(s, "[1e0,1.2e-0]") && taken(s, "[1e1") == 3u64
+    assert checks(s, "[0.3]") && checks(s, "[15e-1]") && !checks(s, "[0.29]") && !checks(s, "[1.50001]")
+    let big = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":1000000000000000000,\"maximum\":9223372036854775807}}"
+    assert all_taken(big, "[1234567890123456789,9007199254740993000,") && taken(big, "[0") == 1u64
+    let open = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":100}}"
+    assert all_taken(open, "[5000,1e2,100,123456789012345678901234567890,250e1]") && taken(open, "[-") == 1u64 && taken(open, "[5.") == 2u64
+}
+
+/// Every whole number from -250 to 250, and every start of one, against counting.
+test "the start of a number is taken exactly when a value in range has it" {
+    let ranges: [(i32, i32); 6] = [(1i32, 5i32), (-3i32, 4i32), (10i32, 15i32), (95i32, 120i32), (-120i32, -99i32), (0i32, 0i32)]
+    for r in ranges {
+        let s = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":${r.0},\"maximum\":${r.1}}}"
+        for v in -250i32..251i32 {
+            let text = "${v}"
+            let want: u64 = 0u64
+            for n in 1u64..text.len() + 1u64 {
+                let start = text[0u64..n]
+                let found = false
+                for w in r.0..r.1 + 1i32 { if "${w}".starts_with(start) { found = true } }
+                if !found { break }
+                want = n
+            }
+            assert taken(s, "[${text}") == want + 1u64
+            assert checks(s, "[${text}]") == (v >= r.0 && v <= r.1)
+        }
+    }
+}
+
+/// A start is never a dead end: some next byte always goes on until the number may end.
+test "every start that is taken can be finished" {
+    let schemas = [
+        "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"number\",\"exclusiveMinimum\":0.25,\"maximum\":0.5},{\"type\":\"integer\",\"minimum\":-41,\"maximum\":-39}]}}",
+        "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"exclusiveMaximum\":0.01}}",
+        "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":-2.5,\"maximum\":-0.5}}",
+        "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":195,\"maximum\":1003}}",
+    ]
+    let bytes = "-0123456789.eE+"
+    for s in schemas {
+        let starts: Vec<str> = Vec.new()
+        starts.push("[")
+        let at: u64 = 0u64
+        while at < starts.len() && at < 400u64 {
+            let cur = starts[at].clone()
+            at += 1u64
+            let goes_on = false
+            for i in 0u64..bytes.len() {
+                let next = "${cur}${bytes[i..i + 1u64]}"
+                if all_taken(s, next) {
+                    goes_on = true
+                    if next.len() < 7u64 { starts.push(next) }
+                }
+            }
+            assert goes_on || all_taken(s, "${cur}]")
+        }
+        assert at > 5u64
+    }
+}
+
+test "the bounds of a 64-bit number can be written in full" {
+    let s = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807}}"
+    for v in ["9223372036854775807", "-9223372036854775808", "0", "-1"] { assert all_taken(s, "[${v}]") && checks(s, "[${v}]") }
+    assert !checks(s, "[9300000000000000000]")
+}
+
+/// Goes on from `start` with every next digit that is taken, and counts the starts that can neither go on nor end.
+priv fn dead_ends(schema: str, start: str, left: u32) -> u64 {
+    if all_taken(schema, "${start}]") { return 0u64 }
+    if left == 0u32 { return 1u64 }
+    let found: u64 = 0u64
+    let goes_on = false
+    for d in 0u32..10u32 {
+        let next = "${start}${d}"
+        if all_taken(schema, next) {
+            goes_on = true
+            found += dead_ends(schema, next, left - 1u32)
+        }
+    }
+    if goes_on { found } else { 1u64 }
+}
+
+/// Goes on from `start` with the lowest or the highest digit that is taken, until the number may end.
+priv fn finishes(schema: str, start: str, highest: bool) -> bool {
+    let cur = "${start}"
+    for _ in 0u32..45u32 {
+        if all_taken(schema, "${cur}]") { return true }
+        let pick = 10u32
+        for d in 0u32..10u32 {
+            if all_taken(schema, "${cur}${d}") && (highest || pick == 10u32) { pick = d }
+        }
+        if pick == 10u32 { return false }
+        cur = "${cur}${pick}"
+    }
+    false
+}
+
+test "numbers of 16 digits and more keep to a narrow range" {
+    let top = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":9100000000000000000,\"maximum\":9223372036854775807}}"
+    assert all_taken(top, "[922337203685477580]") == false && taken(top, "[922337203685477999") == 16u64
+    assert all_taken(top, "[9223372036854775807]") && all_taken(top, "[9100000000000000000]") && all_taken(top, "[9199999999999999999]")
+    assert taken(top, "[92") == 3u64 && taken(top, "[93") == 2u64 && taken(top, "[90") == 2u64
+    assert dead_ends(top, "[922337203685477", 5u32) == 0u64
+    for r in [("minimum", 9007199254740993000u64, 9007199254740999000u64), ("exclusiveMinimum", 9100000000000000000u64, 9100000000000004096u64), ("minimum", 12345678901234567u64, 12345678901234571u64)] {
+        let s = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"${r.0}\":${r.1},\"maximum\":${r.2}}}"
+        let low = "${r.1}"
+        assert dead_ends(s, "[${low[0u64..13u64]}", 7u32) == 0u64
+        assert all_taken(s, "[${r.2}]")
+    }
+    let below = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":-9200000000000000000}}"
+    assert all_taken(below, "[-9223372036854775808]") && dead_ends(below, "[-922337203685477", 5u32) == 0u64
+    let part = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0.95000000000000012,\"maximum\":0.95000000000000024}}"
+    assert all_taken(part, "[0.9500000000000002]")
+    for start in ["[0.95", "[0.95000000000000", "[0.950000000000000", "[0.9500000000000001", "[0.9500000000000002"] {
+        assert finishes(part, start, false) && finishes(part, start, true)
+    }
+}
+
+test "a range next to zero is written with an exponent" {
+    let s = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":1.5e-70,\"maximum\":1.7e-70}}"
+    assert all_taken(s, "[1.6e-70]") && all_taken(s, "[16e-71]")
+    assert taken(s, "[2") == 1u64 && taken(s, "[1.8") == 3u64 && taken(s, "[1e") == 2u64
+    let wide = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":-1e-65,\"exclusiveMaximum\":0}}"
+    assert all_taken(wide, "[-1e-70,-3.25E-66]") && taken(wide, "[1") == 1u64
+}
+
+test "a number close to its bound is judged by the value it is read as" {
+    let under = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"exclusiveMaximum\":5005}}"
+    // 0.5005e4 is 5005, so the 4 is where it stops.
+    assert taken(under, "[0.5005e4") == 8u64 && all_taken(under, "[0.5005e3]") && !checks(under, "[0.5005e4]")
+    let max = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":0.9007199254740992}}"
+    assert all_taken(max, "[0.9007199254740992]") && !all_taken(max, "[0.9007199254740993]")
+    assert checks(max, "[0.9007199254740992]") && !checks(max, "[0.9007199254740993]")
+}
+
+test "the smallest numbers are not taken for zero" {
+    let above = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0}}"
+    assert all_taken(above, "[1e-310]") && checks(above, "[1e-310]") && !checks(above, "[1e-400]")
+    let upto = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":0}}"
+    assert !all_taken(upto, "[1e-310]") && !checks(upto, "[1e-310]") && checks(upto, "[-1e-310]")
+    let tiny = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":1.5e-310,\"maximum\":1.7e-310}}"
+    assert all_taken(tiny, "[1.6e-310]") && all_taken(tiny, "[16e-311]") && taken(tiny, "[1.8") == 3u64
+}

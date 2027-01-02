@@ -663,6 +663,7 @@ struct MegaQkvPrepP {
     float theta; float scale; float mscale; uint has_inv;
     uint has_mrope; uint mrope_interleaved; uint sec_t; uint sec_h; uint sec_w;
     uint write_q_half; /* also writes head-major half Q [qh, M, hd] for NAX FlashAttention */
+    uint kv_ring_mask;
 };
 kernel void be_m_mega_qknorm_rope_kvq8(
     device const float *q_raw [[buffer(0)]],   /* [M, qh * hd] or [M, qh * 2 * hd] if fused_qg */
@@ -807,7 +808,7 @@ kernel void be_m_mega_qknorm_rope_kvq8(
         if (pos >= p.max_seq) return;
         uint gph = p.hd >> 5u;
         ulong src_v = (ulong(m) * p.kvh + h) * p.hd;
-        ulong dst_h = ulong(pos) * p.kvh + h;
+        ulong dst_h = ulong(pos & p.kv_ring_mask) * p.kvh + h;
         ulong dst_o = dst_h * p.hd;
         ulong dst_s = dst_h * gph;
         const bool k_eq_v = ((p.qk_full & 2u) != 0u);
@@ -898,6 +899,7 @@ kernel void be_m_mega_qknorm_rope_kvq8(
 struct FastSdpaP {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate; uint has_sink;
+    uint kv_ring_mask;
 };
 kernel void be_m_sdpa_q8_fast4sg(
     device const float *q [[buffer(0)]],
@@ -945,7 +947,7 @@ kernel void be_m_sdpa_q8_fast4sg(
 
     for (uint t = t0 + sg; t < seq; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -1037,6 +1039,7 @@ struct SplitSdpaP {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate;
     uint num_splits; uint has_sink; uint block_size; uint flags;
+    uint kv_ring_mask;
 };
 
 kernel void be_m_sdpa_q8_splitkv_part(
@@ -1085,7 +1088,7 @@ kernel void be_m_sdpa_q8_splitkv_part(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -1324,7 +1327,7 @@ kernel void be_m_sdpa_q8_splitkv_gqa_part(
         for (uint idx = tid; idx < total_v4; idx += nthreads) {
             uint b = idx / hd4;
             uint c4 = idx - b * hd4;
-            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            ulong kh = ulong((tb + b) & p.kv_ring_mask) * p.kvh + kvh;
             *(threadgroup char4 *)(&sK[b][c4 * 4u]) = *(device const char4 *)(k_cache + kh * p.hd + c4 * 4u);
             *(threadgroup char4 *)(&sV[b][c4 * 4u]) = *(device const char4 *)(v_cache + kh * p.hd + c4 * 4u);
         }
@@ -1332,7 +1335,7 @@ kernel void be_m_sdpa_q8_splitkv_gqa_part(
         if (tid < total_sc) {
             uint b = tid / gph;
             uint g = tid - b * gph;
-            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            ulong kh = ulong((tb + b) & p.kv_ring_mask) * p.kvh + kvh;
             sKs[b][g] = k_scale[kh * gph + g];
             sVs[b][g] = v_scale[kh * gph + g];
         }
@@ -1407,7 +1410,7 @@ kernel void be_m_sdpa_q8_fast16sg_d128(
 
     for (uint t = t0 + sg; t < seq; t += 16u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         float ks = has0 ? k_scale[kh * gph + g0] : 0.0f;
         float d = has0 ? (dot(q0, float4(((device const char4 *)(k_cache + kh * p.hd))[lane])) * ks) : 0.0f;
         float score = simd_sum(d);
@@ -1512,7 +1515,7 @@ kernel void be_m_sdpa_q8_splitkv_2q4sg_d128(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         float ks = has0 ? k_scale[kh * gph + g0] : 0.0f;
         float4 kv = has0 ? float4(((device const char4 *)(k_cache + kh * p.hd))[lane]) : float4(0.0f);
         float sa = simd_sum(has0 ? (dot(qa, kv) * ks) : 0.0f);
@@ -1597,7 +1600,7 @@ kernel void be_m_sdpa_q8_splitkv_2q4sg_d256(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         uint2 kp = ((device const uint2 *)(k_cache + kh * p.hd))[lane];
         float ks = k_scale[kh * gph + g0];
         float4 k0 = float4(as_type<char4>(kp.x)), k1 = float4(as_type<char4>(kp.y));
@@ -1689,7 +1692,7 @@ kernel void be_m_sdpa_q8_splitkv_2q4sg_d512(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         uint4 kp = ((device const uint4 *)(k_cache + kh * p.hd))[lane];
         float ks = k_scale[kh * gph + g0];
         float4 k0 = float4(as_type<char4>(kp.x)), k1 = float4(as_type<char4>(kp.y));
@@ -1789,7 +1792,7 @@ kernel void be_m_sdpa_q8_splitkv_4q4sg_d128(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         float ks = has0 ? k_scale[kh * gph + g0] : 0.0f;
         float4 kv = has0 ? float4(((device const char4 *)(k_cache + kh * p.hd))[lane]) : float4(0.0f);
         float s0 = simd_sum(has0 ? (dot(q0, kv) * ks) : 0.0f);
@@ -1889,12 +1892,12 @@ kernel void be_m_sdpa_q8_splitkv_8q4sg_d128(
     for (uint tb = s_lo; tb < s_hi; tb += 16u) {
         uint bk = min(16u, s_hi - tb);
         if (tok_i < bk) {
-            ulong kh = ulong(tb + tok_i) * p.kvh + kvh;
+            ulong kh = ulong((tb + tok_i) & p.kv_ring_mask) * p.kvh + kvh;
             sK[tok_i][vec_i] = ((device const uint4 *)(k_cache + kh * 128ul))[vec_i];
             sV[tok_i][vec_i] = ((device const uint4 *)(v_cache + kh * 128ul))[vec_i];
         }
         if (tid < 64u && tok_s < bk) {
-            ulong kh_s = ulong(tb + tok_s) * p.kvh + kvh;
+            ulong kh_s = ulong((tb + tok_s) & p.kv_ring_mask) * p.kvh + kvh;
             sKs[tok_s][g_s] = k_scale[kh_s * 4ul + g_s];
             sVs[tok_s][g_s] = v_scale[kh_s * 4ul + g_s];
         }
@@ -1977,12 +1980,12 @@ kernel void be_m_sdpa_q8_splitkv_4q4sg_d256(
     for (uint tb = s_lo; tb < s_hi; tb += 8u) {
         uint bk = min(8u, s_hi - tb);
         if (tok_i < bk) {
-            ulong kh = ulong(tb + tok_i) * p.kvh + kvh;
+            ulong kh = ulong((tb + tok_i) & p.kv_ring_mask) * p.kvh + kvh;
             sK[tok_i][vec_i] = ((device const uint4 *)(k_cache + kh * 256ul))[vec_i];
             sV[tok_i][vec_i] = ((device const uint4 *)(v_cache + kh * 256ul))[vec_i];
         }
         if (tid < 64u && tok_s < bk) {
-            ulong kh_s = ulong(tb + tok_s) * p.kvh + kvh;
+            ulong kh_s = ulong((tb + tok_s) & p.kv_ring_mask) * p.kvh + kvh;
             sKs[tok_s][g_s] = k_scale[kh_s * 8ul + g_s];
             sVs[tok_s][g_s] = v_scale[kh_s * 8ul + g_s];
         }
@@ -2068,12 +2071,12 @@ kernel void be_m_sdpa_q8_splitkv_8q4sg_d256(
     for (uint tb = s_lo; tb < s_hi; tb += 8u) {
         uint bk = min(8u, s_hi - tb);
         if (tok_i < bk) {
-            ulong kh = ulong(tb + tok_i) * p.kvh + kvh;
+            ulong kh = ulong((tb + tok_i) & p.kv_ring_mask) * p.kvh + kvh;
             sK[tok_i][vec_i] = ((device const uint4 *)(k_cache + kh * 256ul))[vec_i];
             sV[tok_i][vec_i] = ((device const uint4 *)(v_cache + kh * 256ul))[vec_i];
         }
         if (tid < 64u && tok_s < bk) {
-            ulong kh_s = ulong(tb + tok_s) * p.kvh + kvh;
+            ulong kh_s = ulong((tb + tok_s) & p.kv_ring_mask) * p.kvh + kvh;
             sKs[tok_s][g_s] = k_scale[kh_s * 8ul + g_s];
             sVs[tok_s][g_s] = v_scale[kh_s * 8ul + g_s];
         }
@@ -2195,7 +2198,7 @@ kernel void be_m_sdpa_q8_verify4(
         float mx3 = -INFINITY, ls3 = 0.0f;
 
         for (uint t = g_lo; t < g_hi; ++t) {
-            ulong kh = ulong(t) * p.kvh + kvh;
+            ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
             float4 kv = vc ? (float4(*(device const char4 *)(k_cache + kh * p.hd + c4 * 4u)) * k_scale[kh * gph + g0]) : float4(0.0f);
             float4 vv = vc ? float4(*(device const char4 *)(v_cache + kh * p.hd + c4 * 4u)) : float4(0.0f);
             float  vs = vc ? v_scale[kh * gph + g0] : 0.0f;
@@ -2249,7 +2252,7 @@ kernel void be_m_sdpa_q8_verify4(
         float mx2 = -INFINITY, ls2 = 0.0f, mx3 = -INFINITY, ls3 = 0.0f;
 
         for (uint t = g_lo; t < g_hi; ++t) {
-            ulong kh = ulong(t) * p.kvh + kvh;
+            ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
             float4 k0 = vc0 ? (float4(*(device const char4 *)(k_cache + kh * p.hd + c0 * 4u)) * k_scale[kh * gph + g0]) : float4(0.0f);
             float4 k1 = vc1 ? (float4(*(device const char4 *)(k_cache + kh * p.hd + c1 * 4u)) * k_scale[kh * gph + g1]) : float4(0.0f);
             float4 v0 = vc0 ? float4(*(device const char4 *)(v_cache + kh * p.hd + c0 * 4u)) : float4(0.0f);
@@ -2367,7 +2370,7 @@ kernel void be_m_sdpa_q8_tree_verify4_gated(
             } \
         } while (0)
         for (uint t = lo; t < pfx_hi; ++t) {
-            ulong kh = ulong(t) * p.kvh + kvh;
+            ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
             float4 kv = vc ? (float4(*(device const char4 *)(k_cache + kh * p.hd + c4 * 4u)) * k_scale[kh * gph + g0]) : float4(0.0f);
             float4 vv = vc ? float4(*(device const char4 *)(v_cache + kh * p.hd + c4 * 4u)) : float4(0.0f);
             float  vs = vc ? v_scale[kh * gph + g0] : 0.0f;
@@ -2380,7 +2383,7 @@ kernel void be_m_sdpa_q8_tree_verify4_gated(
         for (uint bi = bi_lo; bi < bi_hi; ++bi) {
             uint bit = 1u << bi;
             if ((am_any & bit) == 0u) continue;
-            ulong kh = ulong(p.start_pos + bi) * p.kvh + kvh;
+            ulong kh = ulong((p.start_pos + bi) & p.kv_ring_mask) * p.kvh + kvh;
             float4 kv = vc ? (float4(*(device const char4 *)(k_cache + kh * p.hd + c4 * 4u)) * k_scale[kh * gph + g0]) : float4(0.0f);
             float4 vv = vc ? float4(*(device const char4 *)(v_cache + kh * p.hd + c4 * 4u)) : float4(0.0f);
             float  vs = vc ? v_scale[kh * gph + g0] : 0.0f;
@@ -2460,7 +2463,7 @@ kernel void be_m_sdpa_q8_tree_verify4_gated(
             } \
         } while (0)
         for (uint t = lo; t < pfx_hi; ++t) {
-            ulong kh = ulong(t) * p.kvh + kvh;
+            ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
             device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
             device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
             float4 kva = vc0 ? (float4(kp4[c0]) * k_scale[kh * gph + g0]) : float4(0.0f);
@@ -2478,7 +2481,7 @@ kernel void be_m_sdpa_q8_tree_verify4_gated(
         for (uint bi = bi_lo; bi < bi_hi; ++bi) {
             uint bit = 1u << bi;
             if ((am_any & bit) == 0u) continue;
-            ulong kh = ulong(p.start_pos + bi) * p.kvh + kvh;
+            ulong kh = ulong((p.start_pos + bi) & p.kv_ring_mask) * p.kvh + kvh;
             device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
             device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
             float4 kva = vc0 ? (float4(kp4[c0]) * k_scale[kh * gph + g0]) : float4(0.0f);
@@ -2548,7 +2551,7 @@ kernel void be_m_sdpa_q8_tree_verify4_gated(
  *   - 1-launch dequant -> scratch Q8 feeds Tier-A M5 NAX & M3 MMA FlashAttention!
  *   - Contiguous stride=1 Hadamard-space Split-KV Decode (<= 256 splits, 0-ULP!)
  * ============================================================================ */
-struct KvPairP { uint M; uint start_pos; uint kvh; uint hd; uint max_seq; uint t_end; };
+struct KvPairP { uint M; uint start_pos; uint kvh; uint hd; uint max_seq; uint t_end; uint kv_ring_mask; };
 
 kernel void be_m_kv_tq4_write_pair(
     device const float *k_in [[buffer(0)]],
@@ -2568,7 +2571,7 @@ kernel void be_m_kv_tq4_write_pair(
     if (pos >= p.max_seq) return;
     uint h = hg / gph, g = hg - h * gph;
     ulong src_o = ((ulong(m) * p.kvh + h) * p.hd) + g * 32u + lane;
-    ulong dst_h = ulong(pos) * p.kvh + h;
+    ulong dst_h = ulong(pos & p.kv_ring_mask) * p.kvh + h;
     ulong dst_b = dst_h * (p.hd >> 1u) + g * 16u + (lane >> 1u);
     ulong dst_s = dst_h * gph + g;
 
@@ -2608,7 +2611,7 @@ kernel void be_m_kv_dequant_tq4_pair(
     uint hg = tgid.x, t = p.start_pos + tgid.y;
     if (t >= p.t_end || hg >= p.kvh * gph) return;
     uint h = hg / gph, g = hg - h * gph;
-    ulong dh = ulong(t) * p.kvh + h;
+    ulong dh = ulong(t & p.kv_ring_mask) * p.kvh + h;
     ulong src_b = dh * (p.hd >> 1u) + g * 16u + (lane >> 1u);
     ulong dst_o = dh * p.hd + g * 32u + lane;
     ulong dst_s = dh * gph + g;
@@ -2678,7 +2681,7 @@ kernel void be_m_sdpa_tq4_splitkv_part(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const uint16_t *kp2 = (device const uint16_t *)(k_cache + kh * hd_b);
         device const uint16_t *vp2 = (device const uint16_t *)(v_cache + kh * hd_b);
         device const half *ksp = k_scale + kh * gph;
@@ -2791,7 +2794,7 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_part(
         for (uint idx = tid; idx < total_u4; idx += nthreads) {
             uint b = idx / hd_u4;
             uint c = idx - b * hd_u4;
-            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            ulong kh = ulong((tb + b) & p.kv_ring_mask) * p.kvh + kvh;
             *(threadgroup uint *)(&sK[b][c * 4u]) = *(device const uint *)(k_cache + kh * hd_b + c * 4u);
             *(threadgroup uint *)(&sV[b][c * 4u]) = *(device const uint *)(v_cache + kh * hd_b + c * 4u);
         }
@@ -2799,7 +2802,7 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_part(
         if (tid < total_sc) {
             uint b = tid / gph;
             uint g = tid - b * gph;
-            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            ulong kh = ulong((tb + b) & p.kv_ring_mask) * p.kvh + kvh;
             sKs[b][g] = float(k_scale[kh * gph + g]);
             sVs[b][g] = float(v_scale[kh * gph + g]);
         }
@@ -2851,7 +2854,7 @@ kernel void be_m_kv_fp8_write_pair(
     if (pos >= p.max_seq) return;
     uint h = hg / gph, g = hg - h * gph;
     ulong src_o = ((ulong(m) * p.kvh + h) * p.hd) + g * 32u + lane;
-    ulong dst_h = ulong(pos) * p.kvh + h;
+    ulong dst_h = ulong(pos & p.kv_ring_mask) * p.kvh + h;
     ulong dst_o = dst_h * p.hd + g * 32u + lane;
     ulong dst_s = dst_h * gph + g;
 
@@ -2887,7 +2890,7 @@ kernel void be_m_kv_dequant_fp8_pair(
     uint hg = tgid.x, t = p.start_pos + tgid.y;
     if (t >= p.t_end || hg >= p.kvh * gph) return;
     uint h = hg / gph, g = hg - h * gph;
-    ulong dh = ulong(t) * p.kvh + h;
+    ulong dh = ulong(t & p.kv_ring_mask) * p.kvh + h;
     ulong off = dh * p.hd + g * 32u + lane;
     ulong soff = dh * gph + g;
 
@@ -2951,7 +2954,7 @@ kernel void be_m_sdpa_fp8_splitkv_part(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const uchar4 *kp4 = (device const uchar4 *)(k_cache + kh * p.hd);
         device const uchar4 *vp4 = (device const uchar4 *)(v_cache + kh * p.hd);
         device const half *ksp = k_scale + kh * gph;
@@ -3067,7 +3070,7 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_part(
             uint b = idx / hd4;
             uint c4 = idx - b * hd4;
             uint g = c4 >> 3u;
-            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            ulong kh = ulong((tb + b) & p.kv_ring_mask) * p.kvh + kvh;
             uint dst_h = b * stride_h + (c4 << 2u);
             half ks = k_scale[kh * gph + g];
             half vs = v_scale[kh * gph + g];
@@ -3121,7 +3124,7 @@ kernel void be_m_kv_bf16_write_pair(
     if (pos >= p.max_seq) return;
     uint h = hg / gph, g = hg - h * gph;
     ulong src_o = ((ulong(m) * p.kvh + h) * p.hd) + g * 32u + lane;
-    ulong dst_o = (ulong(pos) * p.kvh + h) * p.hd + g * 32u + lane;
+    ulong dst_o = (ulong(pos & p.kv_ring_mask) * p.kvh + h) * p.hd + g * 32u + lane;
     k_cache[dst_o] = mg_f32_to_bf16(k_in[src_o]);
     v_cache[dst_o] = mg_f32_to_bf16(v_in[src_o]);
 }
@@ -3141,7 +3144,7 @@ kernel void be_m_kv_dequant_bf16_pair(
     uint hg = tgid.x, t = p.start_pos + tgid.y;
     if (t >= p.t_end || hg >= p.kvh * gph) return;
     uint h = hg / gph, g = hg - h * gph;
-    ulong dh = ulong(t) * p.kvh + h;
+    ulong dh = ulong(t & p.kv_ring_mask) * p.kvh + h;
     ulong off = dh * p.hd + g * 32u + lane;
     ulong soff = dh * gph + g;
 
@@ -3200,7 +3203,7 @@ kernel void be_m_sdpa_bf16_splitkv_part(
 
     for (uint t = s_lo + sg; t < s_hi; t += 4u) {
         if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const ushort4 *kp4 = (device const ushort4 *)(k_cache + kh * p.hd);
         device const ushort4 *vp4 = (device const ushort4 *)(v_cache + kh * p.hd);
         float d = 0.0f;
@@ -3346,7 +3349,7 @@ kernel void be_m3_sdpa_q8_mma(
                 uint kc8 = (tid & 7u) * 8u;
                 threadgroup half4 *dkv = (threadgroup half4 *)(sKV + kr128 * 132u + kc8);
                 if (kt < t_max) {
-                    ulong kh = ulong(kt) * p.kvh + kvh;
+                    ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = k_scale[kh * gph + (kc8 >> 5u)];
                     uint2 raw = *(device const uint2 *)(k_cache + kh * 64u + kc8);
                     dkv[0] = half4(clamp(float4(as_type<char4>(raw.x)) * ksc, -65504.0f, 65504.0f));
@@ -3355,7 +3358,7 @@ kernel void be_m3_sdpa_q8_mma(
             } else {
                 threadgroup half4 *dkv = (threadgroup half4 *)(sKV + kr128 * 132u + kc16);
                 if (kt < t_max) {
-                    ulong kh = ulong(kt) * p.kvh + kvh;
+                    ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = k_scale[kh * gph + ((d0 + kc16) >> 5u)];
                     uint4 raw = *(device const uint4 *)(k_cache + kh * p.hd + d0 + kc16);
                     dkv[0] = half4(clamp(float4(as_type<char4>(raw.x)) * ksc, -65504.0f, 65504.0f));
@@ -3433,7 +3436,7 @@ kernel void be_m3_sdpa_q8_mma(
                 uint kc8 = (tid & 7u) * 8u;
                 threadgroup half4 *dkv = (threadgroup half4 *)(sKV + kr128 * 132u + kc8);
                 if (vt < t_max) {
-                    ulong kh = ulong(vt) * p.kvh + kvh;
+                    ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                     float vsc = v_scale[kh * gph + (kc8 >> 5u)];
                     uint2 raw = *(device const uint2 *)(v_cache + kh * 64u + kc8);
                     dkv[0] = half4(clamp(float4(as_type<char4>(raw.x)) * vsc, -65504.0f, 65504.0f));
@@ -3442,7 +3445,7 @@ kernel void be_m3_sdpa_q8_mma(
             } else {
                 threadgroup half4 *dkv = (threadgroup half4 *)(sKV + kr128 * 132u + kc16);
                 if (vt < t_max) {
-                    ulong kh = ulong(vt) * p.kvh + kvh;
+                    ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                     float vsc = v_scale[kh * gph + ((d0 + kc16) >> 5u)];
                     uint4 raw = *(device const uint4 *)(v_cache + kh * p.hd + d0 + kc16);
                     dkv[0] = half4(clamp(float4(as_type<char4>(raw.x)) * vsc, -65504.0f, 65504.0f));
@@ -3570,7 +3573,7 @@ kernel void be_m3_sdpa_q8_mma_d512(
                 uint kt = t0 + kr;
                 threadgroup half2 *dkv2 = (threadgroup half2 *)(&sKV[kr][kc2]);
                 if (kt < t_max) {
-                    ulong kh = ulong(kt) * p.kvh + kvh;
+                    ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = k_scale[kh * 16u + ((d0 + kc2) >> 5u)];
                     char2 raw = *(device const char2 *)(k_cache + kh * 512u + d0 + kc2);
                     *dkv2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -3647,7 +3650,7 @@ kernel void be_m3_sdpa_q8_mma_d512(
                 uint vt = t0 + kr;
                 threadgroup half2 *dkv2 = (threadgroup half2 *)(&sKV[kr][kc2]);
                 if (vt < t_max) {
-                    ulong kh = ulong(vt) * p.kvh + kvh;
+                    ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                     float vsc = v_scale[kh * 16u + ((d0 + kc2) >> 5u)];
                     char2 raw = *(device const char2 *)(v_cache + kh * 512u + d0 + kc2);
                     *dkv2 = half2(clamp(float2(raw) * vsc, -65504.0f, 65504.0f));
@@ -4456,7 +4459,8 @@ kernel void be_m_mega_qknorm_rope_kvq8_ragged(
         for (uint d = tid; d < p.hd; d += 128u) q_out[dst_base + d] = s_vec[d];
     } else {
         if (pos >= bm.slot_stride) return;
-        uint kv_t = bm.slot_id[b] * bm.slot_stride + pos;
+        uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+        uint kv_t = bm.slot_id[b] * eff_stride + (pos & p.kv_ring_mask);
         uint gph = p.hd >> 5u;
         ulong src_v = (ulong(b) * p.kvh + h) * p.hd;
         ulong dst_h = ulong(kv_t) * p.kvh + h;
@@ -4563,7 +4567,8 @@ kernel void be_m_sdpa_q8_fast4sg_ragged(
     alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     uint t0 = (p.window > 0u && seq > p.window) ? (seq - p.window) : 0u;
     uint kvh = qh / (p.qh / p.kvh);
     uint gph = p.hd >> 5u;
@@ -4583,7 +4588,7 @@ kernel void be_m_sdpa_q8_fast4sg_ragged(
     float m_max = -INFINITY, l_sum = 0.0f;
 
     for (uint t = t0 + sg; t < seq; t += 4u) {
-        ulong kh = ulong(base_t + t) * p.kvh + kvh;
+        ulong kh = ulong(base_t + (t & p.kv_ring_mask)) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -4697,7 +4702,8 @@ kernel void be_m_sdpa_q8_splitkv_gqa_ragged(
     uint hd4 = p.hd >> 2u;
 
     ulong seq64 = ulong(bm.pos[b]) + 1ul;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     ulong t0_64 = (p.window > 0u && seq64 > ulong(p.window)) ? (seq64 - ulong(p.window)) : 0ul;
     ulong bs64  = (p.block_size > 0u) ? ulong(p.block_size) : ((seq64 > t0_64) ? ((seq64 - t0_64 + ulong(p.num_splits) - 1ul) / ulong(p.num_splits)) : 1ul);
     ulong s_lo64 = t0_64 + ulong(sp) * bs64;
@@ -4721,7 +4727,7 @@ kernel void be_m_sdpa_q8_splitkv_gqa_ragged(
         for (uint idx = tid; idx < total_v4; idx += nthreads) {
             uint bi = idx / hd4;
             uint c4 = idx - bi * hd4;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             *(threadgroup char4 *)(&sK[bi][c4 * 4u]) = *(device const char4 *)(k_cache + kh * p.hd + c4 * 4u);
             *(threadgroup char4 *)(&sV[bi][c4 * 4u]) = *(device const char4 *)(v_cache + kh * p.hd + c4 * 4u);
         }
@@ -4729,7 +4735,7 @@ kernel void be_m_sdpa_q8_splitkv_gqa_ragged(
         if (tid < total_sc) {
             uint bi = tid / gph;
             uint g = tid - bi * gph;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             sKs[bi][g] = k_scale[kh * gph + g];
             sVs[bi][g] = v_scale[kh * gph + g];
         }
@@ -4782,7 +4788,8 @@ kernel void be_m_sdpa_fp8_fast4sg_ragged(
     alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     uint t0 = (p.window > 0u && seq > p.window) ? (seq - p.window) : 0u;
     uint kvh = qh / (p.qh / p.kvh);
     uint gph = p.hd >> 5u;
@@ -4802,7 +4809,7 @@ kernel void be_m_sdpa_fp8_fast4sg_ragged(
     float m_max = -INFINITY, l_sum = 0.0f;
 
     for (uint t = t0 + sg; t < seq; t += 4u) {
-        ulong kh = ulong(base_t + t) * p.kvh + kvh;
+        ulong kh = ulong(base_t + (t & p.kv_ring_mask)) * p.kvh + kvh;
         device const uchar4 *kp4 = (device const uchar4 *)(k_cache + kh * p.hd);
         device const uchar4 *vp4 = (device const uchar4 *)(v_cache + kh * p.hd);
         device const half *ksp = k_scale + kh * gph;
@@ -4916,7 +4923,8 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_ragged(
     uint hd4 = p.hd >> 2u;
 
     ulong seq64 = ulong(bm.pos[b]) + 1ul;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     ulong t0_64 = (p.window > 0u && seq64 > ulong(p.window)) ? (seq64 - ulong(p.window)) : 0ul;
     ulong bs64  = (p.block_size > 0u) ? ulong(p.block_size) : ((seq64 > t0_64) ? ((seq64 - t0_64 + ulong(p.num_splits) - 1ul) / ulong(p.num_splits)) : 1ul);
     ulong s_lo64 = t0_64 + ulong(sp) * bs64;
@@ -4940,7 +4948,7 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_ragged(
         for (uint idx = tid; idx < total_v4; idx += nthreads) {
             uint bi = idx / hd4;
             uint c4 = idx - bi * hd4;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             *(threadgroup uchar4 *)(&sK[bi][c4 * 4u]) = *(device const uchar4 *)(k_cache + kh * p.hd + c4 * 4u);
             *(threadgroup uchar4 *)(&sV[bi][c4 * 4u]) = *(device const uchar4 *)(v_cache + kh * p.hd + c4 * 4u);
         }
@@ -4948,7 +4956,7 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_ragged(
         if (tid < total_sc) {
             uint bi = tid / gph;
             uint g = tid - bi * gph;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             sKs[bi][g] = float(k_scale[kh * gph + g]);
             sVs[bi][g] = float(v_scale[kh * gph + g]);
         }
@@ -5001,7 +5009,8 @@ kernel void be_m_sdpa_tq4_fast4sg_ragged(
     alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     uint t0 = (p.window > 0u && seq > p.window) ? (seq - p.window) : 0u;
     uint kvh = qh / (p.qh / p.kvh);
     uint gph = p.hd >> 5u;
@@ -5022,7 +5031,7 @@ kernel void be_m_sdpa_tq4_fast4sg_ragged(
     float m_max = -INFINITY, l_sum = 0.0f;
 
     for (uint t = t0 + sg; t < seq; t += 4u) {
-        ulong kh = ulong(base_t + t) * p.kvh + kvh;
+        ulong kh = ulong(base_t + (t & p.kv_ring_mask)) * p.kvh + kvh;
         device const uint16_t *kp2 = (device const uint16_t *)(k_cache + kh * hd_b);
         device const uint16_t *vp2 = (device const uint16_t *)(v_cache + kh * hd_b);
         device const half *ksp = k_scale + kh * gph;
@@ -5141,7 +5150,8 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_ragged(
     uint hd_u4 = hd_b >> 2u;
 
     ulong seq64 = ulong(bm.pos[b]) + 1ul;
-    uint base_t = bm.slot_id[b] * bm.slot_stride;
+    uint eff_stride = (p.kv_ring_mask != 0xFFFFFFFFu) ? (p.kv_ring_mask + 1u) : bm.slot_stride;
+    uint base_t = bm.slot_id[b] * eff_stride;
     ulong t0_64 = (p.window > 0u && seq64 > ulong(p.window)) ? (seq64 - ulong(p.window)) : 0ul;
     ulong bs64  = (p.block_size > 0u) ? ulong(p.block_size) : ((seq64 > t0_64) ? ((seq64 - t0_64 + ulong(p.num_splits) - 1ul) / ulong(p.num_splits)) : 1ul);
     ulong s_lo64 = t0_64 + ulong(sp) * bs64;
@@ -5165,7 +5175,7 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_ragged(
         for (uint idx = tid; idx < total_u4; idx += nthreads) {
             uint bi = idx / hd_u4;
             uint c = idx - bi * hd_u4;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             *(threadgroup uint *)(&sK[bi][c * 4u]) = *(device const uint *)(k_cache + kh * hd_b + c * 4u);
             *(threadgroup uint *)(&sV[bi][c * 4u]) = *(device const uint *)(v_cache + kh * hd_b + c * 4u);
         }
@@ -5173,7 +5183,7 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_ragged(
         if (tid < total_sc) {
             uint bi = tid / gph;
             uint g = tid - bi * gph;
-            ulong kh = ulong(base_t + tb + bi) * p.kvh + kvh;
+            ulong kh = ulong(base_t + ((tb + bi) & p.kv_ring_mask)) * p.kvh + kvh;
             sKs[bi][g] = float(k_scale[kh * gph + g]);
             sVs[bi][g] = float(v_scale[kh * gph + g]);
         }
@@ -5646,7 +5656,7 @@ kernel void be_m_ple_gate_scale_batched(
 }
 
 /* Wave 8C: 1-Launch Race-Free In-Place Q8_0 KV Cache Compaction along Strictly Increasing Tree Path! */
-struct KvCompactPathP { uint n_commit; uint start_pos; uint kvh; uint d_bph; uint s_bph; };
+struct KvCompactPathP { uint n_commit; uint start_pos; uint kvh; uint d_bph; uint s_bph; uint kv_ring_mask; };
 kernel void be_m_kv_compact_path(
     device uint8_t *k_cache [[buffer(0)]],
     device uint8_t *k_scale [[buffer(1)]],
@@ -5662,8 +5672,8 @@ kernel void be_m_kv_compact_path(
     for (uint i = 1u; i < p.n_commit; ++i) {
         uint src_slot = tm.path_idx[i];
         if (src_slot == i) continue;
-        ulong sh = ulong(p.start_pos + src_slot) * p.kvh + h;
-        ulong dh = ulong(p.start_pos + i) * p.kvh + h;
+        ulong sh = ulong((p.start_pos + src_slot) & p.kv_ring_mask) * p.kvh + h;
+        ulong dh = ulong((p.start_pos + i) & p.kv_ring_mask) * p.kvh + h;
         for (uint d = tid; d < p.d_bph; d += 256u) {
             k_cache[dh * p.d_bph + d] = k_cache[sh * p.d_bph + d];
             if (!single_buf) v_cache[dh * p.d_bph + d] = v_cache[sh * p.d_bph + d];
@@ -15211,6 +15221,7 @@ kernel void be_m5_hc_up_collapse_aff8(
 struct NaxFlashAttnP {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate; uint has_sink;
+    uint kv_ring_mask;
 };
 
 template <uint HD_C, uint KV_STRIDE>
@@ -15303,7 +15314,7 @@ inline void nax_sdpa_bdv_core(
                 uint lr = lr0 + pass * 16u, kt = kb0 + lr;
                 threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
                 if (kt < t_end) {
-                    ulong kh = ulong(kt) * p.kvh + kvh;
+                    ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = k_scale[kh * GPH + lg];
                     device const uint4 *kp16 = (device const uint4 *)(k_cache + kh * HD_C + lc);
                     uint4 u0 = kp16[0], u1 = kp16[1];
@@ -15326,7 +15337,7 @@ inline void nax_sdpa_bdv_core(
             uint kt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (kt < t_end) {
-                ulong kh = ulong(kt) * p.kvh + kvh;
+                ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                 float ksc = k_scale[kh * GPH + lg];
                 device const uint4 *kp16 = (device const uint4 *)(k_cache + kh * HD_C + lc);
                 uint4 u0 = kp16[0], u1 = kp16[1];
@@ -15348,7 +15359,7 @@ inline void nax_sdpa_bdv_core(
             uint kt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (kt < t_end) {
-                ulong kh = ulong(kt) * p.kvh + kvh;
+                ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                 float ksc = k_scale[kh * GPH + lg];
                 uint4 u0 = *(device const uint4 *)(k_cache + kh * HD_C + lc);
                 dst4[0] = half4(clamp(float4(as_type<char4>(u0.x)) * ksc, -65504.0f, 65504.0f));
@@ -15386,7 +15397,7 @@ inline void nax_sdpa_bdv_core(
                 uint lr = lr0 + pass * 16u, vt = kb0 + lr;
                 threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
                 if (vt < t_end) {
-                    ulong kh = ulong(vt) * p.kvh + kvh;
+                    ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                     float vsc = v_scale[kh * GPH + lg];
                     device const uint4 *vp16 = (device const uint4 *)(v_cache + kh * HD_C + lc);
                     uint4 u0 = vp16[0], u1 = vp16[1];
@@ -15409,7 +15420,7 @@ inline void nax_sdpa_bdv_core(
             uint vt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (vt < t_end) {
-                ulong kh = ulong(vt) * p.kvh + kvh;
+                ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                 float vsc = v_scale[kh * GPH + lg];
                 device const uint4 *vp16 = (device const uint4 *)(v_cache + kh * HD_C + lc);
                 uint4 u0 = vp16[0], u1 = vp16[1];
@@ -15431,7 +15442,7 @@ inline void nax_sdpa_bdv_core(
             uint vt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (vt < t_end) {
-                ulong kh = ulong(vt) * p.kvh + kvh;
+                ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                 float vsc = v_scale[kh * GPH + lg];
                 uint4 u0 = *(device const uint4 *)(v_cache + kh * HD_C + lc);
                 dst4[0] = half4(clamp(float4(as_type<char4>(u0.x)) * vsc, -65504.0f, 65504.0f));
@@ -15651,7 +15662,7 @@ kernel void be_m5_sdpa_nax_bdv_d256(
             uint kt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (kt < t_end) {
-                ulong kh = ulong(kt) * p.kvh + kvh;
+                ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                 float ksc = k_scale[kh * 8u + lg];
                 device const uint4 *kp16 = (device const uint4 *)(k_cache + kh * 256u + lc);
                 uint4 u0 = kp16[0], u1 = kp16[1];
@@ -15687,7 +15698,7 @@ kernel void be_m5_sdpa_nax_bdv_d256(
             uint vt = kb0 + lr;
             threadgroup half4 *dst4 = (threadgroup half4 *)(&KVsh[lr][lc]);
             if (vt < t_end) {
-                ulong kh = ulong(vt) * p.kvh + kvh;
+                ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                 float vsc = v_scale[kh * 8u + lg];
                 device const uint4 *vp16 = (device const uint4 *)(v_cache + kh * 256u + lc);
                 uint4 u0 = vp16[0], u1 = vp16[1];
@@ -15860,7 +15871,7 @@ kernel void be_m5_flash_attn_q8_nax_d64(
                 uint kt = kb0 + lr;
                 threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[lr][lc]);
                 if (kt < t_end) {
-                    ulong kh = ulong(kt) * p.kvh + kvh;
+                    ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = kv_sc[kh * 2u + lg];
                     char2 raw = *(device const char2 *)(kv_src + kh * 64u + lc);
                     *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -16033,7 +16044,7 @@ kernel void be_m5_flash_attn_q8_nax_d128(
                     uint kt = kb0 + lr;
                     threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[sg_n][lr][lc]);
                     if (kt < t_end) {
-                        ulong kh = ulong(kt) * p.kvh + kvh;
+                        ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                         float ksc = kv_sc[kh * 4u + lg];
                         char2 raw = *(device const char2 *)(kv_src + kh * 128u + d_off + lc);
                         *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -16255,7 +16266,7 @@ kernel void be_m5_flash_attn_q8_nax_d256(
                     uint kt = kb0 + r;
                     threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[sg][r][lc]);
                     if (kt < t_end) {
-                        ulong kh = ulong(kt) * p.kvh + kvh;
+                        ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                         float ksc = kv_sc[kh * 8u + lg];
                         char2 raw = *(device const char2 *)(kv_src + kh * 256u + d_off + lc);
                         *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -16468,7 +16479,7 @@ kernel void be_m5_mla_fa_q8_nax_d192(
                         uint kt = kb0 + r;
                         threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[sg][r][lc]);
                         if (kt < t_end) {
-                            ulong kh = ulong(kt) * p.kvh + kvh;
+                            ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                             float ksc = kv_sc[kh * 6u + lg];
                             char2 raw = *(device const char2 *)(kv_src + kh * 192u + d_off + lc);
                             *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -16682,7 +16693,7 @@ kernel void be_m5_flash_attn_q8_nax_d512(
                         uint kt = kb0 + r;
                         threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[my_sub][r][lc]);
                         if (kt < t_end) {
-                            ulong kh = ulong(kt) * p.kvh + kvh;
+                            ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                             float ksc = k_scale[kh * 16u + g_idx];
                             char2 raw = *(device const char2 *)(k_cache + kh * 512u + d_base);
                             *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -16704,7 +16715,7 @@ kernel void be_m5_flash_attn_q8_nax_d512(
                         uint vt = kb0 + r;
                         threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[my_sub][r][lc]);
                         if (vt < t_end) {
-                            ulong kh = ulong(vt) * p.kvh + kvh;
+                            ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                             float vsc = v_scale[kh * 16u + lg_sub];
                             char2 raw = *(device const char2 *)(v_cache + kh * 512u + sub_d_off + lc);
                             *dst2 = half2(clamp(float2(raw) * vsc, -65504.0f, 65504.0f));
@@ -16793,7 +16804,7 @@ kernel void be_m5_flash_attn_q8_nax_d512(
                         uint vt = kb0 + r;
                         threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[my_sub][r][lc]);
                         if (vt < t_end) {
-                            ulong kh = ulong(vt) * p.kvh + kvh;
+                            ulong kh = ulong(vt & p.kv_ring_mask) * p.kvh + kvh;
                             float vsc = v_scale[kh * 16u + 8u + lg_sub];
                             char2 raw = *(device const char2 *)(v_cache + kh * 512u + 256u + sub_d_off + lc);
                             *dst2 = half2(clamp(float2(raw) * vsc, -65504.0f, 65504.0f));
@@ -16944,7 +16955,7 @@ kernel void be_m5_flash_attn_q8_nax_d128_v2(
                     uint kt = kb0 + lr;
                     threadgroup half2 *dst2 = (threadgroup half2 *)(&KVsh[sg_n][lr][lc]);
                     if (kt < t_end) {
-                        ulong kh = ulong(kt) * p.kvh + kvh;
+                        ulong kh = ulong(kt & p.kv_ring_mask) * p.kvh + kvh;
                         float ksc = kv_sc[kh * 4u + lg];
                         char2 raw = *(device const char2 *)(kv_src + kh * 128u + d_off + lc);
                         *dst2 = half2(clamp(float2(raw) * ksc, -65504.0f, 65504.0f));
@@ -27300,6 +27311,7 @@ struct BeFaQ8RegP {
     uint M; uint start_pos; uint qh; uint kvh; uint hd;
     float scale; float softcap; uint window; uint has_gate; uint has_sink;
     uint is_sparse; uint comp_ratio; uint budget_blks; uint pad;
+    uint kv_ring_mask;
 };
 
 inline uint be_pick_blk8(uint4 b03, uint4 b47, uint idx) {
@@ -27310,7 +27322,7 @@ inline uint be_pick_blk8(uint4 b03, uint4 b47, uint idx) {
 
 inline void be_q8_load_kv_tg_contig(
     threadgroup half *kv_dst, device const int8_t *kv_cache, device const float *kv_scale,
-    uint kvh, uint n_kvh, uint hd, uint d_base, uint t0, uint blk, uint lane)
+    uint kvh, uint n_kvh, uint hd, uint d_base, uint t0, uint blk, uint lane, uint kv_ring_mask)
 {
     const uint g = d_base >> 5u, gph = hd >> 5u;
     const uint l_r0 = lane >> 3u, l_c4 = (lane & 7u) * 4u;
@@ -27319,7 +27331,7 @@ inline void be_q8_load_kv_tg_contig(
         uint rr = rp * 4u + l_r0;
         threadgroup half4 *dst = (threadgroup half4 *)(kv_dst + rr * 36u + l_c4);
         if (rr < blk) {
-            ulong kh = ulong(t0 + rr) * n_kvh + kvh;
+            ulong kh = ulong((t0 + rr) & kv_ring_mask) * n_kvh + kvh;
             float sc = kv_scale[kh * gph + g];
             char4 cv = *(device const char4 *)(kv_cache + kh * hd + d_base + l_c4);
             *dst = half4(clamp(float4(cv) * sc, float4(-65504.0f), float4(65504.0f)));
@@ -27329,7 +27341,7 @@ inline void be_q8_load_kv_tg_contig(
 
 inline void be_q8_load_kv_tg_packed4(
     threadgroup half *kv_dst, device const int8_t *kv_cache, device const float *kv_scale,
-    uint kvh, uint n_kvh, uint hd, uint d_base, uint4 b03, uint4 b47, uint cnt, uint lane)
+    uint kvh, uint n_kvh, uint hd, uint d_base, uint4 b03, uint4 b47, uint cnt, uint lane, uint kv_ring_mask)
 {
     const uint g = d_base >> 5u, gph = hd >> 5u;
     const uint l_r0 = lane >> 3u, l_c4 = (lane & 7u) * 4u;
@@ -27339,7 +27351,7 @@ inline void be_q8_load_kv_tg_packed4(
         threadgroup half4 *dst = (threadgroup half4 *)(kv_dst + rr * 36u + l_c4);
         if (rr < cnt) {
             uint tok = be_pick_blk8(b03, b47, rr >> 2u) * 4u + (rr & 3u);
-            ulong kh = ulong(tok) * n_kvh + kvh;
+            ulong kh = ulong(tok & kv_ring_mask) * n_kvh + kvh;
             float sc = kv_scale[kh * gph + g];
             char4 cv = *(device const char4 *)(kv_cache + kh * hd + d_base + l_c4);
             *dst = half4(clamp(float4(cv) * sc, float4(-65504.0f), float4(65504.0f)));
@@ -27411,22 +27423,22 @@ inline void be_fa_q8_d256_bq2s4_impl(
 
     auto step_qk_sm_pv = [&](uint mask0, uint mask1, uint t0, uint blk, uint4 b03, uint4 b47) {
         if constexpr (IS_SPARSE) {
-            be_q8_load_kv_tg_packed4(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off, b03, b47, blk, lane);
+            be_q8_load_kv_tg_packed4(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off, b03, b47, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (q_rows == 16u) { q_ten_s tQ0(qp_base, q_ext_s(), array<int, 2>{1, 256}); op_qkm.run(tQ0, tKV, ct_s); }
             else               { q_ten_d tQ0(qp_base, q_ext_d(32, int(q_rows)), array<int, 2>{1, 256}); op_qkm.run(tQ0, tKV, ct_s); }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            be_q8_load_kv_tg_packed4(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off + 32u, b03, b47, blk, lane);
+            be_q8_load_kv_tg_packed4(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off + 32u, b03, b47, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (q_rows == 16u) { q_ten_s tQ1(qp_base + 32u, q_ext_s(), array<int, 2>{1, 256}); op_qka.run(tQ1, tKV, ct_s); }
             else               { q_ten_d tQ1(qp_base + 32u, q_ext_d(32, int(q_rows)), array<int, 2>{1, 256}); op_qka.run(tQ1, tKV, ct_s); }
         } else {
-            be_q8_load_kv_tg_contig(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off, t0, blk, lane);
+            be_q8_load_kv_tg_contig(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off, t0, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (q_rows == 16u) { q_ten_s tQ0(qp_base, q_ext_s(), array<int, 2>{1, 256}); op_qkm.run(tQ0, tKV, ct_s); }
             else               { q_ten_d tQ0(qp_base, q_ext_d(32, int(q_rows)), array<int, 2>{1, 256}); op_qkm.run(tQ0, tKV, ct_s); }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            be_q8_load_kv_tg_contig(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off + 32u, t0, blk, lane);
+            be_q8_load_kv_tg_contig(kv_sg, k_cache, k_scale, kvh, p.kvh, 256u, d_off + 32u, t0, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (q_rows == 16u) { q_ten_s tQ1(qp_base + 32u, q_ext_s(), array<int, 2>{1, 256}); op_qka.run(tQ1, tKV, ct_s); }
             else               { q_ten_d tQ1(qp_base + 32u, q_ext_d(32, int(q_rows)), array<int, 2>{1, 256}); op_qka.run(tQ1, tKV, ct_s); }
@@ -27484,20 +27496,20 @@ inline void be_fa_q8_d256_bq2s4_impl(
         /* Barrier 3: SGs finished reading S_sh AND SG 0 finished writing P_sh! */
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if constexpr (IS_SPARSE) {
-            be_q8_load_kv_tg_packed4(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off, b03, b47, blk, lane);
+            be_q8_load_kv_tg_packed4(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off, b03, b47, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             op_pv.run(tP, tKV, ct_o0);
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            be_q8_load_kv_tg_packed4(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off + 32u, b03, b47, blk, lane);
+            be_q8_load_kv_tg_packed4(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off + 32u, b03, b47, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             op_pv.run(tP, tKV, ct_o1);
             simdgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            be_q8_load_kv_tg_contig(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off, t0, blk, lane);
+            be_q8_load_kv_tg_contig(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off, t0, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             op_pv.run(tP, tKV, ct_o0);
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            be_q8_load_kv_tg_contig(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off + 32u, t0, blk, lane);
+            be_q8_load_kv_tg_contig(kv_sg, v_cache, v_scale, kvh, p.kvh, 256u, d_off + 32u, t0, blk, lane, p.kv_ring_mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             op_pv.run(tP, tKV, ct_o1);
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -27686,7 +27698,7 @@ inline void be_fa_q8_d256_gqa64_impl(
         threadgroup half4 *_dst = (threadgroup half4 *)(&sh.KV_sh[kv_half][kv_r * 64u + kv_c32]); \
         if (kv_r < (BLK)) { \
             uint _da = kv_half * 128u + (DPASS) + kv_c32; \
-            ulong _kh = ulong((T0) + kv_r) * p.kvh + kvh; \
+            ulong _kh = ulong(((T0) + kv_r) & p.kv_ring_mask) * p.kvh + kvh; \
             half _hsc = half(min((SCP)[_kh * 8u + (_da >> 5u)], 512.0f)); \
             device const uint4 *_p16 = (device const uint4 *)((SRC) + _kh * 256u + _da); \
             uint4 _u0 = _p16[0], _u1 = _p16[1]; \
@@ -28076,7 +28088,7 @@ kernel void be_m5_fa_q8_d128_reg(
     #define BE_D128_COOP_LOAD(SRC, SCP, T0, BLK) do { \
         threadgroup half4 *_dst = (threadgroup half4 *)(KV_sh + kv_r * 136u + kv_c); \
         if (kv_r < (BLK)) { \
-            ulong _kh = ulong((T0) + kv_r) * p.kvh + kvh; \
+            ulong _kh = ulong(((T0) + kv_r) & p.kv_ring_mask) * p.kvh + kvh; \
             float _sc = (SCP)[_kh * 4u + kv_g]; \
             device const uint4 *_p16 = (device const uint4 *)((SRC) + _kh * 128u + kv_c); \
             uint4 _u0 = _p16[0], _u1 = _p16[1]; \
@@ -28287,7 +28299,7 @@ kernel void be_m5_fa_q8_d512_gqa(
                 threadgroup half4 *dst = (threadgroup half4 *)(&sh.KV_sh[kv_q][kv_r * 40u]);
                 if (kv_r < blk) {
                     uint da = kv_q * 128u + cp * 32u;
-                    ulong kh = ulong(t0 + kv_r) * p.kvh + kvh;
+                    ulong kh = ulong((t0 + kv_r) & p.kv_ring_mask) * p.kvh + kvh;
                     float ksc = k_scale[kh * 16u + (da >> 5u)];
                     device const uint4 *p16 = (device const uint4 *)(k_cache + kh * 512u + da);
                     uint4 u0 = p16[0], u1 = p16[1];
@@ -28374,7 +28386,7 @@ kernel void be_m5_fa_q8_d512_gqa(
                 threadgroup half *vcol = &sh.KV_sh[kv_q][kv_r];
                 if (kv_r < blk) {
                     uint da = kv_q * 128u + cp * 32u;
-                    ulong kh = ulong(t0 + kv_r) * p.kvh + kvh;
+                    ulong kh = ulong((t0 + kv_r) & p.kv_ring_mask) * p.kvh + kvh;
                     float vsc = v_scale[kh * 16u + (da >> 5u)];
                     device const uint4 *p16 = (device const uint4 *)(v_cache + kh * 512u + da);
                     uint4 u0 = p16[0], u1 = p16[1];

@@ -1,6 +1,15 @@
 #version 450
 // Same as sdpa_causal.comp, with K and V read from FP16 chat memory: one 32-bit word holds two values.
+//
+// The context is also cut into up to PARTS pieces, each with its own maximum, sum and weighted values, which are
+// then joined in order. With SPLIT = 0 one workgroup does all pieces. With SPLIT = 1, for steps with one row per
+// chat, every piece gets a workgroup (head, piece), because a workgroup per head would leave most of a large card
+// idle, and sdpa_join.comp joins them. Both do the same arithmetic in the same order, so the bits don't depend on
+// how many rows a step has. The pieces follow the position, so a recorded step serves every later one.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint PARTS = 1u;
+layout(constant_id = 1) const uint SPLIT = 0u;
 
 layout(set = 0, binding = 0) readonly buffer InQ { float q[]; };
 layout(set = 0, binding = 1) readonly buffer InKC { uint kc[]; };
@@ -24,10 +33,11 @@ const uint MAX_PER_TID = 8u; // head_dim up to 512
 
 shared float s_block[BLOCK];
 shared float s_red[LOCAL];
+shared float s_red8[8];
 
 void main() {
     uint hq = gl_WorkGroupID.x;
-    uint m = gl_WorkGroupID.y;
+    uint m = SPLIT != 0u ? 0u : gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
     if (m >= p.M || hq >= p.Hq) return;
     uint row = p.row0 + m;
@@ -40,68 +50,111 @@ void main() {
     uint hw = p.Hd >> 1u;
     uint hw2 = hw & ~1u;
 
-    float acc[MAX_PER_TID];
-    for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
-    float run_max = 0.0;
-    float run_sum = 0.0;
+    uint size = (max(end - t0, 1u) + PARTS * LOCAL - 1u) / (PARTS * LOCAL) * LOCAL;
+    uint piece = SPLIT != 0u ? gl_WorkGroupID.y : 0u;
 
-    for (uint t = t0; t < end; t += BLOCK) {
-        uint n = min(BLOCK, end - t);
-        float mx = -3.402823466e38;
-        for (uint i = tid; i < n; i += LOCAL) {
-            uint kw = (t + i) * stride_w + head_w;
-            vec4 sum4 = vec4(0.0);
-            for (uint w = 0u; w < hw2; w += 2u) {
-                vec2 k0 = unpackHalf2x16(kc[kw + w]);
-                vec2 k1 = unpackHalf2x16(kc[kw + w + 1u]);
-                uint qo = qb + 2u * w;
-                vec4 qv = vec4(q[qo], q[qo + 1u], q[qo + 2u], q[qo + 3u]);
-                sum4 = fma(qv, vec4(k0, k1), sum4);
+    precise float all_acc[MAX_PER_TID];
+    precise float all_max = 0.0;
+    precise float all_sum = 0.0;
+    for (uint first = t0 + piece * size; first < end; first += size) {
+        uint last = min(end, first + size);
+        precise float acc[MAX_PER_TID];
+        for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
+        precise float run_max = 0.0;
+        precise float run_sum = 0.0;
+        for (uint t = first; t < last; t += BLOCK) {
+            uint n = min(BLOCK, last - t);
+            float mx = -3.402823466e38;
+            for (uint i = tid; i < n; i += LOCAL) {
+                uint kw = (t + i) * stride_w + head_w;
+                vec4 sum4 = vec4(0.0);
+                for (uint w = 0u; w < hw2; w += 2u) {
+                    vec2 k0 = unpackHalf2x16(kc[kw + w]);
+                    vec2 k1 = unpackHalf2x16(kc[kw + w + 1u]);
+                    uint qo = qb + 2u * w;
+                    vec4 qv = vec4(q[qo], q[qo + 1u], q[qo + 2u], q[qo + 3u]);
+                    sum4 = fma(qv, vec4(k0, k1), sum4);
+                }
+                float dot = (sum4.x + sum4.y) + (sum4.z + sum4.w);
+                if (hw2 < hw) {
+                    vec2 k2 = unpackHalf2x16(kc[kw + hw2]);
+                    dot = fma(q[qb + 2u * hw2], k2.x, dot);
+                    dot = fma(q[qb + 2u * hw2 + 1u], k2.y, dot);
+                }
+                dot *= p.scale;
+                s_block[i] = dot;
+                mx = max(mx, dot);
             }
-            float dot = (sum4.x + sum4.y) + (sum4.z + sum4.w);
-            if (hw2 < hw) {
-                vec2 k2 = unpackHalf2x16(kc[kw + hw2]);
-                dot = fma(q[qb + 2u * hw2], k2.x, dot);
-                dot = fma(q[qb + 2u * hw2 + 1u], k2.y, dot);
+            s_red[tid] = mx;
+            barrier();
+            if (tid < 8u) { // 64 values in two steps of 8
+                float m8 = s_red[tid * 8u];
+                for (uint j = 1u; j < 8u; ++j) m8 = max(m8, s_red[tid * 8u + j]);
+                s_red8[tid] = m8;
             }
-            dot *= p.scale;
-            s_block[i] = dot;
-            mx = max(mx, dot);
-        }
-        s_red[tid] = mx;
-        barrier();
+            barrier();
 
-        float block_max = s_red[0];
-        for (uint j = 1u; j < LOCAL; ++j) block_max = max(block_max, s_red[j]);
-        float new_max = (t == t0) ? block_max : max(run_max, block_max);
-        float keep = (t == t0) ? 0.0 : exp(run_max - new_max);
-        float part = 0.0;
-        for (uint i = tid; i < n; i += LOCAL) {
-            float w = exp(s_block[i] - new_max);
-            s_block[i] = w;
-            part += w;
-        }
-        barrier();
-        s_red[tid] = part;
-        barrier();
-
-        float block_sum = 0.0;
-        for (uint j = 0u; j < LOCAL; ++j) block_sum += s_red[j];
-        run_max = new_max;
-        run_sum = run_sum * keep + block_sum;
-        for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) {
-            float a = acc[j] * keep;
-            uint vw = t * stride_w + head_w + (d >> 1u);
-            bool lo = (d & 1u) == 0u;
-            for (uint i = 0u; i < n; ++i) {
-                vec2 v2 = unpackHalf2x16(vc[vw + i * stride_w]);
-                a = fma(s_block[i], lo ? v2.x : v2.y, a);
+            float block_max = s_red8[0];
+            for (uint j = 1u; j < 8u; ++j) block_max = max(block_max, s_red8[j]);
+            float new_max = (t == first) ? block_max : max(run_max, block_max);
+            float keep = (t == first) ? 0.0 : exp(run_max - new_max);
+            float part = 0.0;
+            for (uint i = tid; i < n; i += LOCAL) {
+                float w = exp(s_block[i] - new_max);
+                s_block[i] = w;
+                part += w;
             }
-            acc[j] = a;
+            barrier();
+            s_red[tid] = part;
+            barrier();
+            if (tid < 8u) {
+                precise float s8 = 0.0;
+                for (uint j = 0u; j < 8u; ++j) s8 += s_red[tid * 8u + j];
+                s_red8[tid] = s8;
+            }
+            barrier();
+
+            precise float block_sum = 0.0;
+            for (uint j = 0u; j < 8u; ++j) block_sum += s_red8[j];
+            run_max = new_max;
+            run_sum = run_sum * keep + block_sum;
+            for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) {
+                precise float a = acc[j] * keep;
+                uint vw = t * stride_w + head_w + (d >> 1u);
+                bool lo = (d & 1u) == 0u;
+                for (uint i = 0u; i < n; ++i) {
+                    vec2 v2 = unpackHalf2x16(vc[vw + i * stride_w]);
+                    a = fma(s_block[i], lo ? v2.x : v2.y, a);
+                }
+                acc[j] = a;
+            }
+            barrier();
         }
-        barrier();
+
+        if (SPLIT != 0u || first == t0) {
+            all_acc = acc;
+            all_max = run_max;
+            all_sum = run_sum;
+        } else { // the same steps as in sdpa_join.comp
+            precise float top = max(all_max, run_max);
+            precise float w_all = exp(all_max - top);
+            precise float w_one = exp(run_max - top);
+            for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) all_acc[j] = fma(acc[j], w_one, all_acc[j] * w_all);
+            all_sum = fma(run_sum, w_one, all_sum * w_all);
+            all_max = top;
+        }
+        if (SPLIT != 0u) break;
     }
 
-    float inv = 1.0 / run_sum;
-    for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) y[qb + d] = acc[j] * inv;
+    if (SPLIT != 0u) { // sum 0 marks a piece that a short context doesn't need
+        uint yb = ((row * p.Hq + hq) * PARTS + piece) * (p.Hd + 2u);
+        for (uint j = 0u, d = tid; d < p.Hd && all_sum > 0.0; ++j, d += LOCAL) y[yb + d] = all_acc[j];
+        if (tid == 0u) {
+            y[yb + p.Hd] = all_max;
+            y[yb + p.Hd + 1u] = all_sum;
+        }
+        return;
+    }
+    precise float inv = 1.0 / all_sum;
+    for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) y[qb + d] = all_acc[j] * inv;
 }

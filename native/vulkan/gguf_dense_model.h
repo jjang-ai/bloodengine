@@ -1,5 +1,5 @@
 /*
- * gguf_dense_model.h — bounded mapped GGUF tensor view for dense Qwen3.
+ * gguf_dense_model.h — bounded mapped GGUF tensor view for dense Qwen2/Qwen3.
  * MIT License. The Blood CLI continues to own GGUF tokenizer/model metadata
  * and the native ABI reads only the data needed to execute these weights.
  */
@@ -45,6 +45,27 @@ inline float gguf_scale(const uint8_t* p) {
     return d;
 }
 
+/* Legacy Q5_0 uses a signed FP16 scale, four high-bit bytes and sixteen
+ * low-nibble bytes per 32 values. The unsigned code is q+16 and the
+ * original weight is d*code - 16*d, exactly the existing affine5 layout. */
+inline void repack_q50_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
+    if (!width || width % 32u) throw std::invalid_argument("GGUF Q5_0 requires complete blocks");
+    for (uint32_t g = 0; g < width / 32; ++g, src += 22, codes += 20, ++scales, ++biases) {
+        const float d = gguf_scale(src);
+        *scales = d;
+        *biases = -16.0f * d;
+        std::fill(codes, codes + 20, 0);
+        for (uint32_t j = 0; j < 32; ++j) {
+            const uint32_t hi = (src[2 + j/8] >> (j&7u)) & 1u;
+            const uint32_t lo = (src[6 + j%16] >> ((j/16)*4)) & 15u;
+            const uint32_t q = lo | (hi << 4);
+            const uint32_t bit = j*5, sh = bit & 7u;
+            codes[bit/8] |= static_cast<uint8_t>(q << sh);
+            if (sh > 3) codes[bit/8+1] |= static_cast<uint8_t>(q >> (8-sh));
+        }
+    }
+}
+
 inline void repack_q4k_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
     if (!width || width % 256u) throw std::invalid_argument("GGUF Q4_K requires complete superblocks");
     for (uint32_t i = 0; i < width / 256; ++i, src += 144, codes += 128, scales += 8, biases += 8) {
@@ -60,6 +81,29 @@ inline void repack_q4k_row(const uint8_t* src, uint32_t width, uint8_t* codes, f
             for (uint32_t j = 0; j < 16; ++j) {
                 const uint32_t a = (q[j*2] >> sh) & 15u, b = (q[j*2+1] >> sh) & 15u;
                 codes[g*16+j] = static_cast<uint8_t>(a | (b << 4));
+            }
+        }
+    }
+}
+
+inline void repack_q5k_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
+    if (!width || width % 256u) throw std::invalid_argument("GGUF Q5_K requires complete superblocks");
+    for (uint32_t i = 0; i < width / 256; ++i, src += 176, codes += 160, scales += 8, biases += 8) {
+        const float d = gguf_scale(src), dm = gguf_scale(src + 2);
+        const uint8_t* sm = src + 4;
+        const uint8_t* high = src + 16;
+        std::fill(codes, codes + 160, 0);
+        for (uint32_t g = 0; g < 8; ++g) {
+            const uint32_t sc = g < 4 ? sm[g] & 63u : (sm[g+4] & 15u) | ((sm[g-4] >> 6u) << 4u);
+            const uint32_t mn = g < 4 ? sm[g+4] & 63u : (sm[g+4] >> 4u) | ((sm[g] >> 6u) << 4u);
+            scales[g] = d * sc;
+            biases[g] = -dm * mn;
+            const uint8_t* low = src + 48 + (g / 2) * 32;
+            for (uint32_t j = 0; j < 32; ++j) {
+                const uint32_t q = ((low[j] >> ((g & 1u)*4)) & 15u) | (((high[j] >> g) & 1u) << 4u);
+                const uint32_t bit = (g*32+j)*5, sh = bit & 7u;
+                codes[bit/8] |= static_cast<uint8_t>(q << sh);
+                if (sh > 3) codes[bit/8+1] |= static_cast<uint8_t>(q >> (8-sh));
             }
         }
     }
@@ -97,25 +141,40 @@ public:
         const uint64_t nt = r.u64(), nk = r.u64();
         // At most 11 tensors per dense layer plus embedding/norm/head.
         if (!nt || nt > 65536 || nk > (1u << 22) || nk > (f.size() - r.position()) / 13) bad("invalid tensor/metadata count");
-        static const std::set<std::string> needed = {
-            "general.architecture", "general.file_type", "general.alignment", "split.count",
-            "qwen3.embedding_length", "qwen3.block_count", "qwen3.attention.head_count",
-            "qwen3.attention.head_count_kv", "qwen3.feed_forward_length", "qwen3.context_length",
-            "qwen3.attention.key_length", "qwen3.attention.value_length", "qwen3.rope.dimension_count",
-            "qwen3.attention.sliding_window", "qwen3.expert_count", "qwen3.rope.scaling.type",
-            "qwen3.attention.layer_norm_rms_epsilon", "qwen3.rope.freq_base",
+        static const std::set<std::string> global_keys = {
+            "general.architecture", "general.file_type", "general.alignment", "split.count", "split.no", "split.tensors.count",
+        };
+        static const std::set<std::string> model_keys = {
+            "embedding_length", "block_count", "attention.head_count",
+            "attention.head_count_kv", "feed_forward_length", "context_length",
+            "attention.key_length", "attention.value_length", "rope.dimension_count",
+            "attention.sliding_window", "expert_count", "rope.scaling.type",
+            "attention.layer_norm_rms_epsilon", "rope.freq_base",
         };
         for (uint64_t i = 0; i < nk; ++i) {
             const std::string key = r.string();
             const uint32_t type = r.u32();
-            const bool capture = needed.count(key) != 0;
+            // Architecture metadata may occur before general.architecture.
+            const bool model_key = key.compare(0,6,"qwen2.")==0 || key.compare(0,6,"qwen3.")==0;
+            const bool capture = global_keys.count(key) != 0 || (model_key && model_keys.count(key.substr(6)) != 0);
             Json val = r.value(type, capture);
             if (capture && !metadata_.emplace(key, std::move(val)).second) bad("duplicate metadata key");
         }
-        if (str("general.architecture") != "qwen3") bad("Vulkan GGUF currently supports dense Qwen3");
+        const std::string arch = str("general.architecture");
+        if (arch != "qwen2" && arch != "qwen3") bad("Vulkan GGUF currently supports dense Qwen2 and Qwen3");
+        const bool qwen2 = arch == "qwen2";
         file_type_ = integer("general.file_type");
-        if (file_type_ != 7 && file_type_ != 15) bad("only Q8_0 and Q4_K_M GGUF weights are supported in this path");
-        if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
+        if (qwen2 && file_type_ != 7) bad("only Q8_0 GGUF weights are supported for Qwen2 in this path");
+        if (file_type_ != 7 && file_type_ != 8 && file_type_ != 15 && file_type_ != 17 && file_type_ != 18) bad("only Q8_0, Q5_0, Q4_K_M, Q5_K_M and Q6_K GGUF weights are supported in this path");
+        // llama.cpp's merged GGUF can retain split.count=0 as the single-file marker.
+        // Accept it only with shard index zero and the matching complete tensor count.
+        const uint64_t split_count = integer("split.count", 1);
+        if (split_count > 1 || integer("split.no", 0) != 0) bad("split GGUF isn't supported yet");
+        if (split_count == 0 &&
+            (!metadata_.count("split.no") || !metadata_.count("split.tensors.count")))
+            bad("merged GGUF needs complete split metadata");
+        if (metadata_.count("split.tensors.count") && integer("split.tensors.count") != nt)
+            bad("split GGUF tensor count mismatch");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
         struct Entry { std::string name; Tensor t; uint64_t offset; };
@@ -143,10 +202,14 @@ public:
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 34) bad("invalid Q8_0 block shape");
                 e.t.dtype = "Q8_0";
                 e.t.bytes = elements / 32 * 34;
-            } else if ((ty == 12 || ty == 14) && file_type_ == 15) {
-                const uint64_t block = ty == 12 ? 144 : 210;
+            } else if (ty == 6 && file_type_ == 8) {
+                if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 22) bad("invalid Q5_0 block shape");
+                e.t.dtype = "Q5_0";
+                e.t.bytes = elements / 32 * 22;
+            } else if ((file_type_ == 15 && (ty == 12 || ty == 14)) || (file_type_ == 17 && (ty == 13 || ty == 14)) || ((file_type_ == 8 || file_type_ == 18) && ty == 14)) {
+                const uint64_t block = ty == 12 ? 144 : ty == 13 ? 176 : 210;
                 if (dims != 2 || width % 256 || elements / 256 > UINT64_MAX / block) bad("invalid K-quant superblock shape");
-                e.t.dtype = ty == 12 ? "Q4_K" : "Q6_K";
+                e.t.dtype = ty == 12 ? "Q4_K" : ty == 13 ? "Q5_K" : "Q6_K";
                 e.t.bytes = elements / 256 * block;
             } else {
                 const uint64_t item = ty == 0 ? 4 : (ty == 1 || ty == 30) ? 2 : 0;
@@ -166,35 +229,37 @@ public:
             if (e.offset < end || e.offset > f.size() - base || e.t.bytes > f.size() - base - e.offset) bad("overlapping or truncated tensor");
             e.t.data = f.data() + base + e.offset;
             end = e.offset + e.t.bytes;
-            if (!tensors_.emplace(logical_name(e.name), std::move(e.t)).second) bad("duplicate tensor name");
+            if (!tensors_.emplace(logical_name(e.name, qwen2), std::move(e.t)).second) bad("duplicate tensor name");
         }
         const Tensor* emb = find("model.embed_tokens.weight");
         if (!emb || emb->shape.size() != 2) bad("missing token embedding");
         Json cfg; cfg.kind = Json::Object;
-        Json model; model.kind = Json::String; model.str = "qwen3"; cfg.obj["model_type"] = model;
-        auto attribute = [&](const char* key, const char* name) { cfg.obj[name] = number(integer(key)); };
-        attribute("qwen3.embedding_length", "hidden_size");
-        attribute("qwen3.block_count", "num_hidden_layers");
-        attribute("qwen3.attention.head_count", "num_attention_heads");
-        attribute("qwen3.attention.head_count_kv", "num_key_value_heads");
-        attribute("qwen3.feed_forward_length", "intermediate_size");
-        attribute("qwen3.context_length", "max_position_embeddings");
-        const uint64_t heads = integer("qwen3.attention.head_count");
+        Json model; model.kind = Json::String; model.str = arch; cfg.obj["model_type"] = model;
+        auto key = [&](const char* suffix) { return arch + "." + suffix; };
+        auto attribute = [&](const char* suffix, const char* name) { cfg.obj[name] = number(integer(key(suffix).c_str())); };
+        attribute("embedding_length", "hidden_size");
+        attribute("block_count", "num_hidden_layers");
+        attribute("attention.head_count", "num_attention_heads");
+        attribute("attention.head_count_kv", "num_key_value_heads");
+        attribute("feed_forward_length", "intermediate_size");
+        attribute("context_length", "max_position_embeddings");
+        const uint64_t heads = integer(key("attention.head_count").c_str());
         if (!heads) bad("invalid attention head count");
-        const uint64_t hd = integer("qwen3.attention.key_length", integer("qwen3.embedding_length") / heads);
-        if (!hd || hd != integer("qwen3.attention.value_length", hd) ||
-            hd != integer("qwen3.rope.dimension_count", hd)) bad("unequal or partial head/rope dimensions aren't supported");
-        if (integer("qwen3.attention.sliding_window", 0) || integer("qwen3.expert_count", 0)) bad("sliding-window or expert Qwen3 isn't supported in this path");
-        if (metadata_.count("qwen3.rope.scaling.type") && str("qwen3.rope.scaling.type") != "none") bad("GGUF rope scaling isn't supported yet");
+        const uint64_t hd = integer(key("attention.key_length").c_str(), integer(key("embedding_length").c_str()) / heads);
+        if (!hd || hd != integer(key("attention.value_length").c_str(), hd) ||
+            hd != integer(key("rope.dimension_count").c_str(), hd)) bad("unequal or partial head/rope dimensions aren't supported");
+        if (integer(key("attention.sliding_window").c_str(), 0) || integer(key("expert_count").c_str(), 0)) bad("sliding-window or expert Qwen isn't supported in this path");
+        if (metadata_.count(key("rope.scaling.type")) && str(key("rope.scaling.type").c_str()) != "none") bad("GGUF rope scaling isn't supported yet");
         cfg.obj["head_dim"] = number(hd);
         cfg.obj["vocab_size"] = number(emb->shape[0]);
-        cfg.obj["rms_norm_eps"] = real("qwen3.attention.layer_norm_rms_epsilon");
-        cfg.obj["rope_theta"] = real("qwen3.rope.freq_base");
+        cfg.obj["rms_norm_eps"] = real(key("attention.layer_norm_rms_epsilon").c_str());
+        cfg.obj["rope_theta"] = real(key("rope.freq_base").c_str());
         config_ = std::move(cfg);
     }
 
     const Json& config() const { return config_; }
-    const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" : "GGUF Q4_K_M (affine repack)"; }
+    const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" :
+           file_type_ == 8 ? "GGUF Q5_0 (affine repack)" : file_type_ == 15 ? "GGUF Q4_K_M (affine repack)" : file_type_ == 17 ? "GGUF Q5_K_M (affine repack)" : "GGUF Q6_K (affine repack)"; }
 
 private:
     static void bad(const char* what) { throw std::invalid_argument(std::string("GGUF: ") + what); }
@@ -274,15 +339,21 @@ private:
         if (it == metadata_.end() || it->second.kind != Json::Number || !std::isfinite(it->second.num) || it->second.num <= 0) bad("missing or invalid real model metadata");
         return it->second;
     }
-    static std::string logical_name(const std::string& n) {
+    static std::string logical_name(const std::string& n, bool qwen2) {
         if (n == "token_embd.weight") return "model.embed_tokens.weight";
         if (n == "output_norm.weight") return "model.norm.weight";
         if (n == "output.weight") return "lm_head.weight";
-        if (n.compare(0, 4, "blk.") != 0) bad("unknown Qwen3 tensor");
+        if (n.compare(0, 4, "blk.") != 0) bad("unknown Qwen tensor");
         const size_t dot = n.find('.', 4);
         if (dot == std::string::npos || dot == 4 || n.substr(4, dot - 4).find_first_not_of("0123456789") != std::string::npos) bad("bad layer number in tensor");
         const std::string layer = "model.layers." + n.substr(4, dot - 4) + ".";
         const std::string suffix = n.substr(dot + 1);
+        if (qwen2) {
+            if (suffix == "attn_q.bias") return layer + "self_attn.q_proj.bias";
+            if (suffix == "attn_k.bias") return layer + "self_attn.k_proj.bias";
+            if (suffix == "attn_v.bias") return layer + "self_attn.v_proj.bias";
+            if (suffix == "attn_q_norm.weight" || suffix == "attn_k_norm.weight") bad("Qwen2 Q/K normalization isn't supported");
+        }
         static const std::map<std::string, std::string> names = {
             {"attn_norm.weight", "input_layernorm.weight"}, {"ffn_norm.weight", "post_attention_layernorm.weight"},
             {"attn_q_norm.weight", "self_attn.q_norm.weight"}, {"attn_k_norm.weight", "self_attn.k_norm.weight"},
@@ -291,7 +362,7 @@ private:
             {"ffn_gate.weight", "mlp.gate_proj.weight"}, {"ffn_up.weight", "mlp.up_proj.weight"}, {"ffn_down.weight", "mlp.down_proj.weight"},
         };
         auto it = names.find(suffix);
-        if (it == names.end()) bad("unknown Qwen3 layer tensor");
+        if (it == names.end()) bad("unknown Qwen layer tensor");
         return layer + it->second;
     }
 };

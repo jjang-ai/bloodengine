@@ -154,7 +154,7 @@ void DenseModel::release() {
         for (Buf& b : s.v) ctx_.free(b);
     }
     for (Buf* b : {&final_norm_, &rows_, &rope_, &rope_local_, &out_tok_, &logits_back_, &x_, &norm_, &q_, &k_, &v_, &qn_, &kn_,
-                   &attn_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
+                   &attn_, &parts_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
 }
 
 void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
@@ -303,6 +303,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     for (Buf* b : {&x_, &norm_}) *b = ctx_.alloc(R * H_ * 4, Mem::Device);
     o_ = ctx_.alloc(R * out_width * 4, Mem::Device);
     for (Buf* b : {&q_, &attn_}) *b = ctx_.alloc(R * Hq_ * Hd_ * 4, Mem::Device);
+    if (const uint64_t n = outs * Hq_ * ctx_.sdpa_parts * (Hd_ + 2) * 4; n && n <= ctx_.max_buffer) parts_ = ctx_.alloc(n, Mem::Device);
     for (Buf* b : {&k_, &v_}) *b = ctx_.alloc(R * Hkv_ * Hd_ * 4, Mem::Device);
     for (Buf* b : {&gate_, &up_, &act_}) *b = ctx_.alloc(R * mlp_width * 4, Mem::Device);
     if (experts_) {
@@ -464,13 +465,20 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
         ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_ROPE_KV_F16 : PIPE_ROPE_KV, {q, k, &v_, &s.k[li], &s.v[li], &rows_, l.window && rope_local_.buf ? &rope_local_ : &rope_}, pc, sizeof(pc), Hq_ + Hkv_, g[i].rows);
     }
     ctx_.compute_barrier(cb);
+    const bool parts = M == ng && parts_.buf; /* one row per chat */
     for (uint32_t i = 0; i < ng; ++i) {
         const Slot& s = slots_[g[i].slot];
         const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{
             g[i].rows, g[i].row0, Hq_, Hkv_, Hd_, l.window, attn_scale_};
-        ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA, {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_, g[i].rows);
+        if (parts) ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_PARTS, {q, &s.k[li], &s.v[li], &parts_, &rows_}, &pc, sizeof(pc), Hq_, ctx_.sdpa_parts);
+        else ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA, {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_, g[i].rows);
     }
     ctx_.compute_barrier(cb);
+    if (parts) {
+        const uint32_t pc[3] = {M, Hq_, Hd_};
+        ctx_.dispatch(cb, pool, PIPE_SDPA_JOIN, {&parts_, &attn_}, pc, sizeof(pc), Hq_, M);
+        ctx_.compute_barrier(cb);
+    }
     record_linear(ctx_, cb, pool, l.o, attn_, o_, M, 0);
     ctx_.compute_barrier(cb);
     if (norm_out_) {
@@ -568,7 +576,7 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
         if (rope_local_.buf) fill_rope_row(inv_freq_local_, positions[m], reinterpret_cast<float*>(rope_local_.mapped) + static_cast<size_t>(m) * half * 2, rope_local_scale_);
     }
 
-    const uint32_t sets = sets_fixed_ + 2 * ng * L_;
+    const uint32_t sets = sets_fixed_ + (2 * ng + 1) * L_;
     if (M == 1 && outputs == 1 && replay_) {
         /* Token, position and rotation come from buffers, so one recording serves every later step. */
         Recorded& r = recorded_[groups[0].slot * 2 + (want_logits ? 1 : 0)];

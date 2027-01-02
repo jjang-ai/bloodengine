@@ -30,6 +30,7 @@
 #pragma once
 
 #include "spark_m5_strata_scratch.h"
+#include "spark_m5_no_mtp_diag.h"
 
 #include "spark_mistral5.cuh"
 #include "spark_frontier_common.cuh"
@@ -4378,7 +4379,21 @@ struct Mistral5Runtime {
          *    (D) Legacy per-step stages `mtp.layers.{0..2}` / `mtp.{0..2}` / `model.mtp.{0..2}` */
         mtp_depth = 0u;
         mtp_repeated_layer = false;
-        if (cfg_mtp_depth > 0u) {
+        // Opt-in memory reduction; preserve ordinary native MTP loading.
+        // The v2 bridge scoped the request to an explicitly spec-off load.
+        bool no_mtp_diag_discrete = false;
+        if (bloodengine::spark::m5_mtp_diag::v2_spec_off_skip_requested && strata_enabled && tp_ws == 1u) {
+            int dev = -1, integrated = 1;
+            no_mtp_diag_discrete = cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                integrated == 0;
+        }
+        const bool no_mtp_diag = bloodengine::spark::m5_mtp_diag::should_skip(
+            strata_enabled, tp_ws, no_mtp_diag_discrete, cfg_mtp_depth);
+        const bool log_mtp_diag = be_strata_env_truthy("BE_M5_MTP_LOAD_LOG");
+        const uint64_t mtp_weights_before = tot_bytes;
+        const uint64_t mtp_kv_before = kv_tot;
+        if (cfg_mtp_depth > 0u && !no_mtp_diag) {
             if (ts.is_gguf) {
                 /* Auto-discover sibling GGUF MTP sidecar */
                 std::string mtp_path;
@@ -4551,6 +4566,16 @@ struct Mistral5Runtime {
                     }
                 }
             }
+        }
+
+        if (no_mtp_diag || log_mtp_diag) {
+            fprintf(stderr, "[mistral5-mtp-load-diag] skipped=%u configured_depth=%u "
+                "loaded_depth=%u stages=%zu repeated=%u history_rows=%u "
+                "weight_bytes_delta=%llu kv_bytes_delta=%llu\n",
+                no_mtp_diag ? 1u : 0u, cfg_mtp_depth, mtp_depth, mtp_stages.size(),
+                mtp_repeated_layer ? 1u : 0u, mtp_hist_cap,
+                static_cast<unsigned long long>(tot_bytes - mtp_weights_before),
+                static_cast<unsigned long long>(kv_tot - mtp_kv_before));
         }
 
         /* 6. Graph staging, fast argmax scratch & buffer preallocation */

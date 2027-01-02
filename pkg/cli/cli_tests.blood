@@ -50,6 +50,11 @@ test "discover roofline and model plan reports render cleanly" {
     }
 }
 
+test "--version names the release, or says that it isn't one" {
+    assert format_version_line("v0.1.0-beta.7") == "bloodengine v0.1.0-beta.7"
+    assert format_version_line("dev") == "bloodengine dev (not a release build)"
+}
+
 test "cli serving and diskcache safety selftest passes end to end" {
     let res = verify_serving_and_cache_selftest()
     assert res.is_ok()
@@ -954,6 +959,31 @@ test "wave17c: --kv-cache int4, --spark-so, --engram-cache-mb, --expert-lookahea
     }
 }
 
+test "printed settings show no_nax=true when BE_EMULATE_NO_NAX turns the fast paths off" {
+    provide { std.sys.Env.Test } {
+        let args: Vec<str> = ["serve", "--model", "/models/qwen3"]
+        for value in ["", "0", "false", "no", "1", "true"] {
+            std.sys.Env.Test.set("BE_EMULATE_NO_NAX", value)
+            let parsed = parse_run_config(args, true)
+            assert parsed.is_ok()
+            if parsed is .Ok(cfg) {
+                let want = value == "1" || value == "true"
+                assert cfg.emulate_no_nax == want
+                assert format_run_config_summary(cfg).contains("no_nax=${want}")
+            }
+        }
+
+        std.sys.Env.Test.unset("BE_EMULATE_NO_NAX")
+        let by_default = parse_run_config(args, true)
+        assert by_default.is_ok()
+        if by_default is .Ok(cfg) { assert !cfg.emulate_no_nax }
+
+        let by_flag = parse_run_config(["serve", "--model", "/models/qwen3", "--emulate-no-nax"], true)
+        assert by_flag.is_ok()
+        if by_flag is .Ok(cfg) { assert cfg.emulate_no_nax }
+    }
+}
+
 test "wave21e-live-bug1: --max-context auto preserves 0u32 in BeRuntimeConfigV2 instead of hardcoded 32768u32" {
     provide { std.sys.Host } {
         // Explicit `--max-context auto` at `--max-batch 16` must pass `0u32` (auto) to native v2 engine!
@@ -1279,4 +1309,94 @@ test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detect
     let plain_v3 = bloodengine.formats.read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"))?
     let plain_plan = format_model_plan(plain_v3.core, plain_v3.model_id_hint)
     assert plain_plan.contains("reasoning=none")
+}
+
+test "inspect: --help and -h print help and exit 0" {
+    provide { std.sys.Host } {
+        assert run_inspect_command(["inspect", "--help"])? == 0u8
+        assert run_inspect_command(["inspect", "-h"])? == 0u8
+        assert run_inspect_command(["plan", "--help"])? == 0u8
+    }
+}
+
+test "inspect: other arguments are still read as files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-inspect-help-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let good = td.join("--help.json")?
+        std.sys.write_text(good, "{\"model_type\":\"qwen2\",\"num_hidden_layers\":24,\"hidden_size\":896,\"vocab_size\":151936}")?
+        assert run_inspect_command(["inspect", good])? == 0u8
+        assert run_inspect_command(["inspect", td.join("missing.gguf")?])? == 1u8
+        assert run_inspect_command(["inspect", "--helpful"])? == 1u8
+        assert run_inspect_command(["inspect"])? == 2u8
+    }
+}
+
+test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 bytes written into out.mp4" {
+    provide { std.sys.Host } {
+        // Valid 20-byte ISO BMFF ftyp box ("....ftypisom....isom")
+        let valid_mp4: Vec<u8> = [
+            0u8, 0u8, 0u8, 20u8,
+            102u8, 116u8, 121u8, 112u8,
+            105u8, 115u8, 111u8, 109u8,
+            0u8, 0u8, 2u8, 0u8,
+            105u8, 115u8, 111u8, 109u8,
+        ]
+        assert is_valid_mp4_container(valid_mp4)
+
+        // Raw IEEE-754 float32 pixels (0.5f = 0x3F000000) must be rejected
+        let raw_f32: Vec<u8> = [
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+        ]
+        assert !is_valid_mp4_container(raw_f32)
+        assert !is_valid_mp4_container([0u8, 0u8, 0u8, 12u8, 102u8, 116u8, 121u8])
+
+        // End-to-end mock diffusion binary writing raw float32 into --out out.mp4 must fail closed
+        let td = std.r#test.TempDir.with_prefix("bloodengine_vid_p0_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bad_script = td.join("bad_raw_f32_diff.sh")?
+        let body = "#!/bin/sh\n"
+        body.push("OUT=\"\"\n")
+        body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        body.push("  case \"$$1\" in\n")
+        body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        body.push("    *) shift ;;\n")
+        body.push("  esac\n")
+        body.push("done\n")
+        body.push("printf '\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077' > \"$$OUT\"\n")
+        write_test_exec_script(bad_script, body)?
+
+        let .Ok(cfg) = parse_run_config(
+            ["serve", "--model", "/models/wan22", "--diffusion-bin", bad_script],
+            true,
+        ) else {
+            assert false
+            return
+        }
+        let rep = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "wan22",
+            prompt: "mountain sunrise",
+            negative_prompt: "",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 5u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 42u64,
+            tiled_vae: true,
+        })
+        match rep {
+            .Error { status, code, message } => {
+                assert status == 500u16
+                assert code == "media_invalid_mp4_container"
+                assert message.contains("ftyp")
+            },
+            _ => { assert false },
+        }
+    }
 }

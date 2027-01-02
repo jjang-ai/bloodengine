@@ -45,6 +45,17 @@ CHECK = r"""
     layer.interleaved_rope = true;
     assert(!batch_decode_kv_ok(e, 1));
     layer.interleaved_rope = false;
+    // A sliding-window ring, or K/V that every Spark keeps in full: for heads of 128 only.
+    const uint32_t hd = e->info.head_dim, rope_dim = e->rope_dim, kv_cap = layer.kv_cap;
+    for (const bool ring : {true, false}) {
+        layer.kv_cap = ring ? e->opts.max_seq_len - 1 : kv_cap;
+        e->kv_replicated_all_ranks = !ring;
+        e->rope_dim = e->info.head_dim = 64;
+        assert(!batch_decode_kv_ok(e, 2));
+        e->rope_dim = e->info.head_dim = 128;
+        assert(batch_decode_kv_ok(e, 2));
+    }
+    e->kv_replicated_all_ranks = false; e->info.head_dim = hd; e->rope_dim = rope_dim; layer.kv_cap = kv_cap;
 #else
     assert(!batch_decode_kv_ok(e, 1));
 #endif

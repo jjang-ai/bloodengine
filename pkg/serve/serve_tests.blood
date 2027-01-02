@@ -4390,7 +4390,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert render_no_think_assistant_prefill(.DeepSeekThink) == "<think>\n\n</think>\n"
     assert render_no_think_assistant_prefill(.MiniCPM5) == "<think>\n\n</think>\n"
     assert render_no_think_assistant_prefill(.KimiThink) == "◁think▷\n\n◁/think▷\n"
-    assert render_no_think_assistant_prefill(.Gemma4Thought) == "<|channel>thought\n\n<channel|>\n"
+    assert render_no_think_assistant_prefill(.Gemma4Thought) == ""
     assert render_no_think_assistant_prefill(.Disabled) == ""
 
     // `apply_no_think_assistant_prefill` never double-appends when already present!
@@ -4401,8 +4401,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert !prompt_has_implicit_think_open(.Qwen3Think, once_q)
     let once_k = apply_no_think_assistant_prefill(base_q, .KimiThink)
     assert once_k.ends_with("◁think▷\n\n◁/think▷\n") && !prompt_has_implicit_think_open(.KimiThink, once_k)
-    let once_g = apply_no_think_assistant_prefill("<start_of_turn>model\n", .Gemma4Thought)
-    assert once_g.ends_with("<|channel>thought\n\n<channel|>\n") && !prompt_has_implicit_think_open(.Gemma4Thought, once_g)
+    assert apply_no_think_assistant_prefill("<|turn>model\n", .Gemma4Thought) == "<|turn>model\n"
 
     // `/v1/chat/apply-template` injects exact no-think prefill for `enable_thinking: false` AND `reasoning_effort: "none"`!
     let st_qwen = HttpServerState.new(HttpServerConfig { model_id: "openbmb/MiniCPM-o-5.5", model_arch: "minicpm5" })
@@ -4425,15 +4424,42 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     ))
     assert r_tpl_kimi.status == 200u16 && std.text.from_utf8_lossy(r_tpl_kimi.body).contains("◁think▷\\n\\n◁/think▷\\n")
 
-    let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-27b-it", model_arch: "gemma4" })
-    let r_tpl_g4 = dispatch_http_request(mut st_g4, make_test_http_req(
-        .Post,
-        "/v1/chat/apply-template",
-        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
-        [],
-        true,
-    ))
-    assert r_tpl_g4.status == 200u16 && std.text.from_utf8_lossy(r_tpl_g4.body).contains("<|channel>thought\\n\\n<channel|>\\n")
+    // Gemma 4 follows its chat template: E2B and E4B get nothing behind the model line, the larger ones an empty
+    // channel; thinking is turned on by a word in the system turn.
+    let g4_small = "{{ '<|turn>system\\n' }}{% if enable_thinking %}{{ '<|think|>\\n' }}{% endif %}{{ '<|turn>model\\n' }}"
+    let g4_large = "${g4_small}{% if not enable_thinking %}{{ '<|channel>thought\\n<channel|>' }}{% endif %}"
+    let g4_user = "<|turn>user\\nHi<turn|>\\n<|turn>model\\n"
+    let g4_cases: Vec<(str, str, str)> = [
+        (g4_small.clone(), "false", "\"prompt\":\"<bos>${g4_user}\""),
+        (g4_large.clone(), "false", "\"prompt\":\"<bos>${g4_user}<|channel>thought\\n<channel|>\""),
+        ("", "false", "\"prompt\":\"<bos>${g4_user}\""),
+        (g4_small.clone(), "true", "\"prompt\":\"<bos><|turn>system\\n<|think|>\\n<turn|>\\n${g4_user}<|channel>thought\\n\""),
+        (g4_large.clone(), "true", "\"prompt\":\"<bos><|turn>system\\n<|think|>\\n<turn|>\\n${g4_user}<|channel>thought\\n\""),
+    ]
+    for (tpl, think, want) in g4_cases {
+        let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-e2b-it", model_arch: "gemma4", chat_template: tpl.clone() })
+        let r_tpl_g4 = dispatch_http_request(mut st_g4, make_test_http_req(
+            .Post,
+            "/v1/chat/apply-template",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":${think}}",
+            [],
+            true,
+        ))
+        assert r_tpl_g4.status == 200u16
+        assert std.text.from_utf8_lossy(r_tpl_g4.body).contains(want)
+    }
+
+    // A question that quotes the tag doesn't open a thought, so the answer is kept.
+    for quoted in ["<|channel>thought", "\u{2B55}thought\n"] {
+        let asked = "<bos><|turn>user\nWhat does ${quoted} mean?<turn|>\n<|turn>model\n"
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, asked)
+        assert prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n")
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n<channel|>")
+        for off in [(ReasoningEffort.None, ThinkingMode.Disabled), (ReasoningEffort.Medium, ThinkingMode.Enabled)] {
+            let said = run_reasoning_1byte(.Gemma4Thought, off.0, off.1, asked, [], "It starts a thought.")
+            assert said.0.is_empty() && said.1 == "It starts a thought."
+        }
+    }
 
     // Live mock-engine proof: with `enable_thinking: false` + small `max_tokens: 20` on MiniCPM-o-5.5,
     // prompt ends with `<think>\n\n</think>\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
@@ -4729,15 +4755,27 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         assert s2.contains("\"finish_reason\":\"stop\"") && s2.contains("data: [DONE]\n\n")
 
         // (c) `RepetitionLoopDetector` opt-in abort over real TCP SSE inside 4-token SpecDec bursts!
+        // Use ConcurrentBatchServerLoop and drain `c3` non-blockingly on every tick so emitting ~1,152 SSE
+        // chunks (~250 KiB) never deadlocks Windows' smaller loopback TCP send/receive buffers (#288).
+        std.sys.Net.close_quiet(move listener)
+        st_burst.config.port = 0u16
         st_burst.config.abort_on_visible_repetition = true
         let rep_calls: u32 = 0u32
-        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let srv_rep = ConcurrentBatchServerLoop.bind(st_burst.config)?
+        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_rep.bound_port), .None) catch {
+            e => { srv_rep.close(); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c3, true)
         let p3 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4000}"
         let w3 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p3.len()}\r\n\r\n${p3}"
-        std.sys.Net.send(c3, std.bytes.of_str(w3)) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
-        let peer3 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
-        serve_single_tcp_connection_with(move peer3, mut st_burst, true) { cmd =>
-            match cmd {
+        std.sys.Net.send(c3, std.bytes.of_str(w3)) catch {
+            e => { std.sys.Net.close_quiet(move c3); srv_rep.close(); fail e }
+        }
+        let rx3 = std.bytes.Bytes.with_capacity(65536u64)
+        let c3_closed = false
+        let rep_spins: u32 = 0u32
+        while (!c3_closed || srv_rep.active_connections() > 0u32) && rep_spins < 20000u32 {
+            let _ = srv_rep.poll_and_step(mut st_burst, |cmd| match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
@@ -4758,12 +4796,15 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
                 .PhysFootprint => .Footprint { bytes: 0u64 },
                 .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
                 .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }, |_| .Unavailable)
+            if !c3_closed && recv_nb_into_buf(c3, mut rx3) {
+                c3_closed = true
             }
-        } catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
-        let r3 = recv_all_loopback(c3) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
+            rep_spins += 1u32
+        }
         std.sys.Net.close_quiet(move c3)
-        std.sys.Net.close_quiet(move listener)
-        let s3 = std.text.from_utf8_lossy(r3)
+        srv_rep.close()
+        let s3 = std.text.from_utf8_lossy(rx3.view_of())
         // Must abort once the cycle has gone on for 128 + 1,024 tokens (288 4-token bursts), NOT run all 4,000!
         assert rep_calls > 284u32 && rep_calls < 301u32
         assert s3.contains("\"finish_reason\":\"stop\"") && s3.contains("data: [DONE]\n\n")
@@ -4974,6 +5015,7 @@ test "wave17a-p0-templates: declared tools full JSON schemas, multi-turn tool_ca
     let r_g4 = dispatch_http_request(mut st_g4, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true))
     let b_g4 = std.text.from_utf8_lossy(r_g4.body)
     assert b_g4.contains("<|turn>user") && b_g4.contains("<turn|>") && b_g4.contains("<|video|>")
+    assert b_g4.contains("<bos><|turn>system\\n<|think|>\\n<|tool>") && !b_g4.contains("<|turn>developer")
     assert b_g4.contains("<|tool>") && b_g4.contains("<|tool_call>call:get_weather{") && b_g4.contains("<|tool_response>response:get_weather{")
 
     // 3. Llama-3: `<|python_tag|>` & `<|start_header_id|>ipython<|end_header_id|>`
@@ -6416,6 +6458,14 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
         client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
         client_id_tag.push(1u32)
 
+        // Ensure Client 1 is accepted and its HTTP POST bytes arrive before zero-latency decode drains Client 0.
+        let acc1_deadline = std.perf.now_ns() + 2_000_000_000u64
+        while srv.active_connections() < 2u32 && std.perf.now_ns() < acc1_deadline {
+            let _ = srv.accept_pending()
+        }
+        let acc1_settle = std.perf.now_ns() + 2_000_000u64
+        while std.perf.now_ns() < acc1_settle {}
+
         spins = 0u32
         while srv.solo_to_batch_promotions == 0u64 && spins < 50000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
@@ -6463,7 +6513,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                 }
             }
             let _ = try std.sys.Net.set_nonblocking(ck, true)
-            let mt: u32 = if k == 3u32 { 80u32 } else { 16u32 } // Client 3 gets disconnected mid-stream!
+            let mt: u32 = if k == 3u32 { 256u32 } else { 16u32 } // Client 3 gets disconnected mid-stream!
             let pk = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":${mt}}"
             let wk = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pk.len()}\r\n\r\n${pk}"
             let _ = try std.sys.Net.send(ck, std.bytes.of_str(wk))
@@ -6527,6 +6577,10 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                     }
                     ci += 1u64
                 }
+            }
+            if disconnected_c3 && srv.disconnect_cancellations == 0u64 {
+                let fin_wait = std.perf.now_ns() + 1_000_000u64
+                while std.perf.now_ns() < fin_wait {}
             }
 
             // Drain all surviving client sockets non-blockingly!
@@ -6986,6 +7040,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         model_arch: "llama",
         max_context: 16384u32,
         prefix_cache_mode: "ssd",
+        engine_reads_media: true,
     })
     st_vl.attach_live_engine(1804u64)
     st_vl.attach_tokenizer(move vl_tok)
@@ -7656,6 +7711,8 @@ test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok
         let p_disc = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_disc); std.sys.Net.close_quiet(move listener); fail e } }
         // Client disconnects right away!
         std.sys.Net.close_quiet(move c_disc)
+        let disc_wait = std.perf.now_ns() + 2_000_000u64
+        while std.perf.now_ns() < disc_wait {}
         serve_single_tcp_connection_with(move p_disc, mut st_err, true) { cmd =>
             match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
@@ -9425,7 +9482,7 @@ test "wave27a_g07_responses_terminal_output_usage_provisional_clear_chaining_and
     //    places new `instructions` at leading system position (replacing prior system message)!
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
-    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off", engine_reads_media: true })
     st.attach_tokenizer(move tok)
     st.attach_live_engine(2707u64)
 
@@ -9830,6 +9887,7 @@ test "wave27a_g12_api_inputs_choice_probe_rerank_embeddings_and_media" {
         has_reranker: true,
         has_image_gen: true,
         prefix_cache_mode: "off",
+        engine_reads_media: true,
     })
     st.attach_tokenizer(move tok)
     st.attach_live_engine(2712u64)
