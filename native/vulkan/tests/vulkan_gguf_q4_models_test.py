@@ -3,8 +3,9 @@
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q5|--q6-only|--q50]
+python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q6-only] [--q5] [--q50]
 """
+import argparse
 import ctypes as C
 import os
 from pathlib import Path
@@ -133,14 +134,11 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
     path.write_bytes(header + payload)
 
 
-def main():
-    if len(sys.argv) not in (2,3) or (len(sys.argv)==3 and sys.argv[2] not in ("--q5","--q6-only","--q50")):
-        raise SystemExit(__doc__)
-    q5 = "--q5" in sys.argv[2:]
-    q6_only = "--q6-only" in sys.argv[2:]
-    q50 = "--q50" in sys.argv[2:]
-    quant = "Q5_0" if q50 else "Q6_K" if q6_only else "Q5_K_M" if q5 else "Q4_K_M"
-    m.lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
+def run_quant(library, quant):
+    q6_only = quant == "Q6_K"
+    q5 = quant == "Q5_K_M"
+    q50 = quant == "Q5_0"
+    m.lib = C.CDLL(str(Path(library).resolve()))
     torch.set_num_threads(min(4, torch.get_num_threads()))
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
@@ -168,6 +166,22 @@ def main():
                     print(f"tied={tied} length={n} words={words} max error={worst:.6g}", flush=True)
             assert worst < 2e-3, f"{quant} FP64 mismatch: {worst}"
     print(f"{quant}: 48/48 greedy words and full-vocabulary FP64 checks passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library")
+    parser.add_argument("--q6-only", action="store_true")
+    parser.add_argument("--q5", action="store_true")
+    parser.add_argument("--q50", action="store_true")
+    args = parser.parse_args()
+    quants = [name for selected, name in (
+        (args.q6_only, "Q6_K"),
+        (args.q5, "Q5_K_M"),
+        (args.q50, "Q5_0"),
+    ) if selected]
+    for quant in quants or ["Q4_K_M"]:
+        run_quant(args.library, quant)
 
 
 if __name__ == "__main__":
