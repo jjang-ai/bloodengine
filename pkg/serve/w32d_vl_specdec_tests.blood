@@ -11,6 +11,8 @@ test "w32d c11 vl streaming admission enables SPECDEC_ACTIVE and clears IS_VL af
             max_batch_slots: 4u32,
             engine_batch_slots: 4u32,
             prefix_cache_mode: "off",
+            has_vision: true,
+            engine_reads_media: true,
         })
         st.attach_live_engine(9001u64)
         let srv = ConcurrentBatchServerLoop.bind(st.config) catch {
