@@ -16,7 +16,7 @@ def part(text, start, end):
 
 
 FWHT = part(maths, "__device__ __forceinline__ float warp_fwht32(", "/* Block-128 normalized")
-APPEND = part(kernels, "static __global__ __launch_bounds__(32, 4) void k_eng_kv_append_tq4(", "/* Unified Causal")
+APPEND = part(kernels, "__device__ __forceinline__ void d_eng_kv_append_tq4(", "/* Unified Causal")
 UNPACK = part(kernels, "static __global__ __launch_bounds__(256, 4) void k_eng_tq4_unpack_bf16(", "/* Unified Causal")
 
 CPP = r"""
@@ -36,6 +36,7 @@ CPP = r"""
 #define __launch_bounds__(...)
 #define __restrict__
 #define BE_PDL_ENTRY()
+#define BE_PDL_TAIL()
 struct __nv_bfloat16 { uint16_t x; };
 static float value(__nv_bfloat16 v) { uint32_t u = uint32_t(v.x) << 16; float f; memcpy(&f, &u, 4); return f; }
 static __nv_bfloat16 __float2bfloat16_rn(float f) {
