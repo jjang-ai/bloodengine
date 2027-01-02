@@ -1803,7 +1803,8 @@ __global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
     uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t max_seq, uint32_t slot, uint32_t kv_mode,
     float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
-    float rope_theta, float rope_scale, float rope_mscale)
+    float rope_theta, float rope_scale, float rope_mscale,
+    uint32_t kv_is_ring = 0u)
 {
     PfPdlGuard pdl_guard;
     const uint32_t h_idx = blockIdx.x;
@@ -1932,8 +1933,9 @@ __global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
         __syncwarp();
     }
 
-    if (pos >= max_seq) return;
-    const size_t dst_head = (static_cast<size_t>(slot) * max_seq + pos) * num_kv_heads + kvh;
+    if (kv_is_ring == 0u && pos >= max_seq) return;
+    const uint32_t kv_pos = (kv_is_ring != 0u) ? (pos % max_seq) : pos;
+    const size_t dst_head = (static_cast<size_t>(slot) * max_seq + kv_pos) * num_kv_heads + kvh;
 
     if (kv_mode == 0u) { /* BE_KV_FP8_DEFAULT */
         uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + dst_head * head_dim;
@@ -2049,7 +2051,8 @@ __global__ __launch_bounds__(128, (HD_T <= 128 ? 2 : 1)) void k_spark_tc_flash_p
     float*               __restrict__ out_f32,  /* [M, QH, HD_T] F32 */
     uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
     uint32_t start_pos, uint32_t max_seq, uint32_t slot,
-    float attn_scale, float softcap, uint32_t window)
+    float attn_scale, float softcap, uint32_t window,
+    uint32_t kv_is_ring = 0u)
 {
     /* Each CTA (128 threads = 4 warps) processes:
      *   - 16 query tokens [m_cta .. m_cta + 15]
@@ -2138,14 +2141,19 @@ __global__ __launch_bounds__(128, (HD_T <= 128 ? 2 : 1)) void k_spark_tc_flash_p
         const int t_cnt = min(BKV, cta_k_hi - kt0);
 
         /* Cooperative 128-thread load (+ FP8 dequant when FP8_KV) into bank-free s_k & s_v */
+        const uint32_t kp_base = (kv_is_ring != 0u) ? (static_cast<uint32_t>(kt0) % max_seq) : static_cast<uint32_t>(kt0);
         for (int idx = tid; idx < BKV * CHUNKS8; idx += 128) {
             const int kr = idx / CHUNKS8;
             const int c8 = idx - kr * CHUNKS8;
             uint4 kv_u4 = make_uint4(0u, 0u, 0u, 0u);
             uint4 vv_u4 = make_uint4(0u, 0u, 0u, 0u);
             if (kr < t_cnt) {
-                const uint32_t kp = static_cast<uint32_t>(kt0 + kr);
-                if (kp < max_seq) {
+                uint32_t kp = kp_base + static_cast<uint32_t>(kr);
+                if (kv_is_ring != 0u) {
+                    if (kp >= max_seq) kp -= max_seq;
+                    if (kp >= max_seq) kp %= max_seq;
+                }
+                if (kv_is_ring != 0u || kp < max_seq) {
                     const size_t kv_h = (slot_off + kp) * num_kv_heads + kvh;
                     if constexpr (FP8_KV) {
                         const uint2 kr8 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(k_cache) + kv_h * HD_T)[c8];
@@ -2338,7 +2346,8 @@ __global__ __launch_bounds__(256, 4) void k_mega_qknorm_rope_kv_append_bf16_d128
     uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t rope_dim,
     uint32_t start_pos, uint32_t max_seq, uint32_t slot, uint32_t kv_mode,
     float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
-    float rope_theta, float rope_scale, float rope_mscale)
+    float rope_theta, float rope_scale, float rope_mscale,
+    uint32_t kv_is_ring = 0u)
 {
     PfPdlGuard pdl_guard;
     const uint32_t tot_h = num_q_heads + num_kv_heads;
@@ -2437,8 +2446,9 @@ __global__ __launch_bounds__(256, 4) void k_mega_qknorm_rope_kv_append_bf16_d128
         for (uint32_t g = 0u; g < 4u; ++g) vals[g] = sv[g * 32u + lane];
     }
 
-    if (pos >= max_seq) return;
-    const size_t dst_head = (static_cast<size_t>(slot) * max_seq + pos) * num_kv_heads + kvh;
+    if (kv_is_ring == 0u && pos >= max_seq) return;
+    const uint32_t kv_pos = (kv_is_ring != 0u) ? (pos % max_seq) : pos;
+    const size_t dst_head = (static_cast<size_t>(slot) * max_seq + kv_pos) * num_kv_heads + kvh;
     if (kv_mode == 0u) {
         uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + dst_head * 128u;
         uint8_t* vc = reinterpret_cast<uint8_t*>(v_cache) + dst_head * 128u;
@@ -2498,7 +2508,8 @@ __global__ __launch_bounds__(256, 4) void k_mega_qkv_split_qknorm_rope_kv_append
     uint32_t fused_q_gate, uint32_t has_sep_agate,
     uint32_t start_pos, uint32_t max_seq, uint32_t slot, uint32_t kv_mode,
     float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
-    float rope_theta, float rope_scale, float rope_mscale)
+    float rope_theta, float rope_scale, float rope_mscale,
+    uint32_t kv_is_ring = 0u)
 {
     BE_PDL_ENTRY();
     __shared__ float s_vec[8][132];
@@ -2624,8 +2635,9 @@ __global__ __launch_bounds__(256, 4) void k_mega_qkv_split_qknorm_rope_kv_append
                 #pragma unroll
                 for (uint32_t g = 0u; g < 4u; ++g) vals[g] = sv[g * 32u + lane];
             }
-            if (pos < max_seq) {
-                const size_t dst_head = (static_cast<size_t>(slot) * max_seq + pos) * num_kv_heads + kvh;
+            if (kv_is_ring != 0u || pos < max_seq) {
+                const uint32_t kv_pos = (kv_is_ring != 0u) ? (pos % max_seq) : pos;
+                const size_t dst_head = (static_cast<size_t>(slot) * max_seq + kv_pos) * num_kv_heads + kvh;
                 if (kv_mode == 0u) {
                     uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + dst_head * 128u;
                     uint8_t* vc = reinterpret_cast<uint8_t*>(v_cache) + dst_head * 128u;
@@ -2699,7 +2711,8 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
     float*               __restrict__ out_sx,   /* [M] when OUT_MODE == 2 */
     uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
     uint32_t start_pos, uint32_t max_seq, uint32_t slot,
-    float attn_scale, float softcap, uint32_t window)
+    float attn_scale, float softcap, uint32_t window,
+    uint32_t kv_is_ring = 0u)
 {
     BE_PDL_ENTRY();
     constexpr int HD_T = 128;
@@ -2784,6 +2797,7 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
     constexpr int GPH     = 4;
 
     auto load_kv_tile = [&](const void* cache, const float* scale_p, int kt0, int t_cnt) {
+        const uint32_t kp_base = (kv_is_ring != 0u) ? (static_cast<uint32_t>(kt0) % max_seq) : static_cast<uint32_t>(kt0);
         #pragma unroll 1
         for (int iter = 0; iter < 2; ++iter) {
             const uint32_t idx = static_cast<uint32_t>(tid + iter * 256);
@@ -2791,8 +2805,12 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
             const uint32_t c8  = idx & 15u;
             uint4 u4 = make_uint4(0u, 0u, 0u, 0u);
             if (static_cast<int>(kr) < t_cnt) {
-                const uint32_t kp = static_cast<uint32_t>(kt0) + kr;
-                if (kp < max_seq) {
+                uint32_t kp = kp_base + kr;
+                if (kv_is_ring != 0u) {
+                    if (kp >= max_seq) kp -= max_seq;
+                    if (kp >= max_seq) kp %= max_seq;
+                }
+                if (kv_is_ring != 0u || kp < max_seq) {
                     const size_t kv_h = (slot_off + kp) * num_kv_heads + kvh;
                     if constexpr (FP8_KV) {
                         const uint2 r8 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(cache) + kv_h * HD_T)[c8];

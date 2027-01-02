@@ -1115,12 +1115,11 @@ struct Hy41Runtime {
     bool     cert_head_checked = false;
     std::vector<uint8_t> h_row_image_mask;
 
-    /* One chat at a time. Reading a prompt and every single-chat step run on the one solo KV, whatever the
-     * slot, and rows are only copied from there into a slot, never back. With two chats the second prompt
-     * overwrites the first, which then goes on in the wrong chat. Once each slot keeps its own memory:
-     * loaded && use_bf16_act && (tp_ws == 1u). */
+    /* Per-slot multi-chat batching (`B = 1..16`): solo prefill/decode/DFly2.1/SSD-save bind & sync
+     * through `bind_slot_kv_to_solo` / `sync_slot_kv_from_solo` / `forward_rows_slot`, while batched
+     * decode runs ragged MLA directly against per-slot `batch.d_ckv` with zero cross-chat leakage. */
     bool supports_multi_slot() const noexcept {
-        return false;
+        return loaded && use_bf16_act && (tp_ws == 1u);
     }
 
     static inline uint64_t hy41_host_avail_bytes() noexcept {

@@ -6685,10 +6685,12 @@ static __global__ __launch_bounds__(256, 4) void k_eng_add_sigmoid_gated_rows_f3
 
 /* Zero-Host-Sync GPU-Indexed GGUF / Heterogeneous MoE Decode Kernels (CUDA-Graph-Capturable!)
  * Format codes (uint8_t per expert):
- *   1=Q4_0, 2=Q8_0, 3=Q4_K, 4=Q5_K, 5=Q6_K, 6=IQ4_NL, 7=Q2_K, 8=Q3_K, 9=F16, 10=F32, 11=BF16 */
+ *   1=Q4_0, 2=Q8_0, 3=Q4_K, 4=Q5_K, 5=Q6_K, 6=IQ4_NL, 7=Q2_K, 8=Q3_K, 9=F16, 10=F32, 11=BF16,
+ *   >=128: GGUF_EXT (`gtype = fmt - 128`, all 18 IQ/TQ/Microscale/Binary codecs via `BeIqGrids`). */
 static __device__ __forceinline__ float eng_moe_row_dot_f32(
     const void* __restrict__ w_base, uint8_t fmt, uint32_t row,
-    const float* __restrict__ xr, uint32_t K, uint32_t lane)
+    const float* __restrict__ xr, uint32_t K, uint32_t lane,
+    const BeIqGrids* __restrict__ grids = nullptr)
 {
     float acc = 0.0f;
     if (fmt == 3u) { /* Q4_K */
@@ -6835,6 +6837,40 @@ static __device__ __forceinline__ float eng_moe_row_dot_f32(
     } else if (fmt == 11u) { /* BF16 */
         const __nv_bfloat16* wr = reinterpret_cast<const __nv_bfloat16*>(w_base) + static_cast<size_t>(row) * K;
         for (uint32_t c = lane; c < K; c += 32u) acc = fmaf(__bfloat162float(__ldg(&wr[c])), xr[c], acc);
+    } else if (fmt >= 128u && grids != nullptr) { /* GGUF_EXT (IQ1/2/3/4, TQ1/2, MXFP4, Q1_0, Q8_1, etc.) */
+        const uint32_t gtype = static_cast<uint32_t>(fmt - 128u);
+        uint32_t qk = 0u, bsz = 0u;
+        switch (gtype) {
+            case 9u:  qk = 32u;  bsz = 36u;  break; /* Q8_1 */
+            case 15u: qk = 256u; bsz = 292u; break; /* Q8_K */
+            case 16u: qk = 256u; bsz = 66u;  break; /* IQ2_XXS */
+            case 17u: qk = 256u; bsz = 74u;  break; /* IQ2_XS */
+            case 18u: qk = 256u; bsz = 98u;  break; /* IQ3_XXS */
+            case 19u: qk = 256u; bsz = 50u;  break; /* IQ1_S */
+            case 21u: qk = 256u; bsz = 110u; break; /* IQ3_S */
+            case 22u: qk = 256u; bsz = 82u;  break; /* IQ2_S */
+            case 23u: qk = 256u; bsz = 136u; break; /* IQ4_XS */
+            case 29u: qk = 256u; bsz = 56u;  break; /* IQ1_M */
+            case 34u: qk = 256u; bsz = 54u;  break; /* TQ1_0 */
+            case 35u: qk = 256u; bsz = 66u;  break; /* TQ2_0 */
+            case 39u: qk = 32u;  bsz = 17u;  break; /* MXFP4 */
+            case 40u: qk = 64u;  bsz = 36u;  break; /* NVFP4 */
+            case 41u: qk = 128u; bsz = 18u;  break; /* Q1_0 */
+            case 42u: qk = 64u;  bsz = 18u;  break; /* Q2_0 */
+            default: break;
+        }
+        if (qk > 0u) {
+            const uint32_t bpr = K / qk;
+            const uint8_t* row_p = reinterpret_cast<const uint8_t*>(w_base) + static_cast<size_t>(row) * bpr * bsz;
+            for (uint32_t b = 0u; b < bpr; ++b) {
+                const uint8_t* bp = row_p + static_cast<size_t>(b) * bsz;
+                const uint32_t base_k = b * qk;
+                for (uint32_t i = lane; i < qk; i += 32u) {
+                    const float wv = be_dequant_gguf_ext_elem(gtype, bp, i, grids);
+                    acc = fmaf(wv, xr[base_k + i], acc);
+                }
+            }
+        }
     }
     return warp_reduce_sum(acc);
 }
@@ -6848,7 +6884,8 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_gate_up_act(
     const float*   __restrict__ x,
     float*         __restrict__ act_out,
     uint32_t top_k, uint32_t N, uint32_t K, uint32_t act_kind, float clamp_limit,
-    uint32_t ep_start = 0u, uint32_t ep_count = 0u)
+    uint32_t ep_start = 0u, uint32_t ep_count = 0u,
+    const BeIqGrids* __restrict__ grids = nullptr)
 {
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * 4u + warp;
@@ -6865,8 +6902,14 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_gate_up_act(
     }
     const uint32_t eid = (ep_count > 0u) ? (u_eid - ep_start) : u_eid;
     const float* xm   = x + static_cast<size_t>(m) * K;
-    const float g_val = eng_moe_row_dot_f32(gate_ptrs[eid], __ldg(&gate_fmts[eid]), row, xm, K, lane);
-    const float u_val = eng_moe_row_dot_f32(up_ptrs[eid],   __ldg(&up_fmts[eid]),   row, xm, K, lane);
+    float g_val = 0.0f, u_val = 0.0f;
+    #pragma unroll 1
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const void* wp = (p == 0u) ? gate_ptrs[eid] : up_ptrs[eid];
+        const uint8_t fm = (p == 0u) ? __ldg(&gate_fmts[eid]) : __ldg(&up_fmts[eid]);
+        const float v = eng_moe_row_dot_f32(wp, fm, row, xm, K, lane, grids);
+        if (p == 0u) g_val = v; else u_val = v;
+    }
     if (lane == 0u) {
         act_out[mk * N + row] = apply_mlp_act_scalar(g_val, u_val, act_kind, clamp_limit);
     }
@@ -6880,7 +6923,8 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_down_weighted(
     const float*   __restrict__ act_in,
     float*         __restrict__ y_out,
     uint32_t top_k, uint32_t N, uint32_t K,
-    uint32_t ep_start = 0u, uint32_t ep_count = 0u)
+    uint32_t ep_start = 0u, uint32_t ep_count = 0u,
+    const BeIqGrids* __restrict__ grids = nullptr)
 {
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * 4u + warp;
@@ -6898,7 +6942,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_down_weighted(
         const uint32_t eid = (ep_count > 0u) ? (u_eid - ep_start) : u_eid;
         const float   wt  = __ldg(&w_m[slot]);
         const float*  xr  = act_m + static_cast<size_t>(slot) * K;
-        const float   val = eng_moe_row_dot_f32(down_ptrs[eid], __ldg(&down_fmts[eid]), row, xr, K, lane);
+        const float   val = eng_moe_row_dot_f32(down_ptrs[eid], __ldg(&down_fmts[eid]), row, xr, K, lane, grids);
         total = fmaf(val, wt, total);
     }
     if (lane == 0u) y_out[static_cast<size_t>(m) * N + row] = total;
