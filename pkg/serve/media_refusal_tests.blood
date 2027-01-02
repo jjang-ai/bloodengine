@@ -16,6 +16,9 @@ test "a picture, sound or video is refused while the engine gets only text" {
         ("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"data:audio/wav;base64,UklGRg==\"}},${text}]}]}"),
         ("/v1/messages", "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"${b64}\"}},${text}]}]}"),
         ("/v1/responses", "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"${png}\"}]}]}"),
+        ("/v1/responses", "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"a.pdf\",\"file_data\":\"data:application/pdf;base64,JVBERg==\"}]}]}"),
+        ("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"file_id\":\"file-1\"}},${text}]}]}"),
+        ("/v1/messages", "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"${b64}\"}}]}]}]}"),
         ("/api/chat", "{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"What is this?\",\"images\":[\"${b64}\"]}]}"),
         ("/api/generate", "{\"stream\":false,\"prompt\":\"What is this?\",\"images\":[\"${b64}\"]}"),
     ]
@@ -45,5 +48,20 @@ test "a server whose engine gets only text doesn't offer pictures" {
         assert health.contains("\"vision\":${offered}")
         let show = std.text.from_utf8_lossy(dispatch_http_request(mut st, make_test_http_req(.Post, "/api/show", "{}", [], true)).body)
         assert show.contains(",\"vision\"") == offered
+    }
+}
+
+test "the arguments of an earlier tool call are not searched for pictures" {
+    let ask = "{\"role\":\"user\",\"content\":\"go on\"}"
+    for args in ["{\"image\":\"nginx:latest\"}", "{\"image\":\"assets/logo.png\"}", "{\"image_url\":\"https://example.com/a.png\"}", "{\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}", "{\"parts\":[{\"type\":\"image\"}]}", "{\"images\":[\"a\"]}"] {
+        for body in [
+            "{\"max_tokens\":8,\"messages\":[${ask},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"run\",\"input\":${args}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}]}",
+            "{\"messages\":[${ask},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"run\",\"arguments\":${args}}}]},{\"role\":\"tool\",\"content\":\"ok\"}]}",
+            "{\"metadata\":${args},\"messages\":[${ask}]}",
+        ] {
+            let .Ok(env) = extract_multimodal_envelope(std.bytes.of_str(body)) else { assert body == ""; return }
+            assert env.attachments.is_empty() && env.file_count == 0u32
+            assert extract_inference_request(media_state(false, true), std.bytes.of_str(body), false).is_ok()
+        }
     }
 }

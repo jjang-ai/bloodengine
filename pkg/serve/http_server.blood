@@ -3266,9 +3266,9 @@ priv fn extract_inference_request(
     }
     let multimodal = extract_multimodal_envelope_with_local_root(body, state.config.allowed_media_dir)?
     // No engine call carries media yet. Without this the model would answer about a picture it never got.
-    if state.has_live_engine() && !state.config.engine_reads_media && !multimodal.attachments.is_empty() {
+    if state.has_live_engine() && !state.config.engine_reads_media && (!multimodal.attachments.is_empty() || multimodal.file_count > 0u32) {
         return .Err(.InvalidRequest {
-            message: "this server can't show pictures, sound or video to the model yet; send the request without them",
+            message: "this server can't show pictures, sound, video or files to the model yet; send the request without them",
             param: "messages",
         })
     }

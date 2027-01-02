@@ -396,6 +396,8 @@ pub struct MultimodalEnvelope {
     pub image_count: u32,
     pub audio_count: u32,
     pub video_count: u32,
+    /// Files handed in as a message part (`file`, `input_file`). They are counted, not opened.
+    pub file_count: u32 = 0u32,
 }
 
 pub fn MultimodalEnvelope.empty() -> MultimodalEnvelope {
@@ -655,6 +657,16 @@ priv fn scan_multimodal_cursor(
             || blk_low == "video"
             || blk_low == "input_video"
             || blk_low == "video_url"
+        // What a model once wrote into a tool call is text, also under a key like `image`.
+        let is_tool_call = blk_low.contains("tool_use") || blk_low.contains("tool_call")
+        if blk_low == "input_file" || blk_low == "file" {
+            for key in ["file", "file_data", "file_url", "file_id"] {
+                if cur.opt_field(key)?.is_some() {
+                    env.file_count += 1u32
+                    break
+                }
+            }
+        }
         if is_strict_media_blk || blk_low == "document" {
             let kind: MediaKind = if blk_low.contains("audio") {
                 .Audio
@@ -702,6 +714,7 @@ priv fn scan_multimodal_cursor(
             let .Some(f) = it.next_field()? else { break }
             let key = f.key_str()?
             let fk = f.value.kind()?
+            if key == "arguments" || key == "metadata" || key == "functions" || (is_tool_call && key == "input") { continue }
             if key == "image_url" || key == "input_image" || key == "media_url" || key == "image" || key == "mask" {
                 if fk == .Str {
                     let u = f.value.as_str()?
