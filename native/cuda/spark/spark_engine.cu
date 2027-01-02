@@ -9049,31 +9049,6 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
         uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
-        // Qwen3.x MTP/draft handling: some GGUFs (e.g. Qwen3.8) count the
-        // nextn/draft block(s) in <arch>.block_count. Those blocks are MTP heads,
-        // not trunk decoder layers, and must not be run as plain transformer
-        // layers. Derive the trunk count by subtracting
-        // <arch>.nextn_predict_layers (scalar, or array -- first entry stands for
-        // the whole model, matching the ffl_lookup convention below).
-        uint64_t g_mtp = 0ULL;
-        {
-            const auto nx = ts.gguf_u64_kv.find(arch + ".nextn_predict_layers");
-            if (nx != ts.gguf_u64_kv.end() && nx->second > 0ULL) {
-                g_mtp = nx->second;
-            } else {
-                const auto nxa = ts.gguf_u64_arr_kv.find(arch + ".nextn_predict_layers");
-                if (nxa != ts.gguf_u64_arr_kv.end() && !nxa->second.empty() && nxa->second.front() > 0ULL) {
-                    g_mtp = nxa->second.front();
-                }
-            }
-        }
-        uint64_t g_trunk_layers = g_layers;
-        if (g_mtp > 0ULL && g_mtp < g_layers) g_trunk_layers -= g_mtp;
-        if (g_trunk_layers != g_layers) {
-            fprintf(stderr, "Spark: %s block_count=%llu includes %llu MTP/nextn draft layer(s); running %llu trunk layers\n",
-                    arch.c_str(), static_cast<unsigned long long>(g_layers),
-                    static_cast<unsigned long long>(g_mtp), static_cast<unsigned long long>(g_trunk_layers));
-        }
         // Some converters emit only expert-specific FFN keys. Fall back from the
         // generic key to the shared-expert (closest dense-FFN analogue) and then
         // to the per-expert FFN length before giving up. A key may also arrive as
@@ -9085,6 +9060,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (ffl_it != ts.gguf_u64_kv.end() && ffl_it->second > 0ULL) return ffl_it->second;
             const auto ffl_ar = ts.gguf_u64_arr_kv.find(key);
             if (ffl_ar != ts.gguf_u64_arr_kv.end() && !ffl_ar->second.empty() && ffl_ar->second.front() > 0ULL) {
+                // A per-layer list stands for the whole model only when all its
+                // entries agree; the loader picks one intermediate_size for all layers.
+                for (uint64_t v : ffl_ar->second) {
+                    if (v != ffl_ar->second.front()) {
+                        fprintf(stderr, "Spark: %s in GGUF %s is a per-layer list with differing entries; all entries must be equal\n",
+                                key.c_str(), mpath.c_str());
+                        throw TensorLoadError{key, "per-layer entries differ"};
+                    }
+                }
                 return ffl_ar->second.front();
             }
             return 0ULL;
@@ -9113,19 +9097,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: %s missing in GGUF %s, using %s = %llu for intermediate_size\n",
                     (arch + ".feed_forward_length").c_str(), mpath.c_str(),
                     g_inter_key.c_str(), static_cast<unsigned long long>(g_inter));
-            // Guard: when the size came from a fallback key, dense FFN layers must
-            // agree with it. All-expert models have no ffn_gate.weight and skip this.
-            if (const TensorEntry* gate = ts.get("blk.0.ffn_gate.weight")) {
-                if (!gate->shape.empty() && gate->shape[0] != g_inter) {
-                    fprintf(stderr, "Spark: blk.0.ffn_gate.weight has %llu rows but fallback %s gives intermediate_size %llu in GGUF %s\n",
-                            static_cast<unsigned long long>(gate->shape[0]), g_inter_key.c_str(),
-                            static_cast<unsigned long long>(g_inter), mpath.c_str());
+            // Guard: when the size came from a fallback key, every dense FFN layer
+            // must agree with it. All-expert models have no ffn_gate.weight and skip this.
+            for (uint64_t b = 0ULL; b < g_layers; ++b) {
+                const TensorEntry* gate = ts.get("blk." + std::to_string(b) + ".ffn_gate.weight");
+                if (!gate || gate->shape.empty()) continue;
+                if (gate->shape[0] != g_inter) {
+                    fprintf(stderr, "Spark: blk.%llu.ffn_gate.weight has %llu rows but fallback %s gives intermediate_size %llu in GGUF %s\n",
+                            static_cast<unsigned long long>(b), static_cast<unsigned long long>(gate->shape[0]),
+                            g_inter_key.c_str(), static_cast<unsigned long long>(g_inter), mpath.c_str());
                     return BE_ERR_INVALID_ARG;
                 }
             }
         }
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
-        e->info.num_layers        = static_cast<uint32_t>(g_trunk_layers);
+        e->info.num_layers        = static_cast<uint32_t>(g_layers);
         e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
         e->info.intermediate_size = static_cast<uint32_t>(g_inter);
         e->info.num_q_heads       = static_cast<uint32_t>(g_qheads);
