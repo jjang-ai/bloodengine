@@ -16,6 +16,6 @@ python3 scripts/sampled_drafting_test.py --model /path/to/Qwen4-35B-A3B-UD-IQ4_X
 | `--ratio <r>` | Least sampled/greedy speed. Default 0.85 |
 | `--tokens <n>`, `--repeats <n>` | Tokens per request (default 400) and requests per mode (default 3, at least 3) |
 
-The default ratio sits between builds without and with the T>0 drafting commits (`spark(w28d)`), measured on one Qwen4-35B-A3B setup. Other models and machines may need their own `--ratio`.
+The default ratio was checked on one DGX Spark with Qwen4-35B-A3B (UD-IQ4_XS, `--kv-cache fp8 --spec mtp`, one run per build). It fails on `963ea3c` (sampled 0.66 of greedy) and passes on `cd37dfa` and `ce28325`, so it separates a build that drafts only on greedy requests from one that also drafts sampled ones; it does not separate `cd37dfa` from `ce28325`. Other models and machines may need their own `--ratio`.
 
 Exit codes: 0 = passed, 1 = failed, 2 = wrong arguments. The decision itself (`judge`, `median_tokens_per_second`) has host-only tests in `scripts/tests/test_sampled_drafting_test.py` that need no model.

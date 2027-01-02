@@ -68,7 +68,6 @@ def main():
         signal.signal(signum, interrupted)
     failed = False
     with tempfile.NamedTemporaryFile("w", prefix="bloodengine-prefill-floor-", suffix=".log", delete=False) as log:
-        cache = tempfile.mkdtemp(prefix="bloodengine-prefill-floor-cache-")  # empty, so no saved prompt can be reused
         serve_args = ["--max-context", str(args.window), "--prefix-cache", "off"] + shlex.split(args.serve_args)
         server = Server(os.path.abspath(engine), os.path.abspath(args.model), serve_args, args.timeout, log)
         try:
@@ -96,7 +95,6 @@ def main():
             print(f"Interrupted. The server log is {log.name}")
             raise
         finally:
-            shutil.rmtree(cache, ignore_errors=True)
             try:
                 server.stop()
             except Failed as e:
