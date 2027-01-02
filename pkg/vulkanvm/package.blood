@@ -1,0 +1,8 @@
+/// VulkanVM memory control plane - PR 5: L1 ShardCache core (ported from
+/// XxChonkExX/Vulkan-VM include/vulkan_vm/storage/cache.hpp).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}
