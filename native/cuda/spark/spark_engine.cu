@@ -502,6 +502,9 @@ struct TensorStore {
                 for (const auto& kv : weights->obj) {
                     const std::string& name = kv.second.str;
                     if (kv.second.kind != JVal::JStr || name.empty() || name.front() == '/' ||
+#if defined(_WIN32)
+                        name.find_first_of("\\:") != std::string::npos ||
+#endif
                         ("/" + name + "/").find("/../") != std::string::npos) {
                         files.clear();
                         break;
@@ -835,7 +838,7 @@ struct TensorStore {
             case 8: {
                 uint64_t sl = 0; if (!rd(&sl, 8)) return false;
                 if (s_out) { s_out->resize(sl); return sl == 0 || rd(s_out->data(), sl); }
-                return fseek(f, static_cast<long>(sl), SEEK_CUR) == 0;
+                return fseeko(f, static_cast<off_t>(sl), SEEK_CUR) == 0;
             }
             case 9: {
                 uint32_t et = 0; uint64_t cnt = 0;
@@ -978,7 +981,7 @@ struct TensorStore {
                     return false;
                 }
             }
-            long cur_pos = ftell(f);
+            const off_t cur_pos = ftello(f);
 #if defined(__linux__)
             if (fileno(f) >= 0) (void)posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
 #endif
@@ -8780,6 +8783,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
     uint64_t config_hash = 0;
     std::string mpath = opts->model_path;
+#if defined(_WIN32)
+    std::replace(mpath.begin(), mpath.end(), '\\', '/'); /* the loaders split paths at '/' */
+#endif
     e->model_path_id = mpath;
     TensorStore ts;
     ts.use_dio = (opts->use_direct_io != 0);

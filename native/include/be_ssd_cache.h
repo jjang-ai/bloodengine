@@ -5222,7 +5222,7 @@ static inline int be_ssd_evict_oldest_file_in_dir_ex(
         time_t sec = st.st_mtime;
 #if defined(__APPLE__)
         long nsec = st.st_mtimespec.tv_nsec;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32)
         long nsec = st.st_mtim.tv_nsec;
 #else
         long nsec = 0;
@@ -7353,7 +7353,7 @@ static inline int be_ssd_block_is_complete(FILE *f, uint64_t payload_bytes) {
     } else { /* compressed: the length of each frame is in its own header */
         for (uint64_t raw = 0u; raw < payload_bytes;) {
             be_ssd_expsplit_frame_hdr_t fh;
-            if (fseek(f, (long)end, SEEK_SET) != 0 || fread(&fh, sizeof(fh), 1, f) != 1 ||
+            if (fseeko(f, (off_t)end, SEEK_SET) != 0 || fread(&fh, sizeof(fh), 1, f) != 1 ||
                 fh.magic != BE_SSD_EXPSPLIT_FRAME_MAGIC || fh.raw_bytes == 0u) {
                 return 0;
             }
@@ -7361,7 +7361,7 @@ static inline int be_ssd_block_is_complete(FILE *f, uint64_t payload_bytes) {
             end += sizeof(fh) + (uint64_t)fh.packed_bytes;
         }
     }
-    return fseek(f, 0, SEEK_END) == 0 && (uint64_t)ftell(f) >= end;
+    return fseek(f, 0, SEEK_END) == 0 && (uint64_t)ftello(f) >= end;
 }
 
 /* MFlashKV Content-Addressed Immutable 4K-Token Block Delta Put with optional NEON exponent-split flags. */

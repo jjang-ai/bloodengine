@@ -88,7 +88,11 @@ public:
         if (initialized_) return handle_ != nullptr;
         initialized_ = true;
 
+#if defined(_WIN32)
+        const char* libs[] = { "cublas64_13.dll", "cublas64_12.dll" };
+#else
         const char* libs[] = { "libcublas.so.13", "libcublas.so.12", "libcublas.so" };
+#endif
         for (const char* name : libs) {
             lib_ = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
             if (lib_) break;

@@ -23,11 +23,16 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4068) /* the same: `#pragma unroll` is for nvcc */
 #endif
 #include "spark_certified_sampler.cuh"
 #include "spark_specdec_tpos.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 #include <algorithm>
@@ -72,6 +77,7 @@ static_assert(sizeof(BeTopLogprob) == sizeof(be_token_logprob_v2_t),
  * Weak Host Fallback Definitions for Standalone 8-Symbol Mock Harness Linking
  * (Overridden by strong CUDA symbols when linked with `spark_engine.cu`!)
  * ============================================================================ */
+#if !defined(_WIN32) /* MSVC has no weak functions; the DLL always links `spark_engine.cu`, which has them all. */
 extern "C" {
 
 __attribute__((weak)) void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ctx) {
@@ -437,6 +443,7 @@ __attribute__((weak)) int32_t be_spark_record_stream_event(be_engine_t *eng, voi
 }
 
 } /* extern "C" */
+#endif
 
 namespace {
 
@@ -614,6 +621,8 @@ static uint64_t query_process_rss_bytes() noexcept {
     const long page_sz = sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) return 0ULL;
     return static_cast<uint64_t>(resident_pages) * static_cast<uint64_t>(page_sz);
+#elif defined(_WIN32)
+    return be_win32_rss_bytes();
 #elif defined(__APPLE__)
     task_vm_info_data_t vm_info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;

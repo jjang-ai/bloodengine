@@ -49,6 +49,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "be_u128.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -5045,13 +5046,13 @@ struct Hy41FastModPrime {
 
     void init(int64_t prime) noexcept {
         p = (prime > 0) ? static_cast<uint64_t>(prime) : 1ULL;
-        inv = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) / p) + 1ULL;
+        inv = be_div_2p64_u64(p) + 1ULL;
     }
 
     inline uint32_t rem_euclid(int64_t z) const noexcept {
         const bool neg = (z < 0);
         const uint64_t az = neg ? (static_cast<uint64_t>(-(z + 1)) + 1ULL) : static_cast<uint64_t>(z);
-        uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(az) * inv) >> 64);
+        uint64_t q = be_mulhi_u64(az, inv);
         uint64_t r;
         if (q * p > az) {
             --q;
