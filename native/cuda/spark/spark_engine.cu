@@ -9613,7 +9613,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
         uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
-        const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
+        const bool g_ffn_scalar = ts.gguf_u64_kv.count(arch + ".feed_forward_length") != 0;
+        uint64_t g_inter        = ts.gguf_u64_kv[arch + ".feed_forward_length"];
         const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
         if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
         /* Draft blocks are counted in block_count, but aren't layers of the model. */
@@ -9621,8 +9622,92 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (g_draft != 0ULL && g_draft < g_layers) g_layers -= g_draft;
         while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
+        // Hybrid GGUF files can list one FFN width per block; zero means no FFN in that block.
+        const std::vector<uint64_t>* g_inter_layers = nullptr;
+        const std::string g_ffn_key = arch + ".feed_forward_length";
+        if ((arch == "nemotron_h" || arch == "nemotron_h_moe") && !g_ffn_scalar) {
+            const auto it = ts.gguf_u64_arr_kv.find(g_ffn_key);
+            if (it != ts.gguf_u64_arr_kv.end()) {
+                g_inter_layers = &it->second;
+                const uint64_t blocks = ts.gguf_u64_kv[arch + ".block_count"];
+                if (g_inter_layers->size() != blocks && g_inter_layers->size() != g_layers) {
+                    fprintf(stderr, "Spark: invalid %s array length (%zu), expected %llu blocks, in GGUF %s\n",
+                            g_ffn_key.c_str(), g_inter_layers->size(), static_cast<unsigned long long>(blocks), mpath.c_str());
+                    return BE_ERR_INVALID_ARG;
+                }
+                auto meta = [&](const char* suffix, uint64_t& out) -> bool {
+                    const auto m = ts.gguf_u64_kv.find(arch + suffix);
+                    if (m == ts.gguf_u64_kv.end()) return false;
+                    out = m->second;
+                    return true;
+                };
+                uint64_t expert_width = 0, shared_width = 0;
+                const bool has_expert_width = meta(".expert_feed_forward_length", expert_width);
+                const bool has_shared_width = meta(".expert_shared_feed_forward_length", shared_width);
+                if (has_expert_width && (expert_width == 0ULL || expert_width > (1ULL << 24)))
+                    return bad_gguf_dim(arch + ".expert_feed_forward_length", expert_width);
+                if (has_shared_width && shared_width > (1ULL << 24))
+                    return bad_gguf_dim(arch + ".expert_shared_feed_forward_length", shared_width);
+
+                for (size_t i = 0; i < g_inter_layers->size(); ++i) {
+                    const uint64_t width = (*g_inter_layers)[i];
+                    const std::string lp = "blk." + std::to_string(i);
+                    if (width > (1ULL << 24)) return bad_gguf_dim(g_ffn_key + "[" + std::to_string(i) + "]", width);
+                    if (width > g_inter) g_inter = width;
+                    if (i >= g_layers) continue;
+                    const bool moe = ts.has(lp + ".ffn_up_exps.weight") || ts.has(lp + ".ffn_down_exps.weight") ||
+                                     ts.has(lp + ".ffn_gate_exps.weight");
+                    const uint64_t routed = has_expert_width ? expert_width : width;
+                    if (moe && width == 0ULL) {
+                        fprintf(stderr, "Spark: invalid %s[%zu] (0): %s has expert tensors, in GGUF %s\n",
+                                g_ffn_key.c_str(), i, lp.c_str(), mpath.c_str());
+                        return BE_ERR_INVALID_ARG;
+                    }
+                    if (moe && routed != width) {
+                        fprintf(stderr, "Spark: %s[%zu] (%llu) differs from %s.expert_feed_forward_length (%llu) in GGUF %s\n",
+                                g_ffn_key.c_str(), i, static_cast<unsigned long long>(width), arch.c_str(),
+                                static_cast<unsigned long long>(routed), mpath.c_str());
+                        return BE_ERR_INVALID_ARG;
+                    }
+                    for (const char* name : {"ffn_gate", "ffn_up", "ffn_down", "ffn_gate_exps", "ffn_up_exps",
+                                             "ffn_down_exps", "ffn_up_shexp", "ffn_down_shexp"}) {
+                        const std::string tn = lp + "." + name + ".weight";
+                        const TensorEntry* t = ts.get(tn);
+                        if (!t) continue;
+                        const std::string kind(name);
+                        const bool down = kind.rfind("ffn_down", 0) == 0;
+                        const bool expert = kind.size() >= 5 && kind.compare(kind.size() - 5, 5, "_exps") == 0;
+                        const bool shared = kind.size() >= 6 && kind.compare(kind.size() - 6, 6, "_shexp") == 0;
+                        // Expert tensors have an additional leading expert dimension: [experts, N, K].
+                        const size_t rank = t->shape.size();
+                        const size_t first = rank >= 2 ? rank - 2 : 0;
+                        uint64_t expected = expert ? routed : width;
+                        if (shared) expected = has_shared_width ? shared_width : (rank >= 2 ? t->shape[first + (down ? 1 : 0)] : 0);
+                        const size_t d = first + (down ? 1 : 0);
+                        if (rank != (expert ? 3u : 2u) || t->shape[d] != expected ||
+                            t->shape[first + (down ? 0 : 1)] != g_hidden) {
+                            fprintf(stderr, "Spark: tensor %s does not match the feed-forward width %llu for layer %zu in GGUF %s\n",
+                                    tn.c_str(), static_cast<unsigned long long>(expected), i, mpath.c_str());
+                            return BE_ERR_INVALID_ARG;
+                        }
+                    }
+                }
+            }
+        }
         if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
+        if (arch == "nemotron_h" || arch == "nemotron_h_moe") {
+            for (uint64_t li = 0; li < g_layers; ++li) {
+                const std::string lp = "blk." + std::to_string(li);
+                if (ts.has(lp + ".ssm_in.weight") ||
+                    (ts.has(lp + ".ffn_up_exps.weight") && !ts.has(lp + ".ffn_gate_exps.weight"))) {
+                    fprintf(stderr, "Spark: %s GGUF files are not supported yet by the CUDA engine: "
+                            "Mamba-2 and ungated expert layers are not implemented (layer %llu), in %s\n",
+                            arch.c_str(), static_cast<unsigned long long>(li), mpath.c_str());
+                    return BE_ERR_UNAVAILABLE;
+                }
+            }
+        }
         e->info.num_layers        = static_cast<uint32_t>(g_layers);
         e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
         e->info.intermediate_size = static_cast<uint32_t>(g_inter);
@@ -9994,6 +10079,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         const bool gguf_ffn_sharded = (ws > 1u) &&
             be_tp_split_aligned(e->info.intermediate_size, e->opts.tp_rank, ws, gguf_ffn_align, &ffn_r0, &ffn_n_loc);
         e->inter_loc = gguf_ffn_sharded ? ffn_n_loc : e->info.intermediate_size;
+        if (gguf_ffn_sharded && g_inter_layers) {
+            for (uint32_t li = 0; li < e->info.num_layers; ++li) {
+                const std::string lp = "blk." + std::to_string(li);
+                const uint64_t width = (*g_inter_layers)[li];
+                if (width && width != g_inter && !ts.has(lp + ".ffn_up_exps.weight") &&
+                    (ts.has(lp + ".ffn_up.weight") || ts.has(lp + ".ffn_down.weight"))) {
+                    fprintf(stderr, "Spark: tensor parallelism does not support different dense feed-forward widths in %s\n", mpath.c_str());
+                    return BE_ERR_INVALID_ARG;
+                }
+            }
+        }
 
         const auto swa_pat_it = ts.gguf_u64_arr_kv.find(arch + ".attention.sliding_window_pattern");
         // Gemma 2 alternates. Gemma 3 uses five local layers then one global.
@@ -10086,7 +10182,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
             if (e->info.num_experts > 0 && ts.has(lp + ".ffn_gate_inp.weight") && ts.has(lp + ".ffn_gate_exps.weight")) {
                 L.is_moe = true;
-                L.moe_inter_loc = gguf_moe_inter;
+                uint32_t layer_moe_inter = gguf_moe_inter;
+                if (g_inter_layers) {
+                    const auto ex_it = ts.gguf_u64_kv.find(arch + ".expert_feed_forward_length");
+                    layer_moe_inter = static_cast<uint32_t>(ex_it != ts.gguf_u64_kv.end() ? ex_it->second : (*g_inter_layers)[li]);
+                }
+                L.moe_inter_loc = layer_moe_inter;
                 uint32_t ep_s = 0u, ep_c = e->info.num_experts;
                 const bool use_ep = (ws > 1u) && be_tp_split_aligned(e->info.num_experts, e->opts.tp_rank, ws, 1u, &ep_s, &ep_c);
                 L.ep_start = use_ep ? ep_s : 0u;
@@ -10101,17 +10202,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     const char* gm3 = std::getenv("BE_GGUF_MOE3D");
                     if (!(gm3 && gm3[0] == '0') && e->mlp_act == 0u && L.ep_count > 0u && L.ep_count <= 512u) {
                         uint64_t g3d_bytes = 0u;
-                        if (load_matrix(ts, lp + ".ffn_gate_exps", L.ep_count * gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.gguf_moe_gate_all, g3d_bytes, false, L.ep_start * gguf_moe_inter) &&
-                            load_matrix(ts, lp + ".ffn_up_exps",   L.ep_count * gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.gguf_moe_up_all,   g3d_bytes, false, L.ep_start * gguf_moe_inter) &&
-                            load_matrix(ts, lp + ".ffn_down_exps", L.ep_count * e->info.hidden_size, gguf_moe_inter, 0, 0, 1, 0, L.gguf_moe_down_all, g3d_bytes, false, L.ep_start * e->info.hidden_size)) {
+                        if (load_matrix(ts, lp + ".ffn_gate_exps", L.ep_count * layer_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.gguf_moe_gate_all, g3d_bytes, false, L.ep_start * layer_moe_inter) &&
+                            load_matrix(ts, lp + ".ffn_up_exps",   L.ep_count * layer_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.gguf_moe_up_all,   g3d_bytes, false, L.ep_start * layer_moe_inter) &&
+                            load_matrix(ts, lp + ".ffn_down_exps", L.ep_count * e->info.hidden_size, layer_moe_inter, 0, 0, 1, 0, L.gguf_moe_down_all, g3d_bytes, false, L.ep_start * e->info.hidden_size)) {
                             bloodengine::spark::gguf_moe::GgufMoeCodecId gc{}, uc{}, dc{};
                             size_t grb = 0u, urb = 0u, drb = 0u;
                             if (spark_be_mat_to_gmoe_codec(L.gguf_moe_gate_all, e->info.hidden_size, gc, grb) &&
                                 spark_be_mat_to_gmoe_codec(L.gguf_moe_up_all,   e->info.hidden_size, uc, urb) &&
-                                spark_be_mat_to_gmoe_codec(L.gguf_moe_down_all, gguf_moe_inter,      dc, drb)) {
-                                L.gmoe_gate = { reinterpret_cast<const uint8_t*>(L.gguf_moe_gate_all.d_w), static_cast<size_t>(gguf_moe_inter) * grb,      L.ep_count, gguf_moe_inter,      e->info.hidden_size, gc };
-                                L.gmoe_up   = { reinterpret_cast<const uint8_t*>(L.gguf_moe_up_all.d_w),   static_cast<size_t>(gguf_moe_inter) * urb,      L.ep_count, gguf_moe_inter,      e->info.hidden_size, uc };
-                                L.gmoe_down = { reinterpret_cast<const uint8_t*>(L.gguf_moe_down_all.d_w), static_cast<size_t>(e->info.hidden_size) * drb, L.ep_count, e->info.hidden_size, gguf_moe_inter,      dc };
+                                spark_be_mat_to_gmoe_codec(L.gguf_moe_down_all, layer_moe_inter,      dc, drb)) {
+                                L.gmoe_gate = { reinterpret_cast<const uint8_t*>(L.gguf_moe_gate_all.d_w), static_cast<size_t>(layer_moe_inter) * grb,      L.ep_count, layer_moe_inter,      e->info.hidden_size, gc };
+                                L.gmoe_up   = { reinterpret_cast<const uint8_t*>(L.gguf_moe_up_all.d_w),   static_cast<size_t>(layer_moe_inter) * urb,      L.ep_count, layer_moe_inter,      e->info.hidden_size, uc };
+                                L.gmoe_down = { reinterpret_cast<const uint8_t*>(L.gguf_moe_down_all.d_w), static_cast<size_t>(e->info.hidden_size) * drb, L.ep_count, e->info.hidden_size, layer_moe_inter,      dc };
                                 L.use_gguf_moe_3d = true;
                                 L.gpu_moe_gguf = true;
                                 loaded_gmoe3d = true;
@@ -10132,15 +10233,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     L.exp_down.resize(L.ep_count);
                     for (uint32_t le = 0; le < L.ep_count; ++le) {
                         const uint32_t ex = L.ep_start + le;
-                        load_matrix(ts, lp + ".ffn_gate_exps", gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_gate[le], tot_bytes, false, ex * gguf_moe_inter);
-                        load_matrix(ts, lp + ".ffn_up_exps",   gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_up[le],   tot_bytes, false, ex * gguf_moe_inter);
-                        load_matrix(ts, lp + ".ffn_down_exps", e->info.hidden_size, gguf_moe_inter, 0, 0, 1, 0, L.exp_down[le], tot_bytes, false, ex * e->info.hidden_size);
+                        load_matrix(ts, lp + ".ffn_gate_exps", layer_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_gate[le], tot_bytes, false, ex * layer_moe_inter);
+                        load_matrix(ts, lp + ".ffn_up_exps",   layer_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_up[le],   tot_bytes, false, ex * layer_moe_inter);
+                        load_matrix(ts, lp + ".ffn_down_exps", e->info.hidden_size, layer_moe_inter, 0, 0, 1, 0, L.exp_down[le], tot_bytes, false, ex * e->info.hidden_size);
                     }
                     build_gpu_moe_tables(L, L.ep_count);
                 }
                 if (!L.gpu_moe_gguf) e->can_graph_decode = false;
                 if (ts.has(lp + ".ffn_gate_shexp.weight") && ts.has(lp + ".ffn_up_shexp.weight") && ts.has(lp + ".ffn_down_shexp.weight")) {
-                    uint32_t sh_inter = gguf_moe_inter;
+                    uint32_t sh_inter = layer_moe_inter;
                     if (const TensorEntry* ste = ts.get(lp + ".ffn_gate_shexp.weight")) {
                         if (!ste->shape.empty() && ste->shape[0] > 0) sh_inter = static_cast<uint32_t>(ste->shape[0]);
                     }
@@ -10162,6 +10263,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         load_matrix(ts, lp + ".ffn_gate_inp_shexp", 1u, e->info.hidden_size, 0, 0, 1, 0, L.shared_expert_gate, tot_bytes, true);
                     }
                 }
+            } else if (g_inter_layers && (*g_inter_layers)[li] == 0ULL) {
+                L.down_needs_allreduce = false;
+            } else if (g_inter_layers && !gguf_ffn_sharded) {
+                const uint32_t layer_inter = static_cast<uint32_t>((*g_inter_layers)[li]);
+                L.down_needs_allreduce = false;
+                load_matrix(ts, lp + ".ffn_gate", layer_inter, e->info.hidden_size, 0, 0, 1, 0, L.gate_proj, tot_bytes, true);
+                load_matrix(ts, lp + ".ffn_up",   layer_inter, e->info.hidden_size, 0, 0, 1, 0, L.up_proj,   tot_bytes, true);
+                load_matrix(ts, lp + ".ffn_down", e->info.hidden_size, layer_inter, 0, 0, 1, 0, L.down_proj, tot_bytes, true);
             } else if (gguf_ffn_sharded) {
                 L.down_needs_allreduce = true;
                 load_matrix(ts, lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.gate_proj, tot_bytes, true, ffn_r0, {}, 0u, 0u, ffn_n_loc, false);
