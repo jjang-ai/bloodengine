@@ -5,6 +5,7 @@
  */
 #include "bloodengine_engine_abi.h"
 #include "dense_model.h"
+#include "vk_context.h"
 #include "qwen4_model.h"
 #include <cstdio>
 #include <stdexcept>
@@ -51,6 +52,21 @@ int main() {
         {BE_PREFIX_CACHE_RAM, BE_ERR_DISPATCH_FAILED, 1, "RAM reaches construction"},
     };
     int failed = 0;
+    // #461: only the known crashing Windows GPU/driver combination falls back.
+    struct DriverCase { bool windows; uint32_t vendor, device, driver; bool fallback; const char* name; };
+    const uint32_t affected_driver = 8388918u; // AMD 24.10.36, Vulkan driverVersion 2.0.310
+    const DriverCase drivers[] = {
+        {true,  0x1002, 0x164e, affected_driver,     true,  "Windows Radeon 610M affected driver"},
+        {true,  0x1002, 0x164e, affected_driver + 1, false, "Windows Radeon 610M newer driver"},
+        {false, 0x1002, 0x164e, affected_driver,     false, "non-Windows Radeon 610M"},
+        {true,  0x1002, 0x744c, affected_driver,     false, "Windows other AMD GPU"},
+        {true,  0x10de, 0x164e, affected_driver,     false, "Windows other vendor"},
+    };
+    for (const auto& d : drivers) {
+        const bool ok = bloodengine::vulkan::coopmat_driver_crashes(d.windows, d.vendor, d.device, d.driver) == d.fallback;
+        std::printf("%s %s\n", ok ? "PASS" : "FAIL", d.name);
+        if (!ok) ++failed;
+    }
     // The ABI must clear the output handle on every rejected request.
     uintptr_t sentinel_storage = 0;
     for (const auto& c : cases) {
