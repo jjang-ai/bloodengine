@@ -1069,7 +1069,7 @@ test "serve: a folder that holds a GGUF file points at that file" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-a6-nested-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
-        let f = td.join("small.gguf")?
+        let f = std.path.join(td.path(), "small.gguf")
         std.sys.Fs.write(f, gguf_header_bytes())?
         assert problem_with(td.path()).contains("--model '${f}'")
     }

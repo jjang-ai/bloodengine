@@ -10,9 +10,17 @@
 #include <string.h>
 #include "blackwell_bridge.h"
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
+#if defined(_WIN32)
+#include "../../../native/include/win32/be_win32_dl.h"
+#define BE_CUDA_DRIVER_LIB "nvcuda.dll"
+#define BE_BLACKWELL_LIB   "bloodengine_cuda_blackwell.dll"
+#else
 #include <dlfcn.h>
 #include <unistd.h>
+#define BE_CUDA_DRIVER_LIB "libcuda.so.1"
+#define BE_BLACKWELL_LIB   "libbloodengine_cuda_blackwell.so"
+#endif
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -38,11 +46,15 @@ typedef int32_t (*fn_be_cuda_u4_probe)(
 typedef int32_t (*fn_be_cuda_u5_probe)(
     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, be_kernel_probe_t *);
 
-static uint64_t linux_host_ram_bytes(void) {
+static uint64_t host_ram_bytes(void) {
+#if defined(_WIN32)
+    return be_win32_host_ram_bytes();
+#else
     long pages = sysconf(_SC_PHYS_PAGES);
     long psize = sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || psize <= 0) return 0;
     return (uint64_t)pages * (uint64_t)psize;
+#endif
 }
 
 int32_t be_blackwell_probe_index(uint32_t device_index, be_device_info_t *out_info) {
@@ -51,7 +63,7 @@ int32_t be_blackwell_probe_index(uint32_t device_index, be_device_info_t *out_in
     out_info->abi_version = BLOODENGINE_ABI_VERSION;
     out_info->backend_kind = BE_BACKEND_CUDA_BLACKWELL;
 
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen(BE_CUDA_DRIVER_LIB, RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return BE_ERR_UNAVAILABLE;
 
     fn_cuInit p_init = (fn_cuInit)dlsym(lib, "cuInit");
@@ -111,7 +123,7 @@ int32_t be_blackwell_probe_index(uint32_t device_index, be_device_info_t *out_in
     out_info->unified_memory = (is_dc_blackwell && (integrated || coherent)) ? 1u : 0u;
     out_info->current_clock_mhz = (clk_khz > 0) ? (uint32_t)(clk_khz / 1000) : 0u;
     out_info->vram_bytes = (uint64_t)vram;
-    out_info->host_ram_bytes = linux_host_ram_bytes();
+    out_info->host_ram_bytes = host_ram_bytes();
 
     size_t nlen = strlen(dev_name);
     if (nlen > sizeof(out_info->name) - 1) nlen = sizeof(out_info->name) - 1;
@@ -146,7 +158,7 @@ int32_t be_blackwell_rmsnorm_f32(
     const float *x, size_t x_len, const float *weight, size_t weight_len,
     float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen(BE_BLACKWELL_LIB, RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;
@@ -165,7 +177,7 @@ int32_t be_blackwell_rmsnorm_f32(
 static int32_t call_u4_verify(
     const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen(BE_BLACKWELL_LIB, RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;
@@ -184,7 +196,7 @@ static int32_t call_u4_verify(
 static int32_t call_u5_verify(
     const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen(BE_BLACKWELL_LIB, RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;

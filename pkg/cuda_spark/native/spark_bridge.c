@@ -96,10 +96,16 @@ int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts) {
     return BE_OK;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 #include "../../../native/cuda/spark/spark_roce.h"
+#if defined(_WIN32)
+#include "../../../native/include/win32/be_win32_dl.h"
+#define BE_CUDA_DRIVER_LIB "nvcuda.dll"
+#else
 #include <dlfcn.h>
 #include <unistd.h>
+#define BE_CUDA_DRIVER_LIB "libcuda.so.1"
+#endif
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -144,6 +150,13 @@ static void *load_spark_lib(void) {
         if (h) { g_spark_lib = h; return h; }
     }
     const char *candidates[] = {
+#if defined(_WIN32)
+        "./bloodengine_cuda_spark.dll",
+        "./build/bloodengine_cuda_spark.dll",
+        "bloodengine_cuda_spark.dll",
+        "./native/cuda/build/bloodengine_cuda_spark.dll",
+        "../../native/cuda/build/bloodengine_cuda_spark.dll",
+#else
         "./libbloodengine_cuda_spark.so",
         "./build/libbloodengine_cuda_spark.so",
         "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
@@ -151,6 +164,7 @@ static void *load_spark_lib(void) {
         "libbloodengine_cuda_spark.so",
         "./native/cuda/build/libbloodengine_cuda_spark.so",
         "../../native/cuda/build/libbloodengine_cuda_spark.so",
+#endif
     };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
         void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
@@ -159,11 +173,15 @@ static void *load_spark_lib(void) {
     return NULL;
 }
 
-static uint64_t linux_host_ram_bytes(void) {
+static uint64_t host_ram_bytes(void) {
+#if defined(_WIN32)
+    return be_win32_host_ram_bytes();
+#else
     long pages = sysconf(_SC_PHYS_PAGES);
     long psize = sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || psize <= 0) return 0;
     return (uint64_t)pages * (uint64_t)psize;
+#endif
 }
 
 int32_t be_spark_probe(be_device_info_t *out_info) {
@@ -172,7 +190,7 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     out_info->abi_version = BLOODENGINE_ABI_VERSION;
     out_info->backend_kind = BE_BACKEND_CUDA_SPARK;
 
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen(BE_CUDA_DRIVER_LIB, RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return BE_ERR_UNAVAILABLE;
 
     fn_cuInit p_init = (fn_cuInit)dlsym(lib, "cuInit");
@@ -213,7 +231,7 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     out_info->unified_memory = integrated ? 1u : 0u;
     out_info->current_clock_mhz = (clk_khz > 0) ? (uint32_t)(clk_khz / 1000) : 0u;
     out_info->vram_bytes = (uint64_t)vram;
-    out_info->host_ram_bytes = linux_host_ram_bytes();
+    out_info->host_ram_bytes = host_ram_bytes();
 
     size_t nlen = strlen(dev_name);
     if (nlen > sizeof(out_info->name) - 1) nlen = sizeof(out_info->name) - 1;
@@ -231,6 +249,9 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     uint64_t feats = BE_FEAT_CUDA_GRAPHS | BE_FEAT_IO_URING_DIRECT;
     if (integrated) feats |= BE_FEAT_UNIFIED_MEMORY;
     if (major >= 12) feats |= BE_FEAT_BLACKWELL_FP4 | BE_FEAT_BLACKWELL_MXFP8 | BE_FEAT_ROCEV2_RDMA;
+#if defined(_WIN32)
+    feats &= ~(uint64_t)(BE_FEAT_IO_URING_DIRECT | BE_FEAT_ROCEV2_RDMA); /* Linux only */
+#endif
     out_info->feature_flags = feats;
     return is_spark ? BE_OK : BE_ERR_UNAVAILABLE;
 }
@@ -693,13 +714,15 @@ int32_t be_spark_run_infer_v2(
 #endif
 
 /* ============================================================================
- * Live C ABI v2 Dynamic-Dispatch dlopen Bridge for CUDA Spark (Linux & macOS)
+ * Live C ABI v2 Dynamic-Dispatch dlopen Bridge for CUDA Spark (Linux, macOS & Windows)
  * ============================================================================ */
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+#if !defined(_WIN32) /* be_win32_dl.h above has these calls for Windows */
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/task_info.h>
@@ -780,6 +803,8 @@ static uint64_t spark_v2_local_phys_footprint_bytes(void) {
         return 0ULL;
     }
     return (uint64_t)vm_info.phys_footprint;
+#elif defined(_WIN32)
+    return be_win32_process_rss_bytes();
 #else
     return 0ULL;
 #endif
@@ -866,12 +891,19 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
 
     /* 3. Standard search locations for libbloodengine_cuda_spark.so */
     static const char *kFallbackPaths[] = {
+#if defined(_WIN32)
+        "./bloodengine_cuda_spark.dll",
+        "./build/bloodengine_cuda_spark.dll",
+        "bloodengine_cuda_spark.dll",
+        "./native/cuda/build/bloodengine_cuda_spark.dll",
+#else
         "./libbloodengine_cuda_spark.so",
         "./build/libbloodengine_cuda_spark.so",
         "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
         "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
         "./native/cuda/build/libbloodengine_cuda_spark.so",
+#endif
     };
     for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
         if (try_bind_spark_v2_so_locked(kFallbackPaths[i]) == BE_OK) {
