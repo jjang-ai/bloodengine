@@ -12288,6 +12288,9 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len, bool 
         for (const auto& L : rt->layers) {
             if (L.d_swa_ring) total += swa_b;
         }
+        if (rt->dspark_loaded && rt->d_dsp_win && rt->dsp_num_layers > 0u) {
+            total += 16ULL + static_cast<size_t>(rt->dsp_num_layers) * kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16);
+        }
     } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->loaded) {
         using namespace bloodengine::spark::glm54;
         const auto* rt = e->glm54_rt;
@@ -12372,13 +12375,45 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len, bool 
 #endif
 }
 
+/* DS4.1 optional DSpark trailing 128-row window trailer size (backward-compatible v1/v2). */
+static size_t spark_ds41_dspark_tail_bytes(const be_engine* e) {
+#if defined(__CUDACC__)
+    if (!e || e->frontier_kind != 4u || !e->ds41_rt || !e->ds41_rt->loaded) return 0u;
+    const auto* rt = e->ds41_rt;
+    if (!rt->dspark_loaded || !rt->d_dsp_win || rt->dsp_num_layers == 0u) return 0u;
+    return 16ULL + static_cast<size_t>(rt->dsp_num_layers) *
+           bloodengine::spark::ds41::kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16);
+#else
+    (void)e;
+    return 0u;
+#endif
+}
+
+static bool spark_ds41_state_tail_match(const be_engine* e, size_t got_st, size_t want_st) {
+    if (got_st == want_st) return true;
+#if defined(__CUDACC__)
+    if (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->loaded) {
+        const size_t dsp_b = spark_ds41_dspark_tail_bytes(e);
+        if (dsp_b > 0u && want_st >= dsp_b && got_st == want_st - dsp_b) return true; /* legacy v1 blob -> v2 DSpark */
+        const size_t max_dsp_b = 16ULL + 3ULL * bloodengine::spark::ds41::kSwaWindow *
+                                 e->ds41_rt->head_dim * sizeof(__nv_bfloat16);
+        if (dsp_b == 0u && got_st == want_st + max_dsp_b) return true; /* v2 blob -> non-DSpark */
+    }
+#else
+    (void)e;
+#endif
+    return false;
+}
+
 static bool spark_copy_state_tail(
     be_engine* e, uint32_t slot, uint32_t seq_len, uint8_t* host, size_t cap, bool restore)
 {
     if (!e || slot >= be_engine::kMaxSparkBatchSlots) return false;
     const size_t need = spark_state_tail_bytes(e, seq_len);
     if (need == 0u) return !spark_has_recurrent_or_frontier_state(e);
-    if (!host || cap < need) return false;
+    const size_t ds41_dsp_b = (e->frontier_kind == 4u) ? spark_ds41_dspark_tail_bytes(e) : 0u;
+    const size_t min_need = (restore && e->frontier_kind == 4u && need >= ds41_dsp_b) ? (need - ds41_dsp_b) : need;
+    if (!host || cap < min_need) return false;
 
     /* Fail-closed `attn_offset == recurrent_offset` & SWA circular-ring overwrite guard on SAVE: */
     if (!restore && e->slot_recurrent_pos[slot] != seq_len) {
@@ -12599,7 +12634,56 @@ static bool spark_copy_state_tail(
             for (auto& L : rt->layers) {
                 if (L.d_swa_ring && !xfer_dev(L.d_swa_ring, swa_b, false, true)) return false;
             }
-            if (restore && rt->dspark_loaded) { rt->dsp_win_last_pos = -1; rt->dsp_win_valid = 0; }
+            struct Ds41DsparkWinHdr {
+                uint32_t magic;
+                uint32_t version;
+                int32_t  win_last_pos;
+                int32_t  win_valid;
+            };
+            constexpr uint32_t kDs41DsparkWinMagic = 0x44535032u; /* "DSP2" */
+            const size_t dsp_win_b = (rt->dspark_loaded && rt->d_dsp_win && rt->dsp_num_layers > 0u)
+                ? (static_cast<size_t>(rt->dsp_num_layers) * kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16))
+                : 0u;
+            if (!restore) {
+                if (dsp_win_b > 0u) {
+                    if (rt->ensure_scratch(8u)) {
+                        rt->dspark_sync_win_from_taps(e, seq_len);
+                    }
+                    Ds41DsparkWinHdr dwh{kDs41DsparkWinMagic, 1u, rt->dsp_win_last_pos, rt->dsp_win_valid};
+                    if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                    if (!xfer_dev(rt->d_dsp_win, dsp_win_b, false, true)) return false;
+                }
+            } else {
+                /* Always clamp pre-restore target taps so unpersisted circular d_dsp_taps before seq_len
+                 * are NEVER committed into d_dsp_win (zero stale/zero tap contamination!). */
+                rt->dsp_taps_min_valid_pos = static_cast<int32_t>(seq_len);
+                if (dsp_win_b > 0u) {
+                    if (cur_off + sizeof(Ds41DsparkWinHdr) + dsp_win_b <= cap) {
+                        Ds41DsparkWinHdr dwh{};
+                        if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                        if (dwh.magic != kDs41DsparkWinMagic || dwh.version != 1u ||
+                            dwh.win_valid < 0 || dwh.win_valid > kSwaWindow ||
+                            dwh.win_last_pos >= static_cast<int32_t>(seq_len)) {
+                            return false;
+                        }
+                        if (!xfer_dev(rt->d_dsp_win, dsp_win_b, false, true)) return false;
+                        rt->dsp_win_last_pos = dwh.win_last_pos;
+                        rt->dsp_win_valid    = dwh.win_valid;
+                    } else {
+                        /* Legacy v1 blob without DSpark window: start empty with dsp_taps_min_valid_pos = seq_len. */
+                        rt->dsp_win_last_pos = -1;
+                        rt->dsp_win_valid    = 0;
+                    }
+                } else if (cur_off < cap) {
+                    /* v2 blob restored onto non-DSpark runtime: verify magic and skip trailing DSpark window. */
+                    if (cur_off + sizeof(Ds41DsparkWinHdr) > cap) return false;
+                    Ds41DsparkWinHdr dwh{};
+                    if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                    if (dwh.magic != kDs41DsparkWinMagic || dwh.version != 1u) return false;
+                    cur_off = cap;
+                }
+                if (rt->live_seat < rt->seats.size()) rt->seat_store();
+            }
         } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->loaded) {
             using namespace bloodengine::spark::glm54;
             auto* rt = e->glm54_rt;
@@ -12693,7 +12777,8 @@ static bool spark_copy_state_tail(
 #endif
     }
 
-    if (cur_off != need) return false;
+    const bool ds41_compat_len = restore && (e->frontier_kind == 4u) && spark_ds41_state_tail_match(e, cur_off, need) && (cur_off == cap);
+    if (cur_off != need && !ds41_compat_len) return false;
     sync_guard.need_sync = false;
     if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
     if (!restore) {
@@ -12821,7 +12906,8 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     struct stat st{};
     if (stat(path, &st) != 0 || st.st_size < 4096) return BE_ERR_IO_FAILED;
     size_t sz = static_cast<size_t>(st.st_size);
-    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len, true);
+    const size_t ds41_extra_max = (e->frontier_kind == 4u) ? (16ULL + 3ULL * 128ULL * 512ULL * 2ULL) : 0u;
+    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len, true) + ds41_extra_max;
     if (sz % 4096 || sz > 4096 + be_ssd_align_up(max_pay))
         return BE_ERR_IO_FAILED;
     void* buf = nullptr;
@@ -12833,7 +12919,9 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     const uint32_t want_magic = has_rec ? 0x42454B34u : 0x42454B33u;
     const size_t kv_pay = prefix_bytes(e, seq_len);
     const size_t st_pay = has_rec ? spark_state_tail_bytes(e, seq_len) : 0u;
-    const size_t pay    = kv_pay + st_pay;
+    const bool   st_ok  = !has_rec || spark_ds41_state_tail_match(e, hdr->state_bytes, st_pay);
+    const size_t eff_st = has_rec ? static_cast<size_t>(hdr->state_bytes) : 0u;
+    const size_t pay    = kv_pay + eff_st;
     uint64_t exp_tok_lo = 0, exp_tok_hi = 0;
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
@@ -12842,9 +12930,9 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     const bool hdr_has_rec = (hdr->flags & kSsdKvFlagHasRecurrent) != 0u;
     if (hdr->magic != want_magic || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
-        !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
+        !pay || !st_ok || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
         (hdr->flags & ~known_flags) != 0u || hdr_has_rec != has_rec ||
-        (has_rec && (hdr->kv_bytes != kv_pay || hdr->state_bytes != st_pay || hdr->frontier_kind != e->frontier_kind)) ||
+        (has_rec && (hdr->kv_bytes != kv_pay || hdr->frontier_kind != e->frontier_kind)) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
                     hdr->tokens != exp_tok_lo || hdr->tokens_hi != exp_tok_hi))) {
         free(buf); return BE_ERR_ABI_MISMATCH;
@@ -12861,7 +12949,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
         free(buf); return BE_ERR_IO_FAILED;
     }
     if ((kv_pay > 0u && !copy_prefix(e, seq_len, payload, true)) ||
-        (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, st_pay))) {
+        (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, eff_st))) {
         /* Quarantine poisoned snapshot file containing NaN/Inf on disk! */
         ::unlink(path);
         free(buf);
@@ -13202,12 +13290,14 @@ static bool spark_restore_pool_chain_slot(
                 const uint32_t delta_rows = dh.full_seq - dh.base_seq;
                 const size_t want_kv = prefix_bytes(e, delta_rows);
                 const size_t want_st = ((dh.flags & 1u) != 0u) ? spark_state_tail_bytes(e, dh.full_seq) : 0u;
-                if (dh.kv_delta_bytes != want_kv || dh.state_tail_bytes != want_st) {
+                const bool   st_match = (dh.state_tail_bytes == want_st) ||
+                                        (((dh.flags & 1u) != 0u) && spark_ds41_state_tail_match(e, dh.state_tail_bytes, want_st));
+                if (dh.kv_delta_bytes != want_kv || !st_match) {
                     return false;
                 }
-                if (want_st > 0u) {
+                if (dh.state_tail_bytes > 0u) {
                     uint64_t slo = 0ULL, shi = 0ULL;
-                    be_ssd_sum_128(node.buf.data() + sizeof(SparkPrefixDeltaHdr) + want_kv, want_st, &slo, &shi);
+                    be_ssd_sum_128(node.buf.data() + sizeof(SparkPrefixDeltaHdr) + want_kv, dh.state_tail_bytes, &slo, &shi);
                     if (slo != dh.state_sum_lo || shi != dh.state_sum_hi) return false;
                 }
                 if (target_n < saved_n && (dh.flags & 1u) != 0u) return false;

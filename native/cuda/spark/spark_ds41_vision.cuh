@@ -1669,10 +1669,13 @@ static inline bool ds41v_cublaslt_bf16_linear(
 struct Ds41VisionRuntime {
     bloodengine::spark::ds41_vision::Ds41VisionWeights   weights{};
     bloodengine::spark::ds41_vision::Ds41VisionWorkspace ws{};
-    bloodengine::spark::ds41_vision::Ds41VisionLtHandle  lt_handle  = nullptr;
-    uint32_t                                             tp_rank    = 0u;
-    uint32_t                                             tp_ws      = 1u;
-    bool                                                 has_affine = false;
+    bloodengine::spark::ds41_vision::Ds41VisionLtHandle  lt_handle      = nullptr;
+    cudaStream_t                                         vision_stream  = nullptr;
+    cudaEvent_t                                          ev_vis_done    = nullptr;
+    cudaEvent_t                                          ev_main_ready  = nullptr;
+    uint32_t                                             tp_rank        = 0u;
+    uint32_t                                             tp_ws          = 1u;
+    bool                                                 has_affine     = false;
 
     Ds41VisionRuntime() = default;
     ~Ds41VisionRuntime() { free(); }
@@ -1693,7 +1696,33 @@ struct Ds41VisionRuntime {
         return (tp_rank != 0u) || (lt_handle != nullptr && weights.valid);
     }
 
+    bool ensure_vision_stream() noexcept {
+        if (vision_stream != nullptr && ev_vis_done != nullptr && ev_main_ready != nullptr) return true;
+        if (vision_stream == nullptr) {
+            if (cudaStreamCreateWithFlags(&vision_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                vision_stream = nullptr;
+                return false;
+            }
+        }
+        if (ev_vis_done == nullptr) {
+            if (cudaEventCreateWithFlags(&ev_vis_done, cudaEventDisableTiming) != cudaSuccess) {
+                ev_vis_done = nullptr;
+                return false;
+            }
+        }
+        if (ev_main_ready == nullptr) {
+            if (cudaEventCreateWithFlags(&ev_main_ready, cudaEventDisableTiming) != cudaSuccess) {
+                ev_main_ready = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+
     void free() {
+        if (ev_main_ready) { cudaEventDestroy(ev_main_ready); ev_main_ready = nullptr; }
+        if (ev_vis_done)   { cudaEventDestroy(ev_vis_done);   ev_vis_done   = nullptr; }
+        if (vision_stream) { cudaStreamDestroy(vision_stream); vision_stream = nullptr; }
         ws.free();
         weights.valid = false;
     }
@@ -1833,6 +1862,8 @@ struct Ds41VisionRuntime {
     }
 
     /* Rank-0 ViT + Direct RoCEv2 Broadcast (`< 0.5 ms` on 200GbE ConnectX-7!):
+     *   - Isolated on dedicated non-blocking `vision_stream`, synced to caller `stream`
+     *     strictly via `cudaStreamWaitEvent` (zero `cudaStreamSynchronize` stall on `e->stream`!).
      *   - Rank 0 executes 32L ViT + Aligner into `d_out_span [span_len, 5120]` BF16.
      *   - Ranks 0..tp_ws-1 collectively broadcast `d_out_span` via `be_roce_broadcast_bytes`. */
     bool encode_and_broadcast_tp(
@@ -1850,12 +1881,28 @@ struct Ds41VisionRuntime {
         const uint32_t span_len = ds41_vision_span_tokens(n_llm_h, n_llm_w);
         if (span_len == 0u || span_len > kVisionMaxImageTokens) return false;
 
+        const bool use_vis_stream = ensure_vision_stream();
+        cudaStream_t exec_stream  = use_vis_stream ? vision_stream : stream;
+        if (use_vis_stream) {
+            if (cudaEventRecord(ev_main_ready, stream) != cudaSuccess ||
+                cudaStreamWaitEvent(vision_stream, ev_main_ready, 0) != cudaSuccess) {
+                return false;
+            }
+        }
+
         if (tp_rank == 0u) {
-            if (!encode_image_gpu(h_patches_f32, vit_h, vit_w, d_out_span, stream)) return false;
+            if (!encode_image_gpu(h_patches_f32, vit_h, vit_w, d_out_span, exec_stream)) return false;
         }
         if (tp_ws > 1u && roce_comm != nullptr) {
             const size_t nbytes = static_cast<size_t>(span_len) * kVisionHiddenOut * sizeof(__nv_bfloat16);
-            if (be_roce_broadcast_bytes(roce_comm, d_out_span, nbytes, /*root_rank=*/0u, stream) != 0) {
+            if (be_roce_broadcast_bytes(roce_comm, d_out_span, nbytes, /*root_rank=*/0u, exec_stream) != 0) {
+                return false;
+            }
+        }
+
+        if (use_vis_stream) {
+            if (cudaEventRecord(ev_vis_done, vision_stream) != cudaSuccess ||
+                cudaStreamWaitEvent(stream, ev_vis_done, 0) != cudaSuccess) {
                 return false;
             }
         }
