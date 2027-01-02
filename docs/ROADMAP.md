@@ -97,11 +97,11 @@ clang++ -std=c++17 -O3 -fobjc-arc -DBLOODENGINE_METAL_LIB -dynamiclib \
   -framework Metal -framework Foundation -framework Accelerate \
   native/metal/metal_engine.mm -o native/metal/build/libbloodengine_metal.dylib
 ./bloodengine selftest
-./bloodengine run --model /path/to/model.gguf --max-context 4096 --prompt "What is 17 + 25?"
+./bloodengine run --model /path/to/model.gguf --max-context 4096 --prompt "The capital of France is"
 ./bloodengine serve --model /path/to/model.gguf --max-batch 1 --max-context 4096 --port 8080
 ```
 
-Start with a 1 to 2 GB model. Always set `--max-batch` and `--max-context` on a Mac with 32 GB or less: the server plans for 16 chats by default and can fill the memory. Then [send one chat](#check-the-server).
+`run` continues the text you give it, so a question can get more questions back. To chat, use `serve`. Start with a 1 to 2 GB model. Always set `--max-batch` and `--max-context` on a Mac with 32 GB or less: the server plans for 16 chats by default and can fill the memory. Then [send one chat](#check-the-server).
 
 ### DGX Spark
 

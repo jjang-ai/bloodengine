@@ -238,8 +238,8 @@ cmake --build native/cuda/build -j
 ./bloodengine inspect /path/to/model
 ./bloodengine selftest
 
-# One-shot inference (standalone .gguf or safetensors directory, zero extra flags needed)
-./bloodengine run --model /path/to/model.gguf --prompt "Summarize quantum error correction in 5 bullets."
+# Continue a text; to chat, use `serve` below (standalone .gguf or safetensors directory, zero extra flags needed)
+./bloodengine run --model /path/to/model.gguf --prompt "The capital of France is"
 
 # Launch the 5-Door OpenAI / Anthropic / Ollama server with persistent SSD prefix caching
 ./bloodengine serve \
