@@ -36,7 +36,7 @@ def main():
     # Extract real `spark_forward_and_sample_slot` verbatim
     slot_fn_hdr = "static bool spark_forward_and_sample_slot("
     slot_fn_i = src.index(slot_fn_hdr)
-    slot_fn_end = src.index("\nextern \"C\" int32_t be_engine_match_and_restore_prefix_slot(", slot_fn_i)
+    slot_fn_end = src.index("\n}\n", slot_fn_i) + 3
     slot_fn = src[slot_fn_i:slot_fn_end]
 
     # Extract real `be_engine_decode_step_greedy` AR decode_exec launch block verbatim
