@@ -48,7 +48,7 @@ done
 ### From Source (Works on Every Supported Machine Today)
 
 #### Common Prerequisite (All Source Builds)
-Linux requires **Git, curl, and Clang 18+** (`clang --version`). Without Clang 18+, `blood test` reports tests as `refused`.
+Linux requires **Git, curl, and Clang 18+** (`clang --version`). Without Clang 18+, `blood test` reports tests as `refused`, and `blood build` stops with `could not start clang`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30

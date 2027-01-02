@@ -184,6 +184,13 @@ static void *load_spark_lib(void) {
         void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
     }
+    /* `serve` reads this variable too. It can name a Metal or Vulkan library, so check before keeping it. */
+    env_path = getenv("BLOODENGINE_ENGINE_LIB");
+    if (env_path && env_path[0] != '\0') {
+        void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (h && dlsym(h, "be_engine_load")) { g_spark_lib = h; return h; }
+        if (h) dlclose(h);
+    }
     char exe_dir[4096];
     if (be_spark_exe_dir(exe_dir, sizeof(exe_dir))) {
         static const char *kExeSuffixes[] = {
@@ -226,6 +233,11 @@ static void *load_spark_lib(void) {
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
         void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
+    }
+    static int reported = 0;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "Spark: " BE_SPARK_LIB " wasn't found; set BLOODENGINE_SPARK_SO or BLOODENGINE_ENGINE_LIB to its path\n");
     }
     return NULL;
 }
