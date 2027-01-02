@@ -42492,11 +42492,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
                                         if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
                                         if (use_mtp_pf) {
-                                            if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                            if (v2_sess_pos > 0u && !v2_mtp_catch_up && mtp.kv_len >= v2_sess_pos - 1u) {
                                                 mtp_commit(1u, mtp.b_h_last, 0, pids + v2_sess_pos, v2_sess_pos - 1u);
                                             }
                                             if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + v2_sess_pos + 1u, v2_sess_pos);
+                                            else if (v2_mtp_catch_up && v2_sess_pos > 0u) mtp.kv_len = v2_sess_pos;
                                             mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                            v2_mtp_catch_up = false;
                                         }
                                         v2_sess_pos += ch;
                                     }
@@ -42562,11 +42564,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
                                             /* P0-M10: Populate Native MTP KV & b_h_last in V2 server prefill BEFORE checkpoint & first decode! */
                                             if (use_mtp_pf) {
-                                                if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                if (v2_sess_pos > 0u && !v2_mtp_catch_up && mtp.kv_len >= v2_sess_pos - 1u) {
                                                     mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
                                                 }
                                                 if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                else if (v2_mtp_catch_up && v2_sess_pos > 0u) mtp.kv_len = v2_sess_pos;
                                                 mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                                v2_mtp_catch_up = false;
                                             }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
@@ -42598,11 +42602,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                     if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
                                                     if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
                                                     if (use_mtp_pf) {
-                                                        if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                        if (v2_sess_pos > 0u && !v2_mtp_catch_up && mtp.kv_len >= v2_sess_pos - 1u) {
                                                             mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
                                                         }
                                                         if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                        else if (v2_mtp_catch_up && v2_sess_pos > 0u) mtp.kv_len = v2_sess_pos;
                                                         mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                                        v2_mtp_catch_up = false;
                                                     }
                                                     v2_sess_pos += ch; cur += ch; trem -= ch;
                                                 }
@@ -42622,11 +42628,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
                                             if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
                                             if (use_mtp_pf) {
-                                                if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                if (v2_sess_pos > 0u && !v2_mtp_catch_up && mtp.kv_len >= v2_sess_pos - 1u) {
                                                     mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
                                                 }
                                                 if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                else if (v2_mtp_catch_up && v2_sess_pos > 0u) mtp.kv_len = v2_sess_pos;
                                                 mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                                v2_mtp_catch_up = false;
                                             }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
@@ -42730,7 +42738,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             const bool spec_temp_ok = (sample_temp <= 1e-6f) || exact_spec_sampler.ready;
                             const bool use_df2_s = spec_on && df2.loaded && v2_df_ready && spec_temp_ok;
                             const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !v2_mtp_catch_up && !use_df2_s && !use_dsp_s && spec_temp_ok;
+                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s && spec_temp_ok;
                             uint32_t emitted = 0u, acc_cnt = 0u;
                             const uint32_t cap_out = std::min<uint32_t>(v2_bridge->max_out_tokens, (max_seq > v2_sess_pos + 2u) ? (max_seq - v2_sess_pos - 2u) : 1u);
                             int32_t cur_tok = v2_bridge->last_token;
@@ -42835,7 +42843,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     }
                                 }
                             } else if (use_mtp_s && cap_out >= 2u) {
-                                uint32_t k_want = mtp_depth_ctrl.choose_depth(cap_out + 1u, draft_k_arg);
+                                uint32_t k_want = 0u;
+                                if (!v2_mtp_catch_up) {
+                                    k_want = mtp_depth_ctrl.choose_depth(cap_out + 1u, draft_k_arg);
+                                } else if (draft_k_arg == 0u && mtp_depth_ctrl.is_parked_skip_commit()) {
+                                    /* Parked AR after skipping capture_mtp: decrement parked counter without drafting. */
+                                    (void)mtp_depth_ctrl.choose_depth(cap_out + 1u, 0u);
+                                }
                                 uint32_t k_prop = std::min<uint32_t>(k_want, std::min<uint32_t>(cap_out - 1u, 5u));
                                 if (k_prop >= 1u) {
                                     std::vector<int32_t> d_toks;
@@ -42886,19 +42900,29 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             }
                             bool v2_used_fused_dec = false;
                             if (emitted == 0u) {
+                                const bool skip_mtp_commit = mtp.loaded && use_mtp_s && draft_k_arg == 0u && mtp_depth_ctrl.is_parked_skip_commit();
+                                const bool capture_mtp_ar = mtp.loaded && !skip_mtp_commit;
                                 auto ta0 = std::chrono::steady_clock::now();
                                 const bool v2_fuse_lm = (sample_temp <= 1e-6f);
                                 v2_used_fused_dec = v2_fuse_lm;
-                                int32_t nt = step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, mtp.loaded,
+                                int32_t nt = step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, capture_mtp_ar,
                                                         nullptr, nullptr, nullptr, 0u, nullptr, false, v2_fuse_lm);
+                                const double ar_el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                                 if (use_df2_s) { df2_commit_taps(1u); df2.note_token(nt); }
                                 if (use_dsp_s) { dspark_commit_taps(1u); dspark.note_token(nt); }
                                 if (mtp.loaded) {
-                                    if (v2_sess_pos > 0u) mtp_commit(1u, mtp.b_h_last, 0, &cur_tok, v2_sess_pos - 1u);
-                                    mtp_copy_row_to_last(mtp.b_h_cap, 0u);
-                                    v2_mtp_catch_up = false;
+                                    if (skip_mtp_commit) {
+                                        mtp_kv_gap = true;
+                                        v2_mtp_catch_up = true;
+                                        mtp.kv_len = v2_sess_pos;
+                                    } else {
+                                        if (v2_sess_pos > 0u && !v2_mtp_catch_up) mtp_commit(1u, mtp.b_h_last, 0, &cur_tok, v2_sess_pos - 1u);
+                                        else if (v2_mtp_catch_up) mtp.kv_len = v2_sess_pos;
+                                        mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                                        v2_mtp_catch_up = false;
+                                    }
                                     mtp.note_token(nt);
-                                    mtp_depth_ctrl.observe_ar(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count());
+                                    mtp_depth_ctrl.observe_ar(ar_el_ms);
                                 }
                                 if (spec_on && nt >= 0) suffix_copy.push((uint32_t)nt, false);
                                 if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(cur_tok);
@@ -44290,6 +44314,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             mtp_depth_ctrl.restored_prefix = (pfx_hit > 0u);
             dual_drafter.reset();
         }
+        bool cli_mtp_catch_up = false;
         auto dual_sync_on_switch = [&](BeActiveDrafter next_act, uint32_t cur_pos_now) {
             if (!dual_drafter_active) return;
             if (next_act == BeActiveDrafter::NativeMtp) {
@@ -44302,6 +44327,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     }
                 });
                 mtp.kv_len = cur_pos_now;
+                cli_mtp_catch_up = false;
             } else {
                 dual_drafter.flush_deferred_dflash2([&](const BeDeferredDraftSpan& sp) {
                     if (sp.hidden_buf && sp.hidden_bytes > 0u && df2.b_taps != nil) {
@@ -44841,7 +44867,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             if (spec_on && mtp.loaded && (out_ids.size() + 1u) < gen_n) {
                 uint32_t rem_gen = gen_n - (uint32_t)out_ids.size();
                 /* Wave 22C: Flat-verify-aware Native MTP Adaptive Depth + Zero-Compute Suffix-Copy + Exact T>0 Verify */
-                uint32_t k_want = mtp_depth_ctrl.choose_depth(rem_gen, draft_k_arg);
+                uint32_t k_want = 0u;
+                if (!cli_mtp_catch_up) {
+                    k_want = mtp_depth_ctrl.choose_depth(rem_gen, draft_k_arg);
+                } else if (draft_k_arg == 0u && mtp_depth_ctrl.is_parked_skip_commit()) {
+                    (void)mtp_depth_ctrl.choose_depth(rem_gen, 0u);
+                }
                 if (k_want > 0u) {
                     std::vector<int32_t> draft_toks;
                     bool used_lookup = false;
@@ -44922,15 +44953,25 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         continue;
                     }
                 }
+                const bool skip_mtp_commit = (draft_k_arg == 0u) && mtp_depth_ctrl.is_parked_skip_commit();
+                const bool capture_mtp_ar = !skip_mtp_commit && ((out_ids.size() + 1u) < gen_n);
                 auto ta0 = std::chrono::steady_clock::now();
                 int32_t prev_tok = tok;
-                tok = step_multi(&tok, 1u, pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, dual_drafter_active, false, true);
+                tok = step_multi(&tok, 1u, pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, dual_drafter_active, false, capture_mtp_ar);
+                const double ar_el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                 if (out_ids.size() + 1u < gen_n) {
-                    mtp_commit(1u, mtp.b_h_last, 0, &prev_tok, pos - 1u);
-                    mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                    if (skip_mtp_commit) {
+                        mtp_kv_gap = true;
+                        cli_mtp_catch_up = true;
+                        mtp.kv_len = pos;
+                    } else {
+                        if (pos > 0u && !cli_mtp_catch_up) mtp_commit(1u, mtp.b_h_last, 0, &prev_tok, pos - 1u);
+                        else if (cli_mtp_catch_up) mtp.kv_len = pos;
+                        mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                        cli_mtp_catch_up = false;
+                    }
                 }
                 ++pos;
-                const double ar_el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                 mtp_depth_ctrl.observe_ar(ar_el_ms);
                 mtp.ctrl.observe_ar(ar_el_ms);
                 out_ids.push_back(tok); full_hist.push_back(tok); mtp.note_token(tok);

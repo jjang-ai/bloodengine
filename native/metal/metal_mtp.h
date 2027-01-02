@@ -15,7 +15,9 @@
  *      AR-safety valve, verbatim prompt-lookup ring) + strict 0-ULP verify parity
  */
 
+#ifndef BE_MTP_CPU_ONLY
 #include <Metal/Metal.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef BE_MTP_CPU_ONLY
 #include "../include/be_metal_aot.h"
 #include "../include/be_ssd_cache.h"
 
@@ -1469,6 +1472,7 @@ struct BeMtpProxy2Head {
         return b_out_score ? *(const float*)[b_out_score contents] : -INFINITY;
     }
 };
+#endif /* !BE_MTP_CPU_ONLY */
 
 /* ============================================================================
  * Wave 22C Addendum: Flat-Verify-Aware Native MTP Adaptive Depth Controller
@@ -1731,6 +1735,15 @@ struct BeMtpDepthBySpeed : BeNativeMtpAdaptiveDepth {
 
     double speed(uint32_t d) const { return ms[d] > 0.0 ? words[d] / ms[d] : 0.0; }
 
+    /* True while parked at depth 0 (best == 0 && now == 0 && !trying) with > 0 plain AR steps
+     * remaining before next_block() probes a non-zero depth.
+     *   - Before choose_depth(): true on every remaining parked step (incl. final step left == 1).
+     *   - After choose_depth() decremented `left`: true on all parked steps EXCEPT the final step
+     *     right before a re-probe (where left == 0), so that final step refreshes mtp.b_h_last. */
+    bool is_parked_skip_commit() const {
+        return started && best == 0u && now == 0u && !trying && left > 0u;
+    }
+
     void observe(uint32_t d, uint32_t n_words, double t) {
         if (d > kMaxDepth || !(t > 0.0) || !std::isfinite(t)) return;
         words[d] = 0.95 * words[d] + n_words;
@@ -1781,6 +1794,7 @@ struct BeMtpDepthBySpeed : BeNativeMtpAdaptiveDepth {
     }
 };
 
+#ifndef BE_MTP_CPU_ONLY
 /* ============================================================================
  * Wave 22C Addendum: Zero-Compute Suffix-Copy Drafter + Parallel Tree Feeder
  *   - Bounded exact-token Suffix Automaton (CAPACITY = 32,768)
@@ -2453,3 +2467,4 @@ struct BeMetalNativeMtp {
 };
 
 using BeMetalMtp = BeMetalNativeMtp;
+#endif /* !BE_MTP_CPU_ONLY */
