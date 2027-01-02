@@ -18,23 +18,60 @@
 static constexpr int kThreads = 256;
 static constexpr double kScalar = 3.0;
 
-__global__ void k_copy(const double2* __restrict__ a, double2* __restrict__ c, size_t n) {
-    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) c[i] = a[i];
-}
-__global__ void k_scale(double2* __restrict__ b, const double2* __restrict__ c, size_t n) {
-    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        double2 v = c[i]; v.x *= kScalar; v.y *= kScalar; b[i] = v;
+static constexpr int kUnroll = 4;
+static constexpr size_t kTile = (size_t)kUnroll * kThreads;  /* double2 elements per block */
+
+/*
+ * Each block owns one contiguous tile of kUnroll * kThreads elements; thread t touches
+ * t, t + kThreads, ... (coalesced per wave). All kUnroll loads are issued before any store so
+ * four independent 16 B requests per thread are in flight. The grid covers n exactly once.
+ */
+template <typename Op, int NIn>
+__device__ __forceinline__ void stream_tile(const double2* __restrict__ p, const double2* __restrict__ q,
+                                            double2* __restrict__ out, size_t n, Op op) {
+    const size_t i0 = blockIdx.x * kTile + threadIdx.x;
+    if (i0 + (size_t)(kUnroll - 1) * kThreads < n) {
+        double2 u[kUnroll], v[kUnroll];
+#pragma unroll
+        for (int k = 0; k < kUnroll; ++k) {
+            u[k] = p[i0 + (size_t)k * kThreads];
+            if (NIn == 2) v[k] = q[i0 + (size_t)k * kThreads];
+        }
+#pragma unroll
+        for (int k = 0; k < kUnroll; ++k) out[i0 + (size_t)k * kThreads] = op(u[k], v[k]);
+    } else {
+#pragma unroll
+        for (int k = 0; k < kUnroll; ++k) {
+            const size_t i = i0 + (size_t)k * kThreads;
+            if (i < n) out[i] = op(p[i], NIn == 2 ? q[i] : p[i]);
+        }
     }
 }
-__global__ void k_add(const double2* __restrict__ a, const double2* __restrict__ b, double2* __restrict__ c, size_t n) {
-    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        double2 x = a[i], y = b[i]; x.x += y.x; x.y += y.y; c[i] = x;
+
+struct OpCopy { __device__ double2 operator()(double2 x, double2) const { return x; } };
+struct OpScale {
+    __device__ double2 operator()(double2 x, double2) const { return make_double2(kScalar * x.x, kScalar * x.y); }
+};
+struct OpAdd { __device__ double2 operator()(double2 x, double2 y) const { return make_double2(x.x + y.x, x.y + y.y); } };
+struct OpTriad {
+    __device__ double2 operator()(double2 x, double2 y) const {
+        return make_double2(x.x + kScalar * y.x, x.y + kScalar * y.y);
     }
+};
+
+__global__ __launch_bounds__(kThreads) void k_copy(const double2* __restrict__ a, double2* __restrict__ c, size_t n) {
+    stream_tile<OpCopy, 1>(a, a, c, n, OpCopy{});
 }
-__global__ void k_triad(double2* __restrict__ a, const double2* __restrict__ b, const double2* __restrict__ c, size_t n) {
-    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        double2 x = b[i], y = c[i]; x.x += kScalar * y.x; x.y += kScalar * y.y; a[i] = x;
-    }
+__global__ __launch_bounds__(kThreads) void k_scale(double2* __restrict__ b, const double2* __restrict__ c, size_t n) {
+    stream_tile<OpScale, 1>(c, c, b, n, OpScale{});
+}
+__global__ __launch_bounds__(kThreads) void k_add(const double2* __restrict__ a, const double2* __restrict__ b,
+                                                  double2* __restrict__ c, size_t n) {
+    stream_tile<OpAdd, 2>(a, b, c, n, OpAdd{});
+}
+__global__ __launch_bounds__(kThreads) void k_triad(double2* __restrict__ a, const double2* __restrict__ b,
+                                                    const double2* __restrict__ c, size_t n) {
+    stream_tile<OpTriad, 2>(b, c, a, n, OpTriad{});
 }
 __global__ void k_init(double2* a, double2* b, double2* c, size_t n) {
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
@@ -75,7 +112,7 @@ int main(int argc, char** argv) {
     double* err;
     HIP_OK(hipMalloc(&a, bytes)); HIP_OK(hipMalloc(&b, bytes)); HIP_OK(hipMalloc(&c, bytes));
     HIP_OK(hipMalloc(&err, sizeof(double))); HIP_OK(hipMemset(err, 0, sizeof(double)));
-    const unsigned grid = (unsigned)std::min<size_t>((n + kThreads - 1) / kThreads, (size_t)prop.multiProcessorCount * 32);
+    const unsigned grid = (unsigned)((n + kTile - 1) / kTile);  /* one tile per block, full coverage */
     hipLaunchKernelGGL(k_init, dim3((unsigned)((n + kThreads - 1) / kThreads)), dim3(kThreads), 0, 0, a, b, c, n);
     HIP_OK(hipGetLastError());
 

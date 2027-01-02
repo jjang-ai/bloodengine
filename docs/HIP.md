@@ -24,7 +24,11 @@ cmake --build native/hip/build -j
 ctest --test-dir native/hip/build --output-on-failure
 ```
 
-Pass `-DBE_HIP_BUILD_GPU=OFF` to build and run the CPU-only ABI configuration tests on hosts without ROCm. When `hipcc` is available, the build also produces `native/hip/build/be_hip_stream_bench` (target architecture configurable via `-DBE_HIP_ARCHS=gfx90a`) for measuring sustainable HBM bandwidth.
+Pass `-DBE_HIP_BUILD_GPU=OFF` to build and run the CPU-only ABI, host `Q8_0` layout, and spill-checker tests on hosts without ROCm. When `hipcc` is available, the build also produces:
+
+- `native/hip/build/be_hip_stream_bench` — standalone STREAM HBM bandwidth ceiling probe.
+- `native/hip/build/be_hip_q8_0_gemv_test` — `gfx90a` wave64 `Q8_0` GEMV correctness suite against CPU FP64 (`--bench` runs the `>= 3`-probe median HBM bandwidth benchmark).
+- `ctest` target `be_hip_zero_spill_check` — verifies `0` VGPR/SGPR spills, `0` scratch bytes/lane, and `0` LDS across `native/hip/kernels/q8_0_gemv.hip`.
 
 ## Select the native engine
 
