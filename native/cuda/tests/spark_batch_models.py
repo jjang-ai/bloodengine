@@ -31,6 +31,7 @@ CHECK = r"""
     CASE(layer.qk_norm_full_row, true)
     CASE(e->embed_tokens.d_signs, e->d_x)
     CASE(e->embed_tokens.kind, MAT_FP4_MICRO)
+    CASE(e->opts.kv_mode, BE_KV_BF16)
     for (uint32_t kind = 1; kind <= 4; ++kind) {
         e->frontier_kind = kind;
         assert(be_engine_bench_batch(e, B, ids, 137, steps, first, nullptr) == BE_ERR_UNAVAILABLE);

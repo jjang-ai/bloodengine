@@ -2,6 +2,7 @@
 /build/
 /dist/
 /target/
+/website/dist/
 *.o
 *.a
 *.so
@@ -12,7 +13,9 @@
 *.fatbin
 *.cubin
 *.ptx
-bloodengine
+/bloodengine
+__pycache__/
+*.py[cod]
 
 # Blood local caches/stores (if overridden locally)
 .blood-cache/

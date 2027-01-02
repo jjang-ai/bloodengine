@@ -1,0 +1,31 @@
+# BloodEngine Vulkan Container (AMD, Intel, Older NVIDIA) — Roadmap D3
+FROM ubuntu:24.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git clang-18 cmake g++ ninja-build \
+    glslang-tools spirv-tools libvulkan-dev \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30
+ENV PATH="/root/.blood/bin:${PATH}"
+
+WORKDIR /src
+COPY . .
+RUN blood build bloodengine.cli.main -o /out/bloodengine && \
+    cmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build native/vulkan/build && \
+    mkdir -p /out/lib && cp native/vulkan/build/libbloodengine_vulkan.so /out/lib/
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libvulkan1 mesa-vulkan-drivers vulkan-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/bloodengine /usr/local/bin/bloodengine
+COPY --from=builder /out/lib/libbloodengine_vulkan.so /usr/local/lib/libbloodengine_vulkan.so
+RUN ldconfig
+
+EXPOSE 8080
+ENTRYPOINT ["bloodengine"]
+CMD ["discover"]

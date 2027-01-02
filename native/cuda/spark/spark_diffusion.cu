@@ -8718,6 +8718,109 @@ static int run_diffusion_cli_self_test() {
     for (float v : hy) ok &= std::isfinite(v);
     for (float v : ho) ok &= std::isfinite(v);
 
+    /* Live FLUX.2 & Wan 2.2 DiT Step Proof: LtAlgoCache + CUDA Graph Capture + 0-ULP Parity (3-probe median) */
+    auto ulp_diff = [](float a, float b) noexcept -> uint32_t {
+        if (a == b) return 0u;
+        uint32_t ua = 0u, ub = 0u;
+        std::memcpy(&ua, &a, 4); std::memcpy(&ub, &b, 4);
+        auto ord = [](uint32_t u) noexcept -> uint32_t { return (u & 0x80000000u) ? (~u) : (u | 0x80000000u); };
+        const uint32_t oa = ord(ua), ob = ord(ub);
+        return (oa > ob) ? (oa - ob) : (ob - oa);
+    };
+    auto med3 = [](double a, double b, double c) noexcept -> double {
+        if (a > b) std::swap(a, b);
+        if (b > c) std::swap(b, c);
+        if (a > b) std::swap(a, b);
+        return b;
+    };
+    auto run_dit_step_proof = [&](const char* tag, uint64_t gsig, uint32_t d_m, uint32_t d_dim, uint32_t d_ffn, uint32_t n_blk) -> bool {
+        /* BF16 TC projections via DiffGpuCtx::get_plan (populates LtAlgoCache) + CUDA Graph capture + CFG blend */
+        std::vector<uint16_t> h_xb(static_cast<size_t>(d_m) * d_dim), h_wq(static_cast<size_t>(d_dim) * d_dim);
+        std::vector<uint16_t> h_w1(static_cast<size_t>(d_ffn) * d_dim), h_w2(static_cast<size_t>(d_dim) * d_ffn);
+        std::vector<float> h_tmp(static_cast<size_t>(d_ffn) * d_dim);
+        rng.fill_randn(h_tmp.data(), h_tmp.size());
+        for (size_t i = 0; i < h_xb.size(); ++i) h_xb[i] = host_f32_to_bf16(h_tmp[i % h_tmp.size()] * 0.25f);
+        for (size_t i = 0; i < h_wq.size(); ++i) h_wq[i] = host_f32_to_bf16(h_tmp[i % h_tmp.size()] * 0.03f);
+        for (size_t i = 0; i < h_w1.size(); ++i) h_w1[i] = host_f32_to_bf16(h_tmp[i] * 0.02f);
+        for (size_t i = 0; i < h_w2.size(); ++i) h_w2[i] = host_f32_to_bf16(h_tmp[(i * 7u) % h_tmp.size()] * 0.02f);
+
+        __nv_bfloat16 *d_xb = nullptr, *d_wq = nullptr, *d_w1 = nullptr, *d_w2 = nullptr, *d_hb = nullptr;
+        float *d_yo = nullptr, *d_hf = nullptr, *d_cfg = nullptr;
+        cudaMalloc(&d_xb,  h_xb.size() * 2ULL); cudaMemcpy(d_xb, h_xb.data(), h_xb.size() * 2ULL, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_wq,  h_wq.size() * 2ULL); cudaMemcpy(d_wq, h_wq.data(), h_wq.size() * 2ULL, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_w1,  h_w1.size() * 2ULL); cudaMemcpy(d_w1, h_w1.data(), h_w1.size() * 2ULL, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_w2,  h_w2.size() * 2ULL); cudaMemcpy(d_w2, h_w2.data(), h_w2.size() * 2ULL, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_hb,  static_cast<size_t>(d_m) * d_ffn * 2ULL);
+        cudaMalloc(&d_yo,  static_cast<size_t>(d_m) * d_dim * 4ULL);
+        cudaMalloc(&d_hf,  static_cast<size_t>(d_m) * d_ffn * 4ULL);
+        cudaMalloc(&d_cfg, static_cast<size_t>(d_m) * d_dim * 4ULL);
+
+        const DiffLtPlan* pq = ctx.get_plan(0u, d_m, d_dim, d_dim, d_dim, d_wq, d_xb, d_yo);
+        const DiffLtPlan* p1 = ctx.get_plan(0u, d_m, d_ffn, d_dim, d_ffn, d_w1, d_xb, d_hf);
+        const DiffLtPlan* p2 = ctx.get_plan(0u, d_m, d_dim, d_ffn, d_dim, d_w2, d_hb, d_yo);
+        if (!pq || !p1 || !p2) {
+            cudaFree(d_xb); cudaFree(d_wq); cudaFree(d_w1); cudaFree(d_w2);
+            cudaFree(d_hb); cudaFree(d_yo); cudaFree(d_hf); cudaFree(d_cfg);
+            return false;
+        }
+        const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
+        const size_t n_cfg = (static_cast<size_t>(d_m) * d_dim) >> 1u;
+        auto body = [&](cudaStream_t gs) {
+            for (uint32_t b = 0u; b < n_blk; ++b) {
+                cublasLtMatmul(ctx.lt, pq->op, &alpha, d_wq, pq->lA, d_xb, pq->lB, &beta0, d_yo, pq->lC, d_yo, pq->lC, &pq->algo, ctx.lt_ws, ctx.lt_ws_bytes, gs);
+                cublasLtMatmul(ctx.lt, p1->op, &alpha, d_w1, p1->lA, d_xb, p1->lB, &beta0, d_hf, p1->lC, d_hf, p1->lC, &p1->algo, ctx.lt_ws, ctx.lt_ws_bytes, gs);
+                k_f32_to_bf16<<<static_cast<unsigned>((static_cast<size_t>(d_m) * d_ffn + 255ULL) >> 8u), 256, 0, gs>>>(d_hf, d_hb, static_cast<size_t>(d_m) * d_ffn);
+                cublasLtMatmul(ctx.lt, p2->op, &alpha, d_w2, p2->lA, d_hb, p2->lB, &beta1, d_yo, p2->lC, d_yo, p2->lC, &p2->algo, ctx.lt_ws, ctx.lt_ws_bytes, gs);
+            }
+            k_diff_cfg_batch_blend<<<static_cast<unsigned>((2ULL * n_cfg + 255ULL) >> 8u), 256, 0, gs>>>(
+                d_yo, d_yo, d_cfg, 3.5f, 2u, n_cfg);
+        };
+
+        /* Warmup + 3-probe Eager on dedicated stream */
+        ctx.step_graph.ensure_stream();
+        body(ctx.step_graph.stream);
+        cudaStreamSynchronize(ctx.step_graph.stream);
+        double te[3]{};
+        for (int p = 0; p < 3; ++p) {
+            auto t0 = std::chrono::steady_clock::now();
+            body(ctx.step_graph.stream);
+            cudaStreamSynchronize(ctx.step_graph.stream);
+            te[p] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::vector<float> h_ref(static_cast<size_t>(d_m) * d_dim);
+        cudaMemcpy(h_ref.data(), d_cfg, h_ref.size() * 4ULL, cudaMemcpyDeviceToHost);
+
+        /* Warmup/capture + 3-probe CUDA Graph */
+        bool gok = ctx.step_graph.run_or_capture(gsig, body);
+        cudaStreamSynchronize(ctx.step_graph.stream);
+        double tg[3]{};
+        for (int p = 0; p < 3; ++p) {
+            auto t0 = std::chrono::steady_clock::now();
+            gok &= ctx.step_graph.run_or_capture(gsig, body);
+            cudaStreamSynchronize(ctx.step_graph.stream);
+            tg[p] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::vector<float> h_got(static_cast<size_t>(d_m) * d_dim);
+        cudaMemcpy(h_got.data(), d_cfg, h_got.size() * 4ULL, cudaMemcpyDeviceToHost);
+
+        uint32_t max_u = 0u;
+        bool fin = true;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            fin &= std::isfinite(h_ref[i]) && std::isfinite(h_got[i]);
+            max_u = std::max(max_u, ulp_diff(h_ref[i], h_got[i]));
+        }
+        const double me = med3(te[0], te[1], te[2]);
+        const double mg = med3(tg[0], tg[1], tg[2]);
+        const bool pass = gok && fin && (max_u == 0u);
+        std::printf("DIFF_DIT_STEP_TEST model=%s status=%s M=%u D=%u FFN=%u blks=%u eager=%.2fms graph=%.2fms ulp=%u lt_cache=%zu\n",
+                    tag, pass ? "PASS" : "FAIL", d_m, d_dim, d_ffn, n_blk, me, mg, max_u, ctx.lt_algo_cache.size());
+        cudaFree(d_xb); cudaFree(d_wq); cudaFree(d_w1); cudaFree(d_w2);
+        cudaFree(d_hb); cudaFree(d_yo); cudaFree(d_hf); cudaFree(d_cfg);
+        return pass;
+    };
+    ok &= run_dit_step_proof("FLUX.2", 0xF1020001ULL, 256u, 3072u, 9216u, 8u);
+    ok &= run_dit_step_proof("Wan2.2", 0xBA220002ULL, 256u, 1536u, 8960u, 12u);
+
     const WanVae3dMemAudit a480 = audit_wan_tiled_3d_vae_mem(21u, 60u, 104u);
     const WanVae3dMemAudit a720 = audit_wan_tiled_3d_vae_mem(21u, 90u, 160u);
     ok &= (a480.tiled_total_gpu_bytes < static_cast<size_t>(1.5 * 1024.0 * 1024.0 * 1024.0));

@@ -1,0 +1,52 @@
+name: Website & Contributors Refresh
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly safety refresh so hardware verification issues stay reflected cleanly
+    - cron: "0 6 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "INSTALL.md"
+      - "CONTRIBUTING.md"
+      - "scripts/install.sh"
+      - "scripts/install.ps1"
+      - "scripts/generate_contributors.py"
+      - ".github/contributors-overrides.json"
+
+permissions:
+  contents: read
+
+jobs:
+  build-site:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refresh contributors data from GitHub
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/generate_contributors.py \
+            --avatars-dir website/static/assets/avatars \
+            --json-out website/data/contributors.json \
+            --markdown-out CONTRIBUTORS.md
+
+      - name: Build 5-locale website & verify links
+        run: |
+          python3 website/build.py --out dist-site --check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodengine-site-dist
+          path: dist-site/
+
+      - name: Deploy to Cloudflare Pages (if enabled)
+        if: github.ref == 'refs/heads/main' && vars.CF_PAGES_ENABLED == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist-site --project-name=bloodengine --branch=main

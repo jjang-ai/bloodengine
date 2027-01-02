@@ -9,6 +9,7 @@
 #include "dense_model.h"
 #include "gguf_dense_model.h"
 
+#include <chrono>
 #include <cmath>
 
 namespace bloodengine::vulkan {
@@ -287,6 +288,8 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: room for %zu chats at once, not %u\n", slots_.size(), max_slots);
     }
     cap_ = static_cast<uint32_t>(std::max<uint64_t>(std::min<uint64_t>(cap_, most), slots_.size()));
+    fixed_rows_ = env_u64("BE_PREFILL_CHUNK", 0) != 0;
+    prompt_rows_ = fixed_rows_ ? cap_ : std::min(cap_, 32u);
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */
@@ -504,12 +507,7 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
  * serves every token. Row m's choice s is row m * chosen_ + s of gate_, up_, act_ and o_. */
 void DenseModel::record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M) {
     auto through = [&](const Matrix& m, const Buf& x, const Buf& y, uint32_t rows, bool x_per_choice) {
-        for (const auto& p : m.parts) {
-            const uint32_t pc[13] = {M * chosen_, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen_, x_per_choice ? 1u : 0u};
-            const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-            const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-            ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), (rows + 63) / 64, M * chosen_);
-        }
+        record_expert_linear(ctx_, cb, pool, m, x, y, expert_ids_, M, chosen_, rows, x_per_choice);
     };
     record_linear(ctx_, cb, pool, l.router, norm_, router_, M, 0);
     ctx_.compute_barrier(cb);
@@ -541,6 +539,20 @@ void DenseModel::record_back(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t
     /* Waiting for a fence alone doesn't make shader writes visible to the CPU. */
     ctx_.barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+}
+
+/* Drivers reset a device whose submission runs too long: two seconds on current Linux kernels for AMD, about as much
+ * on Windows. Prompts start with small pieces, which then grow or shrink with the slowest submission measured. */
+void DenseModel::pace(uint32_t rows, double slowest_ms) {
+    constexpr double aim_ms = 250.0;
+    if (fixed_rows_ || (rows < prompt_rows_ && slowest_ms <= aim_ms)) return; /* a short piece says little about a full one */
+    const double want = std::min({rows * aim_ms / std::max(slowest_ms, 0.01), rows * 4.0, static_cast<double>(cap_)});
+    const uint32_t whole = static_cast<uint32_t>(want) / 4 * 4; /* the matrix shaders take four rows at a time */
+    const uint32_t next = std::min(std::max(whole, 4u), cap_);
+    if (next != prompt_rows_ && env_u64("BE_VULKAN_VERBOSE", 0)) {
+        std::fprintf(stderr, "BloodEngine Vulkan: %u prompt tokens took %.0f ms in the slowest submission, next piece %u\n", rows, slowest_ms, next);
+    }
+    prompt_rows_ = next;
 }
 
 void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t M,
@@ -575,6 +587,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
             ++steps_recorded_;
         } else ++steps_replayed_;
         ctx_.submit_wait(r.cb);
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
         return;
     }
 
@@ -587,14 +601,25 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
     ++steps_recorded_;
     /* One submission per layer when many rows run: a long one can trip a driver's or desktop's time limit. */
     const bool split = M > 1;
+    double slowest_ms = 0;
+    const auto submit = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        ctx_.end_submit_wait(cb_);
+        slowest_ms = std::max(slowest_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    };
     ctx_.begin(cb_, true);
     record_front(cb_, pool_, M);
     for (uint32_t i = 0; i < L_; ++i) {
         record_layer(cb_, pool_, i, M, groups, ng);
-        if (split) { ctx_.end_submit_wait(cb_); ctx_.begin(cb_, true); }
+        if (split) { submit(); ctx_.begin(cb_, true); }
     }
     if (outputs) record_back(cb_, pool_, M, outputs, want_logits);
-    ctx_.end_submit_wait(cb_);
+    submit();
+    if (split && ng == 1) pace(M, slowest_ms);
+    if (outputs) {
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
+    }
 }
 
 } // namespace bloodengine::vulkan

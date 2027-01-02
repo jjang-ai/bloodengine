@@ -1,0 +1,16 @@
+namespace bloodengine.hexagon
+
+test "the discover line says what was found and what to do" {
+    let found = discover_line(.Found(HexagonDeviceInfo { version: 73u32, vector_units: 4u32, on_chip_bytes: 8388608u64 }))
+    assert found.contains("Hexagon v73") && found.contains("4 vector units") && found.contains("8 MB")
+    assert found.contains("can't run models on it yet")
+    assert discover_line(.OutOfReach).contains("LD_LIBRARY_PATH=/vendor/lib64")
+    assert discover_line(.Missing).contains("unavailable")
+}
+
+test "probing works with and without an NPU" {
+    provide { HexagonSys } {
+        let line = discover_line(probe_device())
+        assert line.starts_with("[5] Hexagon NPU:") && line.ends_with("\n")
+    }
+}

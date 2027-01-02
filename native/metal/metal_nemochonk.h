@@ -6184,10 +6184,10 @@ public:
     void dispatch_final_lmhead_fp32(
         id<MTLComputeCommandEncoder> enc,
         id<MTLBuffer> h_normed, NSUInteger h_off, id<MTLBuffer> w_unemb,
-        id<MTLBuffer> logits_fp32, const LmHeadFp32P &p) const {
+        id<MTLBuffer> logits_fp32, const LmHeadFp32P &p, NSUInteger w_off = 0u) const {
         [enc setComputePipelineState:p_lmhead_fp32_];
         [enc setBuffer:h_normed offset:h_off atIndex:0];
-        [enc setBuffer:w_unemb offset:0 atIndex:1];
+        [enc setBuffer:w_unemb offset:w_off atIndex:1];
         [enc setBuffer:logits_fp32 offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         uint32_t gx = (p.vocab_size + 7u) >> 3u;
@@ -6199,10 +6199,10 @@ public:
         id<MTLComputeCommandEncoder> enc,
         id<MTLBuffer> h_normed, NSUInteger h_off, id<MTLBuffer> w_unemb,
         id<MTLBuffer> blk_vals, id<MTLBuffer> blk_ids, id<MTLBuffer> out_ids,
-        const LmHeadFp32P &p, uint32_t n_blocks = 256u, bool emit_barrier = false) const {
+        const LmHeadFp32P &p, uint32_t n_blocks = 256u, bool emit_barrier = false, NSUInteger w_off = 0u) const {
         [enc setComputePipelineState:p_lmhead_argm_s1_];
         [enc setBuffer:h_normed offset:h_off atIndex:0];
-        [enc setBuffer:w_unemb offset:0 atIndex:1];
+        [enc setBuffer:w_unemb offset:w_off atIndex:1];
         [enc setBuffer:blk_vals offset:0 atIndex:2];
         [enc setBuffer:blk_ids offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];

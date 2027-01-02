@@ -5687,6 +5687,8 @@ private:
     static inline void cpu_spin_pause() noexcept {
 #if defined(__aarch64__) || defined(__arm__)
         asm volatile("yield" ::: "memory");
+#elif defined(_MSC_VER)
+        _mm_pause();
 #elif defined(__x86_64__) || defined(_M_X64)
         asm volatile("pause" ::: "memory");
 #endif

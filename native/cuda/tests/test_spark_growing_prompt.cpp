@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
@@ -214,6 +215,20 @@ int main() {
         g.read = g.misplaced = 0u;
         CHECK(be_engine_v2_prefill_ids(h, 7u, after.data(), 1501u, &first, &so) == BE_OK);
         CHECK(g.read == 1501u && g.misplaced == 0u && first == expected(after, 1u)[0]);
+        be_engine_v2_destroy(h);
+    }
+    /* --prefill-chunk reaches the engine, which reads it from the variable. Without the flag the variable stays. */
+    setenv("BE_PREFILL_CHUNK", "512", 1);
+    for (const auto& [asked, got] : {std::pair<uint32_t, const char*>{0u, "512"}, {4096u, "4096"}, {8u, "256"}, {99999u, "32768"}}) {
+        be_runtime_config_v2_t cfg{};
+        cfg.abi_version = BLOODENGINE_ABI_V2;
+        cfg.max_batch = 1u;
+        cfg.max_context = 1024u;
+        cfg.model_dir_ptr = reinterpret_cast<uintptr_t>("model");
+        cfg.reserved_ptrs[1] = asked;
+        be_engine_v2_t* h = nullptr;
+        CHECK(be_engine_v2_create_configured(BE_BACKEND_CUDA_SPARK, &cfg, &h) == BE_OK && h);
+        CHECK(std::strcmp(std::getenv("BE_PREFILL_CHUNK"), got) == 0);
         be_engine_v2_destroy(h);
     }
     std::puts("PASS a long prompt sent in growing parts is read once");

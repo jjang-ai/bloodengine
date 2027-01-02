@@ -4380,6 +4380,7 @@ struct SparkLtPlan {
 };
 
 struct SparkFp8PrefillEngine {
+    bool tune_plans = true;
     cublasLtHandle_t lt = nullptr;
     cudaStream_t     deq_stream = nullptr;
     cudaEvent_t      ev_deq_done[2] = { nullptr, nullptr };
@@ -4877,7 +4878,9 @@ struct SparkFp8PrefillEngine {
 
         cublasLtMatmulAlgo_t cached_algo{};
         cublasLtMatmulHeuristicResult_t chk_cached{};
-        const bool found = lookup_algo(M_pad, nc, N_ldc, K, cached_algo) &&
+        /* With tune_plans off every size keeps its own first routine: one borrowed from the first size of its bucket
+         * would depend on the order of the requests. */
+        const bool found = tune_plans && lookup_algo(M_pad, nc, N_ldc, K, cached_algo) &&
                            (cublasLtMatmulAlgoCheck(lt, p.op, p.lA, p.lB, p.lC, p.lC, &cached_algo, &chk_cached) == CUBLAS_STATUS_SUCCESS);
         if (found) {
             p.algo  = cached_algo;
@@ -4908,7 +4911,7 @@ struct SparkFp8PrefillEngine {
 
         if (n_valid > 0) {
             int32_t best_idx = 0;
-            const bool do_tune = (n_valid > 1) && (M_pad >= 64u) && tune_w && tune_x && tune_c && tune_stream;
+            const bool do_tune = tune_plans && (n_valid > 1) && (M_pad >= 64u) && tune_w && tune_x && tune_c && tune_stream;
             if (do_tune) {
                 /* Each rank tunes its own local (M, N, K) on tune_stream without touching the
                  * live async RoCEv2 ring (avoids seq corruption when TP>1 GPU AllReduces are

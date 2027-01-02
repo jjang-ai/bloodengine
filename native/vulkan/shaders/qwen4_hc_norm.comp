@@ -1,0 +1,41 @@
+#version 450
+// Hyper-connection RMSNorm per stream: one workgroup per (stream, row). The norm weight is applied as
+// (1 + w) with groups of D, matching Qwen4MoeTextRMSNorm(group_size = D).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint hc_count;
+    uint D;
+    float eps;
+} p;
+
+shared float s_red[64];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || s >= p.hc_count || p.D == 0u) return;
+
+    uint base = (m * p.hc_count + s) * p.D;
+    uint wbase = s * p.D;
+    float ss = 0.0;
+    for (uint d = tid; d < p.D; d += 64u) {
+        float v = x[base + d];
+        ss = fma(v, v, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+
+    float tot = 0.0;
+    for (uint i = 0u; i < 64u; ++i) tot += s_red[i];
+    float inv_rms = inversesqrt(tot / float(p.D) + p.eps);
+    for (uint d = tid; d < p.D; d += 64u) {
+        y[base + d] = x[base + d] * inv_rms * (1.0 + w[wbase + d]);
+    }
+}

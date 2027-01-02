@@ -1,0 +1,9 @@
+namespace bloodengine.serve
+
+test "a $$ref with a huge list index is refused" {
+    for idx in ["99999999999999999999", "18446744073709551616", "123456789012345678901234567890"] {
+        let s = "{\"$$defs\":{\"A\":[{\"type\":\"string\"}]},\"$$ref\":\"#/$$defs/A/${idx}\"}"
+        assert CompiledJsonSchema.compile(s).is_err()
+    }
+    assert CompiledJsonSchema.compile("{\"$$defs\":{\"A\":[{\"type\":\"string\"}]},\"$$ref\":\"#/$$defs/A/0\"}").is_ok()
+}

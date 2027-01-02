@@ -570,6 +570,132 @@ public:
         return is_key_in_flight_locked(key_hash);
     }
 
+    /* Check whether `block_hash` is currently queued or actively flushing. */
+    bool is_block_in_flight(uint64_t block_hash) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return is_block_in_flight_locked(block_hash);
+    }
+
+    /* Fast check whether an immutable 4K block is already committed or queued for write. */
+    bool is_block_known_or_inflight(uint64_t block_hash, uint64_t model_tag = 0ULL) {
+        if (known_block_contains_(block_hash, model_tag)) return true;
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return is_block_in_flight_locked(block_hash);
+    }
+
+    /* Targeted per-key/per-block hazard synchronization (0 us wait when no conflicting write is in flight!). */
+    void join_conflicting_hazards(uint64_t key_hash, const uint64_t* block_hashes, size_t n_blocks) {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool waited = false;
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            auto has_conflict = [&]() -> bool {
+                if (key_hash != 0ULL && is_key_in_flight_locked(key_hash)) return true;
+                if (block_hashes && n_blocks > 0u) {
+                    for (size_t i = 0u; i < n_blocks; ++i) {
+                        if (block_hashes[i] != 0ULL && is_block_in_flight_locked(block_hashes[i])) return true;
+                    }
+                }
+                return false;
+            };
+            if (has_conflict()) {
+                waited = true;
+                done_cv_.wait(lk, [&]() { return !has_conflict(); });
+            }
+        }
+        if (waited) {
+            const auto t1 = std::chrono::steady_clock::now();
+            record_join_wait_(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+    }
+
+    /* Thread-safe slot metadata snapshot under cache_mu_ (safe while background flushes run). */
+    bool get_slot_meta_locked(uint64_t key_hash, be_ssd_slot_meta_t* out_meta) {
+        if (!cache_ || !cache_->slots) return false;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        const uint32_t si = be_ssd_find_by_key(cache_, key_hash);
+        if (si == BE_SSD_NONE) return false;
+        if (out_meta) *out_meta = cache_->slots[si];
+        return true;
+    }
+
+    /* Thread-safe synchronous block put under cache_mu_ (joins only conflicting `block_hash`, never drains all!). */
+    int put_block_sync_locked(
+        uint64_t block_hash,
+        uint64_t model_tag,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint32_t flags)
+    {
+        if (!cache_ || !iovs || n_iovs == 0u) return -EINVAL;
+        if (known_block_contains_(block_hash, model_tag)) return 0;
+        if (is_block_in_flight(block_hash)) join_block(block_hash);
+        if (known_block_contains_(block_hash, model_tag)) return 0;
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            rc = be_ssd_block_put_iov_flags(cache_, block_hash, model_tag, iovs, n_iovs, flags);
+        }
+        if (rc == 0) known_block_insert_(block_hash, model_tag, flags);
+        return rc;
+    }
+
+    /* Thread-safe synchronous tail/slot put under cache_mu_ (joins only conflicting `key_hash`, never drains all!). */
+    int put_iov_sync_locked(
+        uint64_t key_hash,
+        uint64_t parent_hash,
+        uint32_t token_count,
+        uint64_t model_tag,
+        uint64_t token_hash_lo,
+        uint64_t token_hash_hi,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint32_t pinned,
+        uint32_t flags)
+    {
+        if (!cache_ || !iovs || n_iovs == 0u) return -EINVAL;
+        if (has_key_in_flight(key_hash)) join_key(key_hash);
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        return be_ssd_cache_put_iov_flags(
+            cache_, key_hash, parent_hash, token_count, model_tag,
+            token_hash_lo, token_hash_hi, iovs, n_iovs, pinned, flags);
+    }
+
+    void thin_checkpoints_locked(uint32_t max_keep) {
+        if (!cache_) return;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        be_ssd_cache_thin_checkpoints(cache_, max_keep);
+    }
+
+    void enforce_quota_locked(uint64_t extra_bytes = 0ULL, int prefer_blocks = 0) {
+        if (!cache_) return;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        (void)be_ssd_cache_enforce_quota(cache_, extra_bytes, prefer_blocks);
+    }
+
+    uint64_t refresh_external_bytes_locked() {
+        if (!cache_) return 0ULL;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        be_ssd_refresh_external_bytes(cache_);
+        return cache_->external_bytes;
+    }
+
+    void collect_unpinned_token_counts_locked(uint64_t model_tag, std::vector<uint64_t>& out_pos) {
+        if (!cache_ || !cache_->slots) return;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        for (uint32_t si = 0u; si < cache_->max_slots; ++si) {
+            if (cache_->slots[si].active && cache_->slots[si].model_tag == model_tag && !cache_->slots[si].pinned) {
+                out_pos.push_back(cache_->slots[si].token_count);
+            }
+        }
+    }
+
+    void get_stats_locked(be_ssd_cache_stats_t* out_st) {
+        if (!cache_ || !out_st) return;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        be_ssd_cache_get_stats_nodrain(cache_, out_st);
+    }
+
     /* Race-free candidate length scan across both committed scache slots and in-flight async flushes. */
     void collect_candidate_lens(
         uint64_t model_tag,
@@ -813,8 +939,9 @@ public:
     }
 
     /*
-     * Parallel QOS_CLASS_USER_INITIATED zero-concat scatter-gather preadv restore across multiple
-     * 4K shared blocks (+ delta tail) simultaneously, saturating Apple Silicon NVMe queue depth!
+     * Parallel QOS_CLASS_USER_INITIATED zero-concat scatter-gather preadv restore across all
+     * immutable 4K shared blocks AND the single contiguous tail slab simultaneously, saturating
+     * Apple Silicon NVMe queue depth under RAII RestorePinGuard with full 128-bit checksum verification!
      */
     int restore_turn_iov_parallel(
         uint64_t key_hash,
@@ -831,39 +958,41 @@ public:
         uint32_t* out_token_count = nullptr)
     {
         if (!cache_ || !ring_.valid()) return -EINVAL;
-        if (n_blocks <= 1u || max_reader_threads <= 1u) {
+        const bool has_tail = (tail_iovs != nullptr && n_tail_iovs > 0u);
+        const size_t total_jobs = (has_tail ? 1u : 0u) + ((blocks != nullptr) ? n_blocks : 0u);
+        if (total_jobs <= 1u || max_reader_threads <= 1u) {
             return restore_turn_iov(
                 key_hash, expected_model_tag, expected_token_hash_lo, expected_token_hash_hi,
                 expected_token_count, blocks, n_blocks, tail_iovs, n_tail_iovs,
                 out_tail_bytes, out_token_count, false);
         }
 
-        if (tail_iovs && n_tail_iovs > 0u) join_key(key_hash);
+        if (has_tail) join_key(key_hash);
         if (blocks && n_blocks > 0u) {
             for (size_t b = 0u; b < n_blocks; ++b) join_block(blocks[b].block_hash);
         }
 
-        const auto t0 = std::chrono::steady_clock::now();
-        uint64_t total_read_bytes = 0ULL;
-        uint64_t tail_reads = 0ULL;
-
-        if (tail_iovs && n_tail_iovs > 0u) {
-            uint64_t tail_phys = 0ULL;
-            int rc = read_tail_iov_locked_offlock_(
-                key_hash, expected_model_tag, expected_token_hash_lo, expected_token_hash_hi,
-                expected_token_count, tail_iovs, n_tail_iovs, out_tail_bytes, out_token_count, &tail_phys);
-            if (rc != 0) return rc;
-            total_read_bytes += tail_phys;
-            tail_reads = 1ULL;
+        /* RAII RestorePinGuard: protect active restore chain + all full 4K blocks across parallel preads! */
+        RestorePinGuard pin_guard(cache_);
+        if (has_tail && key_hash != 0ULL) {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            (void)pin_guard.pin_chain(key_hash);
+        }
+        if (blocks && n_blocks > 0u) {
+            for (size_t b = 0u; b < n_blocks; ++b) {
+                (void)pin_guard.pin_block(blocks[b].block_hash);
+            }
         }
 
+        const auto t0 = std::chrono::steady_clock::now();
         const uint32_t n_thr = static_cast<uint32_t>(std::min<size_t>(
-            std::max<size_t>(1u, max_reader_threads), std::min<size_t>(n_blocks, 8u)));
-        const uint32_t inner_readers = (n_blocks >= 4u) ? 2u : ((n_blocks >= 2u) ? 4u : 8u);
-        std::atomic<size_t> next_blk{0u};
+            std::max<size_t>(1u, max_reader_threads), std::min<size_t>(total_jobs, 8u)));
+        const uint32_t inner_readers = (total_jobs >= 4u) ? 2u : ((total_jobs >= 2u) ? 4u : 8u);
+        std::atomic<size_t> next_job{0u};
         std::atomic<int> first_err{0};
-        std::atomic<uint64_t> blk_phys_sum{0ULL};
+        std::atomic<uint64_t> total_phys_sum{0ULL};
         std::atomic<uint64_t> blk_ok_cnt{0ULL};
+        std::atomic<uint64_t> tail_ok_cnt{0ULL};
 
         auto worker = [&]() {
 #ifdef __APPLE__
@@ -873,9 +1002,26 @@ public:
             uint8_t* local_bounce = nullptr;
             while (true) {
                 if (first_err.load(std::memory_order_acquire) != 0) break;
-                size_t b = next_blk.fetch_add(1u, std::memory_order_relaxed);
-                if (b >= n_blocks) break;
-                if (!blocks[b].iovs || blocks[b].n_iovs == 0u) continue;
+                const size_t j = next_job.fetch_add(1u, std::memory_order_relaxed);
+                if (j >= total_jobs) break;
+
+                if (has_tail && j == 0u) {
+                    uint64_t tail_phys = 0ULL;
+                    int trc = read_tail_iov_locked_offlock_(
+                        key_hash, expected_model_tag, expected_token_hash_lo, expected_token_hash_hi,
+                        expected_token_count, tail_iovs, n_tail_iovs, out_tail_bytes, out_token_count, &tail_phys);
+                    if (trc != 0) {
+                        int exp = 0;
+                        first_err.compare_exchange_strong(exp, trc);
+                        break;
+                    }
+                    total_phys_sum.fetch_add(tail_phys, std::memory_order_relaxed);
+                    tail_ok_cnt.fetch_add(1ULL, std::memory_order_relaxed);
+                    continue;
+                }
+
+                const size_t b = has_tail ? (j - 1u) : j;
+                if (!blocks || b >= n_blocks || !blocks[b].iovs || blocks[b].n_iovs == 0u) continue;
 
                 uint64_t want_bytes = 0ULL;
                 for (size_t i = 0u; i < blocks[b].n_iovs; ++i) want_bytes += blocks[b].iovs[i].len;
@@ -927,7 +1073,7 @@ public:
                 if (brc != 0) {
                     if (brc == -4) {
                         if (blk_corrupt) {
-                            (void)unlink(bpath);
+                            (void)be_ssd_stage_unlink(cache_, bpath);
                             known_block_remove_(blocks[b].block_hash);
                         }
                         {
@@ -944,7 +1090,7 @@ public:
                     int exp = 0; first_err.compare_exchange_strong(exp, brc);
                     break;
                 }
-                blk_phys_sum.fetch_add(phys, std::memory_order_relaxed);
+                total_phys_sum.fetch_add(phys, std::memory_order_relaxed);
                 blk_ok_cnt.fetch_add(1ULL, std::memory_order_relaxed);
             }
             if (local_bounce) (void)munmap(local_bounce, BE_SSD_IO_CHUNK);
@@ -959,8 +1105,9 @@ public:
         if (rc != 0) return rc;
 
         const uint64_t blk_reads = blk_ok_cnt.load(std::memory_order_relaxed);
-        total_read_bytes += blk_phys_sum.load(std::memory_order_relaxed);
-        {
+        const uint64_t tail_reads = tail_ok_cnt.load(std::memory_order_relaxed);
+        const uint64_t total_read_bytes = total_phys_sum.load(std::memory_order_relaxed);
+        if (blk_reads > 0ULL) {
             std::lock_guard<std::mutex> clk(cache_mu_);
             cache_->block_hits += blk_reads;
         }
@@ -1134,7 +1281,11 @@ private:
             return 0;
         }
 
-        /* 2. Disk-backed dedup check (exact BE_SSD_BLK_MAGIC / BE_SSD_BLK_VERSION verification). */
+        uint64_t payload_bytes = 0ULL;
+        for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += static_cast<uint64_t>(iovs[i].len);
+        if (payload_bytes == 0ULL) return 0;
+
+        /* 2. Disk-backed dedup check (exact BE_SSD_BLK_MAGIC / BE_SSD_BLK_VERSION / payload_bytes check). */
         char bpath[592];
         be_ssd_block_path(cache_, block_hash, bpath, sizeof(bpath));
         int old_fd = open(bpath, O_RDONLY);
@@ -1146,16 +1297,13 @@ private:
                 existing.magic == BE_SSD_BLK_MAGIC &&
                 existing.version == BE_SSD_BLK_VERSION &&
                 existing.block_hash == block_hash &&
+                existing.payload_bytes == payload_bytes &&
                 (model_tag == 0ULL || existing.model_tag == model_tag)) {
                 known_block_insert_(block_hash, model_tag);
                 ++(*out_dedup_hits);
                 return 0;
             }
         }
-
-        uint64_t payload_bytes = 0ULL;
-        for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += static_cast<uint64_t>(iovs[i].len);
-        if (payload_bytes == 0ULL) return 0;
 
         be_ssd_blk_hdr_t bh{};
         bh.magic         = BE_SSD_BLK_MAGIC;
@@ -1209,6 +1357,7 @@ private:
         known_block_insert_(block_hash, model_tag, ssd_flags);
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
+            cache_->blocks_bytes += written_aligned;
             cache_->block_writes++;
         }
         ++(*out_blk_writes);
@@ -3624,12 +3773,12 @@ public:
         return ticket;
     }
 
-    /* Synchronous in-place recycled write (0 unlink, 0 open(O_CREAT)!). */
+    /* Synchronous in-place recycled write (0 unlink, 0 open(O_CREAT), targeted key hazard wait only!). */
     int put_slab_iov(const BeMFlashRecyclerPutReq& req) {
         if (slabs_.empty() || !req.iovs || req.n_iovs == 0u || !be_ssd_valid_codec_flags(req.ssd_flags)) {
             return -EINVAL;
         }
-        drain_all();
+        join_key(req.key_hash);
         AsyncPutJob job{};
         job.key_hash      = req.key_hash;
         job.parent_hash   = req.parent_hash;
@@ -3643,9 +3792,22 @@ public:
         return execute_put_job_(job);
     }
 
+    bool has_key_in_flight(uint64_t key_hash) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return is_key_in_flight_locked_(key_hash);
+    }
+
     void join_key(uint64_t key_hash) {
         std::unique_lock<std::mutex> lk(q_mu_);
         done_cv_.wait(lk, [this, key_hash]() { return !is_key_in_flight_locked_(key_hash); });
+    }
+
+    void join_ticket(uint64_t ticket) {
+        if (ticket == 0ULL) return;
+        std::unique_lock<std::mutex> lk(q_mu_);
+        done_cv_.wait(lk, [this, ticket]() {
+            return completed_seq_ >= ticket || (stop_ && q_count_ == 0u && !active_job_present_);
+        });
     }
 
     void drain_all() {
@@ -4003,12 +4165,16 @@ private:
         hdr.reserved      = job.ssd_flags;
 
         uint64_t sum_lo = 0ULL, sum_hi = 0ULL, written_aligned = 0ULL;
-        int rc = be_ssd_stream_write_single_pass_flags(
-            target_fd, write_ring_.slot_ptr(0u), &hdr, sizeof(hdr),
-            offsetof(be_ssd_entry_hdr_t, payload_sum_lo),
-            offsetof(be_ssd_entry_hdr_t, payload_sum_hi),
-            job.iovs.data(), job.iovs.size(), payload_bytes, job.ssd_flags,
-            &sum_lo, &sum_hi, &written_aligned);
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> wlk(write_bounce_mu_);
+            rc = be_ssd_stream_write_single_pass_flags(
+                target_fd, write_ring_.slot_ptr(0u), &hdr, sizeof(hdr),
+                offsetof(be_ssd_entry_hdr_t, payload_sum_lo),
+                offsetof(be_ssd_entry_hdr_t, payload_sum_hi),
+                job.iovs.data(), job.iovs.size(), payload_bytes, job.ssd_flags,
+                &sum_lo, &sum_hi, &written_aligned);
+        }
 
         {
             std::lock_guard<std::mutex> lk(meta_mu_);
@@ -4112,6 +4278,7 @@ private:
     uint32_t num_readers_ = 4u;
 
     BeMmapBounceRing write_ring_;
+    std::mutex write_bounce_mu_;
     std::mutex read_bounce_mu_;
 
     mutable std::mutex meta_mu_;

@@ -11,6 +11,9 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+/* On macOS metal_bridge.m has the real functions, so this file is empty there. */
+#if !defined(__APPLE__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN)
+
 #if defined(__linux__)
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -22,6 +25,8 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
+#elif defined(_WIN32)
+#define _CRT_SECURE_NO_WARNINGS /* plain C calls such as getenv, as on the other systems */
 #endif
 
 #include <string.h>
@@ -143,21 +148,31 @@ static uint32_t write_label_str(const char *label, uint8_t *out_buf, size_t out_
  * Cross-Platform Engine V2 Bridge + Automatic V2-over-V1 Spark Adapter
  * ============================================================================ */
 
-#if defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN)
+#if defined(__linux__) || defined(_WIN32) || defined(BE_STUB_ENABLE_POSIX_DLOPEN)
 
 #include <ctype.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#if defined(_WIN32)
+#include "../../../native/include/win32/be_win32_dl.h"
+#define mkdir be_win32_mkdir
+#define stat _stat64 /* the plain one fails on files over 2 GB */
+#define BE_SPARK_LIB     "bloodengine_cuda_spark.dll"
+#define BE_BLACKWELL_LIB "bloodengine_cuda_blackwell.dll"
+#else
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/resource.h>
 #include <unistd.h>
+#define BE_SPARK_LIB     "libbloodengine_cuda_spark.so"
+#define BE_BLACKWELL_LIB "libbloodengine_cuda_blackwell.so"
+#endif
 
 #include "../../../native/cuda/spark/spark_engine.h"
 
@@ -197,6 +212,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef int32_t  (*fn_be_v2_prefill_part)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, uint32_t, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
+typedef int32_t  (*fn_be_v2_step_batch)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const uint32_t *, int32_t *, uint32_t *, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
@@ -242,6 +258,7 @@ typedef struct BeStubApi {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_prefill_part v2_prefill_part;
+    fn_be_v2_step_batch v2_step_batch;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
@@ -280,6 +297,7 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_prefill_part v2_prefill_part;
+    fn_be_v2_step_batch v2_step_batch;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
@@ -347,6 +365,9 @@ static int mkdir_p_dir(const char *dir) {
     size_t len = strlen(dir);
     if (len >= sizeof(tmp)) return -1;
     memcpy(tmp, dir, len + 1u);
+#if defined(_WIN32)
+    for (size_t i = 0u; i < len; i++) if (tmp[i] == '\\') tmp[i] = '/';
+#endif
     while (len > 1u && tmp[len - 1u] == '/') {
         tmp[--len] = '\0';
     }
@@ -399,6 +420,9 @@ uint64_t be_metal_phys_footprint_bytes(void) {
         if (rss_bytes > 0ULL) return rss_bytes;
     }
 #endif
+#if defined(_WIN32)
+    return be_win32_process_rss_bytes();
+#else
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
     if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
@@ -409,6 +433,7 @@ uint64_t be_metal_phys_footprint_bytes(void) {
 #endif
     }
     return 0ULL;
+#endif
 }
 
 /* ============================================================================
@@ -661,20 +686,77 @@ static int32_t sample_logits_f32(
  * Dynamic Library Discovery & Dual-Mode (V2 / V1->V2 Adapter) Binding
  * ============================================================================ */
 
-static int32_t bind_one_lib_locked(const char *path) {
-    if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
+/* The part of a path after its last folder. */
+static const char *path_file_name(const char *path) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) {
+#if defined(_WIN32)
+        if (*p == '\\' || *p == ':') name = p + 1;
+#endif
+        if (*p == '/') name = p + 1;
+    }
+    return name;
+}
+
+/* Expand leading $ORIGIN or ~/ so dlopen works reliably across Linux loaders and ~/.bloodengine/lib. */
+static const char *be_stub_expand_path(const char *path, char *buf, size_t buf_cap) {
+    if (!path || !buf || buf_cap < 4u) return path;
+#if defined(__linux__)
+    if (strncmp(path, "$ORIGIN", 7u) == 0 && (path[7] == '/' || path[7] == '\0')) {
+        char exe_buf[PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (n > 0) {
+            exe_buf[n] = '\0';
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                if (slash == exe_buf) exe_buf[1] = '\0';
+                else *slash = '\0';
+                int w = snprintf(buf, buf_cap, "%s%s", exe_buf, path + 7);
+                if (w > 0 && (size_t)w < buf_cap) return buf;
+            }
+        }
+    }
+#elif defined(_WIN32)
+    if (strncmp(path, "$ORIGIN", 7u) == 0 && (path[7] == '/' || path[7] == '\0')) {
+        char exe_buf[PATH_MAX];
+        if (be_win32_exe_path(exe_buf, sizeof(exe_buf)) > 0) {
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                if (slash == exe_buf) exe_buf[1] = '\0';
+                else *slash = '\0';
+                int w = snprintf(buf, buf_cap, "%s%s", exe_buf, path + 7);
+                if (w > 0 && (size_t)w < buf_cap) return buf;
+            }
+        }
+    }
+#endif
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        const char *home = getenv("HOME");
+#if defined(_WIN32)
+        if (!home || home[0] == '\0') home = getenv("USERPROFILE");
+#endif
+        if (home && home[0] != '\0') {
+            int w = snprintf(buf, buf_cap, "%s%s", home, path + 1);
+            if (w > 0 && (size_t)w < buf_cap) return buf;
+        }
+    }
+    return path;
+}
+
+static int32_t bind_one_lib_locked(const char *raw_path) {
+    if (!raw_path || raw_path[0] == '\0') return BE_ERR_INVALID_ARG;
+    char expanded_buf[PATH_MAX];
+    const char *path = be_stub_expand_path(raw_path, expanded_buf, sizeof(expanded_buf));
     void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (!h) return BE_ERR_UNAVAILABLE;
 
     /* Only the file name says which CUDA library this is; a folder may be called anything. */
-    const char *slash = strrchr(path, '/');
-    const char *file_name = slash ? slash + 1 : path;
+    const char *file_name = path_file_name(path);
     int is_blackwell = contains_icase(file_name, "blackwell");
     int is_spark = contains_icase(file_name, "spark");
     int is_metal = contains_icase(path, "metal");
     /* The file's own name decides, so a folder called "spark" or "blackwell" can't. */
-    const char *base = strrchr(path, '/');
-    int is_vulkan = contains_icase(base ? base + 1 : path, "vulkan");
+    int is_vulkan = contains_icase(file_name, "vulkan");
 
     /* Mode 1: Direct C ABI v2 */
     fn_be_v2_abi_version p_abi = NULL;
@@ -732,6 +814,7 @@ static int32_t bind_one_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
         BE_LOAD_SYM(next_api.v2_context_tokens, h, "be_engine_v2_context_tokens");
         BE_LOAD_SYM(next_api.v2_prefill_part, h, "be_engine_v2_prefill_part");
+        BE_LOAD_SYM(next_api.v2_step_batch, h, "be_engine_v2_step_batch");
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         BE_LOAD_SYM(next_api.v2_set_prefix_controls, h, "be_engine_v2_set_prefix_controls");
         BE_LOAD_SYM(next_api.v2_unload, h, "be_engine_v2_unload");
@@ -781,13 +864,12 @@ static int32_t bind_one_lib_locked(const char *path) {
 /* libbloodengine_cuda_blackwell.so holds kernels only. The engine that calls them on every CUDA
  * card (be_engine_v2_*) is in libbloodengine_cuda_spark.so, which the same build puts next to it. */
 static int32_t try_bind_stub_lib_locked(const char *path) {
-    static const char kKernels[] = "libbloodengine_cuda_blackwell.so";
-    static const char kEngine[] = "libbloodengine_cuda_spark.so";
+    static const char kKernels[] = BE_BLACKWELL_LIB;
+    static const char kEngine[] = BE_SPARK_LIB;
     int32_t rc = bind_one_lib_locked(path);
     if (rc != BE_ERR_ABI_MISMATCH) return rc;
 
-    const char *slash = strrchr(path, '/');
-    const char *file_name = slash ? slash + 1 : path;
+    const char *file_name = path_file_name(path);
     if (strcmp(file_name, kKernels) != 0) return rc;
     char sibling[PATH_MAX];
     int w = snprintf(sibling, sizeof(sibling), "%.*s%s", (int)(file_name - path), path, kEngine);
@@ -837,11 +919,15 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         return BE_OK;
     }
 
-    /* 3. Executable-relative paths (Linux /proc/self/exe) */
-#if defined(__linux__)
+    /* 3. Executable-relative paths (Linux /proc/self/exe, Windows GetModuleFileNameW) */
+#if defined(__linux__) || defined(_WIN32)
     {
         char exe_buf[PATH_MAX];
+#if defined(_WIN32)
+        int n = be_win32_exe_path(exe_buf, sizeof(exe_buf));
+#else
         ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+#endif
         if (n > 0) {
             exe_buf[n] = '\0';
             char *slash = strrchr(exe_buf, '/');
@@ -852,11 +938,19 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
                     *slash = '\0';
                 }
                 static const char *kExeSuffixes[] = {
-                    "libbloodengine_cuda_spark.so",
-                    "../native/cuda/build/libbloodengine_cuda_spark.so",
-                    "../build/libbloodengine_cuda_spark.so",
-                    "libbloodengine_cuda_blackwell.so",
-                    "../native/cuda/build/libbloodengine_cuda_blackwell.so",
+                    BE_SPARK_LIB,
+                    "../lib/" BE_SPARK_LIB,
+                    "../lib/bloodengine/" BE_SPARK_LIB,
+                    "../native/cuda/build/" BE_SPARK_LIB,
+                    "../build/" BE_SPARK_LIB,
+                    "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+                    "build/" BE_SPARK_LIB,
+                    BE_BLACKWELL_LIB,
+                    "../lib/" BE_BLACKWELL_LIB,
+                    "../lib/bloodengine/" BE_BLACKWELL_LIB,
+                    "../native/cuda/build/" BE_BLACKWELL_LIB,
+                    "native/cuda/build/" BE_BLACKWELL_LIB,
+                    "build/" BE_BLACKWELL_LIB,
                 };
                 for (size_t i = 0u; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
                     char cand[PATH_MAX];
@@ -873,17 +967,43 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
     }
 #endif
 
-    /* 4. Standard CWD & system fallback paths */
+    /* 3b. User install root ($BLOODENGINE_HOME/lib and ~/.bloodengine/lib) */
+    {
+        const char *be_home = getenv("BLOODENGINE_HOME");
+        const char *home = getenv("HOME");
+        static const char *kUserLibs[] = {
+            BE_SPARK_LIB,
+            BE_BLACKWELL_LIB,
+        };
+        for (size_t i = 0u; i < sizeof(kUserLibs) / sizeof(kUserLibs[0]); i++) {
+            char cand[PATH_MAX];
+            if (be_home && be_home[0] != '\0') {
+                int w = snprintf(cand, sizeof(cand), "%s/lib/%s", be_home, kUserLibs[i]);
+                if (w > 0 && (size_t)w < sizeof(cand) && try_bind_stub_lib_locked(cand) == BE_OK) {
+                    pthread_mutex_unlock(&g_stub_lock);
+                    return BE_OK;
+                }
+            }
+            if (home && home[0] != '\0') {
+                int w = snprintf(cand, sizeof(cand), "%s/.bloodengine/lib/%s", home, kUserLibs[i]);
+                if (w > 0 && (size_t)w < sizeof(cand) && try_bind_stub_lib_locked(cand) == BE_OK) {
+                    pthread_mutex_unlock(&g_stub_lock);
+                    return BE_OK;
+                }
+            }
+        }
+    }
+
+    /* 4. System locations. Only fixed places, not the folder the program is started from. */
     static const char *kFallbackPaths[] = {
-        "./native/cuda/build/libbloodengine_cuda_spark.so",
-        "./build/libbloodengine_cuda_spark.so",
-        "../../native/cuda/build/libbloodengine_cuda_spark.so",
-        "/usr/local/lib/libbloodengine_cuda_spark.so",
-        "libbloodengine_cuda_spark.so",
-        "./native/cuda/build/libbloodengine_cuda_blackwell.so",
-        "./build/libbloodengine_cuda_blackwell.so",
-        "/usr/local/lib/libbloodengine_cuda_blackwell.so",
-        "libbloodengine_cuda_blackwell.so",
+#if !defined(_WIN32)
+        "/usr/local/lib/" BE_SPARK_LIB,
+#endif
+        BE_SPARK_LIB,
+#if !defined(_WIN32)
+        "/usr/local/lib/" BE_BLACKWELL_LIB,
+#endif
+        BE_BLACKWELL_LIB,
     };
     for (size_t i = 0u; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
         if (try_bind_stub_lib_locked(kFallbackPaths[i]) == BE_OK) {
@@ -1060,6 +1180,7 @@ uint64_t be_metal_v2_create(
         slot->v2_batch_slots = api.v2_batch_slots;
         slot->v2_context_tokens = api.v2_context_tokens;
         slot->v2_prefill_part = api.v2_prefill_part;
+        slot->v2_step_batch = api.v2_step_batch;
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
         slot->v2_set_prefix_controls = api.v2_set_prefix_controls;
         slot->v2_unload = api.v2_unload;
@@ -1862,6 +1983,32 @@ int32_t be_metal_v2_prefill_part(
     return rc;
 }
 
+int32_t be_metal_v2_step_batch(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    int32_t rc = slot ? BE_ERR_UNSUPPORTED : BE_ERR_INVALID_ARG;
+    if (slot && slot->mode == BE_STUB_MODE_V2 && slot->v2_step_batch) {
+        rc = slot->v2_step_batch(slot->v2_eng, slot_count, session_ids, last_tokens, max_out, out_tokens, out_counts,
+            out_logits_f32, vocab_cap, out_vocab_len, out_stats);
+    }
+    if (out_stats && rc != BE_OK) out_stats->status_code = rc;
+    if (slot) release_slot(slot);
+    return rc;
+}
+
 uint32_t be_metal_v2_context_tokens(uint64_t handle) {
     BeStubHandleSlot *slot = acquire_slot(handle);
     if (!slot) return 0u;
@@ -2275,6 +2422,27 @@ int32_t be_metal_v2_prefill_part(
     return BE_ERR_UNSUPPORTED;
 }
 
+int32_t be_metal_v2_step_batch(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+) {
+    (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)max_out;
+    (void)out_tokens; (void)out_counts; (void)out_logits_f32; (void)vocab_cap;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+    return BE_ERR_UNSUPPORTED;
+}
+
 uint32_t be_metal_v2_context_tokens(uint64_t handle) {
     (void)handle;
     return 0u;
@@ -2363,3 +2531,5 @@ int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_
 }
 
 #endif /* defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */
+
+#endif /* !defined(__APPLE__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */

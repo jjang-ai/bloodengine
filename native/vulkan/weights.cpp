@@ -41,23 +41,85 @@ bool wide_reads(const Matrix& m) {
     return on && ((m.fmt == FMT_BF16 && m.K % 8 == 0) || (m.fmt == FMT_AFFINE && m.bits == 4 && m.gs % 32 == 0));
 }
 
+static bool expert_splitk_ok(const Context& ctx, const Matrix& m, uint32_t rows) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_EXPERT_SPLITK", 1) != 0;
+    if (!on) return false;
+    const uint32_t gx = (rows + 3u) / 4u;
+    if (gx > ctx.max_groups_x()) return false;
+    if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
+    if (m.fmt == FMT_AFFINE && m.K % m.gs == 0) {
+        if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
+    }
+    return false;
+}
+
+bool splitk_reads(const Matrix& m) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_SPLITK", 1) != 0;
+    if (!on) return false;
+    if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && m.K % m.gs == 0) {
+        if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 6 && m.gs >= 16 && m.gs % 16 == 0 && m.K % 64 == 0) return true;
+        if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
+    }
+    return false;
+}
+
+bool coopmat_reads(const Context& ctx, const Matrix& m, uint32_t M) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0;
+    static const uint32_t min_m = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_MIN_M", 16));
+    if (!on || !ctx.coopmat_ready || M < min_m || (m.K % 32u) != 0u) return false;
+    if (m.fmt == FMT_BF16 || m.fmt == FMT_F16) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && (m.K % m.gs) == 0u) {
+        if (m.bits == 4 && m.gs >= 32 && (m.gs % 32u) == 0u) return true;
+        if (m.bits == 6 && m.gs >= 16 && (m.gs % 16u) == 0u && (m.K % 64u) == 0u) return true;
+        if (m.bits == 8 && m.gs >= 16 && (m.gs % 16u) == 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
-    const PipeId pipe = wide_reads(m) ? PIPE_LINEAR_WIDE : PIPE_LINEAR;
+    const bool use_cm = coopmat_reads(ctx, m, M);
+    const bool wide = wide_reads(m);
+    const bool splitk = splitk_reads(m);
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
         /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
         const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
         const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        const uint32_t gx_cm = (p.rows + 63u) / 64u;
+        const uint32_t gx_sk = (p.rows + 3u) / 4u;
+        if (use_cm && gx_cm <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_cm, (M + 63u) / 64u);
+        } else if (splitk && gx_sk <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
+        } else {
+            ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        }
     }
     if (m.bias.buf) {
         ctx.compute_barrier(cb);
         const uint32_t pc[2] = {M, m.N};
         ctx.dispatch(cb, pool, PIPE_ADD_BIAS, {&y, &m.bias}, pc, sizeof(pc), (m.N + 63) / 64, M);
+    }
+}
+
+void record_expert_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
+                          const Buf& x, const Buf& y, const Buf& expert_ids,
+                          uint32_t M, uint32_t chosen, uint32_t rows, bool x_per_choice) {
+    const bool use_sk = expert_splitk_ok(ctx, m, rows);
+    const PipeId pipe = use_sk ? PIPE_EXPERT_LINEAR_SPLITK : PIPE_EXPERT_LINEAR;
+    const uint32_t gx = use_sk ? (rows + 3u) / 4u : (rows + 63u) / 64u;
+    for (const auto& p : m.parts) {
+        const uint32_t pc[13] = {M * chosen, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen, x_per_choice ? 1u : 0u};
+        const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
+        const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
+        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y, &expert_ids}, pc, sizeof(pc), gx, M * chosen);
     }
 }
 

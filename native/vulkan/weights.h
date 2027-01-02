@@ -28,6 +28,9 @@ struct Matrix {
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale = 1.0f);
+void record_expert_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
+                          const Buf& x, const Buf& y, const Buf& expert_ids,
+                          uint32_t M, uint32_t chosen, uint32_t rows, bool x_per_choice);
 
 /* These throw std::invalid_argument for a tensor that is missing, has another shape or a type we can't compute,
  * and mark what they read as used. `base` is a name without ".weight". The caller frees the result. */

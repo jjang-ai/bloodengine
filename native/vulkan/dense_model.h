@@ -31,6 +31,8 @@ public:
     uint32_t max_context() const { return max_seq_; }
     uint32_t max_slots() const { return static_cast<uint32_t>(slots_.size()); }
     uint32_t max_rows() const { return cap_; }
+    /* Rows the next piece of a prompt should have, so that no single submission runs long on this device. */
+    uint32_t prompt_rows() const { return prompt_rows_; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     const be_device_info_t& device() const { return ctx_.info; }
 
@@ -67,6 +69,8 @@ private:
     uint64_t kv_bytes_ = 0;
     uint32_t sets_fixed_ = 0;
     bool replay_ = true;
+    bool fixed_rows_ = false; /* BE_PREFILL_CHUNK is set: pieces always have that size */
+    uint32_t prompt_rows_ = 0;
     bool norm_in_ = true, norm_out_ = false, qk_norm_whole_ = false, gelu_ = false;
     uint32_t norm_offset_ = 0; /* 1: the files hold norm weights minus one (Gemma 3) */
     bool kv_fp16_ = false; /* BE_VULKAN_KV_FP16=1: 2 bytes per K/V value instead of 4 */
@@ -80,6 +84,7 @@ private:
     std::map<uint32_t, Recorded> recorded_;
 
     void release();
+    void pace(uint32_t rows, double slowest_ms);
     void load(const std::string& dir, uint32_t max_context, uint32_t max_slots);
     void open_slot(uint32_t slot);
     void record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M);

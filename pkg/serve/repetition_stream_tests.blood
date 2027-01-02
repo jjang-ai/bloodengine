@@ -172,6 +172,8 @@ test "repetition CPU slot remains separate from CUDA sampled group" {
                     .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
                 },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } },
+                // Chats drawn on the CPU may ask for their scores together; this engine can't.
+                .DecodeBatch { vocab_cap, .. } if vocab_cap > 0u32 => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
                 .DecodeBatch { session_ids, .. } => {
                     groups += 1u32
                     if session_ids.contains(cpu_session) { wrong_groups += 1u32 }
