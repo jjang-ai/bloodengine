@@ -482,6 +482,13 @@ int main() {
         linear(t, FMT_AFFINE, 8, 1, 67, 192, 32);    /* the layout Q8_0 files are loaded into */
         linear(t, FMT_AFFINE, 8, 7, 67, 320, 32);
         linear(t, FMT_AFFINE, 8, 5, 67, 192, 16);
+        linear(t, FMT_F16,  0, 5, 67, 136, 0);       /* splitk FP16, TM=4 + tail */
+        linear(t, FMT_F16,  0, 1, 13, 136, 0);       /* splitk FP16, M=1 odd N */
+        linear(t, FMT_F16,  0, 5, 19, 520, 0);       /* splitk FP16 multi-wrap (v > 32) */
+        linear(t, FMT_AFFINE, 6, 5, 67, 192, 16);    /* splitk Q6_K (gs=16), TM=4 + tail */
+        linear(t, FMT_AFFINE, 6, 1, 13, 128, 32);    /* splitk 6-bit (gs=32), M=1 odd N */
+        linear(t, FMT_AFFINE, 6, 5, 19, 2112, 16);   /* splitk Q6_K multi-wrap (chunks64 > 32) */
+        linear(t, FMT_AFFINE, 6, 2, 13, 96, 32);     /* 6-bit K % 64 != 0 scalar fallback */
         linear(t, FMT_BF16, 0, 5, 67, 136, 0);       /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */
