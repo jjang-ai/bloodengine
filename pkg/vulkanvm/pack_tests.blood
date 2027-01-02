@@ -1,0 +1,194 @@
+// Ported from Vulkan-VM tests/storage_pack_test.cpp (round-trip, checksum
+// corruption, width mismatch, hash identity) plus Blood-side additions:
+// standard hash vectors, alignment properties, hashless (W0) packs.
+
+namespace vulkanvm
+
+/// Copy a fixed-size array into a Vec (array literals do not coerce).
+fn to_vec<T: Copy>(arr: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.new()
+    for x in arr { out.push(x) }
+    out
+}
+
+/// Unwrap an expected-successful parse; a .Err trips the assert.
+fn must_parse(move r: Result<(PackHeader, Vec<ShardEntry>), PackErr>) -> (PackHeader, Vec<ShardEntry>) {
+    assert r is .Ok(_)
+    match move r {
+        .Ok(ht) => ht
+        .Err(_) => (header_default(), Vec.new())
+    }
+}
+
+/// Unwrap an expected-successful shard read; a .None trips the assert.
+fn must_read(move r: Option<Vec<u8>>) -> Vec<u8> {
+    assert r is .Some(_)
+    match move r {
+        .Some(v) => v
+        .None => Vec.new()
+    }
+}
+
+/// Deterministic filler matching the C++ fill(v, seed) role.
+fn fill_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        v.push(((seed + i * 31) & 0xff).to_u8())
+        i += 1
+    }
+    v
+}
+
+fn shard(id: u64, n: u64, seed: u64) -> ShardInput {
+    ShardInput { id, data: fill_bytes(n, seed) }
+}
+
+// --- 1. Round-trip: serialize, parse, read back every blob, verify hashes.
+test "pack round trip preserves blobs and layout" {
+    let spec = spec_default()
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(shard(7, 512, 1))
+    shards.push(shard(9, 4096, 2))
+    shards.push(shard(11, 5000, 3))
+    shards.push(shard(13, 0, 4))
+    let bytes = serialize(spec, 20, shards)
+    let (hdr, table) = must_parse(parse(spec, bytes))
+    assert hdr.magic == PACK_MAGIC
+    assert hdr.version == PACK_VERSION
+    assert hdr.flags == spec.flags()
+    assert hdr.shard_log2 == 20
+    assert hdr.shard_count == 4
+    // Blobs are 4 KiB-aligned: data_offset and every blob offset.
+    assert hdr.data_offset % BLOB_ALIGN == 0
+    let i: u64 = 0
+    while i < table.len() {
+        assert table[i].offset % BLOB_ALIGN == 0
+        assert table[i].id == shards[i].id
+        assert table[i].size == shards[i].data.len()
+        assert verify_shard(spec, bytes, table[i])
+        let blob = must_read(read_shard(bytes, table[i]))
+        assert blob.len() == shards[i].data.len()
+        assert blob == shards[i].data
+        i += 1
+    }
+    // Zero-size blob at the end still round-trips.
+    assert table[3].size == 0
+}
+
+// --- 2. Corrupted byte must change the checksum.
+test "corrupted blob byte fails verification" {
+    let spec = spec_default()
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(shard(1, 1024, 42))
+    let bytes = serialize(spec, 20, shards)
+    let (_, table) = parse(spec, bytes)?
+    assert verify_shard(spec, bytes, table[0])
+    // Flip one byte inside the blob region.
+    let blob_off = table[0].offset
+    let corrupted: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if i == blob_off + 100 {
+            corrupted.push((bytes[i] ^ 0xff))
+        } else {
+            corrupted.push(bytes[i])
+        }
+        i += 1
+    }
+    assert !verify_shard(spec, corrupted, table[0])
+}
+
+// --- 3. Width mismatch is a clean error, never silent corruption.
+test "width mismatch between spec and file is rejected" {
+    let one: Vec<ShardInput> = Vec.new()
+    one.push(shard(1, 512, 5))
+    let bytes = serialize(spec_small(), 20, one)
+    // The default spec (64-bit offsets) must refuse a 32-bit-offset file.
+    assert parse(spec_default(), bytes) is .Err(PackErr.BadFlags)
+}
+
+// --- 4. Hash identity: standard vectors + stability across calls.
+test "checksums match standard test vectors" {
+    let a: [u8] = "a"
+    // FNV-1a 32/64 of "a".
+    assert fnv1a32(a, 2166136261) == 0xE40C292C
+    // NOTE: the C++ fnv1a64 seed is 1469598103934665603 - the standard FNV-1a
+    // 64-bit basis (14695981039346656037) with a truncated last digit. The
+    // port preserves it bit-for-bit for on-disk pack parity; flagged here so
+    // nobody "fixes" one side without the other.
+    assert fnv1a64(a, 1469598103934665603) == 0x44BD8AD473CD9906
+    // CRC-32 of "123456789".
+    let digits: [u8] = "123456789"
+    assert crc32(digits) == 0xCBF43926
+    // Stability: identical input, identical output.
+    let data = fill_bytes(4096, 7)
+    assert fnv1a64(data, 1469598103934665603) == fnv1a64(data, 1469598103934665603)
+    assert fnv1a32(data, 2166136261) == fnv1a32(data, 2166136261)
+    assert crc32(data) == crc32(data)
+}
+
+// --- 5. Hashless packs (HashId.None -> W0 hash column).
+test "hashless pack omits the hash column and still round trips" {
+    let spec = PackSpec { offset_w: .W64, size_w: .W32, id_w: .W32, hash_id: HashId.None }
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(shard(3, 256, 9))
+    let bytes = serialize(spec, 20, shards)
+    let (hdr, table) = must_parse(parse(spec, bytes))
+    assert hash_width(hdr.flags) == FieldWidth.W0
+    assert table[0].hash == 0
+    // Row bytes shrink by the missing 8-byte hash column.
+    assert spec.row_bytes() == 4 + 8 + 4
+    let blob = must_read(read_shard(bytes, table[0]))
+    assert blob == shards[0].data
+}
+
+// --- 6. Truncation and bad magic are clean errors.
+test "truncated and bad magic inputs are rejected" {
+    let spec = spec_default()
+    let one: Vec<ShardInput> = Vec.new()
+    one.push(shard(1, 512, 5))
+    let bytes = serialize(spec, 20, one)
+    assert parse(spec, []) is .Err(PackErr.Truncated)
+    let short: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 20 {
+        short.push(bytes[i])
+        i += 1
+    }
+    assert parse(spec, short) is .Err(PackErr.Truncated)
+    // Corrupt the magic.
+    let bad: Vec<u8> = Vec.new()
+    i = 0
+    while i < bytes.len() {
+        if i < 4 {
+            bad.push(0)
+        } else {
+            bad.push(bytes[i])
+        }
+        i += 1
+    }
+    assert parse(spec, bad) is .Err(PackErr.BadMagic)
+}
+
+// --- 7. Property: random shard rosters round-trip with verified layout.
+test "property: random pack rosters round trip" (seed: u64, mut t: std.Tape) {
+    let spec = spec_default()
+    let shards: Vec<ShardInput> = Vec.new()
+    for _ in 0..t.pick(12) {
+        shards.push(shard(t.pick(65536), t.pick(3000), t.pick(4096)))
+    }
+    let bytes = serialize(spec, 20, shards)
+    let (hdr, table) = must_parse(parse(spec, bytes))
+    assert hdr.shard_count == shards.len()
+    assert table.len() == shards.len()
+    let i: u64 = 0
+    while i < table.len() {
+        assert table[i].offset % BLOB_ALIGN == 0
+        assert table[i].id == shards[i].id
+        assert verify_shard(spec, bytes, table[i])
+        let blob = must_read(read_shard(bytes, table[i]))
+        assert blob == shards[i].data
+        i += 1
+    }
+}
