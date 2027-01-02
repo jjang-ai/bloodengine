@@ -7730,6 +7730,18 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     let get_fc_s = std.text.from_utf8_lossy(r_get_fc.body)
     assert r_get_fc.status == 200u16 && get_fc_s.contains("\"type\":\"reasoning\"") && get_fc_s.contains("\"type\":\"function_call\"")
 
+    // The public nonstream create and GET return the same reasoning/tool IDs.
+    let fc_post = std.json.Cursor.new(r_resp_fc.body)
+    let fc_get = std.json.Cursor.new(r_get_fc.body)
+    let .Some(fc_po) = (fc_post.get_field("output") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let .Some(fc_go) = (fc_get.get_field("output") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let fc_post_raw = fc_po.raw() catch { std.json.Bad { .. } => [] }
+    let fc_get_raw = fc_go.raw() catch { std.json.Bad { .. } => [] }
+    assert !fc_post_raw.is_empty() && raw_slice_eq(fc_post_raw, fc_get_raw)
+    let .Some(fc_pt) = (fc_post.get_field("created_at") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let .Some(fc_gt) = (fc_get.get_field("created_at") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    assert (fc_pt.as_i64() catch { std.json.Bad { .. } => 0i64 }) == (fc_gt.as_i64() catch { std.json.Bad { .. } => -1i64 })
+
     let chained_prompt = ""
     let r_chain_fc = dispatch_http_request_with(
         mut st_a,
@@ -10394,4 +10406,69 @@ test "multi-choice chat SSE reconstructs each choice's tool calls" {
             ci += 1u64
         }
     }
+}
+
+test "stored responses preserve nonstream output item identity" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "identity-test", allow_stub_placeholders: true })
+    for input in ["one", "two"] {
+        let made = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":${std.json.encode(input)},\"store\":true}", [], true))
+        assert made.status == 200u16
+        let post = std.json.Cursor.new(made.body)
+        let rid = json_str_or_empty(post, "id")
+        let .Some(po) = (post.get_field("output") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let .Some(pi) = (po.next_elem() catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let item_id = json_str_or_empty(pi, "id")
+        assert item_id.starts_with("msg_")
+        let saved = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${rid}", "", [], true))
+        assert saved.status == 200u16
+        let retrieved = std.json.Cursor.new(saved.body)
+        assert json_str_or_empty(retrieved, "id") == rid
+        let .Some(go) = (retrieved.get_field("output") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let .Some(gi) = (go.next_elem() catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        assert json_str_or_empty(gi, "id") == item_id
+    }
+}
+
+test "stored responses preserve nonstream creation timestamp" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "identity-test", allow_stub_placeholders: true })
+    let made = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"one\",\"store\":true}", [], true))
+    assert made.status == 200u16
+    let post = std.json.Cursor.new(made.body)
+    let rid = json_str_or_empty(post, "id")
+    let saved = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${rid}", "", [], true))
+    assert saved.status == 200u16
+    let .Some(post_time) = (post.get_field("created_at") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let .Some(get_time) = (std.json.Cursor.new(saved.body).get_field("created_at") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let pt = post_time.as_i64() catch { std.json.Bad { .. } => 0i64 }
+    let gt = get_time.as_i64() catch { std.json.Bad { .. } => 0i64 }
+    assert pt > 0i64 && pt == gt
+}
+
+test "stored responses preserve simple SSE item identity and timestamps" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "identity-test", allow_stub_placeholders: true })
+    let made = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"stream\",\"stream\":true,\"store\":true}", [], true))
+    assert made.status == 200u16 && made.is_sse
+    let wire = std.text.from_utf8_lossy(made.body)
+    assert wire.contains("event: response.created") && wire.contains("event: response.completed")
+    assert state.response_store.entries.len() == 1u64
+    let rid = state.response_store.entries[0u64].id.clone()
+    let saved = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${rid}", "", [], true))
+    assert saved.status == 200u16
+    let retrieved = std.json.Cursor.new(saved.body)
+    let .Some(go) = (retrieved.get_field("output") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let .Some(gi) = (go.next_elem() catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let item_id = json_str_or_empty(gi, "id")
+    assert wire.contains("\"id\":${std.json.encode(item_id)}")
+    let .Some(gt) = (retrieved.get_field("created_at") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+    let created_at = gt.as_i64() catch { std.json.Bad { .. } => 0i64 }
+    assert created_at > 0i64
+    let marker: [u8] = "\"created_at\":${created_at}"
+    let raw: [u8] = wire
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + marker.len() <= raw.len() {
+        if raw_slice_eq(raw[i..(i + marker.len())], marker) { count += 1u64 }
+        i += 1u64
+    }
+    assert count == 3u64
 }

@@ -8113,29 +8113,34 @@ priv fn collect_rich_response_history(
 }
 
 priv fn build_responses_output_array_json(
-    boot_nonce_hex: str,
-    seq_tag: u64,
+    response_id: str,
     reasoning_text: str,
     visible_text: str,
     tool_calls: [ParsedToolCall],
 ) -> str {
+    // Item IDs share the response's identity, not the creation timestamp.
+    // This also avoids coupling retrieval to the current server boot nonce.
+    let rid_bytes: [u8] = response_id
+    let item_stem = if response_id.starts_with("resp_") {
+        std.text.from_utf8_lossy(rid_bytes[5u64..rid_bytes.len()])
+    } else { response_id.clone() }
     let out = "["
     let wrote = false
     if !reasoning_text.is_empty() {
-        out.push("{\"id\":\"rs_${boot_nonce_hex}_${seq_tag}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":${std.json.encode(reasoning_text)}}],\"text\":${std.json.encode(reasoning_text)}}")
+        out.push("{\"id\":\"rs_${item_stem}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":${std.json.encode(reasoning_text)}}],\"text\":${std.json.encode(reasoning_text)}}")
         wrote = true
     }
     if !visible_text.is_empty() || (reasoning_text.is_empty() && tool_calls.is_empty()) {
         if wrote { out.push(",") }
-        out.push("{\"id\":\"msg_${boot_nonce_hex}_${seq_tag}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(visible_text)}}]}")
+        out.push("{\"id\":\"msg_${item_stem}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(visible_text)}}]}")
         wrote = true
     }
     let ti: u64 = 0u64
     while ti < tool_calls.len() {
         if wrote { out.push(",") }
         let tc = tool_calls[ti]
-        let cid = if tc.id.is_empty() { "call_${boot_nonce_hex}_${seq_tag}_${ti}" } else { tc.id.clone() }
-        out.push("{\"id\":\"fc_${boot_nonce_hex}_${seq_tag}_${ti}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":${std.json.encode(cid)},\"name\":${std.json.encode(tc.name)},\"arguments\":${std.json.encode(tc.arguments_json)}}")
+        let cid = if tc.id.is_empty() { "call_${item_stem}_${ti}" } else { tc.id.clone() }
+        out.push("{\"id\":\"fc_${item_stem}_${ti}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":${std.json.encode(cid)},\"name\":${std.json.encode(tc.name)},\"arguments\":${std.json.encode(tc.arguments_json)}}")
         wrote = true
         ti += 1u64
     }
@@ -8161,7 +8166,7 @@ priv fn handle_responses_get_rich(state: HttpServerState, resp_id: str) -> HttpR
         .Some(ex) => ex.incomplete_reason.clone(),
         .None => "",
     }
-    let out_arr = build_responses_output_array_json(state.boot_nonce_hex, rec.created_at, r_txt, rec.output_text, tcalls)
+    let out_arr = build_responses_output_array_json(rec.id, r_txt, rec.output_text, tcalls)
     let body = "{\"id\":${std.json.encode(rec.id)},\"object\":\"response\",\"status\":${std.json.encode(rec.status)},\"model\":${std.json.encode(rec.model)},\"created_at\":${rec.created_at}"
     if !rec.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":${std.json.encode(rec.previous_response_id)}")
@@ -8709,6 +8714,7 @@ priv fn handle_responses(
     let nonce_hex = state.boot_nonce_hex.clone()
     let seq_tag = state.total_requests
     let resp_id = "resp_${nonce_hex}_${seq_tag}"
+    let created_at = 1700000000u64 + seq_tag
 
     if state.has_live_engine() {
         if parsed.explicit_prompt_tokens is .Some(exp_pt) {
@@ -8771,7 +8777,7 @@ priv fn handle_responses(
                     previous_response_id: prev_id.clone(),
                     prompt_tokens: turn.prompt_tokens,
                     completion_tokens: turn.completion_tokens,
-                    created_at: 1700000000u64 + seq_tag,
+                    created_at: created_at,
                 },
                 turn.reasoning_text,
                 stored_tcs,
@@ -8782,6 +8788,7 @@ priv fn handle_responses(
         if stream {
             let out: Vec<u8> = Vec.with_capacity(1024u64)
             let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
+            rs.created_at = created_at
             for b in std.bytes.of_str(rs.emit_created()) { out.push(b) }
             for b in std.bytes.of_str(rs.emit_in_progress()) { out.push(b) }
             let out_idx: u32 = 0u32
@@ -8837,8 +8844,8 @@ priv fn handle_responses(
             }
             return sse_response(move out)
         }
-        let out_arr = build_responses_output_array_json(nonce_hex, seq_tag, turn.reasoning_text, turn.visible_text, stored_tcs)
-        let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":${std.json.encode(status_str)},\"model\":${std.json.encode(model)}"
+        let out_arr = build_responses_output_array_json(resp_id, turn.reasoning_text, turn.visible_text, stored_tcs)
+        let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":${std.json.encode(status_str)},\"model\":${std.json.encode(model)},\"created_at\":${created_at}"
         if !prev_id.is_empty() {
             body.push(",\"previous_response_id\":${std.json.encode(prev_id)}")
         }
@@ -8887,7 +8894,7 @@ priv fn handle_responses(
                 previous_response_id: prev_id.clone(),
                 prompt_tokens: prompt_tokens,
                 completion_tokens: 2u32,
-                created_at: 1700000000u64 + seq_tag,
+                created_at: created_at,
             },
             "",
             [],
@@ -8898,6 +8905,7 @@ priv fn handle_responses(
     let stub_mid = "msg_${nonce_hex}_${seq_tag}"
     if stream {
         let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
+        rs.created_at = created_at
         let wire = rs.emit_created()
         wire.push(rs.emit_in_progress())
         wire.push(rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: stub_mid.clone(), item_type: "message" }))
@@ -8910,7 +8918,7 @@ priv fn handle_responses(
         return sse_response(std.bytes.of_str(wire))
     }
 
-    let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":\"completed\",\"model\":${std.json.encode(model)}"
+    let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"created_at\":${created_at}"
     if !prev_id.is_empty() {
         body.push(",\"previous_response_id\":${std.json.encode(prev_id)}")
     }
@@ -11881,6 +11889,7 @@ priv fn try_stream_live_tcp_request(
     let resp_id = "resp_${nonce_hex}_${seq_num}"
     let msg_id = "msg_${nonce_hex}_${seq_num}"
     let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
+    rs.created_at = 1700000000u64 + seq_num
     let resp_out_idx: u32 = 0u32
     let resp_reason_opened = false
     let resp_reason_closed = false
@@ -14631,6 +14640,7 @@ priv fn try_admit_streaming_request_into_batch(
     let resp_id = "resp_${nonce_hex}_${seq_num}"
     let msg_id = "msg_${nonce_hex}_${seq_num}"
     let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
+    rs.created_at = 1700000000u64 + seq_num
     let created_toks: u32 = if has_cache_control && !parsed.no_store_cache && prompt_tokens > cached_tokens {
         prompt_tokens - cached_tokens
     } else {

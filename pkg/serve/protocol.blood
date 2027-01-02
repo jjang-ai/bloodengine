@@ -829,6 +829,7 @@ pub struct ResponsesStreamState {
     pub next_sequence_number: u64,
     pub completed_items_json: Vec<str> = [],
     pub previous_response_id: str = "",
+    pub created_at: u64 = 0u64,
 }
 
 pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStreamState {
@@ -930,6 +931,7 @@ pub fn ResponsesStreamState.emit_created(mut st: ResponsesStreamState) -> str {
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
     body.push(std.json.encode(st.model))
+    if st.created_at > 0u64 { body.push(",\"created_at\":${st.created_at}") }
     if !st.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":")
         body.push(std.json.encode(st.previous_response_id))
@@ -944,6 +946,7 @@ pub fn ResponsesStreamState.emit_in_progress(mut st: ResponsesStreamState) -> st
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
     body.push(std.json.encode(st.model))
+    if st.created_at > 0u64 { body.push(",\"created_at\":${st.created_at}") }
     if !st.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":")
         body.push(std.json.encode(st.previous_response_id))
@@ -1143,6 +1146,7 @@ pub fn ResponsesStreamState.emit_completed(mut st: ResponsesStreamState, usage: 
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
     body.push(std.json.encode(st.model))
+    if st.created_at > 0u64 { body.push(",\"created_at\":${st.created_at}") }
     if !st.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":")
         body.push(std.json.encode(st.previous_response_id))
@@ -1165,6 +1169,7 @@ pub fn ResponsesStreamState.emit_incomplete(
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"incomplete\",\"model\":")
     body.push(std.json.encode(st.model))
+    if st.created_at > 0u64 { body.push(",\"created_at\":${st.created_at}") }
     if !st.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":")
         body.push(std.json.encode(st.previous_response_id))
@@ -1189,6 +1194,7 @@ pub fn ResponsesStreamState.emit_failed(
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"failed\",\"model\":")
     body.push(std.json.encode(st.model))
+    if st.created_at > 0u64 { body.push(",\"created_at\":${st.created_at}") }
     if !st.previous_response_id.is_empty() {
         body.push(",\"previous_response_id\":")
         body.push(std.json.encode(st.previous_response_id))
