@@ -40,10 +40,12 @@ static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t w
     }
     while (out.size() % 32) out.push_back(0);
     if (ty == 8) {
-        put(out, 0x3800, 2);
-        for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
+        for (uint32_t g = 0; g < width / 32; ++g) {
+            put(out, 0x3800, 2);
+            for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
+        }
     } else {
-        out.resize(out.size() + (ty == 6 ? 22 : ty == 12 ? 144 : ty == 13 ? 176 : 210), 0);
+        out.resize(out.size() + (ty == 6 ? width / 32 * 22 : width / 256 * (ty == 12 ? 144 : ty == 13 ? 176 : 210)), 0);
     }
     return out;
 }
@@ -182,7 +184,28 @@ int main(int argc, char** argv) {
         const Json* model=file.config().get("model_type");
         require(model && model->str=="qwen2","Qwen2 architecture mapping");
     }
-    require(rejects(fixture(32,15,256,false,12,"qwen2")), "unvalidated Qwen2 Q4_K_M accepted");
+    for (const uint32_t ty : {12u,14u,6u,8u}) {
+        const uint32_t width = ty == 6 || ty == 8 ? 896 : 256;
+        const Bytes mixed = fixture(32,15,width,false,ty,"qwen2");
+        write(mixed);
+        {
+            GgufDenseModel file(path);
+            const Tensor* t=file.find("model.embed_tokens.weight");
+            const uint64_t bytes = ty == 6 ? width / 32 * 22 : ty == 8 ? width / 32 * 34 : ty == 12 ? 144 : 210;
+            const char* dtype = ty == 6 ? "Q5_0" : ty == 8 ? "Q8_0" : ty == 12 ? "Q4_K" : "Q6_K";
+            require(t && t->dtype == dtype && t->bytes == bytes, "Qwen2 Q4_K_M weight type");
+            require(file.config().get("model_type")->str=="qwen2","Qwen2 mixed K model metadata");
+        }
+        require(rejects(fixture(32,15,width-1,false,ty,"qwen2")), "partial Qwen2 mixed block accepted");
+        require(rejects(fixture(32,15,width,true,ty,"qwen2")), "overlapping Qwen2 mixed tensor accepted");
+        Bytes truncated=mixed; truncated.pop_back();
+        require(rejects(truncated), "truncated Qwen2 mixed tensor accepted");
+    }
+    require(rejects(fixture(32,15,256,false,6,"qwen2")), "Q5_0 permitted in Qwen2 aligned K row");
+    require(rejects(fixture(32,15,256,false,8,"qwen2")), "Q8_0 permitted in Qwen2 aligned K row");
+    require(rejects(fixture(32,15,896,false,6,"qwen3")), "Qwen2 fallback leaked to Qwen3");
+    require(rejects(fixture(32,15,896,false,8,"qwen3")), "Qwen2 fallback leaked to Qwen3");
+    require(rejects(fixture(32,17,256,false,13,"qwen2")), "unvalidated Qwen2 Q5_K_M accepted");
     require(rejects(fixture(32,7,32,false,8,"qwen2moe")), "unknown Qwen2 MoE accepted");
     uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
     float ks[16], kb[16];

@@ -164,7 +164,7 @@ public:
         if (arch != "qwen2" && arch != "qwen3") bad("Vulkan GGUF currently supports dense Qwen2 and Qwen3");
         const bool qwen2 = arch == "qwen2";
         file_type_ = integer("general.file_type");
-        if (qwen2 && file_type_ != 7) bad("only Q8_0 GGUF weights are supported for Qwen2 in this path");
+        if (qwen2 && file_type_ != 7 && file_type_ != 15) bad("only Q8_0 and Q4_K_M GGUF weights are supported for Qwen2 in this path");
         if (file_type_ != 7 && file_type_ != 8 && file_type_ != 15 && file_type_ != 17 && file_type_ != 18) bad("only Q8_0, Q5_0, Q4_K_M, Q5_K_M and Q6_K GGUF weights are supported in this path");
         // llama.cpp's merged GGUF can retain split.count=0 as the single-file marker.
         // Accept it only with shard index zero and the matching complete tensor count.
@@ -198,11 +198,14 @@ public:
             const uint32_t ty = r.u32();
             e.offset = r.u64();
             if (e.offset % align) bad("unaligned tensor offset");
-            if (ty == 8 && file_type_ == 7) {
+            // Quantizers use legacy 32-value blocks when the row cannot hold a K superblock.
+            // The official Qwen2.5-0.5B Q4_K_M uses 896-wide Q5_0 and Q8_0 fallback matrices.
+            const bool qwen2_k_fallback = qwen2 && file_type_ == 15 && width % 256 != 0;
+            if (ty == 8 && (file_type_ == 7 || qwen2_k_fallback)) {
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 34) bad("invalid Q8_0 block shape");
                 e.t.dtype = "Q8_0";
                 e.t.bytes = elements / 32 * 34;
-            } else if (ty == 6 && file_type_ == 8) {
+            } else if (ty == 6 && (file_type_ == 8 || qwen2_k_fallback)) {
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 22) bad("invalid Q5_0 block shape");
                 e.t.dtype = "Q5_0";
                 e.t.bytes = elements / 32 * 22;

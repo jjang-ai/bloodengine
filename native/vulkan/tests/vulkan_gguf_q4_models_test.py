@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synthetic mixed Q4_K/Q6_K, Q5_K/Q6_K, Q5_0/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
+"""Synthetic mixed Q4_K/Q6_K, Q5_K/Q6_K, Q5_0/Q6_K or Q6_K-only GGUF dense Qwen3 and Qwen2 Q4_K_M compatibility vs exact dequantized FP64 reference.
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q6-only] [--q5] [--q50]
+python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q6-only] [--q5] [--q50] [--qwen2|--qwen2-aligned]
 """
 import argparse
 import ctypes as C
@@ -26,21 +26,22 @@ def string(s):
 
 def make_gguf(path, model, q5=False, q6_only=False, q50=False):
     cfg = model.config
+    arch = cfg.model_type
     meta = {
-        "general.architecture": (8, "qwen3"),
+        "general.architecture": (8, arch),
         "general.file_type": (4, 8 if q50 else 18 if q6_only else 17 if q5 else 15),
         "general.alignment": (4, 32),
-        "qwen3.embedding_length": (4, cfg.hidden_size),
-        "qwen3.block_count": (4, cfg.num_hidden_layers),
-        "qwen3.attention.head_count": (4, cfg.num_attention_heads),
-        "qwen3.attention.head_count_kv": (4, cfg.num_key_value_heads),
-        "qwen3.attention.key_length": (4, cfg.head_dim),
-        "qwen3.attention.value_length": (4, cfg.head_dim),
-        "qwen3.rope.dimension_count": (4, cfg.head_dim),
-        "qwen3.feed_forward_length": (4, cfg.intermediate_size),
-        "qwen3.context_length": (4, cfg.max_position_embeddings),
-        "qwen3.attention.layer_norm_rms_epsilon": (6, cfg.rms_norm_eps),
-        "qwen3.rope.freq_base": (6, 10000.0),
+        arch + ".embedding_length": (4, cfg.hidden_size),
+        arch + ".block_count": (4, cfg.num_hidden_layers),
+        arch + ".attention.head_count": (4, cfg.num_attention_heads),
+        arch + ".attention.head_count_kv": (4, cfg.num_key_value_heads),
+        arch + ".attention.key_length": (4, cfg.head_dim),
+        arch + ".attention.value_length": (4, cfg.head_dim),
+        arch + ".rope.dimension_count": (4, cfg.head_dim),
+        arch + ".feed_forward_length": (4, cfg.intermediate_size),
+        arch + ".context_length": (4, cfg.max_position_embeddings),
+        arch + ".attention.layer_norm_rms_epsilon": (6, cfg.rms_norm_eps),
+        arch + ".rope.freq_base": (6, cfg.rope_theta),
     }
     front = {"model.embed_tokens.weight": "token_embd.weight",
              "model.norm.weight": "output_norm.weight", "lm_head.weight": "output.weight"}
@@ -48,6 +49,7 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
               "post_attention_layernorm.weight": "ffn_norm.weight",
               "self_attn.q_norm.weight": "attn_q_norm.weight",
               "self_attn.k_norm.weight": "attn_k_norm.weight",
+              "self_attn.q_proj.bias": "attn_q.bias", "self_attn.k_proj.bias": "attn_k.bias", "self_attn.v_proj.bias": "attn_v.bias",
               "self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight": "attn_k.weight",
               "self_attn.v_proj.weight": "attn_v.weight", "self_attn.o_proj.weight": "attn_output.weight",
               "mlp.gate_proj.weight": "ffn_gate.weight", "mlp.up_proj.weight": "ffn_up.weight",
@@ -65,11 +67,18 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
                 assert parts[:2] == ["model", "layers"] and parts[3] in layers, name
                 ggname = "blk." + parts[2] + "." + layers[parts[3]]
             if weight.ndim == 2:
-                assert weight.shape[1] % 256 == 0
-                blocks = weight.numel() // 256
+                fallback = arch == "qwen2" and weight.shape[1] % 256 != 0
+                assert fallback or weight.shape[1] % 256 == 0
+                blocks = weight.numel() // (32 if fallback else 256)
                 # Mixed Q6_K for embedding and V/down; Q4_K for the other matrices.
-                use_q6 = q6_only or any(x in name for x in (("embed_tokens", "lm_head") if q50 else ("embed_tokens", "v_proj", "down_proj", "lm_head")))
-                if use_q6:
+                use_q6 = not fallback and (q6_only or any(x in name for x in (("embed_tokens", "lm_head") if q50 else ("embed_tokens", "v_proj", "down_proj", "lm_head"))))
+                if fallback and any(x in name for x in ("v_proj", "lm_head")):
+                    q = rng.integers(-128,128,size=(blocks,32),dtype=np.int16).astype(np.int8)
+                    d = rng.uniform(0.0001,0.002,size=blocks).astype("<f2")
+                    data = np.concatenate([d.view(np.uint8).reshape(-1,2),q.view(np.uint8)],axis=1).tobytes()
+                    values = q.astype(np.float64) * d.astype(np.float64)[:,None]
+                    ty = 8
+                elif use_q6:
                     q = rng.integers(0, 64, size=(blocks, 256), dtype=np.uint8)
                     sc = rng.integers(-128, 128, size=(blocks, 16), dtype=np.int16).astype(np.int8)
                     d = rng.uniform(0.00003, 0.00007, size=blocks).astype("<f2")
@@ -85,7 +94,7 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
                     data = np.concatenate([ql, qh, sc.view(np.uint8), d.view(np.uint8).reshape(-1,2)],axis=1).tobytes()
                     values = (q.astype(np.float64).reshape(-1,16,16) - 32) * sc[...,None] * d.astype(np.float64)[:,None,None]
                     ty = 14
-                elif q50:
+                elif q50 or fallback:
                     blocks = weight.numel() // 32
                     q = rng.integers(0,32,size=(blocks,32),dtype=np.uint8)
                     d = rng.uniform(-0.015,0.015,size=blocks).astype("<f2")
@@ -134,7 +143,8 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
     path.write_bytes(header + payload)
 
 
-def run_quant(library, quant):
+def run_quant(library, quant, qwen2=False, width=256):
+    arch = "qwen2" if qwen2 else "qwen3"
     q6_only = quant == "Q6_K"
     q5 = quant == "Q5_K_M"
     q50 = quant == "Q5_0"
@@ -144,9 +154,9 @@ def run_quant(library, quant):
         tmp = Path(name)
         for tied in (True, False):
             model, vocab = m.build(tmp / ("hf-tied" if tied else "hf-untied"),
-                                  dict(model_type="qwen3", hidden_size=256, intermediate_size=512, num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=2, head_dim=32, rope_theta=10000.0,
+                                  dict(model_type=arch, hidden_size=width, intermediate_size=512, num_hidden_layers=2, num_attention_heads=width//32, num_key_value_heads=2, head_dim=32, rope_theta=1000000.0 if qwen2 else 10000.0,
                                        tie_word_embeddings=tied))
-            gguf = tmp / ("qwen3-tied.gguf" if tied else "qwen3-untied.gguf")
+            gguf = tmp / (arch + ("-tied.gguf" if tied else "-untied.gguf"))
             make_gguf(gguf, model, q5=q5, q6_only=q6_only, q50=q50)
             worst, words = 0.0, 0
             with m.Engine(gguf, context=8192, prefix_mode=1) as engine:
@@ -165,7 +175,7 @@ def run_quant(library, quant):
                     words += len(want)
                     print(f"tied={tied} length={n} words={words} max error={worst:.6g}", flush=True)
             assert worst < 2e-3, f"{quant} FP64 mismatch: {worst}"
-    print(f"{quant}: 48/48 greedy words and full-vocabulary FP64 checks passed")
+    print(f"{arch} {quant} width={width}: 48/48 greedy words and full-vocabulary FP64 checks passed")
 
 
 def main():
@@ -174,7 +184,15 @@ def main():
     parser.add_argument("--q6-only", action="store_true")
     parser.add_argument("--q5", action="store_true")
     parser.add_argument("--q50", action="store_true")
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--qwen2", action="store_true", help="unaligned Qwen2 Q4_K_M with 32-value fallbacks")
+    family.add_argument("--qwen2-aligned", action="store_true", help="aligned Qwen2 Q4_K_M")
     args = parser.parse_args()
+    if args.qwen2 or args.qwen2_aligned:
+        if args.q6_only or args.q5 or args.q50:
+            parser.error("Qwen2 supports only Q4_K_M in this test")
+        run_quant(args.library, "Q4_K_M", qwen2=True, width=128 if args.qwen2 else 256)
+        return
     quants = [name for selected, name in (
         (args.q6_only, "Q6_K"),
         (args.q5, "Q5_K_M"),

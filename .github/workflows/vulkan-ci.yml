@@ -77,4 +77,6 @@ jobs:
           python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so --qwen2
           python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so
           python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so --q6-only --q5 --q50
+          python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so --qwen2
+          python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so --qwen2-aligned
           python3 vulkan_cli_test.py "$GITHUB_WORKSPACE/bloodengine" ../build/libbloodengine_vulkan.so
