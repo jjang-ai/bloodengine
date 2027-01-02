@@ -7,43 +7,34 @@
 #ifndef BE_HIP_DENSE_MODEL_H
 #define BE_HIP_DENSE_MODEL_H
 
+#include "hip_model_base.h"
+
 #include <cstdint>
 #include <memory>
-#include <stdexcept>
 #include <string>
 
 namespace bloodengine::hip {
 
-// The GPU or HIP runtime can't be used right now (no device, bad BE_HIP_DEVICE, driver error).
-struct Unavailable : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// A device allocation failed.
-struct OutOfMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 // Unsupported model files or configurations throw std::invalid_argument.
-class DenseModel {
+class DenseModel : public HipModel {
 public:
     // model_path: a single-file Q8_0 GGUF, or a directory holding exactly one .gguf file.
     // max_context 0 = min(n_ctx_train, 4096); max_batch 0 = 1 slot (capped at 64).
     DenseModel(const std::string& model_path, uint32_t max_context, uint32_t max_batch);
-    ~DenseModel();
+    ~DenseModel() override;
     DenseModel(const DenseModel&) = delete;
     DenseModel& operator=(const DenseModel&) = delete;
 
-    uint32_t vocab() const;
-    uint32_t max_context() const;
-    uint32_t max_slots() const;
-    uint64_t kv_bytes() const;
+    uint32_t vocab() const override;
+    uint32_t max_context() const override;
+    uint32_t max_slots() const override;
+    uint64_t kv_bytes() const override;
 
     // Runs token_id at row `pos` of KV slot `slot` (rows [0, pos) must already hold the same
     // chat). With want_logits, returns the greedy next token and, when out_logits_host is
     // non-null, copies vocab() fp32 logits there; otherwise returns 0 without synchronizing.
     int32_t step(uint32_t slot, int32_t token_id, uint32_t pos, bool want_logits,
-                 float* out_logits_host);
+                 float* out_logits_host) override;
 
     struct Impl;
 

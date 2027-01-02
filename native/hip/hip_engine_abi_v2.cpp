@@ -14,6 +14,10 @@
  */
 #include "bloodengine_engine_abi.h"
 #include "hip_dense_model.h"
+#if BE_HIP_HAS_GPU && !defined(BE_HIP_CONFIG_TEST_DOUBLE)
+#include "gguf_split_reader.h"
+#include "hip_qwen4_model.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +41,7 @@
 #define BE_HIP_EXPORT extern "C" __attribute__((visibility("default")))
 
 using bloodengine::hip::DenseModel;
+using bloodengine::hip::HipModel;
 
 #if !BE_HIP_HAS_GPU && !defined(BE_HIP_CONFIG_TEST_DOUBLE)
 /* CPU-only library: the ABI and its argument checks work, the model never loads. */
@@ -60,6 +65,8 @@ struct Session {
     uint32_t slot = 0;
     std::vector<int32_t> tokens; /* tokens[i] is the row at position i in the chat memory */
     bool just_prefilled = false;
+    bool has_cached_logits = false;
+    std::vector<float> cached_logits;
     uint64_t used = 0;
 };
 
@@ -69,7 +76,7 @@ using Clock = std::chrono::steady_clock;
 
 struct be_engine_v2_s {
     std::mutex mu;
-    std::unique_ptr<DenseModel> model;
+    std::unique_ptr<HipModel> model;
     std::map<uint64_t, Session> sessions;
     std::vector<float> logits; /* host copy of the last row's logits, when asked for */
     int32_t last_greedy = -1;  /* greedy answer of the last row fed */
@@ -144,15 +151,39 @@ Session& open_session(be_engine_v2_s& e, uint64_t id) {
 /* Feed tokens after what the chat holds, one row per step. Only the last row's answer is kept:
  * its greedy token always, its logits on the host when want_logits. */
 void feed(be_engine_v2_s& e, Session& s, const int32_t* tok, uint32_t n, bool want_logits) {
-    DenseModel& m = *e.model;
+    HipModel& m = *e.model;
     e.last_greedy = -1;
-    for (uint32_t i = 0; i < n; ++i) {
-        const bool last = i + 1 == n;
-        const uint32_t pos = static_cast<uint32_t>(s.tokens.size());
-        const int32_t t = m.step(s.slot, tok[i], pos, last, last && want_logits ? e.logits.data() : nullptr);
-        s.tokens.push_back(tok[i]);
-        if (last) e.last_greedy = t;
+    try {
+        for (uint32_t i = 0; i < n; ++i) {
+            const bool last = i + 1 == n;
+            const uint32_t pos = static_cast<uint32_t>(s.tokens.size());
+            const int32_t t = m.step(s.slot, tok[i], pos, last, last && want_logits ? e.logits.data() : nullptr);
+            s.tokens.push_back(tok[i]);
+            if (last) e.last_greedy = t;
+        }
+    } catch (...) {
+        if (!m.supports_prefix_truncate()) {
+            s.tokens.clear();
+            s.just_prefilled = false;
+            s.has_cached_logits = false;
+        }
+        throw;
     }
+}
+
+std::unique_ptr<HipModel> open_hip_model(const char* dir, uint32_t max_context, uint32_t max_batch) {
+#if BE_HIP_HAS_GPU && !defined(BE_HIP_CONFIG_TEST_DOUBLE)
+    bool is_qwen4 = false;
+    try {
+        bloodengine::hip::GgufSplitFile probe = bloodengine::hip::GgufSplitFile::open(dir);
+        bloodengine::hip::Qwen4ModelConfig qcfg;
+        is_qwen4 = probe.parse_qwen4_config(qcfg);
+    } catch (const std::exception&) {
+        is_qwen4 = false;
+    }
+    if (is_qwen4) return std::make_unique<bloodengine::hip::Qwen4Model>(dir, max_context, max_batch);
+#endif
+    return std::make_unique<DenseModel>(dir, max_context, max_batch);
 }
 
 int32_t checked_token(const be_engine_v2_s& e) {
@@ -219,7 +250,7 @@ BE_HIP_EXPORT int32_t be_engine_v2_create_configured(uint32_t backend_kind, cons
         const char* draft = reinterpret_cast<const char*>(static_cast<uintptr_t>(cfg->draft_dir_ptr));
         if (draft && *draft) std::fprintf(stderr, "BloodEngine HIP: draft models aren't supported yet, running without one\n");
         auto e = std::make_unique<be_engine_v2_s>();
-        e->model = std::make_unique<DenseModel>(dir, cfg->max_context, cfg->max_batch);
+        e->model = open_hip_model(dir, cfg->max_context, cfg->max_batch);
         e->logits.resize(e->model->vocab());
         e->reuse_prefix = cfg->prefix_cache_mode != BE_PREFIX_CACHE_OFF;
         *out_engine = e.release();
@@ -258,13 +289,26 @@ BE_HIP_EXPORT int32_t be_engine_v2_prefill_ids(be_engine_v2_t* engine, uint64_t 
             if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= engine->model->vocab()) return BE_ERR_INVALID_ARG;
         }
         Session& s = open_session(*engine, sid_of(session_id));
-        /* Keep the rows that already match, but always run the last token: its answer is the reply. */
+        /* Keep the rows that already match, but always run the last token: its answer is the reply.
+         * Recurrent models (GDN/PLE) cannot rewind state to an earlier prefix, so only strict
+         * forward continuations reuse state; otherwise reset from pos 0. */
         uint32_t hit = 0;
-        while (engine->reuse_prefix && hit < prompt_len - 1 && hit < s.tokens.size() && s.tokens[hit] == prompt_ids[hit]) ++hit;
+        if (engine->model->supports_prefix_truncate()) {
+            while (engine->reuse_prefix && hit < prompt_len - 1 && hit < s.tokens.size() && s.tokens[hit] == prompt_ids[hit]) ++hit;
+        } else if (engine->reuse_prefix && !s.tokens.empty() && s.tokens.size() < prompt_len &&
+                   std::equal(s.tokens.begin(), s.tokens.end(), prompt_ids)) {
+            hit = static_cast<uint32_t>(s.tokens.size());
+        }
         s.tokens.resize(hit);
         s.just_prefilled = false;
-        feed(*engine, s, prompt_ids + hit, prompt_len - hit, false);
+        s.has_cached_logits = false;
+        const bool cache_prefill_logits = !engine->model->supports_prefix_truncate();
+        feed(*engine, s, prompt_ids + hit, prompt_len - hit, cache_prefill_logits);
         *out_first_token = checked_token(*engine);
+        if (cache_prefill_logits) {
+            s.cached_logits = engine->logits;
+            s.has_cached_logits = true;
+        }
         s.just_prefilled = true;
         fill_stats(out_stats, *engine, t0, 1, hit, s.tokens.size());
         return BE_OK;
@@ -280,12 +324,13 @@ BE_HIP_EXPORT int32_t be_engine_v2_decode_next(be_engine_v2_t* engine, uint64_t 
         if (!engine || !out_tokens || max_out_tokens == 0 || last_token < 0) return BE_ERR_INVALID_ARG;
         const auto t0 = Clock::now();
         std::lock_guard<std::mutex> lock(engine->mu);
-        DenseModel& m = *engine->model;
+        HipModel& m = *engine->model;
         auto it = engine->sessions.find(sid_of(session_id));
         if (it == engine->sessions.end() || static_cast<uint32_t>(last_token) >= m.vocab() || it->second.tokens.size() >= m.max_context()) return BE_ERR_INVALID_ARG;
         Session& s = it->second;
         s.used = ++engine->clock;
         s.just_prefilled = false;
+        s.has_cached_logits = false;
         const bool greedy = !(std::isfinite(temperature) && temperature > 0.0f) || top_k == 1;
         feed(*engine, s, &last_token, 1, !greedy);
         out_tokens[0] = greedy ? checked_token(*engine)
@@ -304,12 +349,26 @@ BE_HIP_EXPORT int32_t be_engine_v2_eval_logits(be_engine_v2_t* engine, uint64_t 
         if (!engine || !out_logits_f32 || vocab_cap == 0 || !out_vocab_len || token_id < 0) return BE_ERR_INVALID_ARG;
         const auto t0 = Clock::now();
         std::lock_guard<std::mutex> lock(engine->mu);
-        DenseModel& m = *engine->model;
+        HipModel& m = *engine->model;
         if (static_cast<uint32_t>(token_id) >= m.vocab()) return BE_ERR_INVALID_ARG;
         Session& s = open_session(*engine, sid_of(session_id));
         /* Straight after a prompt, its own last token asks for that row's logits again, not for a new row. */
-        if (s.just_prefilled && !s.tokens.empty() && s.tokens.back() == token_id) s.tokens.pop_back();
+        if (s.just_prefilled && !s.tokens.empty() && s.tokens.back() == token_id) {
+            if (!m.supports_prefix_truncate() && s.has_cached_logits) {
+                s.just_prefilled = false;
+                s.has_cached_logits = false;
+                const uint32_t n = std::min(vocab_cap, m.vocab());
+                std::memcpy(out_logits_f32, s.cached_logits.data(), static_cast<size_t>(n) * 4);
+                *out_vocab_len = n;
+                fill_stats(out_stats, *engine, t0, 0, 0, s.tokens.size());
+                return BE_OK;
+            }
+            s.tokens.pop_back();
+        } else if (s.tokens.size() >= m.max_context()) {
+            return BE_ERR_INVALID_ARG;
+        }
         s.just_prefilled = false;
+        s.has_cached_logits = false;
         if (s.tokens.size() >= m.max_context()) return BE_ERR_INVALID_ARG;
         feed(*engine, s, &token_id, 1, true);
         const uint32_t n = std::min(vocab_cap, m.vocab());

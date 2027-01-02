@@ -42,9 +42,16 @@ if(BE_HIP_BUILD_GPU AND BE_HIPCC AND BE_AMDHIP64)
     set(BE_HIP_COMMON_HEADERS
         "${BE_HIP_SRC_DIR}/kernels/q8_0_gemv.h"
         "${BE_HIP_SRC_DIR}/kernels/dense_ops.h"
+        "${BE_HIP_SRC_DIR}/kernels/qwen4_ops.h"
+        "${BE_HIP_SRC_DIR}/kernels/qwen4_model_ops.h"
         "${BE_HIP_SRC_DIR}/gguf_q8_reader.h"
-        "${BE_HIP_SRC_DIR}/hip_dense_model.h")
-    foreach(src kernels/q8_0_gemv.hip kernels/dense_ops.hip hip_dense_model.hip)
+        "${BE_HIP_SRC_DIR}/gguf_split_reader.h"
+        "${BE_HIP_SRC_DIR}/hip_model_base.h"
+        "${BE_HIP_SRC_DIR}/hip_dense_model.h"
+        "${BE_HIP_SRC_DIR}/hip_qwen4_ple.h"
+        "${BE_HIP_SRC_DIR}/hip_qwen4_model.h")
+    foreach(src kernels/q8_0_gemv.hip kernels/dense_ops.hip kernels/qwen4_ops.hip
+                kernels/qwen4_model_ops.hip hip_dense_model.hip hip_qwen4_model.hip)
         get_filename_component(stem "${src}" NAME_WE)
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/be_hip_${stem}.o")
         add_custom_command(
@@ -71,7 +78,7 @@ if(BE_HIP_HAS_GPU)
     set_target_properties(bloodengine_hip PROPERTIES
         BUILD_RPATH "${BE_ROCM_LIB_DIR}"
         INSTALL_RPATH "${BE_ROCM_LIB_DIR}")
-    message(STATUS "libbloodengine_hip: GPU dense Q8_0 model enabled (${BE_HIP_ARCHS}, ${BE_AMDHIP64})")
+    message(STATUS "libbloodengine_hip: GPU dense Q8_0 + Qwen4 MoE/GDN/PLE models enabled (${BE_HIP_ARCHS}, ${BE_AMDHIP64})")
 endif()
 
 # The real ABI layer against a CPU fake of DenseModel (defined in the test): never touches a GPU.
@@ -97,6 +104,11 @@ add_executable(be_hip_gguf_split_test tests/hip_gguf_split_test.cpp)
 target_include_directories(be_hip_gguf_split_test PRIVATE "${BE_HIP_SRC_DIR}" "${BE_HIP_SRC_DIR}/kernels")
 target_compile_options(be_hip_gguf_split_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME be_hip_gguf_split_test COMMAND be_hip_gguf_split_test)
+
+add_executable(be_hip_qwen4_ple_test tests/hip_qwen4_ple_test.cpp)
+target_include_directories(be_hip_qwen4_ple_test PRIVATE "${BE_HIP_SRC_DIR}" "${BE_HIP_SRC_DIR}/kernels")
+target_compile_options(be_hip_qwen4_ple_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME be_hip_qwen4_ple_test COMMAND be_hip_qwen4_ple_test)
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
@@ -158,6 +170,14 @@ if(BE_HIP_BUILD_GPU)
                              -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
                              -I "${CMAKE_CURRENT_SOURCE_DIR}/../include"
                              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_ops.hip")
+            # Qwen4 model glue operators (tile_embed, split_q_gate, ple_apply): 0 spills / 0 scratch.
+            add_test(NAME be_hip_qwen4_model_ops_zero_spill_check
+                     COMMAND "${Python3_EXECUTABLE}"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_zero_spill.py"
+                             --hipcc "${BE_HIPCC}" --arch "${BE_HIP_FIRST_ARCH}"
+                             -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+                             -I "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_model_ops.hip")
         endif()
 
         # Dense operator correctness suite (GPU; not registered as a ctest).
@@ -201,4 +221,10 @@ if(BE_HIP_HAS_GPU)
     target_include_directories(be_hip_e2e_parity_test PRIVATE "${BE_HIP_SRC_DIR}" "${BE_HIP_INCLUDE_DIR}")
     target_compile_options(be_hip_e2e_parity_test PRIVATE -O2 -Wall -Wextra -Werror)
     target_link_libraries(be_hip_e2e_parity_test PRIVATE bloodengine_hip)
+
+    # End-to-end 3-shard Qwen4 (MoE/GDN/mHC/PLE/QSA) C ABI parity test (GPU; not a ctest).
+    add_executable(be_hip_qwen4_e2e_test tests/hip_qwen4_e2e_test.cpp)
+    target_include_directories(be_hip_qwen4_e2e_test PRIVATE "${BE_HIP_SRC_DIR}" "${BE_HIP_INCLUDE_DIR}")
+    target_compile_options(be_hip_qwen4_e2e_test PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(be_hip_qwen4_e2e_test PRIVATE bloodengine_hip)
 endif()
