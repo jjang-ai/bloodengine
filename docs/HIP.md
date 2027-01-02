@@ -42,15 +42,16 @@ When `hipcc` and `libamdhip64` are found, `libbloodengine_hip.so` links the `gfx
 The `ctest` suite needs no GPU:
 
 - `be_hip_config_test` — runs the real C ABI layer against a CPU stand-in for the model. It covers configuration checks, error mapping, slots and eviction, prefix reuse, re-running the prompt's last row for logits, sampling and context limits.
-- `be_hip_q8_0_host_test`, `be_hip_gguf_reader_test` — host `Q8_0` layout and GGUF reader.
+- `be_hip_q8_0_host_test`, `be_hip_gguf_reader_test`, `be_hip_gguf_split_test` — host `Q8_0` layout, single-file GGUF reader, and multi-shard GGUF v2/v3 reader (3D MoE experts, BF16, O(1) `IQ4_NL` PLE row lookup).
 - `be_hip_zero_spill_self_test` — self-test of the spill checker.
-- With `hipcc`: `be_hip_zero_spill_check` (`q8_0_gemv.hip`: `0` spills, `0` scratch, `0` LDS) and `be_hip_dense_ops_zero_spill_check` (`dense_ops.hip`: `0` spills, `0` scratch).
+- With `hipcc`: `be_hip_zero_spill_check` (`q8_0_gemv.hip`: `0` spills, `0` scratch, `0` LDS), `be_hip_dense_ops_zero_spill_check` (`dense_ops.hip`: `0` spills, `0` scratch), and `be_hip_qwen4_ops_zero_spill_check` (`qwen4_ops.hip`: `0` spills, `0` scratch across all 25 kernels).
 
 The GPU binaries are built but not run by `ctest`:
 
 - `be_hip_stream_bench` — STREAM HBM bandwidth ceiling probe.
 - `be_hip_q8_0_gemv_test` — `Q8_0` GEMV against CPU FP64 (`--bench` measures HBM bandwidth).
 - `be_hip_dense_ops_test` — each dense operator against CPU FP64.
+- `be_hip_qwen4_ops_test` — Qwen4 / MoE / Gated DeltaNet / mHC operator suite (`F32`/`BF16` GEMV, top-K router, grouped `Q8_0` MoE GEMV, weighted reduce + shared expert, causal conv1d+SiLU, GDN recurrence, gated RMSNorm, 4-stream mHC collapse/inject, gated-Q scale) against CPU FP64 (`--bench` measures `256E top-8` MoE `Q8_0` GEMV and GDN recurrence on MI210).
 - `be_hip_e2e_parity_test` — writes synthetic 2-layer GGUF files (Qwen3 untied, Qwen3 tied, Llama with partial RoPE) and checks prefill, decode, logits, prefix reuse, slot isolation, eviction, sampling and context limits through `libbloodengine_hip.so` against an FP64 reference. `--keep` leaves the GGUF files in the temporary directory.
 
 ## Select the native engine

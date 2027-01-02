@@ -93,6 +93,11 @@ target_include_directories(be_hip_gguf_reader_test PRIVATE "${BE_HIP_SRC_DIR}" "
 target_compile_options(be_hip_gguf_reader_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME be_hip_gguf_reader_test COMMAND be_hip_gguf_reader_test)
 
+add_executable(be_hip_gguf_split_test tests/hip_gguf_split_test.cpp)
+target_include_directories(be_hip_gguf_split_test PRIVATE "${BE_HIP_SRC_DIR}" "${BE_HIP_SRC_DIR}/kernels")
+target_compile_options(be_hip_gguf_split_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME be_hip_gguf_split_test COMMAND be_hip_gguf_split_test)
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME be_hip_zero_spill_self_test
@@ -145,6 +150,14 @@ if(BE_HIP_BUILD_GPU)
                              -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
                              -I "${CMAKE_CURRENT_SOURCE_DIR}/../include"
                              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/dense_ops.hip")
+            # Qwen4 / MoE / GDN / mHC operators: 0 scratch, 0 SGPR/VGPR spills across all 25 kernels.
+            add_test(NAME be_hip_qwen4_ops_zero_spill_check
+                     COMMAND "${Python3_EXECUTABLE}"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_zero_spill.py"
+                             --hipcc "${BE_HIPCC}" --arch "${BE_HIP_FIRST_ARCH}"
+                             -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+                             -I "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_ops.hip")
         endif()
 
         # Dense operator correctness suite (GPU; not registered as a ctest).
@@ -161,6 +174,22 @@ if(BE_HIP_BUILD_GPU)
             COMMENT "Building HIP dense ops test (${BE_HIP_ARCHS})"
             VERBATIM)
         add_custom_target(be_hip_dense_ops_test_build ALL DEPENDS "${BE_HIP_DENSE_OUT}")
+
+        # Qwen4 / MoE / GDN / mHC operator correctness & roofline suite (GPU; not registered as a ctest).
+        set(BE_HIP_Q4_SRC "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_ops.hip")
+        set(BE_HIP_Q4_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip_qwen4_ops_test.hip")
+        set(BE_HIP_Q4_OUT "${CMAKE_CURRENT_BINARY_DIR}/be_hip_qwen4_ops_test")
+        add_custom_command(
+            OUTPUT "${BE_HIP_Q4_OUT}"
+            COMMAND "${BE_HIPCC}" -x hip -O3 -Wall -Wextra -Werror ${BE_HIP_OFFLOAD_FLAGS}
+                    -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+                    "${BE_HIP_Q4_SRC}" "${BE_HIP_Q4_TEST_SRC}" -o "${BE_HIP_Q4_OUT}"
+            DEPENDS "${BE_HIP_Q4_SRC}" "${BE_HIP_Q4_TEST_SRC}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_ops.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/q8_0_gemv.h"
+            COMMENT "Building HIP Qwen4 MoE/GDN/mHC ops test (${BE_HIP_ARCHS})"
+            VERBATIM)
+        add_custom_target(be_hip_qwen4_ops_test_build ALL DEPENDS "${BE_HIP_Q4_OUT}")
     else()
         message(STATUS "hipcc not found: skipping be_hip_stream_bench")
     endif()
