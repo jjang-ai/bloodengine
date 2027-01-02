@@ -28,21 +28,28 @@ for t in brew uv pip3 npm npx docker git curl clang clang++ cmake nvcc glslangVa
 done
 ```
 
+On **Windows (PowerShell)**, run this probe instead (the `sh` snippet above requires WSL or Git Bash):
+
+```powershell
+Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name
+foreach ($t in @("git","cmake","ninja","nvcc","vulkaninfo","clang","blood")) { if (Get-Command $t -ErrorAction SilentlyContinue) { "HAS_$t=1" } }
+```
+
 ---
 
 ## Step 1 — Choose Install Method (Decision Matrix)
 
 ### Fastest Path (Prebuilt Binary or Package Manager — Recommended When Available)
 
-> **Homebrew and PyPI** carry the Metal and Vulkan engines. On DGX Spark and Blackwell cards use the shell script, which builds from source until there is a CUDA download. **npm isn't ready yet**: the package doesn't include the program (checked 2 January 2027, v0.1.0-beta.4).
+> **Homebrew, PyPI, and npm** carry prebuilt **macOS Apple Silicon (Metal)** and **Linux x86_64/arm64 (Vulkan)** binaries (checked 2 January 2027, `v0.1.0-beta.5`). There are **no prebuilt Windows or CUDA downloads yet**: on DGX Spark and Linux Blackwell use the shell script (`install.sh`, which builds CUDA from source); on Windows, build from source using the steps below. Prebuilt GHCR Docker images are not published yet.
 
 | Channel | Command | Best For |
 |---|---|---|
 | **Auto-Detect Shell Script** | `curl -fsSL https://bloodengine.ai/install.sh \| sh` | macOS Apple Silicon, DGX Spark, Linux Blackwell, Linux Vulkan (auto-falls back to source if no release tarball exists for your host yet) |
-| **Homebrew (macOS / Linux)** | `brew install jjang-ai/bloodengine/bloodengine` | Apple Silicon M1–M5 and Linux x86_64/arm64 |
-| **PyPI (`uv` / `pip`)** | `uv tool install bloodengine` or `pip install bloodengine` | Python workflows on Apple Silicon (macOS 15+) and Linux Vulkan |
-| **npm (`npx` / `bunx`)** | `npm install -g bloodengine` or `npx bloodengine discover` | Node/TypeScript workflows & agent setups |
-| **Docker (GHCR)** | `docker run --gpus all -p 8080:8080 ghcr.io/jjang-ai/bloodengine:spark` | Containerized DGX Spark (`:spark`), Blackwell (`:blackwell`), or Vulkan (`:vulkan`) |
+| **Homebrew (macOS / Linux)** | `brew install jjang-ai/bloodengine/bloodengine` | Apple Silicon M1–M5 (Metal) and Linux x86_64/arm64 (Vulkan) |
+| **PyPI (`uv` / `pip`)** | `uv tool install bloodengine` or `pip install bloodengine` | Python workflows on Apple Silicon (macOS 15+) and Linux Vulkan (no Windows binary yet) |
+| **npm (`npx` / `bunx`)** | `npm install -g bloodengine` or `npx bloodengine discover` | Node/TypeScript workflows on macOS Apple Silicon and Linux x86_64/arm64 Vulkan (no Windows binary yet) |
+| **Docker (local build)** | Build from [`packaging/docker`](https://github.com/jjang-ai/bloodengine/tree/main/packaging/docker) | Containerized Spark / Blackwell / Vulkan builds (prebuilt GHCR images are not published yet; roadmap job `D3`) |
 | **Nix Flake** | `nix develop github:jjang-ai/bloodengine` | Reproducible dev shell with Clang 18, CMake, Ninja, and Vulkan toolchain |
 
 ### From Source (Works on Every Supported Machine Today)
@@ -68,9 +75,9 @@ blood build bloodengine.cli.main -o ./bloodengine
 | **NVIDIA DGX Station GB300 / B300 (`sm_103a`)** | `cmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=103a -DBE_BLACKWELL_ARCHS=103a && cmake --build native/cuda/build -j` |
 | **NVIDIA B200 (`sm_100a`)** | `cmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=100a -DBE_BLACKWELL_ARCHS=100a && cmake --build native/cuda/build -j` |
 | **AMD Radeon / Intel Arc / Older NVIDIA RTX 20–40 (Linux Vulkan)** | `cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j` *(needs `glslang-tools spirv-tools vulkan-tools`)* |
-| **Windows 11 (AMD / Intel / Older NVIDIA Vulkan)** | See `docs/VULKAN.md#on-windows` (Visual Studio C++ Build Tools + Vulkan SDK + Ninja) |
-| **Windows 11 (NVIDIA RTX 50 / PRO Blackwell)** | In Windows itself: [steps](docs/ROADMAP.md#rtx-50-in-windows-itself) (new, tried on an RTX 5070 Ti). Or use WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`), install CUDA 13 inside WSL, then run the `sm_120a` command above |
-| **Android (Termux + Vulkan)** | Build `native/vulkan` in Termux with `cmake`, `clang`, `glslang`, `spirv-tools` and run `BE_VULKAN_CPU_ONLY=0 native/vulkan/build/be_vulkan_ops_test` |
+| **Windows 11 (AMD / Intel / Older NVIDIA Vulkan)** | See [VULKAN.md#on-windows](https://github.com/jjang-ai/bloodengine/blob/main/docs/VULKAN.md#on-windows) (Visual Studio C++ Build Tools + Vulkan SDK + Ninja) |
+| **Windows 11 (NVIDIA RTX 50 / PRO Blackwell)** | In Windows itself: [steps](https://github.com/jjang-ai/bloodengine/blob/main/docs/ROADMAP.md#rtx-50-in-windows-itself) (new, tried on an RTX 5070 Ti). Or use WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`), install CUDA 13 inside WSL, then run the `sm_120a` command above |
+| **Android (Termux + Vulkan)** | Build `native/vulkan` in Termux with `pkg install clang cmake ninja glslang spirv-tools`, `cmake -G Ninja -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j 4`, then `BE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test` |
 | **CPU-Only / No Supported GPU** | No native GPU build needed; `bloodengine inspect`, `blood check`, `blood lint`, and `blood test` all run on CPU |
 
 ---
