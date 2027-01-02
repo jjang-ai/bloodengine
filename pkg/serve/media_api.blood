@@ -552,7 +552,8 @@ priv fn record_validated_media(
         source_kind: src_kind,
         local_path: local_p,
     })
-    env.total_media_tokens += est_toks
+    // Stops counting at 2^30, so that the sum fits in 32 bits.
+    if env.total_media_tokens < 1_073_741_824u32 { env.total_media_tokens += est_toks }
     match kind {
         .Image => { env.image_count += 1u32 },
         .Audio => { env.audio_count += 1u32 },
