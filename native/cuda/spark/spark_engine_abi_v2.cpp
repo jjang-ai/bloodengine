@@ -3120,7 +3120,7 @@ int32_t be_engine_v2_decode_batch_v2(
     const auto t0 = std::chrono::steady_clock::now();
     SessionRecord *recs[kSparkMaxBatchV2]{};
     be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
-    uint64_t seen_slots_mask = 0ULL;
+    SlotMask128 seen_slots_mask{};
 
     for (uint32_t b = 0u; b < slot_count; ++b) {
         const int32_t lt = last_tokens[b];
@@ -3139,12 +3139,11 @@ int32_t be_engine_v2_decode_batch_v2(
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        const uint64_t bit = 1ULL << rec.slot_idx;
-        if ((seen_slots_mask & bit) != 0ULL) {
+        if (seen_slots_mask.test(rec.slot_idx)) {
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        seen_slots_mask |= bit;
+        seen_slots_mask.set(rec.slot_idx);
 
         if (rec.kv_pos > rec.emitted_pos) {
             if (engine->is_recurrent_arch) {
@@ -3293,7 +3292,7 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
     be_spark_batch_sampled_slot_t slots[kSparkMaxBatchV2]{};
     be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
     be_sampling_desc_v2_t sdescs[kSparkMaxBatchV2]{};
-    uint64_t seen_slots_mask = 0ULL;
+    SlotMask128 seen_slots_mask{};
 
     for (uint32_t b = 0u; b < slot_count; ++b) {
         const BeSampleParams &sp = slot_params[b];
@@ -3318,12 +3317,11 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        const uint64_t bit = 1ULL << rec.slot_idx;
-        if ((seen_slots_mask & bit) != 0ULL) {
+        if (seen_slots_mask.test(rec.slot_idx)) {
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        seen_slots_mask |= bit;
+        seen_slots_mask.set(rec.slot_idx);
 
         if (rec.kv_pos > rec.emitted_pos) {
             if (engine->is_recurrent_arch) {
