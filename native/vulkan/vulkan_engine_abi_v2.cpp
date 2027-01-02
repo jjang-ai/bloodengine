@@ -180,6 +180,17 @@ BE_VK_EXPORT int32_t be_engine_v2_create_configured(uint32_t backend_kind, const
     if (!out_engine || !cfg || cfg->abi_version != BLOODENGINE_ABI_V2 || backend_kind != BE_BACKEND_VULKAN) return BE_ERR_INVALID_ARG;
     const char* dir = reinterpret_cast<const char*>(static_cast<uintptr_t>(cfg->model_dir_ptr));
     if (!dir || !*dir) return BE_ERR_INVALID_ARG;
+    // Vulkan only supports in-session prefix reuse; never silently accept SSD mode.
+    switch (cfg->prefix_cache_mode) {
+        case BE_PREFIX_CACHE_AUTO:
+        case BE_PREFIX_CACHE_OFF:
+        case BE_PREFIX_CACHE_RAM:
+            break;
+        case BE_PREFIX_CACHE_SSD:
+            return BE_ERR_UNSUPPORTED;
+        default:
+            return BE_ERR_INVALID_ARG;
+    }
     return guarded("can't load the model", nullptr, [&] {
         const char* draft = reinterpret_cast<const char*>(static_cast<uintptr_t>(cfg->draft_dir_ptr));
         if (draft && *draft) std::fprintf(stderr, "BloodEngine Vulkan: draft models aren't supported yet, running without one\n");
