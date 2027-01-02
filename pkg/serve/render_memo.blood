@@ -1900,9 +1900,11 @@ priv fn render_single_turn(
                     out.push(think_text)
                     out.push("\n</think>\n")
                 }
-                out.push(body)
+                // A reply comes with the two line ends behind "</think>". Qwen's own template drops them from earlier turns.
+                let text = if msg.role == "assistant" { trim_leading_newlines(body) } else { body }
+                out.push(text)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
-                    if !body.is_empty() { out.push("\n") }
+                    if !text.is_empty() { out.push("\n") }
                     let ci: u64 = 0u64
                     while ci < msg.tool_calls.len() {
                         if ci > 0u64 { out.push("\n") }

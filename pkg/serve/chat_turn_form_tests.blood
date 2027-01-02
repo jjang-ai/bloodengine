@@ -13,3 +13,17 @@ test "gpt-oss sees its earlier answers in the final channel" {
     assert rendered_chat("gpt_oss", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello!\"},{\"role\":\"user\",\"content\":\"Again?\"}]}")
         .contains("<|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>final<|message|>Hello!<|end|><|start|>user<|message|>Again?<|end|>")
 }
+
+// A client sends an answer back as it got it, with the two line ends the model wrote behind "</think>". Qwen3.5's own
+// template drops them. Kept, they make one token with the line end behind "assistant", so no saved prompt fits any more.
+test "an earlier qwen answer starts right behind its turn's name" {
+    let want = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello.\n\nYou?<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+    for answer in ["Hello.\\n\\nYou?", "\\n\\nHello.\\n\\nYou?"] {
+        let p = rendered_chat("qwen3_5", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"$answer\"},{\"role\":\"user\",\"content\":\"Bye\"}]}")
+        assert p.starts_with(want)
+    }
+    // What the user wrote stays as it is, and a turn that is only a call has no blank lines in front of it.
+    assert rendered_chat("qwen3_5", "{\"messages\":[{\"role\":\"user\",\"content\":\"\\n\\nHi\"}]}").starts_with("<|im_start|>user\n\n\nHi<|im_end|>")
+    let call = rendered_chat("qwen3_5", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"\\n\\n\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"1\"}]}")
+    assert call.contains("<|im_start|>assistant\n<tool_call>\n")
+}
