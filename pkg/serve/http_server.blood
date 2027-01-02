@@ -482,6 +482,8 @@ pub struct HttpServerState {
     pub render_memo: RenderMemoCache,
     pub engine_handle: u64,
     pub tokenizers: Vec<LoadedTokenizer>,
+    /// Token texts for JSON schema masks, made with the tokenizer.
+    pub fsm_vocab: FsmVocabTable,
     pub terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController,
     pub ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool,
     pub saved_prefix_keys: Map<str, u64>,
@@ -576,6 +578,7 @@ pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
         render_memo: RenderMemoCache.new(32u32),
         engine_handle: 0u64,
         tokenizers: [],
+        fsm_vocab: FsmVocabTable.empty(),
         terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController.new(tier_mode, 0u64, 32u32),
         ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool.new(ssd_budget, 64u32),
         saved_prefix_keys: Map.new(),
@@ -635,7 +638,9 @@ pub fn HttpServerState.attach_tokenizer(mut state: HttpServerState, move tok: Lo
         }
     }
     state.tokenizers.clear()
+    let vocab = tok.id_to_vocab.len()
     state.tokenizers.push(move tok)
+    state.fsm_vocab = build_fsm_vocab_table(state, vocab)
 }
 
 /// Attach bundle-declared reasoning effort metadata (`jang_config.json` / `config.json`) to `HttpServerState`.
@@ -4684,6 +4689,63 @@ priv fn slice_contains_i32(xs: [i32], want: i32) -> bool {
     false
 }
 
+/// Every token's text once, so a schema step doesn't decode the vocabulary again.
+pub struct FsmVocabTable {
+    pub bytes: Vec<u8>,
+    pub starts: Vec<u32>,
+    /// Text that only continues an open JSON string: no quote, backslash or control byte.
+    pub plain: Vec<bool>,
+}
+
+priv fn build_fsm_vocab_table(state: HttpServerState, vocab: u64) -> FsmVocabTable {
+    let bytes: Vec<u8> = Vec.with_capacity(vocab * 8u64)
+    let starts: Vec<u32> = Vec.with_capacity(vocab + 1u64)
+    let plain: Vec<bool> = Vec.with_capacity(vocab)
+    let i: u64 = 0u64
+    while i < vocab {
+        starts.push(bytes.len().to_u32())
+        let piece = decode_token_text_for_fsm(state, i.to_i32())
+        let pb: [u8] = piece
+        let ok = !pb.is_empty()
+        let j: u64 = 0u64
+        while j < pb.len() {
+            if pb[j] < 32u8 || pb[j] == 34u8 || pb[j] == 92u8 {
+                ok = false
+            }
+            bytes.push(pb[j])
+            j += 1u64
+        }
+        plain.push(ok)
+        i += 1u64
+    }
+    starts.push(bytes.len().to_u32())
+    FsmVocabTable { bytes: bytes, starts: starts, plain: plain }
+}
+
+pub fn FsmVocabTable.empty() -> FsmVocabTable {
+    FsmVocabTable { bytes: [], starts: [], plain: [] }
+}
+
+/// True while every live branch sits in a string without an enum or a length limit.
+priv fn fsm_in_free_string(fsm: CompiledJsonSchemaFsm) -> bool {
+    if fsm.state != .InString || fsm.lane_count == 0u32 {
+        return false
+    }
+    let l: u32 = 0u32
+    while l < fsm.lane_count {
+        let k = l.to_u64()
+        if fsm.lanes[k].state != .InString
+            || fsm.lanes[k].str_has_enum
+            || fsm.lanes[k].str_max_len != std.u32.MAX
+            || fsm.lanes[k].pending_surrogate != 0u32
+        {
+            return false
+        }
+        l += 1u32
+    }
+    true
+}
+
 priv fn apply_compiled_fsm_mask_to_logits(
     mut logits: [f32],
     schema: CompiledJsonSchema,
@@ -4712,6 +4774,9 @@ priv fn apply_compiled_fsm_mask_to_logits(
     }
 
     let fb_mask = fsm.query_first_byte_mask(schema)
+    let free_string = fsm_in_free_string(fsm)
+    let cp = fsm.checkpoint()
+    let known = state.fsm_vocab.plain.len()
     let i: u64 = 0u64
     while i < logits.len() {
         if !std.f32.is_finite(logits[i]) {
@@ -4725,6 +4790,32 @@ priv fn apply_compiled_fsm_mask_to_logits(
             i += 1u64
             continue
         }
+        if i < known {
+            if free_string && state.fsm_vocab.plain[i] {
+                kept_any = true
+                i += 1u64
+                continue
+            }
+            let s = state.fsm_vocab.starts[i].to_u64()
+            let e = state.fsm_vocab.starts[i + 1u64].to_u64()
+            if s == e || !fb_mask.allows_byte(state.fsm_vocab.bytes[s]) {
+                logits[i] = std.f32.NEG_INFINITY
+                i += 1u64
+                continue
+            }
+            let fits = true
+            while s < e {
+                if fsm.step_byte(schema, state.fsm_vocab.bytes[s]) == .Error {
+                    fits = false
+                    break
+                }
+                s += 1u64
+            }
+            fsm.rollback(cp)
+            if fits { kept_any = true } else { logits[i] = std.f32.NEG_INFINITY }
+            i += 1u64
+            continue
+        }
         let piece = decode_token_text_for_fsm(state, tid)
         let pb: [u8] = piece
         if pb.is_empty() || !fb_mask.allows_byte(pb[0]) {
@@ -4732,7 +4823,6 @@ priv fn apply_compiled_fsm_mask_to_logits(
             i += 1u64
             continue
         }
-        let cp = fsm.checkpoint()
         let ok = true
         let bi: u64 = 0u64
         while bi < pb.len() {
@@ -16377,4 +16467,93 @@ test "w24a_spark_streaming_fused_decode_next_logprobs_avoids_eval_logits" {
     assert resp_fb.status == 200u16 && fb_eval_calls == 1u32
     let fb_body = std.text.from_utf8_lossy(resp_fb.body)
     assert fb_body.contains("\"content\":\"Hi\"") && fb_body.contains("\"logprobs\":{\"content\":[")
+}
+
+priv fn fsm_bench_state(vocab: u64) -> HttpServerState {
+    // Made-up words with the mix a real vocabulary has: most plain, about 6 % with a quote,
+    // backslash or line break, a few digits and brackets.
+    let j = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<eos>\":0"
+    let rng: u64 = 88172645463325252u64
+    let i: u64 = 1u64
+    while i < vocab {
+        j.push(",\"")
+        if i % 97u64 == 0u64 { j.push("\\\"") } else if i % 89u64 == 0u64 { j.push("{\\\"") } else if i % 83u64 == 0u64 { j.push("5") } else if i % 79u64 == 0u64 { j.push("Ã") } else if i % 3u64 != 0u64 { j.push("Ġ") }
+        let n = i
+        while n > 0u64 {
+            let c: Vec<u8> = [97u8 + (n % 26u64).to_u8()]
+            j.push(std.text.from_utf8_lossy(c))
+            n = n / 26u64
+        }
+        rng = rng ^ (rng << 13u64)
+        rng = rng ^ (rng >> 7u64)
+        rng = rng ^ (rng << 17u64)
+        let r = rng % 100u64
+        if r < 2u64 { j.push("\\\"") } else if r < 4u64 { j.push("\\\\n") } else if r < 6u64 { j.push("Ċ") } else if r < 9u64 { j.push("\\\":") } else if r < 11u64 { j.push("\\\",") } else if r < 13u64 { j.push("}") }
+        j.push("\":${i}")
+        i += 1u64
+    }
+    j.push("},\"merges\":[]},\"decoder\":{\"type\":\"ByteLevel\"},\"added_tokens\":[{\"id\":0,\"content\":\"<eos>\",\"special\":true}]}")
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "fsm-bench", metal_backend_name: "NVIDIA GB10 Spark", kv_precision: "FP8_E4M3", prefix_cache_mode: "off",
+    })
+    match parse_tokenizer_json(std.bytes.of_str(j)) {
+        .Ok(t) => st.attach_tokenizer(move t),
+        .Err(_) => assert false,
+    }
+    st
+}
+
+/// The mask runs once per written token, so with stored token texts it may not allocate.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn masked_without_allocating(mut logits: [f32], schema: CompiledJsonSchema, mut fsm: CompiledJsonSchemaFsm, state: HttpServerState, eos: [i32]) -> bool {
+    apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm, state, eos)
+}
+
+test "the schema mask with stored token texts allocates nothing" {
+    let v: u64 = 1000u64
+    let st = fsm_bench_state(v)
+    let schema = match CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"alpha\",\"beta\"]},\"n\":{\"type\":\"integer\"}},\"additionalProperties\":false}") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let eos: Vec<i32> = [0i32]
+    // Start, inside a key, a free string, an enum, a number and the end.
+    let prefixes: Vec<str> = ["", "{\"na", "{\"name\":\"hello", "{\"kind\":\"al", "{\"n\":12", "{\"name\":\"a\"}"]
+    for p in prefixes {
+        let fsm = CompiledJsonSchemaFsm.new(schema, false)
+        assert advance_compiled_fsm_str(mut fsm, schema, p)
+        let logits: Vec<f32> = Vec.filled(v, 1.0f32)
+        let _ = masked_without_allocating(mut logits, schema, mut fsm, st, eos)
+    }
+}
+
+test "the schema mask with stored token texts equals the mask that decodes every token" {
+    let v: u64 = 6000u64
+    let st = fsm_bench_state(v)
+    let slow = fsm_bench_state(v)
+    slow.fsm_vocab = FsmVocabTable.empty()
+    let schema = match CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"alpha\",\"beta\"]},\"short\":{\"type\":\"string\",\"maxLength\":5},\"n\":{\"type\":\"integer\"},\"u\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"string\",\"enum\":[\"xa\"]},{\"type\":\"null\"}]}},\"additionalProperties\":false}") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let prefixes: Vec<str> = ["", "{", "{\"na", "{\"name\":", "{\"name\":\"", "{\"name\":\"hello wor", "{\"name\":\"a\\", "{\"name\":\"\\ud83d", "{\"name\":\"é", "{\"kind\":\"al", "{\"short\":\"abc", "{\"n\":12", "{\"u\":\"x", "{\"name\":\"a\"", "{\"name\":\"a\"}"]
+    for p in prefixes {
+        let fsm = CompiledJsonSchemaFsm.new(schema, false)
+        assert advance_compiled_fsm_str(mut fsm, schema, p)
+        // 50 more logits than known tokens, as with padded output layers.
+        let a: Vec<f32> = Vec.filled(v + 50u64, 1.0f32)
+        let b: Vec<f32> = Vec.filled(v + 50u64, 1.0f32)
+        a[7] = std.f32.NAN
+        b[7] = std.f32.NAN
+        let ka = apply_compiled_fsm_mask_to_logits(mut a, schema, mut fsm, slow, [0i32])
+        let kb = apply_compiled_fsm_mask_to_logits(mut b, schema, mut fsm, st, [0i32])
+        assert ka == kb
+        let i: u64 = 0u64
+        while i < a.len() {
+            assert a[i] == b[i]
+            i += 1u64
+        }
+        // The state is untouched: the next byte still works as before.
+        assert p != "{\"name\":\"" || advance_compiled_fsm_str(mut fsm, schema, "ok\"}")
+    }
 }
