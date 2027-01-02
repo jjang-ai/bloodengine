@@ -8,14 +8,14 @@ The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in
 
 | | Supported | Refused with a message |
 |---|---|---|
-| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen3 Q8_0 or Q4_K_M (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
-| Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits; Q8_0 and mixed Q4_K/Q6_K GGUF for dense Qwen3 | block FP8 scales, other quantizations |
+| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen2 Q8_0, dense Qwen3 Q8_0 or Q4_K_M (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
+| Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits; Q8_0 GGUF for dense Qwen2/Qwen3 and mixed Q4_K/Q6_K for dense Qwen3 | block FP8 scales, other quantizations |
 | Positions | default, `linear`, `llama3` and `yarn` rope, sliding windows | other rope types |
 | Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
 
 The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and twice the context a buffer can hold, for small differences in the logits. A model that has tensors the engine doesn't know is refused, because skipping them gives wrong text.
 
-The first V4 GGUF path ([#175](https://github.com/jjang-ai/bloodengine/issues/175)) reads a single dense Qwen3 Q8_0 file. The original signed bytes and FP16 block scale are losslessly repacked into the existing 8-bit affine shader layout (32 code bytes and two FP32 values per 32 weights, instead of the GGUF's 34 bytes). This is a correctness-first implementation, not the final compact or fast kernel. The Q4_K_M path handles Q4_K and Q6_K tensors with lossless repacking into existing packed affine4 and affine6 shaders: 192 and 320 bytes per 256 weights, respectively (versus 144 and 210 in the file). Neither requires shared shader changes. Other GGUF formats, split files, partial RoPE, and sparse or sliding-window Qwen3 are rejected rather than guessed.
+The first V4 GGUF path ([#175](https://github.com/jjang-ai/bloodengine/issues/175)) reads a single dense Qwen3 Q8_0 file. The original signed bytes and FP16 block scale are losslessly repacked into the existing 8-bit affine shader layout (32 code bytes and two FP32 values per 32 weights, instead of the GGUF's 34 bytes). This is a correctness-first implementation, not the final compact or fast kernel. The Q4_K_M path handles Q4_K and Q6_K tensors with lossless repacking into existing packed affine4 and affine6 shaders: 192 and 320 bytes per 256 weights, respectively (versus 144 and 210 in the file). Dense Qwen2 Q8_0 uses existing Qwen2 execution with its Q/K/V biases and split-half RoPE; no Qwen2 K-quant, sliding-window, or other architecture support is implied. Neither requires shared shader changes. Other GGUF formats, split files, partial RoPE, and sparse or sliding-window Qwen3 are rejected rather than guessed.
 
 ## Build and use
 
@@ -50,9 +50,15 @@ native/vulkan/build/be_vulkan_ops_test                      # every shader again
 cd native/vulkan/tests
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so   # synthetic Q8_0, FP64 parity
+python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so --qwen2  # Qwen2 biased QKV, FP64 parity
 python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so   # mixed Q4_K/Q6_K, FP64 parity
 # Optional pinned published-model test (uses a real Vulkan GPU, no download):
 python3 vulkan_gguf_q8_live.py --model /path/to/Qwen3-0.6B-Q8_0.gguf --library ../build/libbloodengine_vulkan.so --device 0
+python3 vulkan_gguf_qwen2_live.py --model /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --library ../build/libbloodengine_vulkan.so --device 0
+python3 vulkan_gguf_qwen2_reference.py --model /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --output /path/to/new/qwen2-reference-dir
+python3 vulkan_gguf_qwen2_live.py --variant 1.5b --model /path/to/qwen2.5-1.5b-instruct-q8_0.gguf --library ../build/libbloodengine_vulkan.so --device 0
+# Optional real-model Linux CLI and loopback server validation, using embedded GGUF tokenizer.
+python3 vulkan_gguf_qwen2_cli.py --model /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --library ../build/libbloodengine_vulkan.so --cli /path/to/bloodengine --device 0
 python3 vulkan_gguf_q4_live.py --model /path/to/Qwen3-4B-Q4_K_M.gguf --library ../build/libbloodengine_vulkan.so --device 0
 # Optional independent FP64 reference: needs gguf and PyTorch, same pinned file.
 python3 vulkan_gguf_q4_reference.py --model /path/to/Qwen3-4B-Q4_K_M.gguf --output /path/to/new/reference-dir
