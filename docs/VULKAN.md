@@ -8,7 +8,7 @@ The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in
 
 | | Supported | Refused with a message |
 |---|---|---|
-| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen2 Q8_0, dense Qwen3 Q8_0, Q4_K_M, Q5_0, Q5_K_M or Q6_K (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
+| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files), Qwen4 (`linear_attention`, `indexed_attention` and optional PLE layers, single chat); dense Qwen2 Q8_0, dense Qwen3 Q8_0, Q4_K_M, Q5_0, Q5_K_M or Q6_K (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
 | Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits; Q8_0 for dense Qwen2/Qwen3, mixed Q4_K/Q6_K or Q5_0/Q6_K or Q5_K/Q6_K or Q6_K GGUF for dense Qwen3 | block FP8 scales, other quantizations |
 | Positions | default, `linear`, `llama3` and `yarn` rope, sliding windows | other rope types |
 | Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
@@ -17,7 +17,7 @@ The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and
 
 The first V4 GGUF path ([#175](https://github.com/jjang-ai/bloodengine/issues/175)) reads a single dense Qwen3 Q8_0 file. The original signed bytes and FP16 block scale are losslessly repacked into the existing 8-bit affine shader layout (32 code bytes and two FP32 values per 32 weights, instead of the GGUF's 34 bytes). This is a correctness-first implementation, not the final compact or fast kernel. The Q4_K_M path handles Q4_K and Q6_K tensors with lossless repacking into existing packed affine4 and affine6 shaders: 192 and 320 bytes per 256 weights, respectively (versus 144 and 210 in the file). The Q5_K_M path handles Q5_K and Q6_K tensors using the existing affine5 and affine6 kernels, respectively: 224 and 320 bytes per 256 weights (versus 176 and 210 in the file). Q5_0 uses packed affine5 (28 bytes per 32 values versus 22 in GGUF) and permits Q6_K embedding/output. Q6_K files use the same affine6 repacker. Dense Qwen2 Q8_0 uses existing Qwen2 execution with Q/K/V biases and split-half RoPE; no Qwen2 K-quant support. No shared shader changes. Other GGUF formats, split files, partial RoPE, and sparse or sliding-window Qwen3 are rejected rather than guessed.
 
-Qwen4 support ([#192](https://github.com/jjang-ai/bloodengine/issues/192)) currently runs only safetensors models made entirely of `linear_attention` layers (single chat). Standard Qwen4 checkpoints use `indexed_attention` on every fourth layer by default (and may include PLE layers), which are refused until those layers are implemented.
+Qwen4 support ([#192](https://github.com/jjang-ai/bloodengine/issues/192)) runs safetensors models with `linear_attention`, `indexed_attention` (QSA full attention), or a hybrid of both layers in a single chat, including Per-Layer Embedding (PLE) on `linear_attention` layers through a host-mmap-backed n-gram table and dilated depthwise convolution; `"full_attention"` is accepted as an alias for `indexed_attention`. Prompts use adaptive pacing (starting at 32 rows and adjusting with the slowest measured submission, or fixed by `BE_PREFILL_CHUNK`).
 
 ## Build and use
 
@@ -50,9 +50,9 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 ```sh
 ctest --test-dir native/vulkan/build --output-on-failure     # config and GGUF CPU-only checks
 native/vulkan/build/be_vulkan_ops_test                      # every shader against FP64, under a second
-native/vulkan/build/be_vulkan_qwen4_gdn_test                # Qwen4 conv1d/GDN gated RMSNorm and hyper-connection shaders against FP64
+native/vulkan/build/be_vulkan_qwen4_gdn_test                # Qwen4 conv1d/GDN, hyper-connection and QSA/indexer shaders against FP64
 cd native/vulkan/tests
-python3 vulkan_qwen4_model_test.py ../build/libbloodengine_vulkan.so  # Qwen4 linear-attention models, needs torch and transformers
+python3 vulkan_qwen4_model_test.py ../build/libbloodengine_vulkan.so  # Qwen4 linear/indexed-attention models, needs torch and transformers
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so   # synthetic Q8_0, FP64 parity
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so --qwen2  # Qwen2 biased QKV, FP64 parity

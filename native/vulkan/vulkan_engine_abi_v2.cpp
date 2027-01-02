@@ -137,7 +137,7 @@ void feed(be_engine_v2_s& e, Session& s, const int32_t* tok, uint32_t n, bool wa
     if (e.is_qwen4()) {
         Qwen4Model& m = *e.qwen4;
         for (uint32_t done = 0; done < n;) {
-            const uint32_t rows = std::min(m.max_rows(), n - done);
+            const uint32_t rows = std::min(m.prompt_rows(), n - done);
             const bool last = done + rows == n;
             m.step(tok + done, rows, last ? 1u : 0u, last && want_logits);
             s.tokens.insert(s.tokens.end(), tok + done, tok + done + rows);
