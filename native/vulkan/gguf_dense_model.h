@@ -142,7 +142,7 @@ public:
         // At most 11 tensors per dense layer plus embedding/norm/head.
         if (!nt || nt > 65536 || nk > (1u << 22) || nk > (f.size() - r.position()) / 13) bad("invalid tensor/metadata count");
         static const std::set<std::string> global_keys = {
-            "general.architecture", "general.file_type", "general.alignment", "split.count",
+            "general.architecture", "general.file_type", "general.alignment", "split.count", "split.no", "split.tensors.count",
         };
         static const std::set<std::string> model_keys = {
             "embedding_length", "block_count", "attention.head_count",
@@ -166,7 +166,15 @@ public:
         file_type_ = integer("general.file_type");
         if (qwen2 && file_type_ != 7) bad("only Q8_0 GGUF weights are supported for Qwen2 in this path");
         if (file_type_ != 7 && file_type_ != 8 && file_type_ != 15 && file_type_ != 17 && file_type_ != 18) bad("only Q8_0, Q5_0, Q4_K_M, Q5_K_M and Q6_K GGUF weights are supported in this path");
-        if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
+        // llama.cpp's merged GGUF can retain split.count=0 as the single-file marker.
+        // Accept it only with shard index zero and the matching complete tensor count.
+        const uint64_t split_count = integer("split.count", 1);
+        if (split_count > 1 || integer("split.no", 0) != 0) bad("split GGUF isn't supported yet");
+        if (split_count == 0 &&
+            (!metadata_.count("split.no") || !metadata_.count("split.tensors.count")))
+            bad("merged GGUF needs complete split metadata");
+        if (metadata_.count("split.tensors.count") && integer("split.tensors.count") != nt)
+            bad("split GGUF tensor count mismatch");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
         struct Entry { std::string name; Tensor t; uint64_t offset; };
