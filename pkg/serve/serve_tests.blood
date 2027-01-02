@@ -4390,7 +4390,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert render_no_think_assistant_prefill(.DeepSeekThink) == "<think>\n\n</think>\n"
     assert render_no_think_assistant_prefill(.MiniCPM5) == "<think>\n\n</think>\n"
     assert render_no_think_assistant_prefill(.KimiThink) == "◁think▷\n\n◁/think▷\n"
-    assert render_no_think_assistant_prefill(.Gemma4Thought) == "<|channel>thought\n\n<channel|>\n"
+    assert render_no_think_assistant_prefill(.Gemma4Thought) == ""
     assert render_no_think_assistant_prefill(.Disabled) == ""
 
     // `apply_no_think_assistant_prefill` never double-appends when already present!
@@ -4401,8 +4401,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert !prompt_has_implicit_think_open(.Qwen3Think, once_q)
     let once_k = apply_no_think_assistant_prefill(base_q, .KimiThink)
     assert once_k.ends_with("◁think▷\n\n◁/think▷\n") && !prompt_has_implicit_think_open(.KimiThink, once_k)
-    let once_g = apply_no_think_assistant_prefill("<start_of_turn>model\n", .Gemma4Thought)
-    assert once_g.ends_with("<|channel>thought\n\n<channel|>\n") && !prompt_has_implicit_think_open(.Gemma4Thought, once_g)
+    assert apply_no_think_assistant_prefill("<|turn>model\n", .Gemma4Thought) == "<|turn>model\n"
 
     // `/v1/chat/apply-template` injects exact no-think prefill for `enable_thinking: false` AND `reasoning_effort: "none"`!
     let st_qwen = HttpServerState.new(HttpServerConfig { model_id: "openbmb/MiniCPM-o-5.5", model_arch: "minicpm5" })
@@ -4425,15 +4424,42 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     ))
     assert r_tpl_kimi.status == 200u16 && std.text.from_utf8_lossy(r_tpl_kimi.body).contains("◁think▷\\n\\n◁/think▷\\n")
 
-    let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-27b-it", model_arch: "gemma4" })
-    let r_tpl_g4 = dispatch_http_request(mut st_g4, make_test_http_req(
-        .Post,
-        "/v1/chat/apply-template",
-        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
-        [],
-        true,
-    ))
-    assert r_tpl_g4.status == 200u16 && std.text.from_utf8_lossy(r_tpl_g4.body).contains("<|channel>thought\\n\\n<channel|>\\n")
+    // Gemma 4 follows its chat template: E2B and E4B get nothing behind the model line, the larger ones an empty
+    // channel; thinking is turned on by a word in the system turn.
+    let g4_small = "{{ '<|turn>system\\n' }}{% if enable_thinking %}{{ '<|think|>\\n' }}{% endif %}{{ '<|turn>model\\n' }}"
+    let g4_large = "${g4_small}{% if not enable_thinking %}{{ '<|channel>thought\\n<channel|>' }}{% endif %}"
+    let g4_user = "<|turn>user\\nHi<turn|>\\n<|turn>model\\n"
+    let g4_cases: Vec<(str, str, str)> = [
+        (g4_small.clone(), "false", "\"prompt\":\"<bos>${g4_user}\""),
+        (g4_large.clone(), "false", "\"prompt\":\"<bos>${g4_user}<|channel>thought\\n<channel|>\""),
+        ("", "false", "\"prompt\":\"<bos>${g4_user}\""),
+        (g4_small.clone(), "true", "\"prompt\":\"<bos><|turn>system\\n<|think|>\\n<turn|>\\n${g4_user}<|channel>thought\\n\""),
+        (g4_large.clone(), "true", "\"prompt\":\"<bos><|turn>system\\n<|think|>\\n<turn|>\\n${g4_user}<|channel>thought\\n\""),
+    ]
+    for (tpl, think, want) in g4_cases {
+        let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-e2b-it", model_arch: "gemma4", chat_template: tpl.clone() })
+        let r_tpl_g4 = dispatch_http_request(mut st_g4, make_test_http_req(
+            .Post,
+            "/v1/chat/apply-template",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":${think}}",
+            [],
+            true,
+        ))
+        assert r_tpl_g4.status == 200u16
+        assert std.text.from_utf8_lossy(r_tpl_g4.body).contains(want)
+    }
+
+    // A question that quotes the tag doesn't open a thought, so the answer is kept.
+    for quoted in ["<|channel>thought", "\u{2B55}thought\n"] {
+        let asked = "<bos><|turn>user\nWhat does ${quoted} mean?<turn|>\n<|turn>model\n"
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, asked)
+        assert prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n")
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n<channel|>")
+        for off in [(ReasoningEffort.None, ThinkingMode.Disabled), (ReasoningEffort.Medium, ThinkingMode.Enabled)] {
+            let said = run_reasoning_1byte(.Gemma4Thought, off.0, off.1, asked, [], "It starts a thought.")
+            assert said.0.is_empty() && said.1 == "It starts a thought."
+        }
+    }
 
     // Live mock-engine proof: with `enable_thinking: false` + small `max_tokens: 20` on MiniCPM-o-5.5,
     // prompt ends with `<think>\n\n</think>\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
@@ -4989,6 +5015,7 @@ test "wave17a-p0-templates: declared tools full JSON schemas, multi-turn tool_ca
     let r_g4 = dispatch_http_request(mut st_g4, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true))
     let b_g4 = std.text.from_utf8_lossy(r_g4.body)
     assert b_g4.contains("<|turn>user") && b_g4.contains("<turn|>") && b_g4.contains("<|video|>")
+    assert b_g4.contains("<bos><|turn>system\\n<|think|>\\n<|tool>") && !b_g4.contains("<|turn>developer")
     assert b_g4.contains("<|tool>") && b_g4.contains("<|tool_call>call:get_weather{") && b_g4.contains("<|tool_response>response:get_weather{")
 
     // 3. Llama-3: `<|python_tag|>` & `<|start_header_id|>ipython<|end_header_id|>`

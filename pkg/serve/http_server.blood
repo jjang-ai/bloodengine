@@ -6300,7 +6300,7 @@ priv fn compute_cache_salt_hash(cache_group: str, media_hash: u64) -> u64 {
 }
 
 priv fn detect_trailing_thinking_strip_offset(prompt: str) -> u64 {
-    for suf in ["<think>\n\n</think>\n", "<think></think>", "<|channel>thought\n\n<channel|>\n", "<|channel>thought\n", "<think>\n", "<think>", "[THINK]\n\n[/THINK]\n", "[THINK]"] {
+    for suf in ["<think>\n\n</think>\n", "<think></think>", "<|channel>thought\n\n<channel|>\n", "<|channel>thought\n<channel|>", "<|channel>thought\n", "<think>\n", "<think>", "[THINK]\n\n[/THINK]\n", "[THINK]"] {
         if prompt.len() > suf.len() && prompt.ends_with(suf) {
             return prompt.len() - suf.len()
         }
@@ -6692,6 +6692,7 @@ priv fn prepare_rendered_prompt_plan(
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
         schema_reply: parsed.compiled_schema.is_some(),
+        gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tok_tpl),
     }
 
     if !parsed.messages.is_empty() {
@@ -11320,6 +11321,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
         schema_reply: parsed.compiled_schema.is_some(),
+        gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tok_tpl),
     }
     let rendered = ""
     let prefix_hex = ""
