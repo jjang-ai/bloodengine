@@ -2649,6 +2649,16 @@ priv fn opt_find_from(s: str, needle: str, from: u64) -> Option<u64> {
     try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
 }
 
+/// Compares bytes: `b` may end inside a character, where a `str` can't be cut.
+priv fn starts_with_ignore_ascii_case(s: str, b: [u8]) -> bool {
+    let a: [u8] = s
+    if a.len() < b.len() { return false }
+    for i in 0u64..b.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
 @inline
 priv fn is_ident_byte(b: u8) -> bool {
     (b >= 97u8 && b <= 122u8)
@@ -6576,12 +6586,12 @@ priv fn inspect_bare_declared_call_at(
     if r == n {
         // Check if `cand` is a case-insensitive prefix of any declared tool name!
         let is_pfx = for an in parser.allowed_tool_names {
-            if an.len() >= cand.len() && std.text.eq_ignore_ascii_case(an[0u64..cand.len()], cand) {
+            if starts_with_ignore_ascii_case(an, hay[pos..r]) {
                 break true
             }
         } else {
             for sc in parser.tool_schemas {
-                if sc.name.len() >= cand.len() && std.text.eq_ignore_ascii_case(sc.name[0u64..cand.len()], cand) {
+                if starts_with_ignore_ascii_case(sc.name, hay[pos..r]) {
                     break true
                 }
             } else {
@@ -6709,12 +6719,12 @@ priv fn inspect_bare_json_array_tool_at(
     let cand_name = bytes_to_str_lossless(hay[ns..ne])
     if ne == n {
         let is_pfx = for an in parser.allowed_tool_names {
-            if an.len() >= cand_name.len() && std.text.eq_ignore_ascii_case(an[0u64..cand_name.len()], cand_name) {
+            if starts_with_ignore_ascii_case(an, hay[ns..ne]) {
                 break true
             }
         } else {
             for sc in parser.tool_schemas {
-                if sc.name.len() >= cand_name.len() && std.text.eq_ignore_ascii_case(sc.name[0u64..cand_name.len()], cand_name) {
+                if starts_with_ignore_ascii_case(sc.name, hay[ns..ne]) {
                     break true
                 }
             } else {
