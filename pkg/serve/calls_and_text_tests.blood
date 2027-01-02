@@ -1,0 +1,120 @@
+namespace bloodengine.serve
+
+/// A stand-in engine that writes the words 10, 11, 12, … and then ends the reply.
+priv fn write_in_order(cmd: LiveEngineCmd, last: i32, mut at: i32) -> LiveEngineReply {
+    match cmd {
+        .IsAvailable { .. } => .Avail { ok: true },
+        .Prefill { .. } => {
+            at = 10i32
+            .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }
+        },
+        .Decode { .. } => {
+            at += 1i32
+            .Decode { res: LiveDecodeResult { ok: true, tokens: [if at <= last { at } else { 2i32 }], stats: LiveStepTelemetry.zero() } }
+        },
+        .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+        .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+        .ResetSession { .. } => .Reset { code: 0i32 },
+        .PhysFootprint => .Footprint { bytes: 0u64 },
+        .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+        .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+    }
+}
+
+/// The stream of one /v1/responses reply that writes `words`, from the server for many chats or the one for one.
+priv fn responses_wire(words: [str], batched: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let added = ""
+    for i in 0u64..words.len() {
+        added.push(",{\"id\":${10u64 + i},\"content\":${std.json.encode(words[i])},\"special\":false}")
+    }
+    let tok_text = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"<|im_start|>\":1,\"<|im_end|>\":2,\"user\":3,\"assistant\":4,\"hi\":6},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}${added}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(tok_text)) else { assert false; return "" }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3-4b-instruct-2507",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2701u64)
+    let last = 9i32 + words.len().to_i32()
+    let at = 10i32
+    let body = "{\"model\":\"qwen3-4b-instruct-2507\",\"input\":\"hi\",\"stream\":true,\"max_output_tokens\":64,\"tools\":[{\"type\":\"function\",\"name\":\"look\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]}"
+    let wire = "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    if !batched {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        let p = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c); std.sys.Net.close_quiet(move listener); fail e } }
+        let _ = try serve_single_tcp_connection_with(move p, mut st, true, |cmd| write_in_order(cmd, last, mut at))
+        let got = w27g_recv_all_closed(c)
+        std.sys.Net.close_quiet(move c)
+        std.sys.Net.close_quiet(move listener)
+        return got
+    }
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+        e => { srv.close(); fail e }
+    }
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let until = std.perf.now_ns() + 10_000_000_000u64
+    while std.perf.now_ns() < until {
+        let _ = srv.poll_and_step(mut st, |cmd| write_in_order(cmd, last, mut at), |_| .Unavailable)
+        let _ = w27g_recv_nb(c, mut rx)
+        if std.text.from_utf8_lossy(rx.view_of()).contains("event: response.completed") { break }
+    }
+    std.sys.Net.close_quiet(move c)
+    srv.close()
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+test "a streamed Responses reply keeps the text behind a tool call" {
+    let call = "{\"name\":\"look\",\"arguments\":{}}"
+    provide { std.sys.Net.Live } {
+        for batched in [false, true] {
+            let got = responses_wire(["Before", "<tool_call>", call.clone(), "</tool_call>", "\n", "<tool_call>", call.clone(), "</tool_call>", "\n", "After", "wards"], batched)?
+            let items: u64 = 0u64
+            for _ in got.split("event: response.output_item.added") { items += 1u64 }
+            assert items == 5u64
+            assert got.contains("\"output_index\":3,\"content_index\":0")
+            let done = got[(got.find("event: response.completed") catch { NotFound { .. } => 0u64 })..got.len()]
+            assert done.contains("\"text\":\"Before\"")
+            assert done.contains("Afterwards\",\"annotations\"")
+        }
+    }
+}
+
+priv fn names_in(text: str, step: u64) -> str {
+    let p = StreamingToolParser.new(true)
+    p.set_allowed_tool_names(["look"])
+    let raw: [u8] = text
+    let names = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let e = if i + step < raw.len() { i + step } else { raw.len() }
+        for c in p.feed_bytes(raw[i..e]).tool_calls { names.push("${c.name}${c.arguments_json};") }
+        i = e
+    }
+    for c in p.finish().tool_calls { names.push("${c.name}${c.arguments_json};") }
+    names
+}
+
+test "a lone backtick in the text doesn't hide the calls below it" {
+    let call = "<tool_call>\n{\"name\": \"look\", \"arguments\": {}}\n</tool_call>"
+    for step in [1u64, 7u64, 1000u64] {
+        assert names_in("It's a ` tick.\n${call}", step) == "look{};"
+        // Code in a line or a ``` block is still no call.
+        assert names_in("Write `${call.replace("\n", " ")}` for that.", step) == ""
+        assert names_in("Like this:\n```\n${call}\n```\n", step) == ""
+    }
+}
+
+test "an Inkling call whose argument holds <invoke is found" {
+    let t = "<|content_invoke_tool_json|>{\"name\": \"look\", \"args\": {\"q\": \"<invoke name=\"}}<|end_message|>"
+    for step in [1u64, 1000u64] { assert names_in(t, step).starts_with("look{") }
+}
