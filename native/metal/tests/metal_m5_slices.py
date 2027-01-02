@@ -69,7 +69,8 @@ int main() { @autoreleasepool {
                     want += double(x[size_t(m) * K + k]) * (double(q[size_t(n) * K + k]) * sc + bi);
                 }
                 for (uint32_t j = 0; j < SK; ++j) have += got[j * cells + size_t(m) * N + n];
-                worst = std::max(worst, std::fabs(have - want));
+                const double off = std::fabs(have - want);
+                worst = std::isfinite(off) ? std::max(worst, off) : INFINITY; /* NaN counts as wrong too */
             }
             const bool wrong = !(worst < 0.5);
             bad += wrong;
