@@ -44,14 +44,21 @@ void main() {
     for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
     float run_max = 0.0;
     float run_sum = 0.0;
+    uint hd4 = p.Hd & ~3u;
 
     for (uint t = t0; t < end; t += BLOCK) {
         uint n = min(BLOCK, end - t);
         float mx = -3.402823466e38;
         for (uint i = tid; i < n; i += LOCAL) {
             uint kb = (t + i) * stride + head_off;
-            float dot = 0.0;
-            for (uint d = 0u; d < p.Hd; ++d) dot = fma(q[qb + d], kc[kb + d], dot);
+            vec4 sum4 = vec4(0.0);
+            for (uint d = 0u; d < hd4; d += 4u) {
+                vec4 qv = vec4(q[qb + d], q[qb + d + 1u], q[qb + d + 2u], q[qb + d + 3u]);
+                vec4 kv = vec4(kc[kb + d], kc[kb + d + 1u], kc[kb + d + 2u], kc[kb + d + 3u]);
+                sum4 = fma(qv, kv, sum4);
+            }
+            float dot = (sum4.x + sum4.y) + (sum4.z + sum4.w);
+            for (uint d = hd4; d < p.Hd; ++d) dot = fma(q[qb + d], kc[kb + d], dot);
             dot *= p.scale;
             s_block[i] = dot;
             mx = max(mx, dot);

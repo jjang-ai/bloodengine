@@ -38,6 +38,7 @@ void main() {
     uint stride_w = (p.Hkv * p.Hd) >> 1u;
     uint head_w = (hkv * p.Hd) >> 1u;
     uint hw = p.Hd >> 1u;
+    uint hw2 = hw & ~1u;
 
     float acc[MAX_PER_TID];
     for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
@@ -49,11 +50,19 @@ void main() {
         float mx = -3.402823466e38;
         for (uint i = tid; i < n; i += LOCAL) {
             uint kw = (t + i) * stride_w + head_w;
-            float dot = 0.0;
-            for (uint w = 0u; w < hw; ++w) {
-                vec2 k2 = unpackHalf2x16(kc[kw + w]);
-                dot = fma(q[qb + 2u * w], k2.x, dot);
-                dot = fma(q[qb + 2u * w + 1u], k2.y, dot);
+            vec4 sum4 = vec4(0.0);
+            for (uint w = 0u; w < hw2; w += 2u) {
+                vec2 k0 = unpackHalf2x16(kc[kw + w]);
+                vec2 k1 = unpackHalf2x16(kc[kw + w + 1u]);
+                uint qo = qb + 2u * w;
+                vec4 qv = vec4(q[qo], q[qo + 1u], q[qo + 2u], q[qo + 3u]);
+                sum4 = fma(qv, vec4(k0, k1), sum4);
+            }
+            float dot = (sum4.x + sum4.y) + (sum4.z + sum4.w);
+            if (hw2 < hw) {
+                vec2 k2 = unpackHalf2x16(kc[kw + hw2]);
+                dot = fma(q[qb + 2u * hw2], k2.x, dot);
+                dot = fma(q[qb + 2u * hw2 + 1u], k2.y, dot);
             }
             dot *= p.scale;
             s_block[i] = dot;
