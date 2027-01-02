@@ -27377,7 +27377,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         }
         uint32_t max_exl3_npad = 0u;
         bool has_exl3_moe = false, has_hc_34 = false, has_msa_idx = false;
-        uint32_t max_exl3_moe_pad = 0u, max_msa_idx_d = 0u, max_msa_nblks = 0u;
+        uint32_t max_exl3_moe_pad = 0u, max_msa_idx_d = 0u;
         auto scan_exl3 = [&](const MetalMatrix& m) {
             if (m.kind == 23u) {
                 max_exl3_npad = std::max(max_exl3_npad, m.had_block);
@@ -27401,7 +27401,6 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 has_msa_idx = true;
                 uint32_t lkvh = ly.kvh_ly ? ly.kvh_ly : KVH;
                 max_msa_idx_d = std::max(max_msa_idx_d, lkvh * ly.msa_idx_dim);
-                max_msa_nblks = std::max(max_msa_nblks, (max_seq + std::max(1u, ly.msa_block_size) - 1u) / std::max(1u, ly.msa_block_size));
             }
         }
         id<MTLBuffer> b_exl3_yh = [dev newBufferWithLength:(max_exl3_npad > 0u ? ((size_t)max_m * max_exl3_npad * 4u) : 64u)
@@ -27409,7 +27408,6 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         id<MTLBuffer> b_hc_post = has_hc_34 ? [dev newBufferWithLength:(size_t)max_m * std::max(1u, hc_count) * 4u options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> b_hc_comb = has_hc_34 ? [dev newBufferWithLength:(size_t)max_m * std::max(1u, hc_count) * std::max(1u, hc_count) * 4u options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> b_msa_iq  = has_msa_idx ? [dev newBufferWithLength:(size_t)max_m * max_msa_idx_d * 4u options:MTLResourceStorageModeShared] : nil;
-        id<MTLBuffer> b_msa_sel = has_msa_idx ? [dev newBufferWithLength:(size_t)max_m * max_kvh_ly * std::max(16u, max_msa_nblks) * 4u options:MTLResourceStorageModeShared] : nil;
 
         /* Zero-DRAM-Weight-Staging M5 Metal 4.0 INT8 NAX + GPU-Resident Grouped MoE Scratch */
         uint32_t max_k_nax = std::max(std::max(H, eff_I), hd_hc);
@@ -27817,7 +27815,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     b_ple_emb, b_ple_k, b_ple_v, b_vram_tree_parent, b_vram_slot_ids, b_vram_slot_hist4,
                     ple_uma_ring.slot_buffer(0), ple_uma_ring.slot_buffer(1), ple_uma_ring.slot_buffer(2),
                     b_log, b_sk_part, b_sdpa_split, b_tq4_parts, b_tq4_sums, b_tq4_maxs,
-                    b_hc_post, b_hc_comb, b_msa_iq, b_msa_sel, b_exl3_m_mid, b_spec_draft_ids,
+                    b_hc_post, b_hc_comb, b_msa_iq, b_exl3_m_mid, b_spec_draft_ids,
                     b_nax_x, b_nax_w, b_nax_xi8, b_nax_xsb, b_nax_act_i8, b_nax_act_sb, b_gdn_conv, b_gdn_qkn, b_gdn_yraw,
                     b_gdn_tinv, b_gdn_qkt, b_gdn_gam, b_gdn_beta, b_g4_pli, b_g4_pli_proj, b_g4_pli_tmp,
                     b_moe_ids_bat, b_moe_w_bat, b_moe_stoks, b_moe_inv, b_moe_tiles, b_moe_ntiles,
@@ -32913,7 +32911,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         if (qkv_xhad || uses_xhad(ly.qsa_qk)) conc_barrier(enc);
                         enc_lin(enc, ly.qsa_qk, b_norm, 0, b_qsa_qk, 0, M); cnt_disp();
                     }
-                    const bool has_msa_idx_run = (ly.has_msa_indexer && !is_batch && ly.msa_ik_cache != nil && b_msa_iq != nil && b_msa_sel != nil && ff_ctx.p_minimax_m3_msa != nil);
+                    const bool has_msa_idx_run = (ly.has_msa_indexer && !is_batch && ly.msa_ik_cache != nil && b_msa_iq != nil && ff_ctx.p_minimax_m3_msa != nil);
                     if (has_msa_idx_run) {
                         if (qkv_xhad || uses_xhad(ly.msa_ik_proj)) conc_barrier(enc);
                         NSUInteger ik_off = (NSUInteger)(ly_base_tok + start_pos) * l_kvh * ly.msa_idx_dim * 4u;
@@ -33242,18 +33240,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, mask; } sp = {
                         M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, ly.kv_ring_mask
                     };
-                    if (has_msa_idx_run) {
-                        uint32_t tot_k = start_pos + M;
-                        uint32_t nblks = (tot_k + ly.msa_block_size - 1u) / ly.msa_block_size;
-                        id<MTLBuffer> iq_src = (ly.msa_iq_proj.kind != 0u) ? b_msa_iq : b_q;
-                        ff_ctx.enc_minimax_m3_msa_attend(enc, iq_src, ly.msa_ik_cache, ly.msa_iq_norm, ly.msa_ik_norm,
-                                                         ly.msa_state, ly.msa_onorm, b_msa_sel, b_dummy,
-                                                         M, QH, l_kvh, ly.msa_idx_dim, start_pos, tot_k,
-                                                         ly.msa_block_size, nblks, ly.msa_keep_blocks, ly.msa_local_blocks, 0u,
-                                                         (ly.msa_iq_norm != nil && ly.msa_ik_norm != nil), false, false, false,
-                                                         1.0f / sqrtf((float)ly.msa_idx_dim), 1.0f, eps); cnt_disp();
-                        conc_barrier(enc);
-                    }
+                    /* The MSA block selection (`enc_minimax_m3_msa_attend`, mode 0) is not run: attention here reads every key, so nobody
+                     * reads the chosen blocks, and its scores [M, G, nblocks] need a buffer of their own (they went into the 256 bytes of b_dummy). */
                     if (M <= 16u && ly.kv_deq_k != nil) {
                         /* Release & purge temporary prefill Q8 dequant cache on decode entry -> pure TQ4/FP8 decode RAM! */
                         [ly.kv_deq_k setPurgeableState:MTLPurgeableStateEmpty];
@@ -45750,7 +45738,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             b_log = nil; b_sk_part = nil; b_sdpa_split = nil;
                             b_tq4_parts = nil; b_tq4_sums = nil; b_tq4_maxs = nil; b_q_half = nil;
                             b_kv_tmp_k = nil; b_kv_tmp_v = nil; b_kv_tmp_ks = nil; b_kv_tmp_vs = nil;
-                            b_hc_post = nil; b_hc_comb = nil; b_msa_iq = nil; b_msa_sel = nil;
+                            b_hc_post = nil; b_hc_comb = nil; b_msa_iq = nil;
                             b_exl3_m_mid = nil; b_exl3_wave_ids = nil; b_exl3_wave_w = nil; b_spec_draft_ids = nil;
                             b_nax_x = nil; b_nax_w = nil; b_nax_xi8 = nil; b_nax_xsb = nil;
                             b_nax_act_i8 = nil; b_nax_act_sb = nil;
