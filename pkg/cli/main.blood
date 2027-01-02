@@ -143,8 +143,9 @@ pub fn inspect_config_problem(cfg: bloodengine.core.ModelConfig) -> Option<str> 
     .None
 }
 
-/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig.
-pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
+/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig,
+/// preserving an optional checkpoint identity hint (`_name_or_path` / file path) for family and reasoning detection.
+pub fn format_model_plan(cfg: bloodengine.core.ModelConfig, model_id: str) -> str {
     let single = bloodengine.core.ParallelPlan.single()
     let tp4_dcp4 = bloodengine.core.ParallelPlan {
         tp_size: 4,
@@ -170,9 +171,10 @@ pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
         let sh = bloodengine.cuda.blackwell.plan_h128_moe_sharding(cfg.moe_intermediate_size, cfg.num_routed_experts, 4, false)
         out.push("TP=4 H128 Sharding:       ${sh.strategy} (h128_aligned=${sh.h128_aligned})\n")
     }
+    let id_hint = if model_id.is_empty() { cfg.model_type.clone() } else { model_id }
     let head_mode = bloodengine.runtime.select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, cfg.vocab_size)
-    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, cfg.model_type)
-    let reason_str = match bloodengine.serve.auto_detect_reasoning_syntax_opt(cfg.model_type, cfg.model_type) {
+    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, id_hint)
+    let reason_str = match bloodengine.serve.auto_detect_reasoning_syntax_opt(cfg.model_type, id_hint) {
         .Some(syn) => "${syn}",
         .None => "none",
     }
@@ -541,7 +543,7 @@ priv fn run_selftest() -> u8 needs {
 
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
-        let cfg = bloodengine.formats.read_model_config_file(path) catch {
+        let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
             bloodengine.formats.FormatError.InvalidJson { msg } => {
                 write_line("Failed to parse config JSON '${path}': ${msg}")?
                 return 1u8
@@ -551,11 +553,13 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
                 return 1u8
             },
         }
+        let cfg = detailed.core
         if inspect_config_problem(cfg) is .Some(reason) {
             write_line("Unsupported model config '${path}': ${reason}")?
             return 1u8
         }
-        write_line(format_model_plan(cfg))?
+        let id_hint = if !detailed.model_id_hint.is_empty() { "${detailed.model_id_hint} ${path}" } else { path }
+        write_line(format_model_plan(cfg, id_hint))?
         return 0u8
     }
     if path.ends_with(".gguf") {

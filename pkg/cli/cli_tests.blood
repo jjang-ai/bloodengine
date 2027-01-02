@@ -43,7 +43,7 @@ test "discover roofline and model plan reports render cleanly" {
             tie_word_embeddings: false,
             native_kv_hint: .CompressedMlaFp4,
         }
-        let plan = format_model_plan(ds_cfg)
+        let plan = format_model_plan(ds_cfg, "")
         assert plan.contains("FP4Paged")
         assert plan.contains("UnevenH128Tp")
         assert plan.contains("PlanarExactRescore")
@@ -79,7 +79,7 @@ test "cli model plan formats frontier hybrid kda and loop sparse families" {
         tie_word_embeddings: false,
         native_kv_hint: .None,
     }
-    let plan = format_model_plan(kimi_cfg)
+    let plan = format_model_plan(kimi_cfg, "")
     assert plan.contains("HybridKda")
     assert plan.contains("ssm=true")
     assert plan.contains("mla=true")
@@ -1152,7 +1152,7 @@ test "inspect: bge bert encoder prints reasoning=none and includes Vulkan KV pla
     let bge_json = "{\"architectures\":[\"BertModel\"],\"model_type\":\"bert\",\"num_hidden_layers\":12,\"hidden_size\":384,\"vocab_size\":30522}"
     let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(bge_json))?
     assert inspect_config_problem(cfg) is .None
-    let plan = format_model_plan(cfg)
+    let plan = format_model_plan(cfg, "")
     assert plan.contains("type=bert")
     assert plan.contains("family=ArchFamily.EncoderBidirectional")
     assert plan.contains("reasoning=none")
@@ -1167,8 +1167,20 @@ test "inspect: qwen3_tts reads talker_config dimensions and includes Vulkan KV p
     assert cfg.num_hidden_layers == 28u32
     assert cfg.hidden_size == 2048u32
     assert cfg.vocab_size == 3072u32
-    let plan = format_model_plan(cfg)
+    let plan = format_model_plan(cfg, "")
     assert plan.contains("type=qwen3_tts")
     assert plan.contains("layers=28, hidden=2048, vocab=3072")
     assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detection" {
+    let r1_json = "{\"_name_or_path\":\"deepseek-ai/DeepSeek-R1\",\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"
+    let detailed = bloodengine.formats.read_model_config_bytes(std.bytes.of_str(r1_json))?
+    assert detailed.model_id_hint == "deepseek-ai/DeepSeek-R1"
+    let plan = format_model_plan(detailed.core, detailed.model_id_hint)
+    assert plan.contains("reasoning=ReasoningSyntax.DeepSeekThink")
+
+    let plain_v3 = bloodengine.formats.read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"))?
+    let plain_plan = format_model_plan(plain_v3.core, plain_v3.model_id_hint)
+    assert plain_plan.contains("reasoning=none")
 }
