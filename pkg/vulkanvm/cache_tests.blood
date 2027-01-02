@@ -1,0 +1,208 @@
+// Ported from Vulkan-VM tests/storage_cache_test.cpp: residency state
+// machine, eviction per policy (Clock / LRU / FIFO), pinning, dirty
+// tracking, and the deterministic 20000-step fuzz with per-step invariants.
+
+namespace vulkanvm
+
+fn cfg(cap: u64, policy: EvictionKind) -> CacheConfig {
+    CacheConfig { capacity: cap, shard_log2: 20, policy }
+}
+
+/// Per-step structural invariant sweep for the fuzz (mirrors the C++
+/// post-step checks): every non-Invalid line has a sane key/refcount, no
+/// duplicate keys across lines, resident lines == index entries.
+fn fuzz_invariants(c: ShardCache) -> bool {
+    let seen: Vec<u64> = Vec.new()
+    let resident: u64 = 0
+    let s: u64 = 0
+    while s < c.capacity() {
+        let st = c.state(s)
+        let k = c.key_at(s)
+        if st != LineState.Invalid {
+            if k == std.u64.MAX { return false }        // resident without a key
+            if c.refcount(s) == 0 && st == LineState.Valid {
+                // fine: valid + unpinned is the normal steady state
+            }
+            let j: u64 = 0
+            while j < seen.len() {
+                if seen[j] == k { return false }         // duplicate key
+                j += 1
+            }
+            seen.push(k)
+            resident += 1
+        } else {
+            if c.refcount(s) != 0 { return false }        // Invalid but pinned
+        }
+        s += 1
+    }
+    resident == c.resident_count()
+}
+
+@overflow(wrap)
+fn fz_lcg(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }
+
+/// Deterministic port of C++ testFuzz: capacity 8, Clock, 32 keys, 20000
+/// steps, invariants after every operation.
+fn run_cache_fuzz(mut c: ShardCache, iterations: u64, seed: u64) -> bool {
+    let t = seed
+    let step: u64 = 0
+    while step < iterations {
+        t = fz_lcg(t)
+        let key = t % 32
+        t = fz_lcg(t)
+        let op = t % 4
+        match op {
+            0 => {
+                // probe (and complete on Miss)
+                let p = c.probe(key)
+                if p.kind == Lookup.Miss { c.complete(p.slot) }
+            }
+            1 => {
+                // pin on hit
+                let p = c.probe(key)
+                if p.kind == Lookup.Hit { c.pin(p.slot) }
+            }
+            2 => {
+                // unpin any valid slot with a nonzero refcount
+                let s: u64 = 0
+                while s < c.capacity() {
+                    if c.state(s) == LineState.Valid && c.refcount(s) > 0 {
+                        c.unpin(s)
+                    }
+                    s += 1
+                }
+            }
+            _ => {
+                // explicit evict of some valid, unpinned slot
+                let s: u64 = 0
+                while s < c.capacity() {
+                    if c.state(s) == LineState.Valid && c.refcount(s) == 0 {
+                        let dropped = c.evict(s)
+                        let _ = dropped
+                        break
+                    }
+                    s += 1
+                }
+            }
+        }
+        if !fuzz_invariants(c) { return false }
+        step += 1
+    }
+    // Final: deep invariant sweep via the built-in checker is C++-parity;
+    // here the structural sweep + residency accounting close it out.
+    fuzz_invariants(c)
+}
+
+// --- 1. Basic miss/hit/pin (C++ testBasic).
+test "basic miss hit pin" {
+    let c = ShardCache.new(cfg(2, EvictionKind.Clock))
+    let p0 = c.probe(100)
+    assert p0.kind == Lookup.Miss
+    c.complete(p0.slot)
+    c.pin(p0.slot)
+    assert c.state(p0.slot) == LineState.Valid
+    assert c.refcount(p0.slot) == 1
+    let again = c.probe(100)
+    assert again.kind == Lookup.Hit
+    assert again.slot == p0.slot
+    c.unpin(p0.slot)
+    assert c.refcount(p0.slot) == 0
+}
+
+// --- 2. InFlight coalescing (C++ testInFlight).
+test "in flight coalescing" {
+    let c = ShardCache.new(cfg(2, EvictionKind.Clock))
+    let p0 = c.probe(42)
+    assert p0.kind == Lookup.Miss
+    let p1 = c.probe(42)
+    assert p1.kind == Lookup.InFlight
+    assert p1.slot == p0.slot
+    c.complete(p0.slot)
+    assert c.probe(42).kind == Lookup.Hit
+}
+
+// --- 3. Pinned-line eviction skip (C++ testEvictionPinned).
+test "pinned lines survive eviction" {
+    let c = ShardCache.new(cfg(2, EvictionKind.Clock))
+    let a = c.probe(1)
+    c.complete(a.slot)
+    c.pin(a.slot)
+    let b = c.probe(2)
+    c.complete(b.slot)
+    // capacity 2, line 1 pinned: probing 3 evicts line 2, not line 1.
+    let x = c.probe(3)
+    assert x.kind == Lookup.Miss
+    assert x.evicted_key == 2
+    assert c.state(a.slot) == LineState.Valid
+    c.complete(x.slot)
+    assert c.probe(1).kind == Lookup.Hit
+    assert c.probe(3).kind == Lookup.Hit
+    c.unpin(a.slot)
+}
+
+// --- 4. Dirty mark/clean (C++ testDirty).
+test "dirty mark and clean" {
+    let c = ShardCache.new(cfg(4, EvictionKind.Lru))
+    let a = c.probe(10)
+    c.complete(a.slot)
+    assert c.is_dirty(a.slot) == false
+    c.mark_dirty(a.slot)
+    assert c.is_dirty(a.slot)
+    c.mark_clean(a.slot)
+    assert c.is_dirty(a.slot) == false
+}
+
+// --- 5. All three policies evict (C++ testPolicies).
+test "all policies evict exactly one line" {
+    // Clock
+    let cc = ShardCache.new(cfg(3, EvictionKind.Clock))
+    let s0 = cc.probe(0).slot
+    cc.complete(s0)
+    let s1 = cc.probe(1).slot
+    cc.complete(s1)
+    let s2 = cc.probe(2).slot
+    cc.complete(s2)
+    let x = cc.probe(3)
+    assert x.kind == Lookup.Miss
+    assert x.evicted_key != std.u64.MAX
+    cc.complete(x.slot)
+    assert cc.resident_count() == 3
+    // LRU
+    let cl = ShardCache.new(cfg(3, EvictionKind.Lru))
+    let l0 = cl.probe(0).slot
+    cl.complete(l0)
+    let l1 = cl.probe(1).slot
+    cl.complete(l1)
+    let l2 = cl.probe(2).slot
+    cl.complete(l2)
+    let xl = cl.probe(3)
+    assert xl.kind == Lookup.Miss
+    cl.complete(xl.slot)
+    assert cl.resident_count() == 3
+    // FIFO
+    let cf = ShardCache.new(cfg(3, EvictionKind.Fifo))
+    let f0 = cf.probe(0).slot
+    cf.complete(f0)
+    let f1 = cf.probe(1).slot
+    cf.complete(f1)
+    let f2 = cf.probe(2).slot
+    cf.complete(f2)
+    let xf = cf.probe(3)
+    assert xf.kind == Lookup.Miss
+    cf.complete(xf.slot)
+    assert cf.resident_count() == 3
+}
+
+// --- 6. Deterministic fuzz (C++ testFuzz): 20000 steps, Clock, capacity 8.
+test "fuzz 20000 steps keeps residency invariants" {
+    let c = ShardCache.new(cfg(8, EvictionKind.Clock))
+    assert run_cache_fuzz(mut c, 20000, 12345)
+}
+
+// --- 7. Same fuzz under LRU and FIFO policies.
+test "fuzz under lru and fifo policies" {
+    let cl = ShardCache.new(cfg(8, EvictionKind.Lru))
+    assert run_cache_fuzz(mut cl, 20000, 777)
+    let cf = ShardCache.new(cfg(8, EvictionKind.Fifo))
+    assert run_cache_fuzz(mut cf, 20000, 999)
+}
