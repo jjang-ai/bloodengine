@@ -1,0 +1,8 @@
+/// VulkanVM memory control plane - PR 2: chonk slab allocator (ported from
+/// XxChonkExX/Vulkan-VM python/vulkanvm_torch/allocator/chonk_slab.{hpp,cpp}).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}

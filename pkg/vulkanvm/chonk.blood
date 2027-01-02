@@ -1,0 +1,447 @@
+// Chonk slab allocator core - Blood port of Vulkan-VM
+// `python/vulkanvm_torch/allocator/chonk_slab.{hpp,cpp}`.
+//
+// Deliberately free of Vulkan/HIP/Python dependencies (audit Priority 3):
+// block resources are opaque provider handles; the production provider
+// (chonk_allocator) attaches Vulkan/DMA-BUF/HIP semantics.
+//
+// Invariants maintained by the core (verifiable via check_invariants):
+//   I1  free chunks sorted strictly by offset, within [0, block size)
+//   I2  no two free chunks overlap
+//   I3  no two free chunks are adjacent (fully coalesced)
+//   I4  sum(free chunks) + liveBytes == block size
+//   I5  every live handle maps into exactly one block, and each block's
+//       liveBytes equals the sum of its live allocations (deep check)
+//
+// Port deviations (documented, intentional):
+//   - `void*` handles become `Ptr { blk, off }`: block index + 512-aligned
+//     intra-block offset. No raw pointers, no host memory in the core.
+//   - `IProvider*` becomes the pure-Blood `BlockProvider` service; tests
+//     swap layers (stateless fake, always-failing) via `provide`.
+//   - Grant hook + live-size histogram omitted (pool-layer plumbing /
+//     diagnostics, same call as the buddy port).
+//   - `touchAndVerify` memory probes do not exist here: the core manages
+//     offsets, not bytes; overlap-freedom is checked by the tests instead.
+
+namespace vulkanvm
+
+/// A granted allocation: block index + 512-aligned intra-block offset.
+/// Stands in for the C++ `void*`; every grant of the same chunk is a
+/// distinct value, and double-frees are detected by offset coverage.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ptr {
+    pub blk: u64
+    pub off: u64
+}
+
+/// Per-block bookkeeping. The provider owns the real storage; `handle` is
+/// the opaque token destroy_block gets back.
+pub struct Block {
+    priv handle: u64
+    /// 0 marks a released slot (tombstone). Slots are never compacted so
+    /// Ptr { blk, off } stays valid across release_empty_blocks (the C++
+    /// used real pointers, which are stable under vector erase).
+    priv size: u64
+    priv live_bytes: u64
+    /// (offset, size) pairs, sorted strictly by offset (I1).
+    priv free_chunks: Vec<(u64, u64)>
+}
+
+/// Provider statistics, mirroring C++ Core::Stats.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub blocks: u64
+    pub allocations: u64
+    pub live_bytes: u64
+    pub free_bytes: u64
+    pub capacity_bytes: u64
+}
+
+/// Block supplier. Pure-Blood service: production layers wrap
+/// hipMalloc/Vulkan allocations; tests provide fakes. `create_block` must
+/// return a block with at least `need` usable bytes, encoded as
+/// (opaque handle, size); `.None` = allocation failure.
+pub service BlockProvider {
+    fn create_block(need: u64) -> Option<(u64, u64)>;
+    fn destroy_block(handle: u64);
+}
+
+const KALIGN: u64 = 512
+const U64_MAX: u64 = std.u64.MAX
+
+pub struct Core {
+    priv blocks: Vec<Block>
+    /// Live grants: (Ptr, granted size), sorted by Ptr (blk, then off).
+    priv live: Vec<(Ptr, u64)>
+    priv warm_blocks: u64
+    priv max_blocks: u64
+    priv min_blocks_on_oom: u64
+}
+
+pub fn Core.new(warm_blocks: u64, max_blocks: u64, min_blocks_on_oom: u64) -> Core {
+    Core {
+        blocks: Vec.new(),
+        live: Vec.new(),
+        warm_blocks,
+        max_blocks,
+        min_blocks_on_oom,
+    }
+}
+
+// --- Vec helpers (Copy-tuple insertion/removal without raising calls) ---
+
+/// Insert `e` at `idx`: grow by one, rotate [idx, end) right one slot via
+/// replace-carry, then drop the placeholder tail and write the carried
+/// element home. One Vec touch per statement (borrow-checker friendly).
+/// Insert `e` at `idx`: rebuild into a fresh Vec (Copy elements), then swap.
+/// No raising calls, no aliased borrows - obvious and borrow-clean.
+fn pair_insert<T: Copy>(mut xs: Vec<T>, idx: u64, e: T) {
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    let placed = false
+    while i < xs.len() {
+        if i == idx {
+            out.push(e)
+            placed = true
+        }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    if !placed { out.push(e) }
+    xs = out
+}
+
+/// Remove the element at `idx` by shifting left and truncating the tail.
+/// Remove the element at `idx`: rebuild into a fresh Vec (Copy elements),
+/// then swap. Returns the removed element.
+fn pair_remove_at<T: Copy>(mut xs: Vec<T>, idx: u64) -> T {
+    let removed = xs[idx].clone()
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i != idx { out.push(xs[i].clone()) }
+        i += 1
+    }
+    xs = out
+    removed
+}
+
+fn ptr_lt(a: Ptr, b: Ptr) -> bool {
+    a.blk < b.blk || (a.blk == b.blk && a.off < b.off)
+}
+
+/// Insert (ptr, sz) keeping the live map sorted by Ptr.
+fn put_live(mut c: Core, p: Ptr, sz: u64) {
+    let i: u64 = 0
+    while i < c.live.len() && ptr_lt(c.live[i].0, p) { i += 1 }
+    pair_insert(mut c.live, i, (p, sz))
+}
+
+/// Remove ptr from the live map; .Some(granted size) when it was live.
+fn take_live(mut c: Core, p: Ptr) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.live.len() {
+        if c.live[i].0 == p {
+            let sz = c.live[i].1
+            let j = i
+            while j < c.live.len() - 1 {
+                let nxt = c.live[j + 1]
+                c.live[j] = nxt
+                j += 1
+            }
+            c.live.pop() ?? (Ptr { blk: 0, off: 0 }, 0)
+            return .Some(sz)
+        }
+        if ptr_lt(p, c.live[i].0) { return .None }
+        i += 1
+    }
+    .None
+}
+
+fn align_up512(v: u64) -> u64 { ((v + KALIGN - 1) / KALIGN) * KALIGN }
+
+/// Number of live (non-tombstone) blocks.
+fn active_blocks(c: Core) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        if c.blocks[i].size > 0 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Release fully-free blocks while more than `keep_floor` live blocks exist.
+/// Slots become tombstones (size 0) so surviving Ptr.blk values never move.
+fn release_empty_to(mut c: Core, keep_floor: u64) -> u64 needs { BlockProvider } {
+    let active = active_blocks(c)
+    let released: u64 = 0
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        if c.blocks[i].size > 0 && c.blocks[i].live_bytes == 0 && active > keep_floor {
+            BlockProvider.destroy_block(c.blocks[i].handle)
+            c.blocks[i] = Block {
+                handle: 0u64,
+                size: 0u64,
+                live_bytes: 0u64,
+                free_chunks: Vec.new(),
+            }
+            active -= 1
+            released += 1
+        }
+        i += 1
+    }
+    released
+}
+
+/// Allocate `size` bytes (512-aligned). Returns (handle, granted size), or
+/// .None when no block can serve the request (provider failed). Best-fit
+/// across all blocks, alignment-aware: picks the smallest usable free chunk
+/// (measured by tail waste) to minimize intra-block fragmentation.
+pub fn Core.alloc(mut c: Core, size: u64) -> Option<(Ptr, u64)> needs { BlockProvider } {
+    let aligned = align_up512(size)
+    if aligned == 0 { aligned = KALIGN }  // hipMalloc(0) semantics
+    // Best-fit scan.
+    let best_blk: u64 = 0
+    let best_idx: u64 = 0
+    let best_tail = U64_MAX
+    let found = false
+    let bi: u64 = 0
+    while bi < c.blocks.len() {
+        let ci: u64 = 0
+        while ci < c.blocks[bi].free_chunks.len() {
+            let (off, chunk_sz) = c.blocks[bi].free_chunks[ci]
+            let aligned_off = align_up512(off)
+            let head_slack = aligned_off - off
+            if chunk_sz >= head_slack + aligned {
+                let tail = chunk_sz - head_slack - aligned
+                if tail < best_tail {
+                    best_blk = bi
+                    best_idx = ci
+                    best_tail = tail
+                    found = true
+                }
+            }
+            ci += 1
+        }
+        bi += 1
+    }
+    if found {
+        let (off, chunk_sz) = c.blocks[best_blk].free_chunks[best_idx]
+        let aligned_off = align_up512(off)
+        let head_slack = aligned_off - off
+        let tail = chunk_sz - head_slack - aligned
+        c.blocks[best_blk].live_bytes += aligned
+        put_live(mut c, Ptr { blk: best_blk, off: aligned_off }, aligned)
+        if head_slack > 0 {
+            c.blocks[best_blk].free_chunks[best_idx].1 = head_slack
+            if tail > 0 {
+                pair_insert(mut c.blocks[best_blk].free_chunks, best_idx + 1, (aligned_off + aligned, tail))
+            }
+        } else if tail > 0 {
+            c.blocks[best_blk].free_chunks[best_idx] = (aligned_off + aligned, tail)
+        } else {
+            pair_remove_at(mut c.blocks[best_blk].free_chunks, best_idx)
+        }
+        return .Some((Ptr { blk: best_blk, off: aligned_off }, aligned))
+    }
+    // No fit: ask the provider for a new block. Respect max_blocks (0 =
+    // unlimited); when at the cap first release empty blocks down to the
+    // warm_blocks floor (clamped so at least one slot can open). If the
+    // provider refuses, release empty blocks down to min_blocks_on_oom and
+    // retry once (pressure relief).
+    if c.max_blocks > 0 && active_blocks(c) >= c.max_blocks {
+        let floor = if c.warm_blocks < c.max_blocks { c.warm_blocks } else { c.max_blocks - 1 }
+        let _ = release_empty_to(mut c, floor)
+        if active_blocks(c) >= c.max_blocks { return .None }
+    }
+    let created: Option<(u64, u64)> = match BlockProvider.create_block(aligned) {
+        .Some(m) => .Some(m),
+        .None => {
+            let released = release_empty_to(mut c, c.min_blocks_on_oom)
+            if released > 0 { BlockProvider.create_block(aligned) } else { .None }
+        }
+    }
+    let (handle, bsize) = match created {
+        .None => return .None
+        .Some(m) => m
+    }
+    if bsize < aligned {
+        // Provider handed us a block smaller than the request: fail cleanly.
+        BlockProvider.destroy_block(handle)
+        return .None
+    }
+    // Reuse a tombstone slot (size == 0) if one exists, otherwise append.
+    let idx: u64 = 0
+    let found_tombstone = false
+    let bi: u64 = 0
+    while bi < c.blocks.len() {
+        if c.blocks[bi].size == 0 {
+            idx = bi
+            found_tombstone = true
+            break
+        }
+        bi += 1
+    }
+    if !found_tombstone {
+        c.blocks.push(Block {
+            handle,
+            size: bsize,
+            live_bytes: aligned,
+            free_chunks: Vec.new(),
+        })
+        idx = c.blocks.len() - 1
+    } else {
+        c.blocks[idx] = Block {
+            handle,
+            size: bsize,
+            live_bytes: aligned,
+            free_chunks: Vec.new(),
+        }
+    }
+    put_live(mut c, Ptr { blk: idx, off: 0 }, aligned)
+    if bsize > aligned {
+        c.blocks[idx].free_chunks = [(aligned, bsize - aligned)]
+    }
+    .Some((Ptr { blk: idx, off: 0 }, aligned))
+}
+
+/// Free a handle. `size_hint` is ignored: only grants recorded in the live
+/// map can be freed. Unknown handles (never handed out, double-freed, or
+/// from another allocator) are ignored - the old fallback trusted size_hint
+/// for unknown addresses, which could cut a hole into a live grant.
+pub fn Core.free(mut c: Core, p: Ptr, size_hint: u64) {
+    let _ = size_hint
+    let sz = match take_live(mut c, p) {
+        .Some(granted) => granted,
+        .None => return,
+    }
+    if sz == 0 { return }
+    if p.blk >= c.blocks.len() { return }
+    if c.blocks[p.blk].size == 0 { return }
+    if p.off + sz > c.blocks[p.blk].size { return }
+    let coff = p.off
+    let n = c.blocks[p.blk].free_chunks.len()
+    // First chunk with offset >= coff (C++ lower_bound).
+    let pos: u64 = 0
+    while pos < n && c.blocks[p.blk].free_chunks[pos].0 < coff { pos += 1 }
+    // Double-free guard: region already covered by neighbors -> ignore.
+    // (Checked BEFORE the live_bytes subtraction: the C++ original subtracted
+    // first and restored after, relying on size_t wraparound; here the
+    // transient underflow would be a trap.)
+    if pos > 0 && c.blocks[p.blk].free_chunks[pos - 1].0 + c.blocks[p.blk].free_chunks[pos - 1].1 >= coff + sz {
+        return
+    }
+    if pos < n && c.blocks[p.blk].free_chunks[pos].0 <= coff {
+        return
+    }
+    c.blocks[p.blk].live_bytes -= sz
+    // Merge with previous chunk.
+    if pos > 0 && c.blocks[p.blk].free_chunks[pos - 1].0 + c.blocks[p.blk].free_chunks[pos - 1].1 == coff {
+        c.blocks[p.blk].free_chunks[pos - 1].1 += sz
+        if pos < n && c.blocks[p.blk].free_chunks[pos - 1].0 + c.blocks[p.blk].free_chunks[pos - 1].1 == c.blocks[p.blk].free_chunks[pos].0 {
+            let next_sz = c.blocks[p.blk].free_chunks[pos].1
+            c.blocks[p.blk].free_chunks[pos - 1].1 += next_sz
+            pair_remove_at(mut c.blocks[p.blk].free_chunks, pos)
+        }
+        return
+    }
+    // Merge with next chunk.
+    if pos < n && coff + sz == c.blocks[p.blk].free_chunks[pos].0 {
+        let next_sz = c.blocks[p.blk].free_chunks[pos].1
+        c.blocks[p.blk].free_chunks[pos] = (coff, next_sz + sz)
+    } else {
+        pair_insert(mut c.blocks[p.blk].free_chunks, pos, (coff, sz))
+    }
+}
+
+/// Release fully-free blocks while more than `keep_floor` live blocks exist.
+/// Returns the number of blocks released. Released slots stay in place as
+/// tombstones, so existing Ptr values keep pointing at the same block.
+pub fn Core.release_empty_blocks(mut c: Core, keep_floor: u64) -> u64 needs { BlockProvider } {
+    release_empty_to(mut c, keep_floor)
+}
+
+/// Verify invariants. I1-I4 (structural) always; I5 (live-map cross-check)
+/// only when deep=true.
+pub fn Core.check_invariants(c: Core, deep: bool) -> bool {
+    let bi: u64 = 0
+    while bi < c.blocks.len() {
+        // I1/I2/I3 + free sum.
+        let free_sum: u64 = 0
+        let ci: u64 = 0
+        while ci < c.blocks[bi].free_chunks.len() {
+            let (off, chunk_sz) = c.blocks[bi].free_chunks[ci]
+            if chunk_sz == 0 { return false }
+            if off + chunk_sz > c.blocks[bi].size { return false }
+            if ci > 0 {
+                let (poff, psz) = c.blocks[bi].free_chunks[ci - 1]
+                if off <= poff { return false }
+                if off < poff + psz { return false }
+                if off == poff + psz { return false }
+            }
+            free_sum += chunk_sz
+            ci += 1
+        }
+        // I4.
+        if free_sum + c.blocks[bi].live_bytes != c.blocks[bi].size { return false }
+        bi += 1
+    }
+    if !deep { return true }
+    // I5: every live handle inside its block's range; per-block sums match.
+    let per_block: Vec<u64> = Vec.filled(c.blocks.len(), 0)
+    let i: u64 = 0
+    while i < c.live.len() {
+        let (p, sz) = c.live[i]
+        if p.blk >= c.blocks.len() { return false }
+        if p.off + sz > c.blocks[p.blk].size { return false }
+        per_block[p.blk] += sz
+        i += 1
+    }
+    bi = 0
+    while bi < c.blocks.len() {
+        if per_block[bi] != c.blocks[bi].live_bytes { return false }
+        bi += 1
+    }
+    true
+}
+
+pub fn Core.stats(c: Core) -> Stats {
+    let s = Stats {
+        blocks: 0,
+        allocations: c.live.len(),
+        live_bytes: 0,
+        free_bytes: 0,
+        capacity_bytes: 0,
+    }
+    let bi: u64 = 0
+    while bi < c.blocks.len() {
+        if c.blocks[bi].size > 0 {
+            s.blocks += 1
+            s.capacity_bytes += c.blocks[bi].size
+            s.live_bytes += c.blocks[bi].live_bytes
+            let ci: u64 = 0
+            while ci < c.blocks[bi].free_chunks.len() {
+                s.free_bytes += c.blocks[bi].free_chunks[ci].1
+                ci += 1
+            }
+        }
+        bi += 1
+    }
+    s
+}
+
+pub fn Core.block_count(c: Core) -> u64 { active_blocks(c) }
+
+/// Destroy every block via the provider and clear bookkeeping.
+pub fn Core.reset(mut c: Core) needs { BlockProvider } {
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        if c.blocks[i].size > 0 {
+            BlockProvider.destroy_block(c.blocks[i].handle)
+        }
+        i += 1
+    }
+    c.blocks = Vec.new()
+    c.live = Vec.new()
+}

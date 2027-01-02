@@ -1,0 +1,461 @@
+// Ported from Vulkan-VM tests/chonk_slab_test.cpp (CPU-only invariant + fuzz
+// suite for the Chonk slab core). No GPU anywhere.
+//
+// Port notes: the C++ suite's touchAndVerify writes real memory - the Blood
+// core manages offsets only, so overlap-freedom is asserted via the tracked
+// live list instead. Provider interactions are observed through the core
+// (block counts, stats) because the test layers are stateless.
+
+namespace vulkanvm
+
+const CMB: u64 = 1024 * 1024
+
+fn align512(v: u64) -> u64 { ((v + KALIGN - 1) / KALIGN) * KALIGN }
+
+/// Stateless fake: hands out 512-rounded blocks of at least 1 MiB. The
+/// handle is opaque (the core only feeds it back to destroy_block).
+pub layer FakeBlocks: BlockProvider {
+    fn create_block(need: u64) -> Option<(u64, u64)> {
+        let sz = if need > CMB { need } else { CMB }
+        let sz = align512(sz)
+        .Some((sz, sz))
+    }
+    fn destroy_block(handle: u64) { let _ = handle }
+}
+
+/// Always-failing provider for the OOM path.
+pub layer NoBlocks: BlockProvider {
+    fn create_block(need: u64) -> Option<(u64, u64)> {
+        let _ = need
+        .None
+    }
+    fn destroy_block(handle: u64) { let _ = handle }
+}
+
+@overflow(wrap)
+fn slab_lcg(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }
+
+/// Unwrap an expected-successful alloc; a .None trips the assert.
+fn must_alloc(mut c: Core, sz: u64) -> (Ptr, u64) needs { BlockProvider } {
+    let got = c.alloc(sz)
+    assert got is .Some(_)
+    match got {
+        .Some(pg) => pg
+        .None => (Ptr { blk: 0, off: 0 }, 0)
+    }
+}
+
+/// Edge-biased size distribution from the C++ fuzz: boundary-adjacent sizes,
+/// small, medium, and block-scale.
+fn fuzz_size(t: u64) -> u64 {
+    let edges = [0u64, 1, 511, 512, 513, 4095, 4096, 65535, 65536, CMB - 512, CMB - 1, CMB, CMB + 1]
+    match t % 4 {
+        0 => edges[t % 13]
+        1 => 1 + (t % 1024)
+        2 => 1 + (t % 65536)
+        _ => 1 + (t % (3 * CMB))
+    }
+}
+
+// --- 1. Boundary sizes (the audit's list, scaled to 1 MiB blocks).
+test "boundary sizes allocate and drain cleanly" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let boundaries = [
+            0u64, 1, 2, 3, 511, 512, 513, 1023, 1024, 4095, 4096, 4097,
+            CMB - 513, CMB - 512, CMB - 511, CMB - 1, CMB, CMB + 1,
+        ]
+        let live: Vec<(Ptr, u64)> = Vec.new()
+        let i: u64 = 0
+        while i < boundaries.len() {
+            let sz = boundaries[i]
+            let want = if align512(sz) == 0 { KALIGN } else { align512(sz) }
+            let got = c.alloc(sz)
+            assert got is .Some(_)
+            match got {
+                .Some((p, granted)) => {
+                    assert granted == want
+                    live.push((p, granted))
+                }
+                .None => ()
+            }
+            i += 1
+        }
+        assert c.check_invariants(true)
+        i = 0
+        while i < live.len() {
+            let (p, sz) = live[i]
+            c.free(p, sz)
+            i += 1
+        }
+        assert c.check_invariants(true)
+        let st = c.stats()
+        assert st.allocations == 0
+        assert st.live_bytes == 0
+    }
+}
+
+// --- 2. Double free + unknown free: tolerated, not corrupting.
+test "double and unknown frees are tolerated" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (p, g) = must_alloc(mut c, 4096)
+        c.free(p, g)
+        assert c.check_invariants(true)
+        let blocks_before = c.block_count()
+        c.free(p, g)   // double free
+        c.free(p, 0)   // zero hint
+        assert c.check_invariants(true)
+        assert c.block_count() == blocks_before
+        // Unknown block / unknown offset: ignored.
+        c.free(Ptr { blk: 99, off: 0 }, 4096)
+        c.free(Ptr { blk: 0, off: 12345 }, 16)
+        assert c.check_invariants(true)
+        let st = c.stats()
+        assert st.allocations == 0
+    }
+}
+
+// --- 3. Release-empty-blocks policy.
+test "release policy keeps the floor" {
+    provide { FakeBlocks } {
+        let c = Core.new(2, 0, 1)
+        let live: Vec<(Ptr, u64)> = Vec.new()
+        let i: u64 = 0
+        while i < 5 {
+            let (p, g) = must_alloc(mut c, CMB)
+            live.push((p, g))
+            i += 1
+        }
+        assert c.block_count() == 5
+        i = 0
+        while i < live.len() {
+            let (p, g) = live[i]
+            c.free(p, g)
+            i += 1
+        }
+        assert c.check_invariants(true)
+        let released = c.release_empty_blocks(2)
+        assert released == 3
+        assert c.block_count() == 2
+        assert c.check_invariants(true)
+        let released_again = c.release_empty_blocks(2)
+        assert released_again == 0
+        assert c.block_count() == 2
+    }
+}
+
+// --- 5. Provider failure path: clean .None, then recovery.
+test "provider failure fails cleanly and recovers" {
+    provide { NoBlocks } {
+        let c = Core.new(0, 0, 0)
+        assert c.alloc(4096) is .None
+        assert c.check_invariants(true)
+    }
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (p, g) = must_alloc(mut c, 4096)
+        assert c.check_invariants(true)
+        c.free(p, g)
+        assert c.check_invariants(true)
+    }
+}
+
+// --- 4. Fuzz: random alloc/free, structural invariants every op, deep
+// periodically; drain; reset reclaims every block.
+fn run_fuzz(mut c: Core, iterations: u64, seed: u64) -> bool needs { BlockProvider } {
+    let live: Vec<(Ptr, u64)> = Vec.new()
+    let t = seed
+    let i: u64 = 0
+    while i < iterations {
+        t = slab_lcg(t)
+        if live.len() > 0 && (t % 100) < 45 {
+            let idx = (t >> 7) % live.len()
+            let (p, g) = live[idx]
+            c.free(p, g)
+            let dropped = pair_remove_at(mut live, idx)
+            let _ = dropped
+        } else {
+            let sz = fuzz_size(t >> 7)
+            match c.alloc(sz) {
+                .Some((p, granted)) => live.push((p, granted))
+                .None => ()
+            }
+        }
+        let deep = i % 512 == 0
+        if !c.check_invariants(deep) { return false }
+        i += 1
+    }
+    let i2: u64 = 0
+    while i2 < live.len() {
+        let (p, g) = live[i2]
+        c.free(p, g)
+        i2 += 1
+    }
+    c.check_invariants(true)
+}
+
+test "fuzz 50000 iterations keeps invariants and drains" {
+    provide { FakeBlocks } {
+        let c = Core.new(4, 0, 2)
+        assert run_fuzz(mut c, 50000, 12345)
+        c.reset()
+        assert c.block_count() == 0
+    }
+}
+
+// --- 4b. Differential fuzz: a reference model of live allocations is
+// cross-checked against stats() after every operation.
+test "differential fuzz matches the reference model" {
+    provide { FakeBlocks } {
+        let c = Core.new(4, 0, 2)
+        let ref_live: Vec<(Ptr, u64)> = Vec.new()
+        let ref_bytes: u64 = 0
+        let t = 999
+        let i: u64 = 0
+        while i < 20000 {
+            t = slab_lcg(t)
+            if ref_live.len() > 0 && (t % 100) < 45 {
+                let idx = (t >> 7) % ref_live.len()
+                let (p, g) = ref_live[idx]
+                c.free(p, g)
+                ref_bytes -= g
+                let dropped = pair_remove_at(mut ref_live, idx)
+                let _ = dropped
+            } else {
+                let sz = fuzz_size(t >> 7)
+                match c.alloc(sz) {
+                    .Some((p, granted)) => {
+                        let want = if align512(sz) == 0 { KALIGN } else { align512(sz) }
+                        assert granted >= want
+                        assert p.off % KALIGN == 0
+                        ref_bytes += granted
+                        ref_live.push((p, granted))
+                    }
+                    .None => ()
+                }
+            }
+            let st = c.stats()
+            assert st.allocations == ref_live.len()
+            assert st.live_bytes == ref_bytes
+            assert st.live_bytes + st.free_bytes <= st.capacity_bytes
+            i += 1
+        }
+        let i2: u64 = 0
+        while i2 < ref_live.len() {
+            let (p, g) = ref_live[i2]
+            c.free(p, g)
+            i2 += 1
+        }
+        let st = c.stats()
+        assert st.allocations == 0
+        assert st.live_bytes == 0
+        assert c.check_invariants(true)
+        c.reset()
+    }
+}
+
+// --- Property: seeded random sequences (shrinking on failure).
+test "property: random slab sequences keep invariants" (seed: u64, mut t: std.Tape) {
+    provide { FakeBlocks } {
+        let c = Core.new(2, 0, 1)
+        let live: Vec<(Ptr, u64)> = Vec.new()
+        for _ in 0..t.pick(80) {
+            if live.len() > 0 && t.pick(2) == 1 {
+                let idx = t.pick(live.len())
+                let (p, g) = live[idx]
+                c.free(p, g)
+                let dropped = pair_remove_at(mut live, idx)
+                let _ = dropped
+            } else {
+                let sz = 512 * (1 + t.pick(4096))
+                match c.alloc(sz) {
+                    .Some((p, granted)) => live.push((p, granted))
+                    .None => ()
+                }
+            }
+            assert c.check_invariants(true)
+        }
+        let i: u64 = 0
+        while i < live.len() {
+            let (p, g) = live[i]
+            c.free(p, g)
+            i += 1
+        }
+        let st = c.stats()
+        assert st.allocations == 0
+        assert st.live_bytes == 0
+        assert c.check_invariants(true)
+    }
+}
+
+// --- Review regressions (PR #325 feedback).
+test "probe: a live grant survives the release of an earlier empty block" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (a, asz) = must_alloc(mut c, CMB)
+        let (b, bsz) = must_alloc(mut c, CMB)
+        c.free(a, asz)
+        let n = c.release_empty_blocks(1)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.check_invariants(true)
+        c.free(b, bsz)
+        assert c.stats().live_bytes == 0
+        assert c.block_count() == 1
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: freeing an address that was never handed out is ignored" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (_a, _s) = must_alloc(mut c, CMB)
+        c.free(Ptr { blk: 0, off: 4096 }, 512)
+        assert c.stats().live_bytes == CMB
+        assert c.check_invariants(true)
+        // The whole block is still occupied: a new request opens a new block.
+        let (_b, _s2) = must_alloc(mut c, CMB)
+        assert c.block_count() == 2
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: max_blocks holds" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 1, 0)
+        let (_a, _s) = must_alloc(mut c, CMB)
+        assert c.alloc(CMB) is .None
+        assert c.block_count() == 1
+        assert c.check_invariants(true)
+    }
+}
+
+test "debug: first alloc with max_blocks=2" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got = c.alloc(CMB)
+        assert got is .Some(_)
+        match got { .Some((p, g)) => assert p.blk == 0 && g == CMB, .None => () }
+    }
+}
+
+test "debug: two allocs with max_blocks=2" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got1 = c.alloc(CMB)
+        assert got1 is .Some(_)
+        match got1 { .Some((p, g)) => assert p.blk == 0 && g == CMB, .None => () }
+        let got2 = c.alloc(CMB)
+        assert got2 is .Some(_)
+        match got2 { .Some((p, g)) => assert p.blk == 1 && g == CMB, .None => () }
+        assert c.block_count() == 2
+    }
+}
+
+test "debug: alloc, free, release, alloc" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got1 = c.alloc(CMB)
+        assert got1 is .Some(_)
+        let (a, asz): (Ptr, u64) = match got1 { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got2 = c.alloc(CMB)
+        assert got2 is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got2 { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.blocks[0].size == 0
+        let got3 = c.alloc(CMB)
+        assert got3 is .Some(_)
+        match got3 { .Some((p, g)) => assert p.blk == 0, .None => () }
+    }
+}
+
+test "debug: one alloc with max_blocks=2 via must_alloc" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let (a, asz) = must_alloc(mut c, CMB)
+        assert a.blk == 0
+    }
+}
+
+test "probe: tombstone slots are reused on new allocation" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)  // unlimited max_blocks to test growth and reuse
+        // Alloc A, B (blocks 0, 1)
+        let got_a = c.alloc(CMB)
+        assert got_a is .Some(_)
+        let (a, asz): (Ptr, u64) = match got_a { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got_b = c.alloc(CMB)
+        assert got_b is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got_b { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        // Free A, release empty blocks -> block 0 becomes tombstone
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.blocks[0].size == 0  // tombstone
+        assert c.blocks[1].size > 0   // B's block still active
+        // New alloc C should reuse block 0's tombstone slot
+        let got_c = c.alloc(CMB)
+        assert got_c is .Some(_)
+        let (c_ptr, csz): (Ptr, u64) = match got_c { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c_ptr.blk == 0
+        assert c.blocks[0].size > 0
+        assert c.blocks[0].live_bytes == csz
+        assert c.block_count() == 2
+        // D should use block 2 (append, since no tombstones available)
+        let got_d = c.alloc(CMB)
+        assert got_d is .Some(_)
+        let (d_ptr, dsz): (Ptr, u64) = match got_d { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert d_ptr.blk == 2
+        assert c.block_count() == 3
+        // Free B, release -> block 1 becomes tombstone
+        c.free(b, bsz)
+        let n2 = c.release_empty_blocks(0)
+        assert n2 == 1
+        // Free C, release -> block 0 becomes tombstone
+        c.free(c_ptr, csz)
+        let n3 = c.release_empty_blocks(0)
+        assert n3 == 1
+        // New alloc should reuse block 0's tombstone (first available)
+        let got_e = c.alloc(CMB)
+        assert got_e is .Some(_)
+        let (e_ptr, _): (Ptr, u64) = match got_e { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert e_ptr.blk == 0
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: max_blocks limit respects tombstone reuse" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)  // max 2 active blocks
+        let got_a = c.alloc(CMB)
+        assert got_a is .Some(_)
+        let (a, asz): (Ptr, u64) = match got_a { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got_b = c.alloc(CMB)
+        assert got_b is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got_b { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        // At max_blocks: third alloc should fail (no empty blocks to release)
+        assert c.alloc(CMB) is .None
+        // Free A, release -> block 0 becomes tombstone
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        // Now third alloc should succeed by reusing tombstone
+        let got_c = c.alloc(CMB)
+        assert got_c is .Some(_)
+        let (c_ptr, csz): (Ptr, u64) = match got_c { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c_ptr.blk == 0
+        assert c.block_count() == 2
+        // At max_blocks again: fourth alloc should fail
+        assert c.alloc(CMB) is .None
+        assert c.check_invariants(true)
+    }
+}
