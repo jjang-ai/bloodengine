@@ -15394,7 +15394,9 @@ struct Ds41Runtime {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
         if (d_ctrl_i8_slab != nullptr || hidden_size != static_cast<uint32_t>(kHiddenSize)) return;
-        if (!ds41_parse_bool_env("BE_DS41_CTRL_I8", true) || e->exact_prefill_parity) return;
+        /* Off by default: 8-bit copies of the router and the hyper-connection weights cost accuracy while writing
+         * and save no measurable time. Without them both use their own weights. */
+        if (!ds41_parse_bool_env("BE_DS41_CTRL_I8", false) || e->exact_prefill_parity) return;
         const auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
         size_t total = 0ULL;
         const size_t hc_i8_b = align256(static_cast<size_t>(kHcFnRows) * kHcFlatDim);
