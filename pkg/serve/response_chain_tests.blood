@@ -49,6 +49,17 @@ test "an answer the server doesn't have is a 404, also right after a start" {
     assert dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", next, [], true)).status == 404u16
 }
 
+test "a chat whose first answer was deleted is a 404, not a shorter chat" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen3", allow_stub_placeholders: true })
+    let a = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"one\"}", [], true))
+    let first = std.json.Cursor.new(a.body).str_or("id", "") catch { std.json.Bad { .. } => { assert false; return } }
+    let b = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"two\",\"previous_response_id\":${std.json.encode(first)}}", [], true))
+    let second = std.json.Cursor.new(b.body).str_or("id", "") catch { std.json.Bad { .. } => { assert false; return } }
+    assert dispatch_http_request(mut st, make_test_http_req(.Delete, "/v1/responses/${first}", "", [], true)).status == 200u16
+    let next = "{\"input\":\"three\",\"previous_response_id\":${std.json.encode(second)}}"
+    assert dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", next, [], true)).status == 404u16
+}
+
 priv fn get_status(mut st: HttpServerState, path: str) -> u16 {
     dispatch_http_request(mut st, make_test_http_req(.Get, path, "", [], true)).status
 }
