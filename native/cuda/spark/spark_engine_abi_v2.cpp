@@ -3324,7 +3324,7 @@ int32_t be_engine_v2_create_configured(
     if (cfg->expert_offload_mode > BE_EXPERT_OFFLOAD_SSD) return BE_ERR_INVALID_ARG;
     if (cfg->prefix_cache_mode > BE_PREFIX_CACHE_SSD) return BE_ERR_INVALID_ARG;
     if (cfg->engram_mode > BE_ENGRAM_MODE_VRAM) return BE_ERR_INVALID_ARG;
-    if (cfg->ple_mode > BE_PLE_MODE_VRAM) return BE_ERR_INVALID_ARG;
+    if (cfg->ple_mode > BE_PLE_MODE_OFF) return BE_ERR_INVALID_ARG;
     if (cfg->spec_mode > BE_SPEC_MODE_SAM) return BE_ERR_INVALID_ARG;
     if (cfg->max_batch > kSparkMaxBatchV2) return BE_ERR_INVALID_ARG;
 
@@ -3464,6 +3464,8 @@ int32_t be_engine_v2_create_configured(
         setenv("BE_PLE_MODE", "vram", 0);
     } else if (cfg->ple_mode == BE_PLE_MODE_SSD) {
         setenv("BE_PLE_MODE", "ssd", 0);
+    } else if (cfg->ple_mode == BE_PLE_MODE_OFF) {
+        setenv("BE_PLE_MODE", "off", 0);
     }
 
     opts.weight_mode = static_cast<uint32_t>(BE_WEIGHT_NATIVE);

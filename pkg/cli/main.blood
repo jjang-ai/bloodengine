@@ -1159,8 +1159,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --ple") }
                 i += 1u64
                 let pv = args[i]
-                if pv != "auto" && pv != "ssd" && pv != "vram" {
-                    return .Err("invalid value '${pv}' for --ple (expected auto|vram|ssd)")
+                if pv != "auto" && pv != "ssd" && pv != "vram" && pv != "off" {
+                    return .Err("invalid value '${pv}' for --ple (expected auto|vram|ssd|off)")
                 }
                 cfg.ple = pv.clone()
             },
@@ -1485,6 +1485,7 @@ pub fn build_metal_runtime_config_with_peer(cfg: CliRunConfig, peer_host_ptr: u6
     let ple_mode: u32 = match cfg.ple {
         "ssd" => bloodengine.metal.BE_PLE_MODE_SSD,
         "vram" => bloodengine.metal.BE_PLE_MODE_VRAM,
+        "off" => bloodengine.metal.BE_PLE_MODE_OFF,
         _ => bloodengine.metal.BE_PLE_MODE_AUTO,
     }
     let spec_mode: u32 = match cfg.spec {
@@ -2042,7 +2043,7 @@ pub fn format_serve_usage() -> str {
 }
 
 pub fn format_run_usage() -> str {
-    "usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>] [--tp-world-size <W> --tp-rank <R> --peers <list> --roce-port <N>]"
+    "usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd|off] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>] [--tp-world-size <W> --tp-rank <R> --peers <list> --roce-port <N>]"
 }
 
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
@@ -4117,7 +4118,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --engram <mode>                 auto|vram|ram|ssd|fp8|off (--engram-vram / --engram-ssd)")?
     write_line("  --engram-dir <dir>              Directory containing Engram SSD shards")?
     write_line("  --engram-cache-mb <N>           (--engram-ram-mb / --engram-ram-gb) FP8 LRU cache MiB (BE_ENGRAM_FP8_CACHE_MB)")?
-    write_line("  --ple <auto|vram|ssd>           Per-Layer Embeddings placement (--ple-vram)")?
+    write_line("  --ple <auto|vram|ssd|off>        Per-Layer Embeddings placement; off disables PLE (--ple-vram)")?
     write_line("  --spec <mode>                   auto|off|on|dflash2|dfly2|dspark|mtp|ngram|sam")?
     write_line("  --draft-dir <dir>               Explicit drafter directory")?
     write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?

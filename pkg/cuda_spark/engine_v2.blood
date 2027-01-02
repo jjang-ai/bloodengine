@@ -68,6 +68,7 @@ pub const BE_ENGRAM_MODE_VRAM: u32 = 3u32
 pub const BE_PLE_MODE_AUTO: u32 = 0u32
 pub const BE_PLE_MODE_SSD: u32 = 1u32
 pub const BE_PLE_MODE_VRAM: u32 = 2u32
+pub const BE_PLE_MODE_OFF: u32 = 3u32
 
 // Standardized speculative decoding modes
 pub const BE_SPEC_MODE_AUTO: u32 = 0u32
@@ -752,7 +753,7 @@ pub fn build_spark_runtime_config_v2(params: SparkRuntimeConfigParams) -> BeSpar
     let ssd_mb: u32 = if pfx_mode == BE_PREFIX_CACHE_OFF { 0u32 } else { params.ssd_cache_mb }
 
     let eng_mode = if params.engram_mode > BE_ENGRAM_MODE_VRAM { BE_ENGRAM_MODE_AUTO } else { params.engram_mode }
-    let ple_mode = if params.ple_mode > BE_PLE_MODE_VRAM { BE_PLE_MODE_AUTO } else { params.ple_mode }
+    let ple_mode = if params.ple_mode > BE_PLE_MODE_OFF { BE_PLE_MODE_AUTO } else { params.ple_mode }
     let spec_mode = if params.spec_mode > BE_SPEC_MODE_SAM { BE_SPEC_MODE_AUTO } else { params.spec_mode }
 
     // Rule-0 Adaptive SpecDec: draft_k_seed is passed uncapped as starting seed only!

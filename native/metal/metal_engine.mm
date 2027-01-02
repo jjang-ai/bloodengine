@@ -18447,6 +18447,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         std::string expert_ssd_dir = getenv("BE_EXPERT_SSD_DIR") ? getenv("BE_EXPERT_SSD_DIR") : "";
         std::string prefix_cache_mode = "auto", prefix_file;
         std::string engram_mode = "auto", engram_dir, ple_mode = "auto";
+        bool ple_off = false;
         std::string spec_mode = "off", draft_dir, peer_host, fabric_mode = "auto";
         double expert_ram_gb = getenv("BE_EXPERT_RAM_GB") ? atof(getenv("BE_EXPERT_RAM_GB")) : 0.0;
         double engram_ram_gb = getenv("BE_ENGRAM_RAM_GB") ? atof(getenv("BE_ENGRAM_RAM_GB")) : 0.0;
@@ -18593,6 +18594,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             else if (a == "--multiturn-parity") multiturn_parity = true;
             else if (a == "--engram") {
                 engram_mode = nxt();
+                ple_off = false;
                 if (engram_mode == "vram") { engram_vram = true; ple_mode = "vram"; }
                 else if (engram_mode == "ram" || engram_mode == "tier") {
                     engram_vram = false; ple_mode = "tier";
@@ -18605,10 +18607,12 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
                 engram_ram_gb = atof(nxt());
                 if (engram_ram_gb > 0.0 && ple_mode != "vram") {
                     engram_vram = false; ple_mode = "tier"; engram_mode = "tier";
+                    ple_off = false;
                 }
             }
             else if (a == "--ple") {
                 ple_mode = nxt();
+                ple_off = (ple_mode == "off");
                 if (ple_mode == "vram") engram_vram = true;
                 else if (ple_mode == "ram" || ple_mode == "tier") {
                     engram_vram = false; engram_mode = "tier";
@@ -18616,8 +18620,8 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
                 }
                 else if (ple_mode == "ssd") engram_vram = false;
             }
-            else if (a == "--engram-vram" || a == "--ple-vram") { engram_vram = true; ple_mode = "vram"; engram_mode = "vram"; }
-            else if (a == "--engram-ssd" || a == "--ple-ssd") { engram_vram = false; ple_mode = "ssd"; engram_mode = "ssd"; }
+            else if (a == "--engram-vram" || a == "--ple-vram") { engram_vram = true; ple_mode = "vram"; engram_mode = "vram"; ple_off = false; }
+            else if (a == "--engram-ssd" || a == "--ple-ssd") { engram_vram = false; ple_mode = "ssd"; engram_mode = "ssd"; ple_off = false; }
             else if (a == "--spec") {
                 spec_mode = nxt();
                 spec_on = (spec_mode != "0" && spec_mode != "off" && spec_mode != "false" && spec_mode != "none");
@@ -22025,7 +22029,7 @@ kernel void be_m5_nax_bf16_coop(
                                            : (ts.count(lp + ".ple.key_proj.weight") ? (lp + ".ple.key_proj") : "");
                 const std::string g_ple_vp = ts.count(lp + ".ple_value.weight") ? (lp + ".ple_value")
                                            : (ts.count(lp + ".ple.value_proj.weight") ? (lp + ".ple.value_proj") : "");
-                if (!is_mtp_ly && !g_ple_kp.empty() && !g_ple_vp.empty()) {
+                if (!ple_off && !is_mtp_ly && !g_ple_kp.empty() && !g_ple_vp.empty()) {
                     auto& pl = ly.ple;
                     pl.ngram_size      = gu64[arch + ".ple.ngram_size"] ? (uint32_t)gu64[arch + ".ple.ngram_size"] : 3u;
                     pl.heads_per_ngram = gu64[arch + ".ple.heads_per_ngram"] ? (uint32_t)gu64[arch + ".ple.heads_per_ngram"] : 8u;
@@ -23375,7 +23379,7 @@ kernel void be_m5_nax_bf16_coop(
                 }
                 /* Qwen4 PLE (Per-Layer N-Gram Embedding — Dual-Mode F_NOCACHE SSD vs Resident VRAM!) */
                 std::string pp = lp + ".ple";
-                if (hc_count > 0u && mtl_has_any(ts, pp + ".key_proj") && mtl_has_any(ts, pp + ".value_proj")) {
+                if (!ple_off && hc_count > 0u && mtl_has_any(ts, pp + ".key_proj") && mtl_has_any(ts, pp + ".value_proj")) {
                     auto& pl = ly.ple;
                     pl.ngram_size = (uint32_t)cfg->i64("ngram_size", 3);
                     pl.heads_per_ngram = (uint32_t)cfg->i64("heads_per_ngram", 8);
@@ -49828,6 +49832,7 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     switch (cfg->ple_mode) {
         case BE_PLE_MODE_SSD:  push_arg("--ple", "ssd");  break;
         case BE_PLE_MODE_VRAM: push_arg("--ple", "vram"); break;
+        case BE_PLE_MODE_OFF:  push_arg("--ple", "off");  break;
         default:               push_arg("--ple", "auto"); break;
     }
 
