@@ -31050,7 +31050,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const bool attn_want_bf = (M >= 64u) && (H & 3u) == 0u &&
                                               ((ly.kind == 0 && can_1pass_aff_bf16(ly.q, M)) ||
                                                (ly.kind == 1 && (can_1pass_aff_bf16(ly.gdn_qkv, M) || gdn_a_bf_sm || gdn_b_bf_sm)));
-                    const bool attn_skip_f32 = (M >= 64u) &&
+                    // Fused GDN A/B reads b_norm directly, even for BF16 weights. The
+                    // BF16 and INT8 copies used by QKV and Z cannot replace that input.
+                    const bool attn_skip_f32 = (M >= 64u) && !can_fused_gdn_ab_pre &&
                                                ((attn_want_bf && (attn_bf_qsa_all || attn_bf_gdn_all)) ||
                                                 ((attn_want != 0u) &&
                                                  ((ly.kind == 0 && !ly.has_valres && !ly.has_msa_indexer &&
@@ -43586,6 +43588,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             if (zero_kv && mtp.loaded) {
                 mtp.reset_kv();
+                mtp_depth_ctrl.reset(mtp_depth_ctrl.seed_depth, mtp_depth_ctrl.max_depth);
                 if (mtp.b_h_last) memset([mtp.b_h_last contents], 0, [mtp.b_h_last length]);
                 for (auto& ml : mtp.layers) {
                     if (ml.k_cache) memset([ml.k_cache contents], 0, [ml.k_cache length]);
@@ -43697,6 +43700,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (dfly2.loaded) dfly2.ctrl = BeMetalDFly2Ctrl();
                 if (mtp.loaded) {
                     mtp.reset_kv();
+                    mtp_depth_ctrl.reset(mtp_depth_ctrl.seed_depth, mtp_depth_ctrl.max_depth);
                     if (mtp.b_h_last) memset([mtp.b_h_last contents], 0, [mtp.b_h_last length]);
                     for (auto& ml : mtp.layers) {
                         if (ml.k_cache) memset([ml.k_cache contents], 0, [ml.k_cache length]);
