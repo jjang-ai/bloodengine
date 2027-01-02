@@ -3886,7 +3886,8 @@ priv fn strip_opensource_suffix(name: str) -> str {
 
 @inline
 priv fn is_qwen_param_name_byte(b: u8) -> bool {
-    is_ident_byte(b) || b == 45u8 || b == 46u8
+    // Bytes of 128 and up belong to letters outside English, as in `café`.
+    is_ident_byte(b) || b == 45u8 || b == 46u8 || b >= 128u8
 }
 
 /// Returns `true` iff `inner[pos..]` starts with a valid `<parameter=NAME>` tag header.
@@ -6531,6 +6532,8 @@ priv fn dispatch_completed_block(
                     invoke_close: "</｜DSML｜invoke>",
                     param_open: "<｜DSML｜parameter",
                     param_close: "</｜DSML｜parameter>",
+                    // `string="true"` values stand between the tags as they are, with their own line breaks.
+                    literal_strings: true,
                 },
                 false,
                 parser.tool_schemas,
@@ -6547,7 +6550,7 @@ priv fn dispatch_completed_block(
                     invoke_close: if spaced { "</｜DSML｜ invoke>" } else { "</｜DSML｜invoke>" },
                     param_open: if spaced { "<｜DSML｜ parameter" } else { "<｜DSML｜parameter" },
                     param_close: if spaced { "</｜DSML｜ parameter>" } else { "</｜DSML｜parameter>" },
-                    literal_strings: spaced,
+                    literal_strings: true,
                 },
                 true,
                 parser.tool_schemas,

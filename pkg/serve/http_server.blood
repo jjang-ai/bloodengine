@@ -6330,6 +6330,9 @@ priv fn resolve_server_reasoning_syntax_for_state(
         syn
     } else if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
         syn
+    } else if chat_tpl.contains("[THINK]") && !chat_tpl.contains("<think>") {
+        // Ministral 3 Reasoning and others with a name we don't know: the template shows the marks.
+        .Mistral4
     } else {
         auto_detect_reasoning_syntax(arch, model_id)
     }
@@ -11476,7 +11479,7 @@ pub fn dispatch_http_request_full(
 
     // 1. Loopback guard
     if !req.remote_is_loopback && !state.config.allow_non_loopback {
-        let r = json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"loopback_only\",\"message\":\"remote connections disabled\"}}")
+        let r = json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"loopback_only\",\"message\":\"remote connections disabled: start the server with --allow-non-loopback (and --api-key) to allow them\"}}")
         attach_response_trace_headers(mut r, req_id, "")
         return r
     }
