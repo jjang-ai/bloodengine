@@ -2959,6 +2959,16 @@ priv fn chat_off_notice(problem: str) -> str {
     "Chat is off: ${problem}\nThe server still starts, but it can't answer chats until this is fixed and you restart it."
 }
 
+/// std.path.join uses "/", so on Windows discovered media runners get backslashes
+/// to match the program's own folder. Explicit paths are returned as given.
+priv fn media_bin_join(dir: str, name: str) -> str {
+    let joined = std.path.join(dir, name)
+    if std.os.target() is .Windows {
+        return joined.replace("/", "\\")
+    }
+    joined
+}
+
 /// Auto-discover a native media runner binary:
 /// 1) explicit path if non-empty and exists on disk,
 /// 2) candidate binary names in the program's folder and its build folders, then in `/usr/local/bin`,
@@ -2976,13 +2986,13 @@ pub fn resolve_media_bin(explicit: str, candidates: [str], program_dir: str = ""
     if !program_dir.is_empty() {
         search_dirs.push(program_dir.clone())
         for sub in ["build", "native/metal/build", "native/cuda/build"] {
-            search_dirs.push(std.path.join(program_dir, sub))
+            search_dirs.push(media_bin_join(program_dir, sub))
         }
     }
     search_dirs.push("/usr/local/bin")
     for name in candidates {
         for dir in search_dirs {
-            let cand = std.path.join(dir, name)
+            let cand = media_bin_join(dir, name)
             if path_is_file(cand) {
                 return cand
             }
