@@ -127,6 +127,28 @@ test "model config loader parses moe mla and calibrated fp8 kv metadata" {
     }
 }
 
+test "model config loader reads the talker of Qwen3-TTS but not the one of Qwen-Omni" {
+    // Values of Qwen/Qwen3-TTS-12Hz-1.7B-Base; the nested code predictor must not be mistaken for the talker
+    let tts = read_model_config_bytes(std.bytes.of_str("{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"],\"model_type\":\"qwen3_tts\",\"speaker_encoder_config\":{\"enc_dim\":2048},\"talker_config\":{\"code_predictor_config\":{\"hidden_size\":1024,\"num_hidden_layers\":5,\"vocab_size\":2048},\"hidden_size\":2048,\"intermediate_size\":6144,\"model_type\":\"qwen3_tts_talker\",\"num_attention_heads\":16,\"num_hidden_layers\":28,\"num_key_value_heads\":8,\"vocab_size\":3072}}"))?
+    assert tts.core.model_type == "qwen3_tts"
+    assert tts.core.num_hidden_layers == 28u32
+    assert tts.core.hidden_size == 2048u32
+    assert tts.core.intermediate_size == 6144u32
+    assert tts.core.vocab_size == 3072u32
+
+    // Qwen-Omni: the talker stands next to the LLM (`thinker_config`), so its size isn't reported as the model's
+    let omni = read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"qwen2_5_omni\",\"thinker_config\":{\"text_config\":{\"num_hidden_layers\":36}},\"talker_config\":{\"num_hidden_layers\":24}}"))?
+    assert omni.core.num_hidden_layers == 0u32
+
+    // `text_config` comes first, null counts as missing, anything else than an object is refused
+    let both = read_model_config_bytes(std.bytes.of_str("{\"text_config\":{\"num_hidden_layers\":7},\"talker_config\":{\"num_hidden_layers\":24}}"))?
+    assert both.core.num_hidden_layers == 7u32
+    let null_talker = read_model_config_bytes(std.bytes.of_str("{\"num_hidden_layers\":9,\"talker_config\":null}"))?
+    assert null_talker.core.num_hidden_layers == 9u32
+    let bad: Result<DetailedModelConfig, FormatError> = try read_model_config_bytes(std.bytes.of_str("{\"talker_config\":3}"))
+    assert bad.err() == .Some(.InvalidJson { msg: "talker_config must be a JSON object" })
+}
+
 test "detects gptq awq compressed-tensors w8a16 per-channel fp8 jangh2 and switch_mlp" {
     let hdr = "{\"q.qweight\":{\"dtype\":\"I32\",\"shape\":[112,896],\"data_offsets\":[0,4]},\"q.qzeros\":{\"dtype\":\"I32\",\"shape\":[7,112],\"data_offsets\":[4,8]},\"q.scales\":{\"dtype\":\"F16\",\"shape\":[7,896],\"data_offsets\":[8,12]},\"k.weight_packed\":{\"dtype\":\"I32\",\"shape\":[896,224],\"data_offsets\":[12,16]},\"k.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[896,1],\"data_offsets\":[16,18]},\"k.weight_shape\":{\"dtype\":\"I64\",\"shape\":[2],\"data_offsets\":[18,34]},\"v.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2048,2048],\"data_offsets\":[34,36]},\"v.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[2048,1],\"data_offsets\":[36,38]},\"o.tq2_packed\":{\"dtype\":\"U32\",\"shape\":[2048,128],\"data_offsets\":[38,42]},\"o.tq2_scales\":{\"dtype\":\"F16\",\"shape\":[2048],\"data_offsets\":[42,44]},\"ff.switch_mlp.gate_proj.weight\":{\"dtype\":\"U32\",\"shape\":[32,1792,256],\"data_offsets\":[44,48]},\"ff.switch_mlp.gate_proj.scales\":{\"dtype\":\"F32\",\"shape\":[32,1792,32],\"data_offsets\":[48,52]},\"ff.switch_mlp.gate_proj.biases\":{\"dtype\":\"F32\",\"shape\":[32,1792,32],\"data_offsets\":[52,56]}}"
     let raw = build_test_safetensors(hdr, 64)
