@@ -1131,3 +1131,44 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
         assert model_path_problem(td.path()) is .None
     }
 }
+
+test "inspect: rejects non-model config without model_type and 0 layers (faster-whisper)" {
+    let whisper_json = "{\"alignment_heads\":[[6,6],[7,0]],\"suppress_ids\":[1,2]}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(whisper_json))?
+    assert cfg.model_type.is_empty()
+    assert cfg.num_hidden_layers == 0u32
+    assert inspect_config_problem(cfg) is .Some(_)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-t9-whisper-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let p = td.join("config.json")?
+        std.sys.write_text(p, whisper_json)?
+        assert run_inspect(p)? == 1u8
+    }
+}
+
+test "inspect: bge bert encoder prints reasoning=none and includes Vulkan KV plan" {
+    let bge_json = "{\"architectures\":[\"BertModel\"],\"model_type\":\"bert\",\"num_hidden_layers\":12,\"hidden_size\":384,\"vocab_size\":30522}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(bge_json))?
+    assert inspect_config_problem(cfg) is .None
+    let plan = format_model_plan(cfg)
+    assert plan.contains("type=bert")
+    assert plan.contains("family=ArchFamily.EncoderBidirectional")
+    assert plan.contains("reasoning=none")
+    assert !plan.contains("DeepSeekThink")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: qwen3_tts reads talker_config dimensions and includes Vulkan KV plan" {
+    let tts_json = "{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"],\"model_type\":\"qwen3_tts\",\"talker_config\":{\"model_type\":\"qwen3_tts_talker\",\"num_hidden_layers\":28,\"hidden_size\":2048,\"vocab_size\":3072}}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(tts_json))?
+    assert inspect_config_problem(cfg) is .None
+    assert cfg.num_hidden_layers == 28u32
+    assert cfg.hidden_size == 2048u32
+    assert cfg.vocab_size == 3072u32
+    let plan = format_model_plan(cfg)
+    assert plan.contains("type=qwen3_tts")
+    assert plan.contains("layers=28, hidden=2048, vocab=3072")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
