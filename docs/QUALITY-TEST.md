@@ -20,7 +20,7 @@ When a reference is provided, a case where the reference passed and BloodEngine 
 
 ## Checks
 
-All prompts use a fixed nonce list (`Q1-7A3F` through `Q10-0E9A`) so two runs on different engines or commits remain directly comparable while preventing prompt-cache reuse between cases.
+All prompts use a fixed nonce list (`Q1-7A3F` through `Q11-3B8E`) so two runs on different engines or commits remain directly comparable while preventing prompt-cache reuse between cases.
 
 - **`reasoning_math`**: Multi-step arithmetic word problem requiring `FINAL: 320`.
 - **`json_extract_schema`**: Strict JSON extraction checking exact keys, types (rejecting stringified numbers or booleans), and values.
@@ -28,6 +28,7 @@ All prompts use a fixed nonce list (`Q1-7A3F` through `Q10-0E9A`) so two runs on
 - **`needle_2p8k_late`**: ~2.8K-token needle-in-a-haystack passkey recall at 70% depth.
 - **`needle_8k_{start,mid,end}`**: Added automatically when `--max-context >= 10240` (facts at 15%, 50%, and 88% depth).
 - **`needle_16k_{start,mid,end}`**: Added automatically when `--max-context >= 20480` (facts at 15%, 50%, and 88% depth).
+- **`coding_merge_intervals`** (opt-in via `--run-code`): Pure-Python interval-merging task verified against 6 deterministic test cases (empty, single, unsorted overlapping, touching endpoints, nested, negative/duplicate intervals). Runs in a fresh `python -I` subprocess inside an empty temporary directory with a cleaned environment, AST pre-checks (rejecting imports, dunder attributes, forbidden builtins, and top-level execution), and CPU/memory/file-size/wall-clock limits. **Note:** this is best-effort isolation only, NOT a security sandbox; only pass `--run-code` in environments where running model-generated Python is acceptable.
 
 Every check also enforces:
 - Natural EOS termination (`finish_reason == "stop"`).
@@ -46,6 +47,7 @@ Every check also enforces:
 | `--max-context <N>` | Server context window (default `4096`; `>=10240` adds 8K recall, `>=20480` adds 16K recall). |
 | `--seed <int>` | Deterministic seed for greedy decoding (default `0`). |
 | `--checks <csv>` | Optional comma-separated subset of checks to run. |
+| `--run-code` | Opt-in: enable `coding_merge_intervals` (executes model-written Python with `python -I` in an empty temp dir, clean env, and CPU/memory/time limits; best-effort isolation only, NOT a security sandbox). |
 | `--reference-url <url>` | Optional baseline OpenAI-compatible server URL (e.g. `llama.cpp`). |
 | `--reference-model <id>` | Model field sent to `--reference-url` (default `reference`). |
 | `--reference-report <path>` | Optional saved `--json` report to compare against. |
