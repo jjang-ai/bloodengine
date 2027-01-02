@@ -1139,6 +1139,7 @@ code, pre, .mono { font-family: var(--font-mono); }
 }
 .contrib-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -1353,4 +1354,15 @@ code, pre, .mono { font-family: var(--font-mono); }
   .nav-gh-label, .brand-ver, .lang-pill { display: none; }
   .rf-row { grid-template-columns: 1fr 1fr 64px; }
   .rf-reg { display: none; }
+}
+
+/* Phones: counts get their own line under the name (42px avatar + 12px gap) */
+@media (max-width: 560px) {
+  .contrib-head { flex-direction: column; gap: 6px; }
+  .contrib-counts {
+    flex-flow: row wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    margin-left: 54px;
+  }
 }
