@@ -35624,14 +35624,179 @@ kernel void be_m5_qmm_nax_64x64(
             return k_hash;
         };
 
+        struct RecSnap {
+            std::vector<id<MTLBuffer>> gdn_c, gdn_s, sc, ple_c, kda_q, kda_k, kda_v, kda_s, m2_c, m2_s, lcd_sn, lcd_st;
+            std::vector<int32_t> p1, p2;
+            std::vector<BeEngramTail> tails;
+        };
+        auto can_fast_rec_replay_now = [&](bool has_rec) -> bool {
+            bool ok = spec_on && has_rec && nax_eng.p_gdn_m1_conv_qk && nax_eng.p_gdn_m1_recur_vrow && nax_eng.p_gdn_m1_ng && b_gdn_yraw;
+            for (const auto& ly : layers) {
+                if (ly.kind == 2 || ly.kind == 5 || ly.use_loopcd) ok = false;
+                if (ly.kind == 4 && (!fr_eng.p_kda_conv || !fr_eng.p_kda_recur || !ly.kda_r_q || !ly.kda_r_k || !ly.kda_r_v || !ly.kda_r_f || !ly.kda_r_b)) ok = false;
+                if (ly.kind == 1) {
+                    const uint32_t cdim = ly.gdn_hk * ly.gdn_dk * 2u + ly.gdn_hv * ly.gdn_dv;
+                    if (ly.gdn_dk != 128u || ly.gdn_dv != 128u || ly.gdn_ck > 8u || (cdim & 127u) != 0u ||
+                        ly.gdn_r_qkv == nil || ly.gdn_r_a == nil || ly.gdn_r_b == nil) ok = false;
+                }
+                if (ly.ple.active && !ly.ple.is_hy41_engram && (ly.ple_r_ub == nil || nax_eng.p_ple_up_st == nil || (ly.ple.conv_k - 1u) * ly.ple.ngram_size > 16u)) ok = false;
+            }
+            return ok;
+        };
+        /* Wave 8A + 12C: Concurrent All-Layer-Parallel Zero-Re-Forward Recurrent Replay (GDN + KDA stateOnly + PLE!) */
+        auto replay_rec_fast_blit_snap = [&](id<MTLCommandBuffer> rcb, const RecSnap& rs) {
+            id<MTLBlitCommandEncoder> bl = [rcb blitCommandEncoder];
+            for (uint32_t li = 0; li < L; ++li) {
+                if (layers[li].gdn_cst && li < rs.gdn_c.size() && rs.gdn_c[li]) [bl copyFromBuffer:rs.gdn_c[li] sourceOffset:0 toBuffer:layers[li].gdn_cst destinationOffset:0 size:[layers[li].gdn_cst length]];
+                if (layers[li].gdn_sst && li < rs.gdn_s.size() && rs.gdn_s[li]) [bl copyFromBuffer:rs.gdn_s[li] sourceOffset:0 toBuffer:layers[li].gdn_sst destinationOffset:0 size:[layers[li].gdn_sst length]];
+                if (layers[li].kda_q_st && li < rs.kda_q.size() && rs.kda_q[li]) [bl copyFromBuffer:rs.kda_q[li] sourceOffset:0 toBuffer:layers[li].kda_q_st destinationOffset:0 size:[layers[li].kda_q_st length]];
+                if (layers[li].kda_k_st && li < rs.kda_k.size() && rs.kda_k[li]) [bl copyFromBuffer:rs.kda_k[li] sourceOffset:0 toBuffer:layers[li].kda_k_st destinationOffset:0 size:[layers[li].kda_k_st length]];
+                if (layers[li].kda_v_st && li < rs.kda_v.size() && rs.kda_v[li]) [bl copyFromBuffer:rs.kda_v[li] sourceOffset:0 toBuffer:layers[li].kda_v_st destinationOffset:0 size:[layers[li].kda_v_st length]];
+                if (layers[li].kda_sst  && li < rs.kda_s.size() && rs.kda_s[li]) [bl copyFromBuffer:rs.kda_s[li] sourceOffset:0 toBuffer:layers[li].kda_sst  destinationOffset:0 size:[layers[li].kda_sst length]];
+                if (layers[li].ple.conv_st && li < rs.ple_c.size() && rs.ple_c[li]) [bl copyFromBuffer:rs.ple_c[li] sourceOffset:0 toBuffer:layers[li].ple.conv_st destinationOffset:0 size:[layers[li].ple.conv_st length]];
+            }
+            [bl endEncoding];
+        };
+        auto replay_rec_fast_enc_snap = [&](id<MTLComputeCommandEncoder> renc, const RecSnap& rs, uint32_t n_commit, const int32_t* batch_toks,
+                                            const BeTreeVerifyMetaHost* replay_tm = nullptr, uint32_t kv_compact_pos = 0u, bool compact_kv = false) {
+            const BeTreeVerifyMetaHost& rtm = replay_tm ? *replay_tm : kLinearTreeMeta;
+            /* Wave 1: All PLE state updates + all 30 GDN conv_qk (in-place on per-layer ly.gdn_r_qkv!) + optional KV compact run in parallel! */
+            for (uint32_t li = 0; li < L; ++li) {
+                auto& ly = layers[li];
+                if (ly.ple.active) {
+                    if (!ly.ple.is_hy41_engram && ly.ple.conv_st != nil) {
+                        struct { uint32_t M, H, hc, ck, dil; float eps; uint32_t uo; } plp = {
+                            n_commit, H, hc_count, ly.ple.conv_k, ly.ple.ngram_size, eps, unit_off
+                        };
+                        [renc setComputePipelineState:nax_eng.p_ple_up_st];
+                        [renc setBuffer:ly.ple_r_ub offset:0 atIndex:0];
+                        [renc setBuffer:ly.ple.conv_st offset:0 atIndex:1];
+                        [renc setBytes:&plp length:sizeof(plp) atIndex:2];
+                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:3];
+                        [renc dispatchThreads:MTLSizeMake(hc_count * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    if (ly.ple.is_hy41_engram) {
+                        BeEngramTail cur = (li < rs.tails.size()) ? rs.tails[li] : hy41_engram_hasher.initial_tail();
+                        for (uint32_t ci = 0u; ci < n_commit; ++ci) {
+                            cur = cur.advance((int64_t)hy41_engram_hasher.compress(batch_toks[ci]));
+                        }
+                        ly.ple.tail = cur;
+                        if (!ly.ple.slot_tails.empty()) ly.ple.slot_tails[0] = cur;
+                    }
+                    if (n_commit >= 2u) {
+                        ly.ple.hist_prev2 = batch_toks[n_commit - 2u];
+                        ly.ple.hist_prev1 = batch_toks[n_commit - 1u];
+                    } else {
+                        ly.ple.hist_prev2 = (li < rs.p1.size()) ? rs.p1[li] : 0;
+                        ly.ple.hist_prev1 = batch_toks[0];
+                    }
+                    if (!ly.ple.slot_h1.empty()) {
+                        ly.ple.slot_h2[0] = ly.ple.hist_prev2;
+                        ly.ple.slot_h1[0] = ly.ple.hist_prev1;
+                    }
+                }
+                if (ly.kind == 1) {
+                    uint32_t cdim = ly.gdn_hk * ly.gdn_dk * 2u + ly.gdn_hv * ly.gdn_dv;
+                    struct { uint32_t M, hk, hv, dk, dv, ck; } mcp = { n_commit, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, ly.gdn_ck };
+                    [renc setComputePipelineState:nax_eng.p_gdn_m1_conv_qk];
+                    [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:0]; [renc setBuffer:ly.gdn_cw offset:0 atIndex:1];
+                    [renc setBuffer:ly.gdn_cst offset:0 atIndex:2]; [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:3];
+                    [renc setBytes:&mcp length:sizeof(mcp) atIndex:4];
+                    [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
+                    [renc dispatchThreadgroups:MTLSizeMake(cdim >> 7u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                if (ly.kind == 4) {
+                    uint32_t kdim = ly.kda_hk * ly.kda_dk, vdim = ly.kda_hv * ly.kda_dv;
+                    struct { uint32_t M, D, ck, apply_silu; } kcp = { n_commit, kdim, ly.kda_ck, 1u };
+                    [renc setComputePipelineState:fr_eng.p_kda_conv];
+                    [renc setBuffer:ly.kda_r_q offset:0 atIndex:0]; [renc setBuffer:ly.kda_q_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_q_st offset:0 atIndex:2];
+                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
+                    [renc dispatchThreads:MTLSizeMake(kdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [renc setBuffer:ly.kda_r_k offset:0 atIndex:0]; [renc setBuffer:ly.kda_k_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_k_st offset:0 atIndex:2];
+                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
+                    [renc dispatchThreads:MTLSizeMake(kdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    kcp.D = vdim;
+                    [renc setBuffer:ly.kda_r_v offset:0 atIndex:0]; [renc setBuffer:ly.kda_v_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_v_st offset:0 atIndex:2];
+                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
+                    [renc dispatchThreads:MTLSizeMake(vdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (compact_kv && ly.kind == 0 && nax_eng.p_kv_compact_path && n_commit > 1u) {
+                    const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
+                    const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
+                    const uint32_t db = (uint32_t)kv_d_bph(l_hd), sb = (uint32_t)kv_s_bph(l_hd);
+                    for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
+                        const NSUInteger kv_d_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * db;
+                        const NSUInteger kv_s_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * sb;
+                        struct { uint32_t nc, sp, kvh, db, sb; } kcp = { n_commit, kv_compact_pos, l_kvh, db, sb };
+                        [renc setComputePipelineState:nax_eng.p_kv_compact_path];
+                        [renc setBuffer:ly.k_cache offset:kv_d_off atIndex:0];
+                        [renc setBuffer:ly.k_scale offset:kv_s_off atIndex:1];
+                        [renc setBuffer:ly.v_cache offset:kv_d_off atIndex:2];
+                        [renc setBuffer:ly.v_scale offset:kv_s_off atIndex:3];
+                        [renc setBytes:&kcp length:sizeof(kcp) atIndex:4];
+                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
+                        [renc dispatchThreadgroups:MTLSizeMake(l_kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    if (ly.qsa_k_cache != nil) {
+                        struct { uint32_t nc, sp, kvh, db, sb; } qcp = { n_commit, kv_compact_pos, ly.qsa_kvh, ly.qsa_k_stride() * 2u, 0xFFFFFFFFu };
+                        [renc setComputePipelineState:nax_eng.p_kv_compact_path];
+                        [renc setBuffer:ly.qsa_k_cache offset:0 atIndex:0];
+                        [renc setBuffer:b_dummy offset:0 atIndex:1];
+                        [renc setBuffer:b_dummy offset:0 atIndex:2];
+                        [renc setBuffer:b_dummy offset:0 atIndex:3];
+                        [renc setBytes:&qcp length:sizeof(qcp) atIndex:4];
+                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
+                        [renc dispatchThreadgroups:MTLSizeMake(ly.qsa_kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+            }
+            conc_barrier(renc);
+            /* Wave 2: All 30 GDN state recurrences execute concurrently across all GPU cores! */
+            for (uint32_t li = 0; li < L; ++li) {
+                auto& ly = layers[li];
+                if (ly.kind == 1) {
+                    struct { uint32_t M, hk, hv, dk, dv, wy, vt; } mrp = { n_commit, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, 0u, ly.gdn_v_tiled ? 1u : 0u };
+                    [renc setComputePipelineState:nax_eng.p_gdn_m1_recur_vrow];
+                    [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:0]; [renc setBuffer:ly.gdn_r_a offset:0 atIndex:1];
+                    [renc setBuffer:ly.gdn_r_b offset:0 atIndex:2]; [renc setBuffer:ly.gdn_alog offset:0 atIndex:3];
+                    [renc setBuffer:ly.gdn_dtb offset:0 atIndex:4]; [renc setBuffer:ly.gdn_sst offset:0 atIndex:5];
+                    [renc setBuffer:b_gdn_yraw offset:0 atIndex:6]; [renc setBytes:&mrp length:sizeof(mrp) atIndex:7];
+                    [renc setBytes:&rtm length:sizeof(rtm) atIndex:8];
+                    [renc dispatchThreadgroups:MTLSizeMake(ly.gdn_dv / 16u, ly.gdn_hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                if (ly.kind == 4) {
+                    /* Zero-copy KDA stateOnly rollback (flags bit 1 = state_only skips y_out writes!) */
+                    struct { uint32_t M, hk, hv, dk, dv; float lb, eps; uint32_t safe_gate, g_hw; } ksp = {
+                        n_commit, ly.kda_hk, ly.kda_hv, ly.kda_dk, ly.kda_dv, ly.kda_lb, eps, ly.kda_safe_gate ? 1u : 0u, 2u
+                    };
+                    [renc setComputePipelineState:fr_eng.p_kda_recur];
+                    [renc setBuffer:ly.kda_r_q offset:0 atIndex:0]; [renc setBuffer:ly.kda_r_k offset:0 atIndex:1];
+                    [renc setBuffer:ly.kda_r_v offset:0 atIndex:2]; [renc setBuffer:ly.kda_r_f offset:0 atIndex:3];
+                    [renc setBuffer:ly.kda_r_b offset:0 atIndex:4]; [renc setBuffer:ly.kda_alog offset:0 atIndex:5];
+                    [renc setBuffer:ly.kda_dtb offset:0 atIndex:6]; [renc setBuffer:ly.kda_sst offset:0 atIndex:7];
+                    [renc setBuffer:b_dummy offset:0 atIndex:8]; [renc setBytes:&ksp length:sizeof(ksp) atIndex:9];
+                    [renc dispatchThreadgroups:MTLSizeMake(ly.kda_dv / 16u, ly.kda_hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+            }
+        };
+        auto replay_rec_fast_snap = [&](const RecSnap& rs, uint32_t n_commit, const int32_t* batch_toks) {
+            bool saved_conc = g_use_conc;
+            g_use_conc = allow_conc;
+            id<MTLCommandBuffer> rcb = [queue commandBufferWithUnretainedReferences];
+            replay_rec_fast_blit_snap(rcb, rs);
+            id<MTLComputeCommandEncoder> renc = g_use_conc
+                ? [rcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                : [rcb computeCommandEncoder];
+            replay_rec_fast_enc_snap(renc, rs, n_commit, batch_toks);
+            [renc endEncoding]; [rcb commit]; (void)be_mtl_wait_checked(rcb, "replay_rec_fast");
+            g_use_conc = saved_conc;
+        };
+
         /* Wave 13C-2 / 13F / 18A: Live C ABI v2 Service Loop (Token-LCP Prefix Cache + Eval Logits + Batched Decode!) */
         if (v2_bridge != nullptr) {
             bool v2_has_rec = false;
             for (const auto& ly : layers) if (ly.kind == 1 || ly.kind == 2 || ly.kind == 4 || ly.kind == 5 || ly.ple.active || ly.use_loopcd) v2_has_rec = true;
-            struct V2RecSnap {
-                std::vector<id<MTLBuffer>> gdn_c, gdn_s, sc, ple_c, kda_q, kda_k, kda_v, kda_s, m2_c, m2_s, lcd_sn, lcd_st;
-                std::vector<int32_t> p1, p2;
-            } v2_snap;
+            RecSnap v2_snap;
             if (spec_on && v2_has_rec) {
                 const bool test_rb_oom = (getenv("BE_TEST_ROLLBACK_OOM") != nullptr && atoi(getenv("BE_TEST_ROLLBACK_OOM")) != 0);
                 bool rb_ok = true;
@@ -35640,6 +35805,7 @@ kernel void be_m5_qmm_nax_64x64(
                 v2_snap.m2_c.resize(L, nil);  v2_snap.m2_s.resize(L, nil);
                 v2_snap.lcd_sn.resize(L, nil); v2_snap.lcd_st.resize(L, nil);
                 v2_snap.p1.resize(L, 0); v2_snap.p2.resize(L, 0);
+                v2_snap.tails.resize(L);
                 auto v2_alloc_rb = [&](id<MTLBuffer> src, __strong id<MTLBuffer>& dst) {
                     if (!src || !rb_ok) return;
                     if (test_rb_oom) { rb_ok = false; return; }
@@ -35668,6 +35834,7 @@ kernel void be_m5_qmm_nax_64x64(
                     spec_on = false;
                 }
             }
+            const bool v2_can_fast_rec_replay = can_fast_rec_replay_now(v2_has_rec);
             std::vector<std::pair<id<MTLBuffer>, id<MTLBuffer>>> v2_save_blits;
             if (spec_on && v2_has_rec) {
                 for (uint32_t li = 0; li < L; ++li) {
@@ -35685,8 +35852,30 @@ kernel void be_m5_qmm_nax_64x64(
                     if (layers[li].ple.conv_st && v2_snap.ple_c[li]) v2_save_blits.push_back({ layers[li].ple.conv_st, v2_snap.ple_c[li] });
                 }
             }
+            auto v2_save_rec_host_meta = [&]() {
+                if (!v2_has_rec || v2_snap.p1.empty()) return;
+                for (uint32_t li = 0; li < L; ++li) {
+                    if (layers[li].ple.active) {
+                        v2_snap.p1[li] = layers[li].ple.hist_prev1;
+                        v2_snap.p2[li] = layers[li].ple.hist_prev2;
+                        if (layers[li].ple.is_hy41_engram && li < v2_snap.tails.size()) v2_snap.tails[li] = layers[li].ple.tail;
+                    }
+                }
+            };
             auto v2_restore_rec = [&]() {
-                if (!v2_has_rec || v2_save_blits.empty()) return;
+                if (!v2_has_rec) return;
+                for (uint32_t li = 0; li < L; ++li) {
+                    if (layers[li].ple.active && li < v2_snap.p1.size()) {
+                        layers[li].ple.hist_prev1 = v2_snap.p1[li];
+                        layers[li].ple.hist_prev2 = v2_snap.p2[li];
+                        if (!layers[li].ple.slot_h1.empty()) { layers[li].ple.slot_h1[0] = v2_snap.p1[li]; layers[li].ple.slot_h2[0] = v2_snap.p2[li]; }
+                        if (layers[li].ple.is_hy41_engram && li < v2_snap.tails.size()) {
+                            layers[li].ple.tail = v2_snap.tails[li];
+                            if (!layers[li].ple.slot_tails.empty()) layers[li].ple.slot_tails[0] = v2_snap.tails[li];
+                        }
+                    }
+                }
+                if (v2_save_blits.empty()) return;
                 id<MTLCommandBuffer> bcb = [queue commandBufferWithUnretainedReferences];
                 id<MTLBlitCommandEncoder> bl = [bcb blitCommandEncoder];
                 for (uint32_t li = 0; li < L; ++li) {
@@ -35703,8 +35892,6 @@ kernel void be_m5_qmm_nax_64x64(
                     if (layers[li].loopcd_state && v2_snap.lcd_st[li]) [bl copyFromBuffer:v2_snap.lcd_st[li] sourceOffset:0 toBuffer:layers[li].loopcd_state destinationOffset:0 size:[layers[li].loopcd_state length]];
                     if (layers[li].ple.conv_st && v2_snap.ple_c[li]) {
                         [bl copyFromBuffer:v2_snap.ple_c[li] sourceOffset:0 toBuffer:layers[li].ple.conv_st destinationOffset:0 size:[layers[li].ple.conv_st length]];
-                        layers[li].ple.hist_prev1 = v2_snap.p1[li]; layers[li].ple.hist_prev2 = v2_snap.p2[li];
-                        if (!layers[li].ple.slot_h1.empty()) { layers[li].ple.slot_h1[0] = v2_snap.p1[li]; layers[li].ple.slot_h2[0] = v2_snap.p2[li]; }
                     }
                 }
                 [bl endEncoding]; [bcb commit];
@@ -36384,11 +36571,16 @@ kernel void be_m5_qmm_nax_64x64(
                                     int32_t picks[16] = {0};
                                     uint32_t acc = 0u; int32_t bonus_tok = 0;
                                     auto tv0 = std::chrono::steady_clock::now();
-                                    verify_spec_batch_exact(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, false, false,
+                                    if (v2_has_rec) v2_save_rec_host_meta();
+                                    verify_spec_batch_exact(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
                                                             v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
                                     if (acc < k_prop && v2_has_rec) {
-                                        v2_restore_rec();
-                                        step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                        if (v2_can_fast_rec_replay) {
+                                            replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
+                                        } else {
+                                            v2_restore_rec();
+                                            step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                        }
                                     }
                                     dspark_commit_taps(1u + acc);
                                     double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -36424,11 +36616,16 @@ kernel void be_m5_qmm_nax_64x64(
                                         int32_t picks[16] = {0};
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, false, false,
+                                        if (v2_has_rec) v2_save_rec_host_meta();
+                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
                                                                 v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
                                         if (acc < kd && v2_has_rec) {
-                                            v2_restore_rec();
-                                            step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                            if (v2_can_fast_rec_replay) {
+                                                replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
+                                            } else {
+                                                v2_restore_rec();
+                                                step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                            }
                                         }
                                         df2_commit_taps(1u + acc);
                                         double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -36465,11 +36662,16 @@ kernel void be_m5_qmm_nax_64x64(
                                         int32_t picks[16] = {0};
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, false, true,
+                                        if (v2_has_rec) v2_save_rec_host_meta();
+                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, true,
                                                                 v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
                                         if (acc < kd && v2_has_rec) {
-                                            v2_restore_rec();
-                                            step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                            if (v2_can_fast_rec_replay) {
+                                                replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
+                                            } else {
+                                                v2_restore_rec();
+                                                step_multi(btoks, 1u + acc, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false);
+                                            }
                                         }
                                         if (used_sc && v2_sess_pos > 0u) mtp_commit(1u, mtp.b_h_last, 0, &btoks[0], v2_sess_pos - 1u);
                                         else mtp.kv_len = v2_sess_pos;
@@ -37211,11 +37413,7 @@ kernel void be_m5_qmm_nax_64x64(
 
         bool has_recurrent = false;
         for (const auto& ly : layers) if (ly.kind == 1 || ly.kind == 2 || ly.kind == 4 || ly.kind == 5 || ly.ple.active || ly.use_loopcd) has_recurrent = true;
-        struct RecSnap {
-            std::vector<id<MTLBuffer>> gdn_c, gdn_s, sc, ple_c, kda_q, kda_k, kda_v, kda_s, m2_c, m2_s, lcd_sn, lcd_st;
-            std::vector<int32_t> p1, p2;
-            std::vector<BeEngramTail> tails;
-        } snap;
+        RecSnap snap;
         /* PR #59 Metal Port: Guard recurrent rollback state allocations before speculating; cleanly fall back to AR on OOM! */
         const bool orig_spec_on = spec_on;
         bool rec_spec_ok = true;
@@ -37326,160 +37524,17 @@ kernel void be_m5_qmm_nax_64x64(
             [bl endEncoding]; [bcb commit]; (void)be_mtl_wait_checked(bcb, "save_rec_blit");
         };
 
-        bool can_fast_rec_replay = spec_on && has_recurrent && nax_eng.p_gdn_m1_conv_qk && nax_eng.p_gdn_m1_recur_vrow;
-        for (const auto& ly : layers) {
-            if (ly.kind == 2 || ly.kind == 5) can_fast_rec_replay = false;
-            if (ly.kind == 4 && (!fr_eng.p_kda_conv || !fr_eng.p_kda_recur || !ly.kda_r_q || !ly.kda_r_k || !ly.kda_r_v || !ly.kda_r_f || !ly.kda_r_b)) can_fast_rec_replay = false;
-            if (ly.kind == 1 && (ly.gdn_dk != 128u || ly.gdn_dv != 128u || ly.gdn_ck > 8u || ly.gdn_r_qkv == nil)) can_fast_rec_replay = false;
-            if (ly.ple.active && !ly.ple.is_hy41_engram && (ly.ple_r_ub == nil || nax_eng.p_ple_up_st == nil || (ly.ple.conv_k - 1u) * ly.ple.ngram_size > 16u)) can_fast_rec_replay = false;
-        }
+        bool can_fast_rec_replay = can_fast_rec_replay_now(has_recurrent);
         /* Wave 8A + 12C: Concurrent All-Layer-Parallel Zero-Re-Forward Recurrent Replay (GDN + KDA stateOnly + PLE!) */
         auto replay_rec_fast_blit = [&](id<MTLCommandBuffer> rcb) {
-            id<MTLBlitCommandEncoder> bl = [rcb blitCommandEncoder];
-            for (uint32_t li = 0; li < L; ++li) {
-                if (layers[li].gdn_cst && snap.gdn_c[li]) [bl copyFromBuffer:snap.gdn_c[li] sourceOffset:0 toBuffer:layers[li].gdn_cst destinationOffset:0 size:[layers[li].gdn_cst length]];
-                if (layers[li].gdn_sst && snap.gdn_s[li]) [bl copyFromBuffer:snap.gdn_s[li] sourceOffset:0 toBuffer:layers[li].gdn_sst destinationOffset:0 size:[layers[li].gdn_sst length]];
-                if (layers[li].kda_q_st && snap.kda_q[li]) [bl copyFromBuffer:snap.kda_q[li] sourceOffset:0 toBuffer:layers[li].kda_q_st destinationOffset:0 size:[layers[li].kda_q_st length]];
-                if (layers[li].kda_k_st && snap.kda_k[li]) [bl copyFromBuffer:snap.kda_k[li] sourceOffset:0 toBuffer:layers[li].kda_k_st destinationOffset:0 size:[layers[li].kda_k_st length]];
-                if (layers[li].kda_v_st && snap.kda_v[li]) [bl copyFromBuffer:snap.kda_v[li] sourceOffset:0 toBuffer:layers[li].kda_v_st destinationOffset:0 size:[layers[li].kda_v_st length]];
-                if (layers[li].kda_sst  && snap.kda_s[li]) [bl copyFromBuffer:snap.kda_s[li] sourceOffset:0 toBuffer:layers[li].kda_sst  destinationOffset:0 size:[layers[li].kda_sst length]];
-                if (layers[li].ple.conv_st && snap.ple_c[li]) [bl copyFromBuffer:snap.ple_c[li] sourceOffset:0 toBuffer:layers[li].ple.conv_st destinationOffset:0 size:[layers[li].ple.conv_st length]];
-            }
-            [bl endEncoding];
+            replay_rec_fast_blit_snap(rcb, snap);
         };
         auto replay_rec_fast_enc = [&](id<MTLComputeCommandEncoder> renc, uint32_t n_commit, const int32_t* batch_toks,
                                        const BeTreeVerifyMetaHost* replay_tm = nullptr, uint32_t kv_compact_pos = 0u, bool compact_kv = false) {
-            const BeTreeVerifyMetaHost& rtm = replay_tm ? *replay_tm : kLinearTreeMeta;
-            /* Wave 1: All PLE state updates + all 30 GDN conv_qk (in-place on per-layer ly.gdn_r_qkv!) + optional KV compact run in parallel! */
-            for (uint32_t li = 0; li < L; ++li) {
-                auto& ly = layers[li];
-                if (ly.ple.active) {
-                    if (!ly.ple.is_hy41_engram && ly.ple.conv_st != nil) {
-                        struct { uint32_t M, H, hc, ck, dil; float eps; uint32_t uo; } plp = {
-                            n_commit, H, hc_count, ly.ple.conv_k, ly.ple.ngram_size, eps, unit_off
-                        };
-                        [renc setComputePipelineState:nax_eng.p_ple_up_st];
-                        [renc setBuffer:ly.ple_r_ub offset:0 atIndex:0];
-                        [renc setBuffer:ly.ple.conv_st offset:0 atIndex:1];
-                        [renc setBytes:&plp length:sizeof(plp) atIndex:2];
-                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:3];
-                        [renc dispatchThreads:MTLSizeMake(hc_count * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    }
-                    if (ly.ple.is_hy41_engram) {
-                        BeEngramTail cur = (li < snap.tails.size()) ? snap.tails[li] : hy41_engram_hasher.initial_tail();
-                        for (uint32_t ci = 0u; ci < n_commit; ++ci) {
-                            cur = cur.advance((int64_t)hy41_engram_hasher.compress(batch_toks[ci]));
-                        }
-                        ly.ple.tail = cur;
-                        if (!ly.ple.slot_tails.empty()) ly.ple.slot_tails[0] = cur;
-                    }
-                    if (n_commit >= 2u) {
-                        ly.ple.hist_prev2 = batch_toks[n_commit - 2u];
-                        ly.ple.hist_prev1 = batch_toks[n_commit - 1u];
-                    } else {
-                        ly.ple.hist_prev2 = snap.p1[li];
-                        ly.ple.hist_prev1 = batch_toks[0];
-                    }
-                    if (!ly.ple.slot_h1.empty()) {
-                        ly.ple.slot_h2[0] = ly.ple.hist_prev2;
-                        ly.ple.slot_h1[0] = ly.ple.hist_prev1;
-                    }
-                }
-                if (ly.kind == 1) {
-                    uint32_t cdim = ly.gdn_hk * ly.gdn_dk * 2u + ly.gdn_hv * ly.gdn_dv;
-                    struct { uint32_t M, hk, hv, dk, dv, ck; } mcp = { n_commit, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, ly.gdn_ck };
-                    [renc setComputePipelineState:nax_eng.p_gdn_m1_conv_qk];
-                    [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:0]; [renc setBuffer:ly.gdn_cw offset:0 atIndex:1];
-                    [renc setBuffer:ly.gdn_cst offset:0 atIndex:2]; [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:3];
-                    [renc setBytes:&mcp length:sizeof(mcp) atIndex:4];
-                    [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
-                    [renc dispatchThreadgroups:MTLSizeMake(cdim >> 7u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-                if (ly.kind == 4) {
-                    uint32_t kdim = ly.kda_hk * ly.kda_dk, vdim = ly.kda_hv * ly.kda_dv;
-                    struct { uint32_t M, D, ck, apply_silu; } kcp = { n_commit, kdim, ly.kda_ck, 1u };
-                    [renc setComputePipelineState:fr_eng.p_kda_conv];
-                    [renc setBuffer:ly.kda_r_q offset:0 atIndex:0]; [renc setBuffer:ly.kda_q_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_q_st offset:0 atIndex:2];
-                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
-                    [renc dispatchThreads:MTLSizeMake(kdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [renc setBuffer:ly.kda_r_k offset:0 atIndex:0]; [renc setBuffer:ly.kda_k_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_k_st offset:0 atIndex:2];
-                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
-                    [renc dispatchThreads:MTLSizeMake(kdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    kcp.D = vdim;
-                    [renc setBuffer:ly.kda_r_v offset:0 atIndex:0]; [renc setBuffer:ly.kda_v_cw offset:0 atIndex:1]; [renc setBuffer:ly.kda_v_st offset:0 atIndex:2];
-                    [renc setBytes:&kcp length:sizeof(kcp) atIndex:3];
-                    [renc dispatchThreads:MTLSizeMake(vdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-                if (compact_kv && ly.kind == 0 && nax_eng.p_kv_compact_path && n_commit > 1u) {
-                    const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
-                    const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
-                    const uint32_t db = (uint32_t)kv_d_bph(l_hd), sb = (uint32_t)kv_s_bph(l_hd);
-                    for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
-                        const NSUInteger kv_d_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * db;
-                        const NSUInteger kv_s_off = (NSUInteger)loop_idx * (size_t)max_seq * l_kvh * sb;
-                        struct { uint32_t nc, sp, kvh, db, sb; } kcp = { n_commit, kv_compact_pos, l_kvh, db, sb };
-                        [renc setComputePipelineState:nax_eng.p_kv_compact_path];
-                        [renc setBuffer:ly.k_cache offset:kv_d_off atIndex:0];
-                        [renc setBuffer:ly.k_scale offset:kv_s_off atIndex:1];
-                        [renc setBuffer:ly.v_cache offset:kv_d_off atIndex:2];
-                        [renc setBuffer:ly.v_scale offset:kv_s_off atIndex:3];
-                        [renc setBytes:&kcp length:sizeof(kcp) atIndex:4];
-                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
-                        [renc dispatchThreadgroups:MTLSizeMake(l_kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    }
-                    if (ly.qsa_k_cache != nil) {
-                        struct { uint32_t nc, sp, kvh, db, sb; } qcp = { n_commit, kv_compact_pos, ly.qsa_kvh, ly.qsa_k_stride() * 2u, 0xFFFFFFFFu };
-                        [renc setComputePipelineState:nax_eng.p_kv_compact_path];
-                        [renc setBuffer:ly.qsa_k_cache offset:0 atIndex:0];
-                        [renc setBuffer:b_dummy offset:0 atIndex:1];
-                        [renc setBuffer:b_dummy offset:0 atIndex:2];
-                        [renc setBuffer:b_dummy offset:0 atIndex:3];
-                        [renc setBytes:&qcp length:sizeof(qcp) atIndex:4];
-                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:5];
-                        [renc dispatchThreadgroups:MTLSizeMake(ly.qsa_kvh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    }
-                }
-            }
-            conc_barrier(renc);
-            /* Wave 2: All 30 GDN state recurrences execute concurrently across all GPU cores! */
-            for (uint32_t li = 0; li < L; ++li) {
-                auto& ly = layers[li];
-                if (ly.kind == 1) {
-                    struct { uint32_t M, hk, hv, dk, dv, wy, vt; } mrp = { n_commit, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, 0u, ly.gdn_v_tiled ? 1u : 0u };
-                    [renc setComputePipelineState:nax_eng.p_gdn_m1_recur_vrow];
-                    [renc setBuffer:ly.gdn_r_qkv offset:0 atIndex:0]; [renc setBuffer:ly.gdn_r_a offset:0 atIndex:1];
-                    [renc setBuffer:ly.gdn_r_b offset:0 atIndex:2]; [renc setBuffer:ly.gdn_alog offset:0 atIndex:3];
-                    [renc setBuffer:ly.gdn_dtb offset:0 atIndex:4]; [renc setBuffer:ly.gdn_sst offset:0 atIndex:5];
-                    [renc setBuffer:b_gdn_yraw offset:0 atIndex:6]; [renc setBytes:&mrp length:sizeof(mrp) atIndex:7];
-                    [renc setBytes:&rtm length:sizeof(rtm) atIndex:8];
-                    [renc dispatchThreadgroups:MTLSizeMake(ly.gdn_dv / 16u, ly.gdn_hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-                if (ly.kind == 4) {
-                    /* Zero-copy KDA stateOnly rollback (flags bit 1 = state_only skips y_out writes!) */
-                    struct { uint32_t M, hk, hv, dk, dv; float lb, eps; uint32_t safe_gate, g_hw; } ksp = {
-                        n_commit, ly.kda_hk, ly.kda_hv, ly.kda_dk, ly.kda_dv, ly.kda_lb, eps, ly.kda_safe_gate ? 1u : 0u, 2u
-                    };
-                    [renc setComputePipelineState:fr_eng.p_kda_recur];
-                    [renc setBuffer:ly.kda_r_q offset:0 atIndex:0]; [renc setBuffer:ly.kda_r_k offset:0 atIndex:1];
-                    [renc setBuffer:ly.kda_r_v offset:0 atIndex:2]; [renc setBuffer:ly.kda_r_f offset:0 atIndex:3];
-                    [renc setBuffer:ly.kda_r_b offset:0 atIndex:4]; [renc setBuffer:ly.kda_alog offset:0 atIndex:5];
-                    [renc setBuffer:ly.kda_dtb offset:0 atIndex:6]; [renc setBuffer:ly.kda_sst offset:0 atIndex:7];
-                    [renc setBuffer:b_dummy offset:0 atIndex:8]; [renc setBytes:&ksp length:sizeof(ksp) atIndex:9];
-                    [renc dispatchThreadgroups:MTLSizeMake(ly.kda_dv / 16u, ly.kda_hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-            }
+            replay_rec_fast_enc_snap(renc, snap, n_commit, batch_toks, replay_tm, kv_compact_pos, compact_kv);
         };
         auto replay_rec_fast = [&](uint32_t n_commit, const int32_t* batch_toks) {
-            bool saved_conc = g_use_conc;
-            g_use_conc = allow_conc;
-            id<MTLCommandBuffer> rcb = [queue commandBufferWithUnretainedReferences];
-            replay_rec_fast_blit(rcb);
-            id<MTLComputeCommandEncoder> renc = g_use_conc
-                ? [rcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-                : [rcb computeCommandEncoder];
-            replay_rec_fast_enc(renc, n_commit, batch_toks);
-            [renc endEncoding]; [rcb commit]; (void)be_mtl_wait_checked(rcb, "replay_rec_fast");
-            g_use_conc = saved_conc;
+            replay_rec_fast_snap(snap, n_commit, batch_toks);
         };
 
         if (vl_cache_test) {

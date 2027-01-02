@@ -1151,3 +1151,79 @@ test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
     assert saw_fp_refresh && st.last_phys_footprint_bytes == 120_000_000u64
     assert st.engine_handle == 0u64 && st.server_state == "unloaded"
 }
+
+test "serve_sse_stream_tracks_specdec_accept_rate_and_phys_footprint" {
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "Qwen/Qwen4-35B-A3B",
+        model_arch: "qwen4",
+        max_context: 8192u32,
+        prefix_cache_mode: "off",
+        max_batch_slots: 4u32,
+    })
+    w27g_attach_qwen_tok(mut st)
+    st.attach_live_engine(2790u64)
+
+    let step_no: u32 = 0u32
+    provide { std.sys.Net.Live } {
+        let _ = try {
+            let srv = ConcurrentBatchServerLoop.bind(st.config)?
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                e => { srv.close(); fail e }
+            }
+            let _ = try std.sys.Net.set_nonblocking(c, true)
+            let sbody = "{\"model\":\"Qwen/Qwen4-35B-A3B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"enable_thinking\":false,\"stream\":true,\"temperature\":0,\"max_tokens\":6}"
+            let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${sbody.len()}\r\n\r\n${sbody}"
+            let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            let dl = std.perf.now_ns() + 10_000_000_000u64
+            while std.perf.now_ns() < dl {
+                let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                    .IsAvailable { .. } => .Avail { ok: true },
+                    .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                    .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } },
+                    .Decode { .. } => {
+                        step_no += 1u32
+                        let acc: u32 = if step_no == 1u32 { 1u32 } else { 0u32 }
+                        let toks: Vec<i32> = if step_no == 1u32 { [16i32, 16i32] } else { [91i32] }
+                        .Decode {
+                            res: LiveDecodeResult {
+                                ok: true,
+                                tokens: toks,
+                                stats: LiveStepTelemetry {
+                                    emitted_count: toks.len().to_u32(),
+                                    specdec_accepted: acc,
+                                    prefix_hit_tokens: 0u32,
+                                    status_code: 0i32,
+                                    ttft_or_step_us: 1000.0,
+                                    phys_footprint_bytes: 28_000_000_000u64,
+                                    kv_bytes_resident: 0u64,
+                                    ssd_read_bytes: 0u64,
+                                    ssd_write_bytes: 0u64,
+                                    total_tokens_in_ctx: 0u64,
+                                },
+                            },
+                        }
+                    },
+                    .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                    .ResetSession { .. } => .Reset { code: 0i32 },
+                    .PhysFootprint => .Footprint { bytes: 28_000_000_000u64 },
+                    .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                    .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                }, |_| .Unavailable)
+                let _ = w27g_recv_nb(c, mut rx)
+                if std.text.from_utf8_lossy(rx.view_of()).contains("data: [DONE]") { break }
+            }
+            std.sys.Net.close_quiet(move c)
+            srv.close()
+        }
+    }
+    assert st.total_specdec_steps == 2u64
+    assert st.total_specdec_accepted == 1u64
+    assert st.specdec_accept_rate > 0.49 && st.specdec_accept_rate < 0.51
+    assert st.last_phys_footprint_bytes == 28_000_000_000u64
+    let health = dispatch_http_request(mut st, make_test_http_req(.Get, "/health", "", [], true))
+    assert health.status == 200u16
+    assert !std.text.from_utf8_lossy(health.body).contains("\"accept_rate\":0.0")
+}
