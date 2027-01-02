@@ -321,7 +321,7 @@ def server_rates(usage, timings, wall_s):
     return pf, dec, cached, status
 
 
-def delivery_state(ct, chunks, ttft_s, span_s, wall_s):
+def delivery_state(ct, chunks, ttft_s, span_s, wall_s, prompt_ms=None, predicted_ms=None):
     """Describe the observed delivery, not the cause of transport batching."""
     if not chunks:
         return "no_content"
@@ -333,6 +333,14 @@ def delivery_state(ct, chunks, ttft_s, span_s, wall_s):
     # the first content and nearly all subsequent content arriving at once.
     if (ct >= 8 and wall_s > 0 and ttft_s is not None and span_s is not None
             and ttft_s >= 0.9 * wall_s and span_s <= 0.1 * wall_s):
+        # Long-prompt prefill tiers (e.g. prefill_8k with max_tokens=8) legitimately
+        # spend >90% of wall time in prefill and <10% streaming the remaining tokens.
+        # When validated engine timings agree with both client TTFT and decode span,
+        # the prefill/decode boundary is real rather than transport-buffered.
+        if (prompt_ms is not None and predicted_ms is not None
+                and ttft_s <= (prompt_ms / 1000.0) * 1.15 + 0.05
+                and span_s >= (predicted_ms / 1000.0) * 0.5):
+            return "multi_frame"
         return "buffered_looking"
     return "multi_frame"
 
@@ -823,12 +831,15 @@ def chat(base, prompt, max_tokens, request_timeout, power_sensor=None, power_pha
         raise RuntimeError("stream returned invalid usage token counts")
     ttft_s = (first - t0) if first is not None else None
     span_s = (last - first) if first is not None else None
-    deliv = delivery_state(ct, content_frames, ttft_s, span_s, wall_s)
+    pf, dec, cached, timing_status = server_rates(usage, timings, wall_s)
+    valid_pm = positive_ms(timings.get("prompt_ms")) if timing_status == "valid" else None
+    valid_dm = positive_ms(timings.get("predicted_ms")) if timing_status == "valid" else None
+    deliv = delivery_state(ct, content_frames, ttft_s, span_s, wall_s,
+                           prompt_ms=valid_pm, predicted_ms=valid_dm)
     # Suppress phase-isolated power whenever delivery hides the prefill/decode boundary
     # (buffered or single-frame responses arrive after decode finishes, mixing both phases).
     if deliv in ("buffered_looking", "single_frame", "no_content") or (phase == "decode" and deliv == "single_token"):
         power_w = energy_j = None
-    pf, dec, cached, timing_status = server_rates(usage, timings, wall_s)
     effective_cached = cached
     if effective_cached is None:
         has_uc, uc_val = usage_cached_tokens(usage)
