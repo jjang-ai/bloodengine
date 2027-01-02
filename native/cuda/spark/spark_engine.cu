@@ -13450,7 +13450,11 @@ static bool spark_copy_state_tail(
             if (!xfer_pod(&rt->last_h4_pos, sizeof(uint32_t)) || !xfer_pod(&has_h4, sizeof(uint32_t))) return false;
             if (restore) {
                 rt->has_prev_h4 = (has_h4 != 0u);
+                const uint32_t mtp_valid_start = seq_len; (void)mtp_valid_start;
                 rt->mtp.kv_len = 0u;
+#ifdef __CUDACC__
+                rt->mtp.kv_valid_start = mtp_valid_start;
+#endif
                 rt->mtp.engaged = false;
             }
             if (rt->d_last_h4 && !xfer_dev(rt->d_last_h4, static_cast<size_t>(rt->hc_flat) * sizeof(float), true, false)) return false;
