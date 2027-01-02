@@ -114,6 +114,20 @@ int main(int argc, char** argv) {
         Bytes truncated = k; truncated.pop_back();
         require(rejects(truncated), "truncated K block accepted");
     }
+    const Bytes q6_only = fixture(32, 18, 256, false, 14);
+    write(q6_only);
+    {
+        GgufDenseModel file(path);
+        const Tensor* t = file.find("model.embed_tokens.weight");
+        require(t && t->dtype == "Q6_K" && t->bytes == 210, "Q6_K-only file type");
+        require(std::string(file.label()) == "GGUF Q6_K (affine repack)", "Q6_K label");
+    }
+    require(rejects(fixture(32, 18, 255, false, 14)), "partial Q6_K superblock accepted");
+    require(rejects(fixture(32, 18, 256, false, 12)), "Q4_K tensor accepted in Q6_K-only file");
+    require(rejects(fixture(32, 18, 256, false, 8)), "Q8_0 tensor accepted in Q6_K-only file");
+    require(rejects(fixture(32, 18, 256, true, 14)), "overlapping Q6_K tensors accepted");
+    Bytes q6_truncated = q6_only; q6_truncated.pop_back();
+    require(rejects(q6_truncated), "truncated Q6_K-only payload accepted");
     uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
     float ks[16], kb[16];
     q4[1] = 0x7c; q6[209] = 0x7c;

@@ -6,10 +6,12 @@ from vulkan_gguf_q4_live import SHA256, DECODE_IDS, DECODE_PROMPT
 args=argparse.ArgumentParser(description=__doc__)
 args.add_argument("--model",type=pathlib.Path,required=True)
 args.add_argument("--output",type=pathlib.Path,required=True)
+args.add_argument("--q6-only",action="store_true",help="use the official Qwen3-4B Q6_K file on the same forced prefixes")
 cfg=args.parse_args()
 model=cfg.model
 with model.open("rb") as f:
-    assert hashlib.file_digest(f,"sha256").hexdigest()==SHA256
+    expected = "8a08533841623c2a689763b9318d8e27b3e052ad5b38015d4be4c04fa96f68a3" if cfg.q6_only else SHA256
+    assert hashlib.file_digest(f,"sha256").hexdigest()==expected
 ids=DECODE_PROMPT+DECODE_IDS
 assert len(ids)==41
 torch.set_num_threads(4)

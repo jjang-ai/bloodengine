@@ -114,7 +114,7 @@ public:
         }
         if (str("general.architecture") != "qwen3") bad("Vulkan GGUF currently supports dense Qwen3");
         file_type_ = integer("general.file_type");
-        if (file_type_ != 7 && file_type_ != 15) bad("only Q8_0 and Q4_K_M GGUF weights are supported in this path");
+        if (file_type_ != 7 && file_type_ != 15 && file_type_ != 18) bad("only Q8_0, Q4_K_M and Q6_K GGUF weights are supported in this path");
         if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
@@ -143,7 +143,7 @@ public:
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 34) bad("invalid Q8_0 block shape");
                 e.t.dtype = "Q8_0";
                 e.t.bytes = elements / 32 * 34;
-            } else if ((ty == 12 || ty == 14) && file_type_ == 15) {
+            } else if ((file_type_ == 15 && (ty == 12 || ty == 14)) || (file_type_ == 18 && ty == 14)) {
                 const uint64_t block = ty == 12 ? 144 : 210;
                 if (dims != 2 || width % 256 || elements / 256 > UINT64_MAX / block) bad("invalid K-quant superblock shape");
                 e.t.dtype = ty == 12 ? "Q4_K" : "Q6_K";
@@ -194,7 +194,8 @@ public:
     }
 
     const Json& config() const { return config_; }
-    const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" : "GGUF Q4_K_M (affine repack)"; }
+    const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" :
+           file_type_ == 15 ? "GGUF Q4_K_M (affine repack)" : "GGUF Q6_K (affine repack)"; }
 
 private:
     static void bad(const char* what) { throw std::invalid_argument(std::string("GGUF: ") + what); }
