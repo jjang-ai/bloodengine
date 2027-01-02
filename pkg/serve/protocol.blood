@@ -884,7 +884,7 @@ priv fn format_responses_output_item_json(spec: ResponsesItemSpec) -> str {
     } else if spec.item_type == "message" {
         out.push(",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
         out.push(std.json.encode(spec.final_payload))
-        out.push("}]")
+        out.push(",\"annotations\":[]}]")
     } else if !spec.final_payload.is_empty() {
         out.push(",\"text\":")
         out.push(std.json.encode(spec.final_payload))
@@ -967,7 +967,7 @@ pub fn ResponsesStreamState.emit_content_part_added(
     let seq = responses_take_seq(mut st)
     let body = "{\"type\":\"response.content_part.added\",\"sequence_number\":${seq},\"output_index\":${output_index},\"content_index\":${content_index},\"item_id\":"
     body.push(std.json.encode(item_id))
-    body.push(",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}")
+    body.push(",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}")
     format_anthropic_sse_event("response.content_part.added", body)
 }
 
@@ -999,7 +999,7 @@ pub fn ResponsesStreamState.emit_content_part_done(
     body.push(std.json.encode(item_id))
     body.push(",\"part\":{\"type\":\"output_text\",\"text\":")
     body.push(std.json.encode(text))
-    body.push("}}")
+    body.push(",\"annotations\":[]}}")
     format_anthropic_sse_event("response.content_part.done", body)
 }
 
@@ -1018,6 +1018,14 @@ pub fn ResponsesStreamState.emit_output_item_added(mut st: ResponsesStreamState,
     if !spec.call_id.is_empty() {
         body.push(",\"call_id\":")
         body.push(std.json.encode(spec.call_id))
+    }
+    // Codex and the OpenAI library leave out an item that lacks the fields of its type.
+    if spec.item_type == "message" {
+        body.push(",\"role\":\"assistant\",\"content\":[]")
+    } else if spec.item_type == "reasoning" {
+        body.push(",\"summary\":[]")
+    } else if spec.item_type == "function_call" {
+        body.push(",\"arguments\":\"\"")
     }
     body.push("}}")
     format_anthropic_sse_event("response.output_item.added", body)
@@ -1109,37 +1117,13 @@ pub fn ResponsesStreamState.emit_function_call_args_done(
 }
 
 pub fn ResponsesStreamState.emit_output_item_done(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {
-    st.completed_items_json.push(format_responses_output_item_json(spec))
+    // The same item as in `response.completed`: apps such as Codex take the reply from this event.
+    let item = format_responses_output_item_json(spec)
     let seq = responses_take_seq(mut st)
-    let body = "{\"type\":\"response.output_item.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":{\"id\":"
-    body.push(std.json.encode(spec.item_id))
-    body.push(",\"type\":")
-    body.push(std.json.encode(spec.item_type))
-    body.push(",\"status\":")
-    body.push(std.json.encode(spec.status))
-    if !spec.name.is_empty() {
-        body.push(",\"name\":")
-        body.push(std.json.encode(spec.name))
-    }
-    if !spec.call_id.is_empty() {
-        body.push(",\"call_id\":")
-        body.push(std.json.encode(spec.call_id))
-    }
-    if !spec.final_payload.is_empty() {
-        if spec.item_type == "function_call" {
-            body.push(",\"arguments\":")
-            body.push(std.json.encode(spec.final_payload))
-        } else if spec.item_type == "reasoning" {
-            body.push(",\"summary\":[{\"type\":\"summary_text\",\"text\":")
-            body.push(std.json.encode(spec.final_payload))
-            body.push("}],\"text\":")
-            body.push(std.json.encode(spec.final_payload))
-        } else {
-            body.push(",\"text\":")
-            body.push(std.json.encode(spec.final_payload))
-        }
-    }
-    body.push("}}")
+    let body = "{\"type\":\"response.output_item.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":"
+    body.push(item)
+    body.push("}")
+    st.completed_items_json.push(item)
     format_anthropic_sse_event("response.output_item.done", body)
 }
 

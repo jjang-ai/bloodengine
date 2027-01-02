@@ -8369,7 +8369,7 @@ priv fn build_responses_output_array_json(
     }
     if !visible_text.is_empty() || (reasoning_text.is_empty() && tool_calls.is_empty()) {
         if wrote { out.push(",") }
-        out.push("{\"id\":\"msg_${item_stem}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(visible_text)}}]}")
+        out.push("{\"id\":\"msg_${item_stem}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(visible_text)},\"annotations\":[]}]}")
         wrote = true
     }
     let ti: u64 = 0u64
@@ -9165,7 +9165,7 @@ priv fn handle_responses(
     if !prev_id.is_empty() {
         body.push(",\"previous_response_id\":${std.json.encode(prev_id)}")
     }
-    body.push(",\"output\":[{\"id\":${std.json.encode(stub_mid)},\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(reply_text)}}]}],\"usage\":{\"input_tokens\":${prompt_tokens},\"output_tokens\":2,\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${usage.total_tokens}}}")
+    body.push(",\"output\":[{\"id\":${std.json.encode(stub_mid)},\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(reply_text)},\"annotations\":[]}]}],\"usage\":{\"input_tokens\":${prompt_tokens},\"output_tokens\":2,\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${usage.total_tokens}}}")
     json_response(200u16, body)
 }
 
