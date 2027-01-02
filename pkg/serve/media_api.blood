@@ -1510,6 +1510,11 @@ priv fn decode_optional_base64_or_data_uri(raw_str: str) -> Result<Vec<u8>, Type
     .Ok(decoded)
 }
 
+/// The answer of a media route that has no runner, in the form `/v1/videos/models` has.
+priv fn media_runner_missing(kind: str, option: str) -> HttpResponse {
+    media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"${kind}_runner_unavailable\",\"message\":\"${kind} runner is not attached (pass ${option})\"}}")
+}
+
 // ============================================================================
 // Audio Endpoints: STT (`/v1/audio/transcriptions`, `/v1/audio/translations`),
 // TTS (`/v1/audio/speech`, `/v1/audio/voices`), & Voice Turn (`/v1/audio/voice/turn`)
@@ -1652,7 +1657,8 @@ pub fn handle_audio_transcriptions(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        .Unavailable => {},
+        // No runner: say so. Made-up words, sounds or pictures are for `--smoke` alone.
+        .Unavailable => { if !state.config.allow_stub_placeholders { return media_runner_missing("audio", "--audio-bin / BE_AUDIO_BIN") } },
     }
 
     let task_name = if is_translation { "translate" } else { "transcribe" }
@@ -1775,7 +1781,8 @@ pub fn handle_audio_speech(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        .Unavailable => {},
+        // No runner: say so. Made-up words, sounds or pictures are for `--smoke` alone.
+        .Unavailable => { if !state.config.allow_stub_placeholders { return media_runner_missing("tts", "--tts-bin / BE_TTS_BIN") } },
     }
 
     let pcm_samples = synthesize_deterministic_speech_pcm(input, speed, 24000u32)
@@ -1930,6 +1937,7 @@ pub fn handle_voice_turn(
                 return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
             },
             _ => {
+                if !state.config.allow_stub_placeholders { return media_runner_missing("audio", "--audio-bin / BE_AUDIO_BIN") }
                 transcript = "voice input (${audio_bytes.len()} bytes)"
             },
         }
@@ -1954,6 +1962,7 @@ pub fn handle_voice_turn(
         remote_is_loopback: req.remote_is_loopback,
     }
     let chat_resp = run_voice_chat_subturn(mut state, sub_req, on_engine)
+    if chat_resp.status != 200u16 && !state.config.allow_stub_placeholders { return chat_resp }
     if chat_resp.status == 200u16 {
         let rc = std.json.Cursor.new(chat_resp.body)
         if (rc.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(ch) {
@@ -1981,7 +1990,13 @@ pub fn handle_voice_turn(
         speed: speed,
     }) {
         .OkBytes { bytes, .. } => bytes,
-        _ => build_wav_pcm16_bytes(24000u32, 1u16, synthesize_deterministic_speech_pcm(reply_text, speed, 24000u32)),
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        _ => {
+            if !state.config.allow_stub_placeholders { return media_runner_missing("tts", "--tts-bin / BE_TTS_BIN") }
+            build_wav_pcm16_bytes(24000u32, 1u16, synthesize_deterministic_speech_pcm(reply_text, speed, 24000u32))
+        },
     }
     let audio_b64 = std.enc.base64_str(wav_bytes, .Standard)
     let total_ms = stt_ms + llm_ms + tts_ms
@@ -2173,7 +2188,8 @@ pub fn handle_image_generations(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        .Unavailable => {},
+        // No runner: say so. Made-up words, sounds or pictures are for `--smoke` alone.
+        .Unavailable => { if !state.config.allow_stub_placeholders { return media_runner_missing("image", "--diffusion-bin / BE_DIFFUSION_BIN") } },
     }
 
     let png_b64 = std.enc.base64_str(build_minimal_png_bytes(), .Standard)
@@ -2407,7 +2423,8 @@ pub fn handle_image_edits(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        .Unavailable => {},
+        // No runner: say so. Made-up words, sounds or pictures are for `--smoke` alone.
+        .Unavailable => { if !state.config.allow_stub_placeholders { return media_runner_missing("image", "--diffusion-bin / BE_DIFFUSION_BIN") } },
     }
 
     let png_b64 = std.enc.base64_str(build_minimal_png_bytes(), .Standard)
@@ -2516,7 +2533,7 @@ pub fn handle_video_generations(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        _ => {},
+        _ => { if !state.config.allow_stub_placeholders { return media_runner_missing("video", "--diffusion-bin / BE_DIFFUSION_BIN") } },
     }
 
     // Minimal valid MP4 ftyp header bytes encoded as base64 for deterministic smoke/fallback
@@ -2919,7 +2936,7 @@ pub fn handle_decisions(
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
         },
-        _ => {},
+        _ => { if task != "pii" && !state.config.allow_stub_placeholders { return media_runner_missing("decision", "--decision-bin / BE_DECISION_BIN") } },
     }
 
     let dec_id = "dec_${state.total_requests}"
