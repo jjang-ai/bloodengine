@@ -187,6 +187,7 @@ BE_VK_EXPORT int32_t be_engine_v2_create_configured(uint32_t backend_kind, const
         case BE_PREFIX_CACHE_RAM:
             break;
         case BE_PREFIX_CACHE_SSD:
+            std::fprintf(stderr, "BloodEngine Vulkan: saving prompts on an SSD isn't supported yet, use --prefix-cache auto, ram or off\n");
             return BE_ERR_UNSUPPORTED;
         default:
             return BE_ERR_INVALID_ARG;
