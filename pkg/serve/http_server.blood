@@ -10169,7 +10169,8 @@ priv fn handle_ollama_show(state: HttpServerState, req: HttpRequest) -> HttpResp
             found = true
         }
         if !found {
-            return json_response(404u16, "{\"error\":\"model '${requested_model}' not found\"}")
+            let err_text = "model '${requested_model}' not found"
+            return json_response(404u16, "{\"error\":${std.json.encode(err_text)}}")
         }
     }
     let caps = "[\"completion\",\"tools\""
@@ -10188,7 +10189,10 @@ priv fn handle_ollama_show(state: HttpServerState, req: HttpRequest) -> HttpResp
     caps.push("]")
     let tpl_str = state_tokenizer_chat_template(state)
     let eff_tpl = if tpl_str.is_empty() { "{{ .Prompt }}" } else { tpl_str }
-    let body = "{\"modelfile\":\"FROM ${model}\",\"parameters\":\"num_ctx ${max_ctx}\",\"template\":${std.json.encode(eff_tpl)},\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(arch)},\"quantization_level\":${std.json.encode(ollama_weight_quantization(state, model))}},\"capabilities\":${caps}}"
+    let modelfile = "FROM ${model}"
+    let ctx_key = "${arch}.context_length"
+    let model_info = "{\"general.architecture\":${std.json.encode(arch)},${std.json.encode(ctx_key)}:${max_ctx}}"
+    let body = "{\"modelfile\":${std.json.encode(modelfile)},\"parameters\":\"num_ctx ${max_ctx}\",\"template\":${std.json.encode(eff_tpl)},\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(arch)},\"quantization_level\":${std.json.encode(ollama_weight_quantization(state, model))}},\"model_info\":${model_info},\"capabilities\":${caps}}"
     json_response(200u16, body)
 }
 
