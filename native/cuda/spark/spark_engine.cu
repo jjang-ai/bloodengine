@@ -4248,12 +4248,40 @@ struct be_engine {
     be_ssd_cache_t ssd_cache{};
     BeAsyncSsdFlusher ssd_flusher;
 
-    /* Reusable bounded 4K-aligned pinned host staging buffer for BEK3/BEK4 prefix loads. */
+    /* Reusable bounded 4K-aligned pinned host staging buffer and stat-verified warm cache for BEK3/BEK4 loads. */
     struct PrefixReadStaging {
-        uint8_t* ptr = nullptr;
-        size_t   cap = 0u;
+        uint8_t*    ptr = nullptr;
+        size_t      cap = 0u;
+        bool        warm_valid    = false;
+        std::string warm_path;
+        dev_t       warm_dev      = 0;
+        ino_t       warm_ino      = 0;
+        off_t       warm_size     = 0;
+        time_t      warm_mtim_s   = 0;
+        long        warm_mtim_ns  = 0;
+        time_t      warm_ctim_s   = 0;
+        long        warm_ctim_ns  = 0;
+        uint64_t    warm_model    = 0u;
+        uint32_t    warm_kv_mode  = 0u;
+        uint32_t    warm_frontier = 0u;
+
+        void invalidate_warm() noexcept {
+            warm_valid = false;
+            warm_path.clear();
+            warm_dev = 0;
+            warm_ino = 0;
+            warm_size = 0;
+            warm_mtim_s = 0;
+            warm_mtim_ns = 0;
+            warm_ctim_s = 0;
+            warm_ctim_ns = 0;
+            warm_model = 0u;
+            warm_kv_mode = 0u;
+            warm_frontier = 0u;
+        }
 
         void release() noexcept {
+            invalidate_warm();
             if (ptr) {
                 cudaFreeHost(ptr);
                 ptr = nullptr;
@@ -12857,6 +12885,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
                            const int32_t* prompt) {
     if (!e || !path || seq_len == 0 || seq_len > e->opts.max_seq_len) return BE_ERR_INVALID_ARG;
     if (!e->prefix_model) return BE_ERR_UNAVAILABLE;
+    e->prefix_read_stage.invalidate_warm();
     auto t0 = std::chrono::steady_clock::now();
     const bool has_rec = spark_has_recurrent_or_frontier_state(e);
     if (has_rec && e->slot_recurrent_pos[0] != seq_len) {
@@ -13081,6 +13110,24 @@ static bool spark_read_prefix_file_into(
     if (out_st) *out_st = fst_after;
     return true;
 }
+
+/* Stat-verified warm reuse check: detects atomic renames (inode/ctime), size changes,
+ * and mtime/ctime advances, while save_prefix() always invalidates warm state and writes
+ * atomically via .tmp + rename (note: external in-place overwrites within the same coarse
+ * filesystem timestamp tick cannot be distinguished by stat alone). */
+static bool spark_prefix_warm_matches(
+    const be_engine* e, const char* path, const struct stat& st, size_t sz, size_t pinned_cap) noexcept
+{
+    const auto& w = e->prefix_read_stage;
+    if (!w.warm_valid || !w.ptr || sz > w.cap || sz > pinned_cap) return false;
+    if (w.warm_path != path) return false;
+    if (w.warm_dev != st.st_dev || w.warm_ino != st.st_ino || w.warm_size != st.st_size) return false;
+    if (w.warm_mtim_s != st.st_mtim.tv_sec || w.warm_mtim_ns != st.st_mtim.tv_nsec) return false;
+    if (w.warm_ctim_s != st.st_ctim.tv_sec || w.warm_ctim_ns != st.st_ctim.tv_nsec) return false;
+    if (w.warm_model != e->prefix_model || w.warm_kv_mode != e->opts.kv_mode ||
+        w.warm_frontier != e->frontier_kind) return false;
+    return true;
+}
 #endif
 
 static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len, double* out_ms,
@@ -13090,12 +13137,17 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (!e->prefix_model) return BE_ERR_UNAVAILABLE;
     auto t0 = std::chrono::steady_clock::now();
     struct stat st{};
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) return BE_ERR_IO_FAILED;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) {
+        e->prefix_read_stage.invalidate_warm();
+        return BE_ERR_IO_FAILED;
+    }
     size_t sz = static_cast<size_t>(st.st_size);
     const size_t ds41_extra_max = (e->frontier_kind == 4u) ? (16ULL + 3ULL * 128ULL * 512ULL * 2ULL) : 0u;
     const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len, true) + ds41_extra_max;
-    if (sz % 4096 || sz > 4096 + be_ssd_align_up(max_pay))
+    if (sz % 4096 || sz > 4096 + be_ssd_align_up(max_pay)) {
+        e->prefix_read_stage.invalidate_warm();
         return BE_ERR_IO_FAILED;
+    }
 
     struct PageableBufGuard {
         uint8_t* ptr = nullptr;
@@ -13111,10 +13163,21 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (!read_file_slice_dio(path, 0, buf, sz, true)) return BE_ERR_IO_FAILED;
 #else
     const size_t pinned_cap = spark_prefix_pinned_cap_bytes();
+    if (e->prefix_read_stage.ptr && e->prefix_read_stage.cap > pinned_cap) {
+        e->prefix_read_stage.release();
+    }
     bool used_pinned = false;
-    if (!spark_acquire_prefix_read_buf(e, sz, pinned_cap, &buf, &used_pinned)) return BE_ERR_ALLOC_FAILED;
-    if (!used_pinned) pageable_guard.ptr = buf;
-    if (!spark_read_prefix_file_into(path, buf, sz, nullptr)) return BE_ERR_IO_FAILED;
+    struct stat opened_st{};
+    const bool warm_hit = spark_prefix_warm_matches(e, path, st, sz, pinned_cap);
+    if (warm_hit) {
+        buf = e->prefix_read_stage.ptr;
+        used_pinned = true;
+    } else {
+        e->prefix_read_stage.invalidate_warm();
+        if (!spark_acquire_prefix_read_buf(e, sz, pinned_cap, &buf, &used_pinned)) return BE_ERR_ALLOC_FAILED;
+        if (!used_pinned) pageable_guard.ptr = buf;
+        if (!spark_read_prefix_file_into(path, buf, sz, &opened_st)) return BE_ERR_IO_FAILED;
+    }
 #endif
 
     const SsdKvHeader* hdr = reinterpret_cast<const SsdKvHeader*>(buf);
@@ -13141,23 +13204,48 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
                     hdr->tokens != exp_tok_lo || hdr->tokens_hi != exp_tok_hi))) {
         return BE_ERR_ABI_MISMATCH;
     }
+    /* Verify the payload checksum unconditionally on both cold and warm paths. */
     uint8_t* payload = buf + sizeof(*hdr);
     if ((hdr->flags & kSsdKvFlagSum128) != 0u) {
         uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
         be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
         if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi) {
+            e->prefix_read_stage.invalidate_warm();
             return BE_ERR_IO_FAILED;
         }
     } else if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
                hdr->checksum2 != be_ssd_mix_64(payload, pay)) {
+        e->prefix_read_stage.invalidate_warm();
         return BE_ERR_IO_FAILED;
     }
     if ((kv_pay > 0u && !copy_prefix(e, seq_len, payload, true)) ||
         (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, eff_st))) {
         /* Quarantine poisoned snapshot file containing NaN/Inf on disk! */
+        e->prefix_read_stage.invalidate_warm();
         ::unlink(path);
         return BE_ERR_IO_FAILED;
     }
+#if !defined(_WIN32)
+    if (!warm_hit && used_pinned) {
+        try {
+            auto& w = e->prefix_read_stage;
+            w.warm_path     = path;
+            w.warm_dev      = opened_st.st_dev;
+            w.warm_ino      = opened_st.st_ino;
+            w.warm_size     = opened_st.st_size;
+            w.warm_mtim_s   = opened_st.st_mtim.tv_sec;
+            w.warm_mtim_ns  = opened_st.st_mtim.tv_nsec;
+            w.warm_ctim_s   = opened_st.st_ctim.tv_sec;
+            w.warm_ctim_ns  = opened_st.st_ctim.tv_nsec;
+            w.warm_model    = e->prefix_model;
+            w.warm_kv_mode  = e->opts.kv_mode;
+            w.warm_frontier = e->frontier_kind;
+            w.warm_valid    = true;
+        } catch (...) {
+            e->prefix_read_stage.invalidate_warm();
+        }
+    }
+#endif
     *out_seq_len = seq_len;
     auto t1 = std::chrono::steady_clock::now();
     if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

@@ -307,6 +307,7 @@ CHECK = r"""
 
     // 6. O_DIRECT open succeeds, pread fails with EINVAL OR EFAULT -> falls back cleanly to buffered pread.
     for (int err_code : { EINVAL, EFAULT }) {
+        e->prefix_read_stage.invalidate_warm();
         reset_counters();
         g_fail_pread_dio_errno = err_code;
         assert(be_engine_generate(e, ids_b.data(), ids_b.size(), 8, -1, 0, f_b.c_str(), out, &n, &stats) == BE_OK);
@@ -388,10 +389,147 @@ CHECK = r"""
         assert(be_engine_load_kv_ssd(e, f_leg.c_str(), &got, nullptr) == BE_OK && got == 128u);
     }
 
-    // 11. Clean teardown releases all pinned memory (0 live bytes after be_engine_free).
+    // 11. Warm reuse hit on unchanged file (0 disk open/pread calls, exact parity, checksum still enforced).
+    reset_counters();
+    assert(be_engine_generate(e, ids_a.data(), ids_a.size(), 8, -1, 0, f_a.c_str(), out, &n, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_a, sizeof(out)) == 0);
+    assert(g_pread_calls >= 1u && e->prefix_read_stage.warm_valid);
+
+    reset_counters();
+    assert(be_engine_generate(e, ids_a.data(), ids_a.size(), 8, -1, 0, f_a.c_str(), out, &n, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_a, sizeof(out)) == 0);
+    assert(g_open_dio_calls == 0u && g_open_buf_calls == 0u && g_pread_calls == 0u);
+
+    // 12. Warm-path checksum enforcement: tampering with the staged pinned buffer while warm_valid == true
+    // MUST still be caught by be_ssd_sum_128, invalidate warm state, and recover cleanly on next cold load.
+    {
+        assert(e->prefix_read_stage.warm_valid && e->prefix_read_stage.ptr != nullptr);
+        e->prefix_read_stage.ptr[4096] ^= 0x01u;
+        unsigned got = 999u;
+        reset_counters();
+        assert(load_prefix(e, f_a.c_str(), &got, nullptr, ids_a.data(), static_cast<uint32_t>(ids_a.size())) == BE_ERR_IO_FAILED);
+        assert(got == 0u && g_pread_calls == 0u && !e->prefix_read_stage.warm_valid);
+        // Next load re-reads intact file from disk and succeeds.
+        assert(load_prefix(e, f_a.c_str(), &got, nullptr, ids_a.data(), static_cast<uint32_t>(ids_a.size())) == BE_OK);
+        assert(got == 128u && g_pread_calls >= 1u && e->prefix_read_stage.warm_valid);
+    }
+
+    // 13. Warm reuse MUST still check the saved-prompt tag (wrong prompt on same warm file -> ABI mismatch,
+    // without touching disk or invalidating the valid cached file for the original prompt).
+    reset_counters();
+    {
+        unsigned got = 999u;
+        assert(load_prefix(e, f_a.c_str(), &got, nullptr, ids_b.data(), static_cast<uint32_t>(ids_b.size())) == BE_ERR_ABI_MISMATCH);
+        assert(got == 0u && g_pread_calls == 0u && e->prefix_read_stage.warm_valid);
+        assert(load_prefix(e, f_a.c_str(), &got, nullptr, ids_a.data(), static_cast<uint32_t>(ids_a.size())) == BE_OK);
+        assert(got == 128u && g_pread_calls == 0u);
+    }
+
+    // 14. Replace-in-between test (atomic rename with different valid content, same size):
+    // warm f_live with A, then replace f_live with B -> must detect change and restore B!
+    const std::string f_live = dir + "/live.bek4";
+    const std::string f_live_tmp = dir + "/live.bek4.new";
+    write_all(f_live, raw_a);
+    assert(be_engine_generate(e, ids_a.data(), ids_a.size(), 8, -1, 0, f_live.c_str(), out, &n, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_a, sizeof(out)) == 0);
+    assert(e->prefix_read_stage.warm_valid);
+
+    reset_counters();
+    assert(be_engine_generate(e, ids_a.data(), ids_a.size(), 8, -1, 0, f_live.c_str(), out, &n, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_a, sizeof(out)) == 0);
+    assert(g_pread_calls == 0u);
+
+    auto raw_b = read_all(f_b);
+    assert(raw_a.size() == raw_b.size());
+    write_all(f_live_tmp, raw_b);
+    assert(::rename(f_live_tmp.c_str(), f_live.c_str()) == 0);
+
+    reset_counters();
+    {
+        unsigned got = 0u;
+        assert(load_prefix(e, f_live.c_str(), &got, nullptr, ids_a.data(), static_cast<uint32_t>(ids_a.size())) == BE_ERR_ABI_MISMATCH);
+        assert(g_pread_calls >= 1u);
+    }
+    reset_counters();
+    assert(be_engine_generate(e, ids_b.data(), ids_b.size(), 8, -1, 0, f_live.c_str(), out, &n, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_b, sizeof(out)) == 0);
+    assert(g_pread_calls >= 1u && e->prefix_read_stage.warm_valid);
+
+    // 15. Same-inode in-place overwrite (same dev, same ino, same size, bumped mtime) MUST invalidate warm cache!
+    {
+        struct stat st_before{};
+        assert(::stat(f_live.c_str(), &st_before) == 0);
+        FILE* fp = fopen(f_live.c_str(), "r+b");
+        assert(fp != nullptr);
+        assert(fwrite(raw_a.data(), 1, raw_a.size(), fp) == raw_a.size());
+        fclose(fp);
+        struct timespec ts[2] = {
+            { st_before.st_mtim.tv_sec + 2, st_before.st_mtim.tv_nsec },
+            { st_before.st_mtim.tv_sec + 2, st_before.st_mtim.tv_nsec }
+        };
+        assert(::utimensat(AT_FDCWD, f_live.c_str(), ts, 0) == 0);
+        struct stat st_after{};
+        assert(::stat(f_live.c_str(), &st_after) == 0);
+        assert(st_after.st_ino == st_before.st_ino && st_after.st_size == st_before.st_size);
+
+        reset_counters();
+        assert(be_engine_generate(e, ids_a.data(), ids_a.size(), 8, -1, 0, f_live.c_str(), out, &n, &stats) == BE_OK);
+        assert(stats.prefix_hit_tokens == 128u && memcmp(out, out_ref_a, sizeof(out)) == 0);
+        assert(g_pread_calls >= 1u && e->prefix_read_stage.warm_valid);
+    }
+
+    // 16. Damaged (1-bit flip) and cut-off (truncated) file AFTER warming MUST be refused!
+    {
+        struct stat st_w{};
+        assert(::stat(f_live.c_str(), &st_w) == 0);
+        FILE* fp = fopen(f_live.c_str(), "r+b");
+        assert(fp != nullptr);
+        assert(fseek(fp, 4096, SEEK_SET) == 0);
+        uint8_t byte0 = 0u;
+        assert(fread(&byte0, 1, 1, fp) == 1u);
+        byte0 ^= 0x80u;
+        assert(fseek(fp, 4096, SEEK_SET) == 0);
+        assert(fwrite(&byte0, 1, 1, fp) == 1u);
+        fclose(fp);
+        struct timespec ts[2] = {
+            { st_w.st_mtim.tv_sec + 2, st_w.st_mtim.tv_nsec },
+            { st_w.st_mtim.tv_sec + 2, st_w.st_mtim.tv_nsec }
+        };
+        assert(::utimensat(AT_FDCWD, f_live.c_str(), ts, 0) == 0);
+
+        unsigned got = 999u;
+        reset_counters();
+        assert(be_engine_load_kv_ssd(e, f_live.c_str(), &got, nullptr) == BE_ERR_IO_FAILED && got == 0u);
+        assert(g_pread_calls >= 1u && !e->prefix_read_stage.warm_valid);
+        assert(be_engine_load_kv_ssd(e, f_live.c_str(), &got, nullptr) == BE_ERR_IO_FAILED && got == 0u);
+    }
+    {
+        write_all(f_live_tmp, raw_a);
+        assert(::rename(f_live_tmp.c_str(), f_live.c_str()) == 0);
+        unsigned got = 0u;
+        assert(be_engine_load_kv_ssd(e, f_live.c_str(), &got, nullptr) == BE_OK && got == 128u);
+        assert(e->prefix_read_stage.warm_valid);
+        assert(::truncate(f_live.c_str(), static_cast<off_t>(raw_a.size() - 1u)) == 0);
+        got = 999u;
+        assert(be_engine_load_kv_ssd(e, f_live.c_str(), &got, nullptr) == BE_ERR_IO_FAILED && got == 0u);
+        assert(!e->prefix_read_stage.warm_valid);
+    }
+
+    // 17. save_prefix invalidates warm cache immediately.
+    {
+        write_all(f_live_tmp, raw_a);
+        assert(::rename(f_live_tmp.c_str(), f_live.c_str()) == 0);
+        unsigned got = 0u;
+        assert(be_engine_load_kv_ssd(e, f_live.c_str(), &got, nullptr) == BE_OK && got == 128u);
+        assert(e->prefix_read_stage.warm_valid);
+        assert(be_engine_save_kv_ssd(e, f_live.c_str(), 128u, nullptr) == BE_OK);
+        assert(!e->prefix_read_stage.warm_valid);
+    }
+
+    // 18. Clean teardown releases all pinned memory (0 live bytes after be_engine_free).
     be_engine_free(e);
     assert(g_pin_live_bytes == 0u);
-    puts("COMMIT1_PASS");
+    puts("COMMIT1_AND_COMMIT2_PASS");
     return 0;
 """
 
@@ -408,5 +546,5 @@ with TemporaryDirectory() as directory:
     shard(tmp / "model.safetensors", weights)
     p = subprocess.run([tmp / "loader", tmp, tmp], text=True, capture_output=True)
     assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-    assert "COMMIT1_PASS" in p.stdout, (p.stdout, p.stderr)
+    assert "COMMIT1_AND_COMMIT2_PASS" in p.stdout, (p.stdout, p.stderr)
     print(p.stdout.strip())
