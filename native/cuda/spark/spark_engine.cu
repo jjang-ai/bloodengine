@@ -4705,8 +4705,14 @@ static void run_linear(
 
     /* Native Blackwell IMMA (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`) Dense GGUF MMQ2 Prefill:
      * Covers ALL 12 core GGUF codecs (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS)
-     * directly in SMEM with ZERO DRAM dequant round-trip for M >= 17 (bypassed under exact_prefill_parity). */
-    if (!e->exact_prefill_parity && M >= 17u) {
+     * directly in SMEM with ZERO DRAM dequant round-trip for M >= 17 (bypassed under exact_prefill_parity).
+     * It reads the F32 rows at d_x. The fused residual + norm steps may write only the FP8 copy of them and leave
+     * d_x as it was, so input that the FP8 path already holds goes to linear_f32 below. */
+    bool x_held_as_fp8 = false;
+#ifdef BE_HAS_CUBLASLT
+    x_held_as_fp8 = e->fp8_pf.last_x_tag == d_x && e->fp8_pf.last_x_M == M && e->fp8_pf.last_x_K == w.K;
+#endif
+    if (!e->exact_prefill_parity && M >= 17u && !x_held_as_fp8) {
         static const bool no_mmq2 = []() {
             const char* env = std::getenv("BE_NO_GGUF_MMQ2");
             return env && env[0] == '1';
