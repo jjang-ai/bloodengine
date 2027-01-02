@@ -40,7 +40,7 @@ After that: one model over more machines (Priority 5) and ideas nobody has start
 4. Testing counts as much as code. A report with hardware, model, exact command and full output is a finished job.
 5. Keep this file true: a pull request that finishes a line also moves it to [Done](#done).
 
-**First jobs, no GPU code:** `A1` `A2` `A4` `T1` `T9` `V9` `D1` `D3`
+**First jobs, no GPU code:** `A1` `A2` `A4` `T9` `V9` `D1` `D3`
 
 **Looking for something specific?**
 
@@ -49,7 +49,7 @@ After that: one model over more machines (Priority 5) and ideas nobody has start
 | Images and video | Test it on your machine: [steps](#images-and-video), `X14`. Code: `X13` (from your own words to a picture), `X14` (Vulkan, Windows), `X1` (adapters) |
 | Speech | `X8` |
 | Windows | Help is wanted. Test: [RTX 50 in Windows itself](#rtx-50-in-windows-itself), or `V9` on any other card. Code: `X3`, the Windows part of `V6` |
-| Code without a graphics card | `T1` `T4` `T7` `X9` `D2` `D4` |
+| Code without a graphics card | `T4` `T7` `X9` `D2` `D4` |
 | Code for AMD, Intel or older NVIDIA cards | `V4` `V7`, and figures for `V5` |
 
 ---
@@ -76,7 +76,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 | AMD Instinct, such as the MI210 | No, an engine for it is being planned ([283](https://github.com/jjang-ai/bloodengine/issues/283)) | `V9` first: the driver file shows whether Vulkan works on it | `X10` |
 | GTX 10, Tesla P100, RX 400, 500 and 5000, RX 640, older Quadro and Intel graphics | No, and not promised | `V9` helps to decide where support starts. Its card check is worth a try if the driver has Vulkan 1.1. Nobody has reported a P100 | |
 | Android phone | First small model, through Vulkan, on one Galaxy S23 Ultra ([242](https://github.com/jjang-ai/bloodengine/issues/242), speed to beat in [243](https://github.com/jjang-ai/bloodengine/issues/243)). Other phones: nobody has reported one yet | `V9`, built in Termux: [phone steps](VULKAN.md#on-an-android-phone). The program itself builds there too, since [259](https://github.com/jjang-ai/bloodengine/pull/259). On a Snapdragon, `discover` also finds the [NPU](HEXAGON.md) | `V4` `V5` |
-| PC or server without a graphics card, also an old one | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` | `X2` |
+| PC or server without a graphics card, also an old one | No | [No-GPU jobs](#no-graphics-card): `T9` `T4` | `X2` |
 | Raspberry Pi, 64-bit system | No | `T9`; nobody has reported a build on one yet | `X2` |
 
 **Which system?**
@@ -287,7 +287,7 @@ blood check && blood lint && blood test --show-output   # the full check, a minu
 ./bloodengine inspect /path/to/model.gguf               # job T9: also takes .safetensors and config.json
 ```
 
-`inspect` only reads the file, so it works with models that are far too big for the machine. Report every file it refuses or describes wrongly. If you write code: `T1` `T4` `D2`.
+`inspect` only reads the file, so it works with models that are far too big for the machine. Report every file it refuses or describes wrongly. If you write code: `T4` `D2`.
 
 ### Check the server
 
@@ -350,8 +350,7 @@ Vulkan opens BloodEngine to AMD, Intel and older NVIDIA cards. The engine is in 
 
 | # | Job | Needs | Status | Done when |
 |---|---|---|---|---|
-| T1 | **One command for the host tests.** `native/cuda/tests/*.py` run on a CPU, but some need the CUDA headers and nothing says how to set that up. | any | open | One documented command runs them all, or says what is missing |
-| T2 | **Host tests and a CUDA compile in CI.** CI builds and tests the Blood packages only. | any | open, after T1 | A pull request that breaks the Spark build fails its check |
+| T2 | **Host tests and a CUDA compile in CI.** CI builds and tests the Blood packages only. [One command](HOST-TESTS.md) runs the host tests. | any | open | A pull request that breaks the Spark build fails its check |
 | T4 | **Broken-file fuzzing** for the safetensors, GGUF, tokenizer and JSON readers. | any | open | No crash or hang after a long run; each find becomes a test |
 | T5 | **Answer-quality check** per model and format against the original weights: distance between predictions plus a small question set. [A first test](ACCURACY-TEST.md) covers one small model in two formats. A script with real questions is in review ([320](https://github.com/jjang-ai/bloodengine/pull/320)). Plan: [309](https://github.com/jjang-ai/bloodengine/issues/309). | any GPU | busy | One table per release; a worse result blocks it |
 | T7 | **State-machine checks** (`pkg/verify`) for the batch scheduler, prefix cache and both SSD pools. | any | open | The checker covers every state change |
@@ -427,6 +426,7 @@ Good places to make a mark. Open an issue with a short plan first.
 - [x] Vulkan engine for AMD, Intel and older NVIDIA cards: small dense models end to end, checked against a reference ([`VULKAN.md`](VULKAN.md))
 - [x] Vulkan real-card verification across NVIDIA, AMD and Intel ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201))
 - [x] Vulkan in CI on Mesa lavapipe: config, GGUF, shader, model and CLI checks when `native/vulkan` or the workflow changes ([202](https://github.com/jjang-ai/bloodengine/issues/202))
+- [x] One command for the CUDA host tests, without a GPU ([`HOST-TESTS.md`](HOST-TESTS.md), [481](https://github.com/jjang-ai/bloodengine/issues/481))
 - [x] Blackwell kernels for B200, B300 / GB300 and RTX PRO 6000
 - [x] Chat server on single Blackwell cards: `serve` answers on RTX 50 cards and on an RTX PRO 6000, where the whole server test passed ([231](https://github.com/jjang-ai/bloodengine/issues/231))
 - [x] Tokenizer from `tokenizer.json` and from inside GGUF files
