@@ -6750,20 +6750,26 @@ priv fn inspect_bare_json_array_tool_at(
     (1u8, 0u64)
 }
 
+@inline
+priv fn advance_outside_json_state(mut depth: u32, mut in_str: bool, mut esc: bool, c: u8) {
+    if in_str {
+        if esc { esc = false } else if c == 92u8 { esc = true } else if c == 34u8 { in_str = false }
+    } else if c == 34u8 && depth > 0u32 {
+        in_str = true
+    } else if c == 123u8 {
+        depth += 1u32
+    } else if c == 125u8 && depth > 0u32 {
+        depth -= 1u32
+    }
+}
+
 priv fn outside_json_at_offset(parser: StreamingToolParser, hay: [u8], pos: u64) -> bool {
     let d = parser.visible_json_brace_depth
     let istr = parser.visible_in_json_str
     let esc = parser.visible_json_esc
     let bi: u64 = 0u64
     while bi < pos {
-        let c = hay[bi]
-        if istr {
-            if esc { esc = false } else if c == 92u8 { esc = true } else if c == 34u8 { istr = false }
-        } else {
-            if c == 34u8 && d > 0u32 { istr = true }
-            else if c == 123u8 { d += 1u32 }
-            else if c == 125u8 && d > 0u32 { d -= 1u32 }
-        }
+        advance_outside_json_state(mut d, mut istr, mut esc, hay[bi])
         bi += 1u64
     }
     d == 0u32 && !istr
@@ -6873,16 +6879,30 @@ pub fn StreamingToolParser.feed_bytes(
             // and Mistral bare JSON array `[{"name":"<declared>","arguments":{...}}]`!
             let partial_hold_from = std.u64.MAX
             let scan_idx: u64 = 0u64
+            // Code-span and JSON state in front of `scan_idx`, carried along instead of read again from byte 0 for every byte.
+            let in_fence = parser.in_tool_code_fence
+            let inline_len = parser.tool_inline_bt_len
+            let bt_run = parser.tool_bt_run
+            let json_depth = parser.visible_json_brace_depth
+            let json_str = parser.visible_in_json_str
+            let json_esc = parser.visible_json_esc
             while scan_idx < parser.holdback.len() && scan_idx <= best_pos {
                 let sb = parser.holdback[scan_idx]
-                if is_in_markdown_code_at(parser, parser.holdback, scan_idx) {
+                let outside_json = json_depth == 0u32 && !json_str
+                let code_fence = in_fence
+                let code_inline = inline_len
+                let code_run = bt_run
+                if code_run > 0u32 { flush_tool_bt_run(mut code_fence, mut code_inline, mut code_run) }
+                advance_tool_code_state(mut in_fence, mut inline_len, mut bt_run, parser.holdback[scan_idx..scan_idx + 1u64])
+                advance_outside_json_state(mut json_depth, mut json_str, mut json_esc, sb)
+                if code_fence || code_inline > 0u32 {
                     scan_idx += 1u64
                     continue
                 }
                 if sb == 91u8
                     && !parser.strip_only
                     && parser.bare_json_array_fallback
-                    && outside_json_at_offset(parser, parser.holdback, scan_idx)
+                    && outside_json
                 {
                     let ainfo = inspect_bare_json_array_tool_at(parser, parser.holdback, scan_idx, parser.last_visible_byte)
                     if ainfo.0 == 2u8 && scan_idx < best_pos {
@@ -6894,7 +6914,7 @@ pub fn StreamingToolParser.feed_bytes(
                         partial_hold_from = scan_idx
                     }
                 }
-                if (sb == 60u8 || sb == 99u8 || sb == 116u8) && outside_json_at_offset(parser, parser.holdback, scan_idx) {
+                if (sb == 60u8 || sb == 99u8 || sb == 116u8) && outside_json {
                     let hinfo = inspect_plain_harmony_tool_at(parser.holdback, scan_idx, parser.last_visible_byte)
                     if hinfo.0 == 2u8 && scan_idx < best_pos {
                         best_pos = scan_idx
@@ -6910,7 +6930,7 @@ pub fn StreamingToolParser.feed_bytes(
                 if !parser.strip_only
                     && (!parser.allowed_tool_names.is_empty() || !parser.tool_schemas.is_empty())
                     && ((sb >= 65u8 && sb <= 90u8) || (sb >= 97u8 && sb <= 122u8) || sb == 95u8)
-                    && outside_json_at_offset(parser, parser.holdback, scan_idx)
+                    && outside_json
                 {
                     let binfo = inspect_bare_declared_call_at(parser, parser.holdback, scan_idx, parser.last_visible_byte)
                     if binfo.0 == 2u8 && scan_idx < best_pos {

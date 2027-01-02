@@ -9678,6 +9678,16 @@ priv fn handle_ollama_chat(
             })
             return ndjson_response(200u16, line)
         }
+        // Ollama's documented "load a model" request. The model is already up or comes back with the next reply.
+        if state.has_live_engine() || allow_stub {
+            return ndjson_response(200u16, format_ollama_chat_ndjson(OllamaChatLine {
+                model: model,
+                created_at: "2026-12-31T00:00:00Z",
+                content: "",
+                done: true,
+                done_reason: "load",
+            }))
+        }
         return error_door_response(.Ollama, .InvalidRequest { param: "messages", message: "messages array must not be empty" })
     }
 
@@ -9830,6 +9840,16 @@ priv fn handle_ollama_generate(
             done_reason: "unload",
         })
         return ndjson_response(200u16, line)
+    }
+    // Ollama's documented "load a model" request (`ollama run` sends it first) gets no reply text.
+    if (state.has_live_engine() || allow_stub) && parsed.prompt_text.is_empty() && parsed.messages.is_empty() {
+        return ndjson_response(200u16, format_ollama_generate_ndjson(OllamaGenerateLine {
+            model: model,
+            created_at: "2026-12-31T00:00:00Z",
+            response: "",
+            done: true,
+            done_reason: "load",
+        }))
     }
 
     if state.has_live_engine() {
