@@ -194,6 +194,7 @@ void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ct
 /* Multi-slot (`B = 1..64`) state management & telemetry queries. */
 uint32_t be_engine_max_batch_slots(const be_engine_t *eng);
 uint32_t be_engine_context_tokens(const be_engine_t *eng);
+uint32_t be_engine_kv_mode(const be_engine_t *eng);
 uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len);
 int32_t  be_engine_reset_slot_state(be_engine_t *eng, uint32_t slot_idx);
 

@@ -450,6 +450,7 @@ pub extern service MetalV2Sys {
     ) -> i32 = "be_metal_v2_decode_batch_sampled_v2"
     fn v2_batch_slots(handle: u64) -> u32 = "be_metal_v2_batch_slots"
     fn v2_context_tokens(handle: u64) -> u32 = "be_metal_v2_context_tokens"
+    fn v2_kv_mode(handle: u64) -> u32 = "be_metal_v2_kv_mode"
     fn v2_step_batch(
         handle: u64,
         slot_count: u32,
@@ -913,6 +914,11 @@ pub fn MetalEngineV2Handle.batch_slots(h: MetalEngineV2Handle) -> u32 needs { Me
 /// Tokens (prompt + reply) one chat may hold in the loaded engine, `0` when the library doesn't say.
 pub fn MetalEngineV2Handle.context_tokens(h: MetalEngineV2Handle) -> u32 needs { MetalV2Sys } {
     if h.raw == 0u64 { 0u32 } else { MetalV2Sys.v2_context_tokens(h.raw) }
+}
+
+/// KV cache the loaded engine really uses (BE_KV_MODE_*), 0 when the library doesn't say.
+pub fn MetalEngineV2Handle.kv_mode(h: MetalEngineV2Handle) -> u32 needs { MetalV2Sys } {
+    if h.raw == 0u64 { 0u32 } else { MetalV2Sys.v2_kv_mode(h.raw) }
 }
 
 /// Run a single-crossing multi-slot batched decode step across the optional C ABI v2 extension

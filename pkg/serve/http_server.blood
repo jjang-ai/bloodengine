@@ -611,6 +611,22 @@ pub fn HttpServerState.attach_live_engine(mut state: HttpServerState, engine_han
     state.engine_handle = engine_handle
 }
 
+/// Report the KV cache the loaded engine really uses, which can differ from the startup option (#285).
+/// 0 (or an unknown value) keeps the previous label, for engines that don't report their cache.
+pub fn HttpServerState.set_engine_kv_mode(mut state: HttpServerState, mode: u32) {
+    if mode == 2u32 {
+        state.config.kv_precision = "FP8_E4M3"
+    } else if mode == 3u32 {
+        state.config.kv_precision = "BF16"
+    } else if mode == 4u32 {
+        // INT4, TQ4 and FP4 are names for the same packed CUDA cache; keep the one that was asked for.
+        let current = state.config.kv_precision.clone()
+        if current != "INT4" && current != "TQ4" && current != "FP4" {
+            state.config.kv_precision = "TQ4"
+        }
+    }
+}
+
 /// Use the context the loaded engine really holds: for the "prompt too long" answer and for `/v1/models`.
 pub fn HttpServerState.set_max_context(mut state: HttpServerState, max_context: u32) {
     state.config.max_context = max_context

@@ -12786,6 +12786,11 @@ extern "C" uint32_t be_engine_context_tokens(const be_engine_t *e) {
     return e ? e->opts.max_seq_len : 0u;
 }
 
+extern "C" uint32_t be_engine_kv_mode(const be_engine_t *e) {
+    if (!e || e->is_bert || e->frontier_kind != 0u) return UINT32_MAX;
+    return e->opts.kv_mode;
+}
+
 extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (!e) return BE_ERR_INVALID_ARG;
     for (auto& L : e->layers) {

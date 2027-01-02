@@ -4018,6 +4018,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 }
                 state.attach_live_engine(handle.raw)
                 state.config.prefer_fused_decode_logprobs = true
+                state.set_engine_kv_mode(handle.kv_mode())
                 // The engine may keep fewer chats apart than the server can connect; the rest wait their turn.
                 let engine_places = handle.batch_slots()
                 if engine_places > 0u32 {

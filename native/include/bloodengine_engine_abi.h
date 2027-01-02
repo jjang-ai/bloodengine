@@ -565,6 +565,10 @@ uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine);
  */
 uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine);
 
+/* Optional (dlsym may return NULL): the KV cache the loaded engine really uses, as BE_KV_MODE_*.
+ * Returns BE_KV_MODE_AUTO when the engine doesn't say. */
+uint32_t be_engine_v2_kv_mode(be_engine_v2_t *engine);
+
 /*
  * One step for several chats that share a pass, each moving by one or more tokens.
  * - Tokens: chat b gets 1..min(max_out[b], BE_STEP_BATCH_MAX_TOKENS) greedy tokens at
@@ -593,6 +597,7 @@ int32_t be_engine_v2_step_batch(
 /* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
 uint32_t be_metal_v2_batch_slots(uint64_t handle);
 uint32_t be_metal_v2_context_tokens(uint64_t handle);
+uint32_t be_metal_v2_kv_mode(uint64_t handle);
 int32_t be_metal_v2_prefill_part(
     uint64_t handle,
     uint64_t session_id,

@@ -97,6 +97,11 @@ __attribute__((weak)) uint32_t be_engine_context_tokens(const be_engine_t *eng) 
     return 2048u;
 }
 
+__attribute__((weak)) uint32_t be_engine_kv_mode(const be_engine_t *eng) {
+    (void)eng;
+    return UINT32_MAX;
+}
+
 __attribute__((weak)) uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len) {
     (void)eng;
     (void)seq_len;
@@ -4532,6 +4537,18 @@ uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
     if (!engine) return 0u;
     std::lock_guard<std::mutex> lock(engine->mu);
     return engine->max_seq_len;
+}
+
+uint32_t be_engine_v2_kv_mode(be_engine_v2_t *engine) {
+    if (!engine) return BE_KV_MODE_AUTO;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->eng) return BE_KV_MODE_AUTO;
+    switch (be_engine_kv_mode(engine->eng)) {
+        case BE_KV_FP8_DEFAULT: return BE_KV_MODE_FP8;
+        case BE_KV_BF16: return BE_KV_MODE_BF16;
+        case BE_KV_TQ4: return BE_KV_MODE_TQ4;
+        default: return BE_KV_MODE_AUTO;
+    }
 }
 
 int32_t be_engine_v2_decode_batch_v2(
