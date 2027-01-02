@@ -3097,6 +3097,7 @@ static inline bool w26d_samp_graph_enabled() {
     return en;
 }
 
+#ifdef BE_HAS_CUBLASLT
 static inline bool w26d_fused_qkva_pf_enabled() {
     static const bool en = []() {
         const char* v = std::getenv("BE_W26D_FUSED_QKVA_PF");
@@ -3104,6 +3105,7 @@ static inline bool w26d_fused_qkva_pf_enabled() {
     }();
     return en;
 }
+#endif
 
 #if defined(__CUDACC__)
 /* ============================================================================
@@ -4361,6 +4363,7 @@ static inline float spark_layer_eff_rope_theta(const CausalLayer& L, uint32_t rd
     return static_cast<float>(static_cast<double>(L.rope_theta) * std::pow(ratio, exp_d));
 }
 
+#ifdef BE_HAS_CUBLASLT
 /* Long-context SDPA Split-K partition planner (graph-constant & M-invariant for 0-ULP SpecDec verify, capped <= 256). */
 static constexpr uint32_t kSparkMaxSdpaSplits = 256u;
 static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_seq, uint32_t window) {
@@ -4369,6 +4372,7 @@ static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_se
     const uint32_t ctx_s   = (eff_ctx > 8192u) ? ((eff_ctx + 255u) >> 8u) : base_s;
     return std::min<uint32_t>(kSparkMaxSdpaSplits, std::max<uint32_t>(base_s, ctx_s));
 }
+#endif
 
 /* Cooperative prefill cancellation check (TP-lockstep safe when e->roce is active). */
 static inline bool spark_is_cancelled(be_engine* e, be_cancel_cb_t override_cb = nullptr, void* override_ctx = nullptr) {
@@ -6987,15 +6991,15 @@ static bool forward_causal_internal(
             auto is_h32_m = [](const BeMatrix& m) {
                 return m.kind == MAT_JANGH2 && m.bits == 2u && m.had_block == 32u && !m.d_signs && (m.K & 31u) == 0u;
             };
-            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool bf16_attn_pf = false;
+            bool attn_q8_ready    = false;
+#ifdef BE_HAS_CUBLASLT
+            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool fused_qkva_pf = false;
             int  fused_qkva_sw = 0;
             uint32_t fused_qkva_ntot = 0u;
             bool attn_out_is_bf16 = false;
             bool attn_out_is_fp8  = false;
-            bool attn_q8_ready    = false;
-#ifdef BE_HAS_CUBLASLT
             if (!e->exact_prefill_parity && M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&

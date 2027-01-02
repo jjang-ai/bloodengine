@@ -106,6 +106,8 @@ cmake --build native/cuda/build -j
 ./bloodengine serve --model /path/to/model --max-batch 1 --max-context 4096 --port 8080
 ```
 
+For a CUDA toolkit outside the default installation paths, use a fresh build directory and pass `-DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc` (adjust to your installation), plus `-DCMAKE_CUDA_HOST_COMPILER=/path/to/g++` if the default host compiler is not supported by that toolkit. CMake discovers the include paths and optional cuBLASLt library from the selected toolkit.
+
 Choose a model clearly smaller than the card's memory: on an 8 GB card, 1 to 4 GB. `discover` and `selftest` output is useful even when `serve` fails. One model can't be split over two cards yet (`N2`).
 
 ### Windows
