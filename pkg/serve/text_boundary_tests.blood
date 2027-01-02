@@ -1,0 +1,59 @@
+namespace bloodengine.serve
+
+/// Reads `text` as a model's reply, byte by byte or in one piece, with tools whose names aren't all ASCII.
+priv fn calls_of(text: str, whole: bool) -> Vec<str> {
+    let tp = StreamingToolParser.new(true)
+    tp.set_allowed_tool_names(["rün", "run", "gét_time", "日本", "get_time"])
+    tp.set_bare_json_array_fallback(true)
+    let raw: [u8] = text
+    let names: Vec<str> = []
+    if whole {
+        for c in tp.feed(text).tool_calls { names.push(c.name.clone()) }
+    } else {
+        for i in 0u64..raw.len() {
+            for c in tp.feed_bytes(raw[i..i + 1u64]).tool_calls { names.push(c.name.clone()) }
+        }
+    }
+    for c in tp.finish().tool_calls { names.push(c.name.clone()) }
+    names
+}
+
+test "the start of a tool's name may end inside a letter of another name" {
+    assert starts_with_ignore_ascii_case("rün", std.bytes.of_str("R")) && starts_with_ignore_ascii_case("rün", std.bytes.of_str("rü"))
+    assert !starts_with_ignore_ascii_case("rün", std.bytes.of_str("ru")) && !starts_with_ignore_ascii_case("r", std.bytes.of_str("rü"))
+    for whole in [false, true] {
+        assert calls_of("ge", whole).is_empty() && calls_of("ru", whole).is_empty()
+        let call = calls_of("[{\"name\":\"run\",\"arguments\":{\"cmd\":\"ä\"}}]", whole)
+        assert call.len() == 1u64 && call[0] == "run"
+        let named = calls_of("[{\"name\":\"rün\",\"arguments\":{}}]", whole)
+        assert named.len() == 1u64 && named[0] == "rün"
+    }
+}
+
+test "a reply with letters beyond ASCII at any place is read to its end" {
+    let samples = [
+        "<tool_call>{\"name\":\"run\",\"arguments\":{\"cmd\":\"a<b\"}}</tool_call>",
+        "[{\"name\":\"run\",\"arguments\":{\"cmd\":\"a\"}}]",
+        "run{\"cmd\":\"a\"}",
+        "<|tool_call>call:run{cmd:<|\"|>a<|\"|>}<tool_call|>",
+        "[TOOL_CALLS]run[ARGS]{\"cmd\":\"a\"}",
+        "<tool_call:opensource>run<arg_key:opensource>cmd</arg_key:opensource><arg_value:opensource>a<b</arg_value:opensource></tool_call:opensource>",
+        "<|tool_call_start|>[run(cmd=\"a\")]<|tool_call_end|>",
+    ]
+    for s in samples {
+        for at in 0u64..s.len() + 1u64 {
+            if !s.is_char_boundary(at) { continue }
+            for add in ["·", "日", "<abcdefghij·", "\"·"] {
+                let text = "${s[0u64..at]}${add}${s[at..s.len()]}"
+                assert calls_of(text, false).len() < 3u64 && calls_of(text, true).len() < 3u64
+            }
+        }
+    }
+}
+
+test "a chat template trims whole letters" {
+    for (text, want) in [("—x—", "—x—"), ("–x–", "x"), ("é日é", "日"), ("–é", "")] {
+        let got = render_jinja_template("{{ m.strip('–é') }}", [("m", .Str { val: text.clone() })], 0i64)
+        assert got is .Ok(t) && t == want
+    }
+}
