@@ -1,5 +1,6 @@
 #version 450
-// K-parallel + M-tiled (TM=4) GEMV/GEMM for BF16 (K % 8 == 0), 4-bit affine (gs % 32 == 0) and 8-bit affine (gs % 16 == 0).
+// K-parallel + M-tiled (TM=4) GEMV/GEMM for BF16/FP16 (K % 8 == 0),
+// 4-bit affine (gs % 32 == 0), 6-bit affine (gs % 16 == 0, K % 64 == 0), and 8-bit affine (gs % 16 == 0).
 // 32 threads cooperate across K per output row (coalesced 16-byte weight loads),
 // 4 rows share a workgroup, and up to 4 tokens reuse each loaded weight in registers.
 // Every (m, n) uses the exact same 32-lane reduction order regardless of M or BE_PREFILL_CHUNK.
@@ -70,6 +71,77 @@ void main() {
             if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
             if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
             if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+        } else if (p.fmt == 1u) {
+            uint v = p.K >> 3u;
+            uint row = n * v;
+            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+            for (uint i = tid; i < v; i += 32u) {
+                uvec4 q = w[row + i];
+                vec2 h0 = unpackHalf2x16(q.x), h1 = unpackHalf2x16(q.y);
+                vec2 h2 = unpackHalf2x16(q.z), h3 = unpackHalf2x16(q.w);
+                vec4 w0 = vec4(h0.x, h0.y, h1.x, h1.y);
+                vec4 w1 = vec4(h2.x, h2.y, h3.x, h3.y);
+                uint o0 = 2u * i;
+                uint o1 = o0 + 1u;
+                s0 = fma(x[xb0 + o0], w0, s0); s0 = fma(x[xb0 + o1], w1, s0);
+                if (tm_count > 1u) { s1 = fma(x[xb1 + o0], w0, s1); s1 = fma(x[xb1 + o1], w1, s1); }
+                if (tm_count > 2u) { s2 = fma(x[xb2 + o0], w0, s2); s2 = fma(x[xb2 + o1], w1, s2); }
+                if (tm_count > 3u) { s3 = fma(x[xb3 + o0], w0, s3); s3 = fma(x[xb3 + o1], w1, s3); }
+            }
+            acc0 = dot(s0, vec4(1.0));
+            if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
+            if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
+            if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+        } else if (p.bits == 6u) {
+            // 6-bit affine: 64 weights = 12 uint32 = 3 uvec4 per iteration (4 chunks of 16 weights).
+            uint chunks64 = p.K >> 6u;
+            uint g_per_16 = p.gs >> 4u;
+            uint row = n * (p.wpr >> 2u);
+            for (uint i = tid; i < chunks64; i += 32u) {
+                uvec4 a = w[row + 3u * i];
+                uvec4 b = w[row + 3u * i + 1u];
+                uvec4 c = w[row + 3u * i + 2u];
+                uint u0[4] = uint[4](a.x, a.w, b.z, c.y);
+                uint u1[4] = uint[4](a.y, b.x, b.w, c.z);
+                uint u2[4] = uint[4](a.z, b.y, c.x, c.w);
+                for (uint ch = 0u; ch < 4u; ++ch) {
+                    uint w0 = u0[ch], w1 = u1[ch], w2 = u2[ch];
+                    vec4 q0 = vec4(w0 & 63u, (w0 >> 6u) & 63u, (w0 >> 12u) & 63u, (w0 >> 18u) & 63u);
+                    vec4 q1 = vec4((w0 >> 24u) & 63u, ((w0 >> 30u) | (w1 << 2u)) & 63u, (w1 >> 4u) & 63u, (w1 >> 10u) & 63u);
+                    vec4 q2 = vec4((w1 >> 16u) & 63u, (w1 >> 22u) & 63u, ((w1 >> 28u) | (w2 << 4u)) & 63u, (w2 >> 2u) & 63u);
+                    vec4 q3 = vec4((w2 >> 8u) & 63u, (w2 >> 14u) & 63u, (w2 >> 20u) & 63u, (w2 >> 26u) & 63u);
+                    uint o = 16u * i + 4u * ch;
+                    uint g = (4u * i + ch) / g_per_16;
+                    uint gi = n * p.gpr + g;
+                    uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                    float sc = half_word(s_raw[wi], gi);
+                    float bi = half_word(b_raw[wi], gi);
+                    {
+                        vec4 x0 = x[xb0 + o], x1 = x[xb0 + o + 1u], x2 = x[xb0 + o + 2u], x3 = x[xb0 + o + 3u];
+                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc0 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc0));
+                    }
+                    if (tm_count > 1u) {
+                        vec4 x0 = x[xb1 + o], x1 = x[xb1 + o + 1u], x2 = x[xb1 + o + 2u], x3 = x[xb1 + o + 3u];
+                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc1 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc1));
+                    }
+                    if (tm_count > 2u) {
+                        vec4 x0 = x[xb2 + o], x1 = x[xb2 + o + 1u], x2 = x[xb2 + o + 2u], x3 = x[xb2 + o + 3u];
+                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc2 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc2));
+                    }
+                    if (tm_count > 3u) {
+                        vec4 x0 = x[xb3 + o], x1 = x[xb3 + o + 1u], x2 = x[xb3 + o + 2u], x3 = x[xb3 + o + 3u];
+                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc3 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc3));
+                    }
+                }
+            }
         } else if (p.bits == 8u) {
             uint v = p.gs >> 4u;
             uint total_v = p.gpr * v;

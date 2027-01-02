@@ -2221,6 +2221,7 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
             char cand[PATH_MAX];
             static const char *kExeSuffixes[] = {
                 "libbloodengine_metal.dylib",
+                "lib/libbloodengine_metal.dylib", /* the unpacked release archive */
                 "../lib/libbloodengine_metal.dylib",
                 "../lib/bloodengine/libbloodengine_metal.dylib",
                 "../native/metal/build/libbloodengine_metal.dylib",

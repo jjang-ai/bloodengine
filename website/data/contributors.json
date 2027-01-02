@@ -1,25 +1,25 @@
 {
   "schema_version": 1,
   "repository": "jjang-ai/bloodengine",
-  "generated_at": "2027-01-02T09:46:25Z",
-  "latest_release": "v0.1.0-beta.4",
+  "generated_at": "2027-01-02T11:36:19Z",
+  "latest_release": "v0.1.0-beta.5",
   "excluded_coowners": [
     "jjang-ai",
     "Blackwellboy"
   ],
   "stats": {
-    "contributor_count": 17,
-    "total_merged_prs": 28,
-    "total_reports": 39,
-    "release_count": 2,
-    "hardware_category_count": 9
+    "contributor_count": 19,
+    "total_merged_prs": 31,
+    "total_reports": 47,
+    "release_count": 3,
+    "hardware_category_count": 10
   },
   "categories": [
     {
       "id": "vulkan",
       "group": "hardware",
       "label": "Vulkan",
-      "count": 8
+      "count": 9
     },
     {
       "id": "amd",
@@ -43,7 +43,7 @@
       "id": "dgx-spark",
       "group": "hardware",
       "label": "DGX Spark",
-      "count": 4
+      "count": 5
     },
     {
       "id": "blackwell",
@@ -55,31 +55,37 @@
       "id": "ampere-nvidia",
       "group": "hardware",
       "label": "Older NVIDIA",
-      "count": 2
+      "count": 3
+    },
+    {
+      "id": "apple-m5",
+      "group": "hardware",
+      "label": "Apple M5",
+      "count": 1
     },
     {
       "id": "apple-m1-m3",
       "group": "hardware",
       "label": "Apple M1-M3",
-      "count": 1
+      "count": 2
     },
     {
       "id": "windows",
       "group": "hardware",
       "label": "Windows",
-      "count": 4
+      "count": 5
     },
     {
       "id": "serving-api",
       "group": "area",
       "label": "Serving & API",
-      "count": 8
+      "count": 10
     },
     {
       "id": "formats-quant",
       "group": "area",
       "label": "Formats & Quant",
-      "count": 7
+      "count": 8
     },
     {
       "id": "tokenizer-schema",
@@ -91,13 +97,13 @@
       "id": "specdec-cache",
       "group": "area",
       "label": "SpecDec & Cache",
-      "count": 4
+      "count": 6
     },
     {
       "id": "benchmarks-qa",
       "group": "area",
       "label": "Benchmarks & QA",
-      "count": 10
+      "count": 12
     },
     {
       "id": "security-audit",
@@ -113,6 +119,14 @@
     }
   ],
   "releases": [
+    {
+      "tag": "v0.1.0-beta.5",
+      "name": "BloodEngine v0.1.0-beta.5",
+      "published_at": "2027-01-02",
+      "url": "https://github.com/jjang-ai/bloodengine/releases/tag/v0.1.0-beta.5",
+      "prerelease": true,
+      "contributor_count": 5
+    },
     {
       "tag": "v0.1.0-beta.4",
       "name": "BloodEngine v0.1.0-beta.4",
@@ -327,16 +341,17 @@
       "name": "Michael Dobrowolski",
       "avatar_url": "/assets/avatars/mdobro.jpg",
       "profile_url": "https://github.com/mdobro",
-      "pr_count": 3,
+      "pr_count": 4,
       "open_pr_count": 3,
       "report_count": 9,
-      "total_contributions": 12,
+      "total_contributions": 13,
       "releases": [
-        "v0.1.0-beta.4"
+        "v0.1.0-beta.4",
+        "v0.1.0-beta.5"
       ],
-      "release_count": 1,
+      "release_count": 2,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.5",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -415,6 +430,18 @@
           "release": "v0.1.0-beta.4",
           "categories": [
             "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 224,
+          "title": "X3: native Windows build for NVIDIA cards (discover, serve, CUDA engine)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/224",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "windows",
+            "serving-api"
           ],
           "date": "2027-01-02"
         },
@@ -659,16 +686,17 @@
       "name": "Gavinbombay",
       "avatar_url": "/assets/avatars/gavinbombay.jpg",
       "profile_url": "https://github.com/Gavinbombay",
-      "pr_count": 4,
-      "open_pr_count": 4,
+      "pr_count": 6,
+      "open_pr_count": 2,
       "report_count": 3,
-      "total_contributions": 7,
+      "total_contributions": 9,
       "releases": [
-        "v0.1.0-beta.4"
+        "v0.1.0-beta.4",
+        "v0.1.0-beta.5"
       ],
-      "release_count": 1,
+      "release_count": 2,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.5",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -693,10 +721,32 @@
         },
         {
           "kind": "pr",
+          "number": 254,
+          "title": "vulkan: vectorize 4-way Q*K dot products in sdpa_causal shaders (#206)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/254",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
           "number": 253,
           "title": "vulkan: add K-parallel 16-byte MoE expert_linear_splitk shader (#206)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/253",
           "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 248,
+          "title": "vulkan: allow non-coherent HOST_CACHED readback with explicit cache invalidation (#206)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/248",
+          "release": "v0.1.0-beta.5",
           "categories": [
             "vulkan"
           ],
@@ -757,6 +807,118 @@
           "categories": [
             "vulkan",
             "intel"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "CuervoDoesIt",
+      "name": "CuervoDoesIt",
+      "avatar_url": "/assets/avatars/cuervodoesit.png",
+      "profile_url": "https://github.com/CuervoDoesIt",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 6,
+      "total_contributions": 6,
+      "releases": [
+        "v0.1.0-beta.5"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.5",
+      "latest_release": "v0.1.0-beta.5",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "dgx-spark",
+        "ampere-nvidia",
+        "windows",
+        "serving-api",
+        "formats-quant",
+        "specdec-cache",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "RTX 4070 Laptop",
+        "DGX Spark GB10"
+      ],
+      "summary": "RTX 4070 Laptop, DGX Spark GB10 — inspect on Windows 11 (PR #224): 2 GGUF, 1 safetensors, 1 config.json; truncated GGUF download accepted",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 291,
+          "title": "T9: inspect on Windows 11 (PR #224): 2 GGUF, 1 safetensors, 1 config.json; truncated GGUF download accepted",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/291",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "windows",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 290,
+          "title": "V9: RTX 4070 Laptop GPU 8 GB, Windows 11 (native, PR #224)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/290",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "vulkan",
+            "ampere-nvidia",
+            "windows"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 289,
+          "title": "[T6]: NVIDIA DGX Spark (GB10, sm_121a), Ubuntu 24.04 — Full Build, Selftest, Server Test & vLLM Comparison",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/289",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "dgx-spark",
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 288,
+          "title": "bug: `blood test` wave16d-p3 (live TCP SSE SpecDec burst) times out on native Windows",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/288",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "windows",
+            "serving-api",
+            "specdec-cache",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 287,
+          "title": "bug: scripts/benchmark.py drops backslashes from Windows paths in --serve-args",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/287",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "windows",
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 286,
+          "title": "bug: on native Windows, `serve --backend vulkan` looks for libbloodengine_vulkan.so instead of bloodengine_vulkan.dll",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/286",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "vulkan",
+            "windows",
+            "serving-api"
           ],
           "date": "2027-01-02"
         }
@@ -901,6 +1063,60 @@
             "vulkan",
             "amd",
             "windows"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "chris-wozniczek",
+      "name": "chris-wozniczek",
+      "avatar_url": "/assets/avatars/chris-wozniczek.png",
+      "profile_url": "https://github.com/chris-wozniczek",
+      "pr_count": 1,
+      "open_pr_count": 1,
+      "report_count": 1,
+      "total_contributions": 2,
+      "releases": [
+        "v0.1.0-beta.4",
+        "v0.1.0-beta.5"
+      ],
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.5",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "apple-m1-m3",
+        "serving-api",
+        "specdec-cache",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Apple M2 Max"
+      ],
+      "summary": "Shared cross-machine benchmark runner (T6) and Apple Metal GGUF multimodal architecture preservation.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 282,
+          "title": "serve --spec mtp ~35% slower than --spec off on Qwen4-35B-A3B (Apple M2 Max) despite 24-34% accept rate",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/282",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "apple-m1-m3",
+            "serving-api",
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 142,
+          "title": "T6: shared benchmark script — one command, machine+commit+model+flags+median",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/142",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "benchmarks-qa"
           ],
           "date": "2027-01-02"
         }
@@ -1176,41 +1392,6 @@
       ]
     },
     {
-      "login": "chris-wozniczek",
-      "name": "chris-wozniczek",
-      "avatar_url": "/assets/avatars/chris-wozniczek.png",
-      "profile_url": "https://github.com/chris-wozniczek",
-      "pr_count": 1,
-      "open_pr_count": 1,
-      "report_count": 0,
-      "total_contributions": 1,
-      "releases": [
-        "v0.1.0-beta.4"
-      ],
-      "release_count": 1,
-      "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.4",
-      "latest_date": "2027-01-02",
-      "categories": [
-        "benchmarks-qa"
-      ],
-      "hardware_chips": [],
-      "summary": "Shared cross-machine benchmark runner (T6) and Apple Metal GGUF multimodal architecture preservation.",
-      "items": [
-        {
-          "kind": "pr",
-          "number": 142,
-          "title": "T6: shared benchmark script — one command, machine+commit+model+flags+median",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/142",
-          "release": "v0.1.0-beta.4",
-          "categories": [
-            "benchmarks-qa"
-          ],
-          "date": "2027-01-02"
-        }
-      ]
-    },
-    {
       "login": "AJaeger74",
       "name": "AJaeger74",
       "avatar_url": "/assets/avatars/ajaeger74.jpg",
@@ -1244,6 +1425,45 @@
           "categories": [
             "blackwell",
             "formats-quant"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "arjun921",
+      "name": "arjun921",
+      "avatar_url": "/assets/avatars/arjun921.jpg",
+      "profile_url": "https://github.com/arjun921",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.5"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.5",
+      "latest_release": "v0.1.0-beta.5",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "apple-m5",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Apple M5 Max"
+      ],
+      "summary": "T5: Qwen4-35B-A3B on Apple M5 Max (128 GB), macOS 27.2.1",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 277,
+          "title": "T6 / T5: Qwen4-35B-A3B on Apple M5 Max (128 GB), macOS 27.2.1",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/277",
+          "release": "v0.1.0-beta.5",
+          "categories": [
+            "apple-m5",
+            "benchmarks-qa"
           ],
           "date": "2027-01-02"
         }

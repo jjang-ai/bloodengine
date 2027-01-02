@@ -468,6 +468,15 @@ int main() {
     try {
         Bench t;
         std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
+        std::printf("caps:   %s\n", t.ctx.caps.summary().c_str());
+        if (t.ctx.caps.api_version < VK_API_VERSION_1_1) throw std::runtime_error("caps: api_version < 1.1");
+        if (t.ctx.caps.subgroup_size != 0 && (t.ctx.caps.subgroup_size & (t.ctx.caps.subgroup_size - 1)) != 0)
+            throw std::runtime_error("caps: subgroup_size is not a power of two");
+        if (t.ctx.caps.subgroup_size_control && t.ctx.caps.min_subgroup_size > t.ctx.caps.max_subgroup_size)
+            throw std::runtime_error("caps: invalid subgroup size control range");
+        for (const auto& s : t.ctx.caps.coop_shapes) {
+            if (s.M == 0 || s.N == 0 || s.K == 0) throw std::runtime_error("caps: zero cooperative matrix dimension");
+        }
         rmsnorm(t, 2, 64, 0);
         rmsnorm(t, 3, 1027, 2);
         linear(t, FMT_BF16, 0, 3, 17, 75, 0);
@@ -483,6 +492,13 @@ int main() {
         linear(t, FMT_AFFINE, 8, 1, 67, 192, 32);    /* the layout Q8_0 files are loaded into */
         linear(t, FMT_AFFINE, 8, 7, 67, 320, 32);
         linear(t, FMT_AFFINE, 8, 5, 67, 192, 16);
+        linear(t, FMT_F16,  0, 5, 67, 136, 0);       /* splitk FP16, TM=4 + tail */
+        linear(t, FMT_F16,  0, 1, 13, 136, 0);       /* splitk FP16, M=1 odd N */
+        linear(t, FMT_F16,  0, 5, 19, 520, 0);       /* splitk FP16 multi-wrap (v > 32) */
+        linear(t, FMT_AFFINE, 6, 5, 67, 192, 16);    /* splitk Q6_K (gs=16), TM=4 + tail */
+        linear(t, FMT_AFFINE, 6, 1, 13, 128, 32);    /* splitk 6-bit (gs=32), M=1 odd N */
+        linear(t, FMT_AFFINE, 6, 5, 19, 2112, 16);   /* splitk Q6_K multi-wrap (chunks64 > 32) */
+        linear(t, FMT_AFFINE, 6, 2, 13, 96, 32);     /* 6-bit K % 64 != 0 scalar fallback */
         linear(t, FMT_BF16, 0, 5, 67, 136, 0);       /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */

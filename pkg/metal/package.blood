@@ -11,20 +11,20 @@ Package {
         symbols: ["be_metal_*", "be_mlxc_*"]
         common: Link {
             include_dirs: ["native"]
+            c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
+            c_flags: ["-Wall", "-Wextra"]
         }
         macos: Link {
-            c_sources: ["native/metal_bridge.m", "native/mlxc_bridge.c"]
-            c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
+            c_sources: ["native/metal_bridge.m"]
+            c_flags: ["-std=c17", "-fobjc-arc"]
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11"]
             libs: ["dl", "m", "pthread"]
         }
         windows: Link {
-            c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11"]
         }
     }
 }

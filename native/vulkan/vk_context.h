@@ -91,10 +91,44 @@ enum PipeId : uint32_t {
 class Context {
 public:
     /* Limits the shaders and the splitting of big matrices depend on. */
+    struct CoopMatShape {
+        uint32_t M = 0, N = 0, K = 0;
+        uint32_t a_type = 0, b_type = 0, c_type = 0, r_type = 0;
+        uint32_t scope = 0;
+    };
+    struct Caps {
+        uint32_t api_version = 0, vendor_id = 0, device_id = 0;
+        uint32_t subgroup_size = 0, subgroup_ops = 0;
+        uint32_t min_subgroup_size = 0, max_subgroup_size = 0;
+        bool subgroup_size_control = false, compute_full_subgroups = false;
+        bool storage_16bit = false, storage_8bit = false;
+        bool shader_fp16 = false, shader_int8 = false;
+        bool int_dot_product = false;
+        bool shader_bf16 = false, bf16_dot = false, bf16_coopmat = false;
+        bool coop_matrix = false;
+        std::vector<CoopMatShape> coop_shapes;
+
+        std::string summary() const {
+            char buf[384];
+            std::snprintf(
+                buf, sizeof(buf),
+                "api=%u.%u vendor=0x%04x device=0x%04x subgroup=%u(ctrl=%d,%u..%u) "
+                "fp16=%d int8=%d s16=%d s8=%d dot=%d bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
+                VK_API_VERSION_MAJOR(api_version), VK_API_VERSION_MINOR(api_version),
+                vendor_id & 0xFFFFFFu, device_id & 0xFFFFu,
+                subgroup_size, int(subgroup_size_control), min_subgroup_size, max_subgroup_size,
+                int(shader_fp16), int(shader_int8), int(storage_16bit), int(storage_8bit),
+                int(int_dot_product), int(shader_bf16), int(bf16_dot), int(bf16_coopmat),
+                int(coop_matrix), coop_shapes.size());
+            return buf;
+        }
+    };
+
     uint64_t max_buffer = 0;
     uint32_t max_groups_x() const { return max_groups_[0]; }
     uint64_t device_bytes = 0, host_bytes = 0; /* memory in use, by kind of heap */
     be_device_info_t info{};
+    Caps caps{};
 
     explicit Context(bool with_device = true) {
         try { init(with_device); } catch (...) { destroy(); throw; }
@@ -421,10 +455,18 @@ private:
         open_library();
         const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa_(nullptr, "vkCreateInstance"));
         if (!create) throw Unavailable("the Vulkan loader is broken");
+        uint32_t inst_ver = VK_API_VERSION_1_1;
+        using PFN_enum_ver = VkResult (*)(uint32_t*);
+        const auto enum_ver = reinterpret_cast<PFN_enum_ver>(gipa_(nullptr, "vkEnumerateInstanceVersion"));
+        if (enum_ver && enum_ver(&inst_ver) == VK_SUCCESS && inst_ver >= VK_API_VERSION_1_1) {
+            inst_ver = std::min<uint32_t>(inst_ver, VK_API_VERSION_1_3);
+        } else {
+            inst_ver = VK_API_VERSION_1_1;
+        }
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = app.pEngineName = "BloodEngine";
-        app.apiVersion = VK_API_VERSION_1_1;
+        app.apiVersion = inst_ver;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
@@ -561,6 +603,138 @@ private:
         std::snprintf(arch, sizeof(arch), "vulkan_%u.%u_%04x", info.compute_major, info.compute_minor, props.vendorID & 0xFFFFFFu);
         info.arch_len = static_cast<uint32_t>(std::strlen(arch));
         std::memcpy(info.arch, arch, info.arch_len);
+        probe_caps(props);
+        if (env_u64("BE_VULKAN_VERBOSE", 0) != 0) {
+            std::fprintf(stderr, "BloodEngine Vulkan: caps %s\n", caps.summary().c_str());
+        }
+    }
+
+    /* Probe optional Vulkan 1.1+ capabilities without requiring any extension at device creation time. */
+    void probe_caps(const VkPhysicalDeviceProperties& props) {
+        caps = Caps{};
+        caps.api_version = props.apiVersion;
+        caps.vendor_id = props.vendorID;
+        caps.device_id = props.deviceID;
+
+        const auto enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa_(instance_, "vkEnumerateDeviceExtensionProperties"));
+        std::vector<VkExtensionProperties> exts;
+        if (enum_exts) {
+            uint32_t n = 0;
+            if (enum_exts(phys_, nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+                exts.resize(n);
+                if (enum_exts(phys_, nullptr, &n, exts.data()) != VK_SUCCESS) exts.clear();
+            }
+        }
+        auto has_ext = [&](const char* name) {
+            for (const auto& e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
+            return false;
+        };
+
+        const bool has_16s = props.apiVersion >= VK_API_VERSION_1_1 || has_ext("VK_KHR_16bit_storage");
+        const bool has_8s = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_8bit_storage");
+        const bool has_f16i8 = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_shader_float16_int8");
+        const bool has_ssc = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_EXT_subgroup_size_control");
+        const bool has_dot = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_KHR_shader_integer_dot_product");
+        const bool has_bf16 = has_ext("VK_KHR_shader_bfloat16");
+        const bool has_cm = has_ext("VK_KHR_cooperative_matrix");
+
+        const auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            gipa_(instance_, "vkGetPhysicalDeviceProperties2"));
+        if (get_props2) {
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            VkPhysicalDeviceSubgroupProperties sg{};
+            sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            VkPhysicalDeviceSubgroupSizeControlProperties sscp{};
+            sscp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{};
+            cmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+
+            void** tail = &p2.pNext;
+            *tail = &sg; tail = &sg.pNext;
+            if (has_ssc) { *tail = &sscp; tail = &sscp.pNext; }
+            if (has_cm) { *tail = &cmp; tail = &cmp.pNext; }
+            get_props2(phys_, &p2);
+
+            if (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) {
+                caps.subgroup_size = sg.subgroupSize;
+                caps.subgroup_ops = sg.supportedOperations;
+            }
+            if (has_ssc) {
+                caps.min_subgroup_size = sscp.minSubgroupSize;
+                caps.max_subgroup_size = sscp.maxSubgroupSize;
+            }
+            if (has_cm && (cmp.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+                caps.coop_matrix = true;
+            }
+        }
+
+        const auto get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            gipa_(instance_, "vkGetPhysicalDeviceFeatures2"));
+        if (get_feats2) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            VkPhysicalDevice16BitStorageFeatures f16s{};
+            f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+            VkPhysicalDevice8BitStorageFeatures f8s{};
+            f8s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+            VkPhysicalDeviceShaderFloat16Int8Features ff16{};
+            ff16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            VkPhysicalDeviceSubgroupSizeControlFeatures fssc{};
+            fssc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+            VkPhysicalDeviceShaderIntegerDotProductFeatures fdot{};
+            fdot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+            VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf16{};
+            fbf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{};
+            fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+            void** tail = &f2.pNext;
+            if (has_16s) { *tail = &f16s; tail = &f16s.pNext; }
+            if (has_8s) { *tail = &f8s; tail = &f8s.pNext; }
+            if (has_f16i8) { *tail = &ff16; tail = &ff16.pNext; }
+            if (has_ssc) { *tail = &fssc; tail = &fssc.pNext; }
+            if (has_dot) { *tail = &fdot; tail = &fdot.pNext; }
+            if (has_bf16) { *tail = &fbf16; tail = &fbf16.pNext; }
+            if (has_cm) { *tail = &fcm; tail = &fcm.pNext; }
+            get_feats2(phys_, &f2);
+
+            caps.storage_16bit = has_16s && f16s.storageBuffer16BitAccess != 0;
+            caps.storage_8bit = has_8s && f8s.storageBuffer8BitAccess != 0;
+            caps.shader_fp16 = has_f16i8 && ff16.shaderFloat16 != 0;
+            caps.shader_int8 = has_f16i8 && ff16.shaderInt8 != 0;
+            caps.subgroup_size_control = has_ssc && fssc.subgroupSizeControl != 0;
+            caps.compute_full_subgroups = has_ssc && fssc.computeFullSubgroups != 0;
+            caps.int_dot_product = has_dot && fdot.shaderIntegerDotProduct != 0;
+            caps.shader_bf16 = has_bf16 && fbf16.shaderBFloat16Type != 0;
+            caps.bf16_dot = has_bf16 && fbf16.shaderBFloat16DotProduct != 0;
+            caps.bf16_coopmat = has_bf16 && fbf16.shaderBFloat16CooperativeMatrix != 0;
+            caps.coop_matrix = caps.coop_matrix && has_cm && fcm.cooperativeMatrix != 0;
+        }
+
+        if (caps.coop_matrix) {
+            const auto get_cm = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                gipa_(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (get_cm) {
+                uint32_t n = 0;
+                if (get_cm(phys_, &n, nullptr) == VK_SUCCESS && n > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> raw(n);
+                    for (auto& r : raw) r.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (get_cm(phys_, &n, raw.data()) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (raw[i].scope == VK_SCOPE_SUBGROUP_KHR) {
+                                caps.coop_shapes.push_back({
+                                    raw[i].MSize, raw[i].NSize, raw[i].KSize,
+                                    raw[i].AType, raw[i].BType, raw[i].CType, raw[i].ResultType,
+                                    raw[i].scope,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     void make_pipe(PipeId id, const uint32_t* code, size_t bytes, uint32_t n_bind, uint32_t push) {

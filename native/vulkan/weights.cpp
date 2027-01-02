@@ -54,14 +54,24 @@ static bool expert_splitk_ok(const Context& ctx, const Matrix& m, uint32_t rows)
     return false;
 }
 
+bool splitk_reads(const Matrix& m) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_SPLITK", 1) != 0;
+    if (!on) return false;
+    if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && m.K % m.gs == 0) {
+        if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 6 && m.gs >= 16 && m.gs % 16 == 0 && m.K % 64 == 0) return true;
+        if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
-    static const bool splitk_on = env_u64("BE_VULKAN_SPLITK", 1) != 0;
-    static const bool plain = env_u64("BE_VULKAN_PLAIN", 0) != 0;
     const bool wide = wide_reads(m);
-    const bool splitk = splitk_on && (wide || (!plain && m.fmt == FMT_AFFINE && m.bits == 8 && m.gs % 16 == 0));
+    const bool splitk = splitk_reads(m);
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};

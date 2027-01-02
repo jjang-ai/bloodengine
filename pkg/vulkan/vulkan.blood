@@ -119,6 +119,8 @@ pub fn has_hardware_device(devices: [VulkanDeviceInfo]) -> bool {
 pub fn engine_lib_candidates() -> Vec<str> {
     [
         "$$ORIGIN/libbloodengine_vulkan.so",
+        // The unpacked release archive.
+        "$$ORIGIN/lib/libbloodengine_vulkan.so",
         "$$ORIGIN/../lib/libbloodengine_vulkan.so",
         "$$ORIGIN/../lib/bloodengine/libbloodengine_vulkan.so",
         "~/.bloodengine/lib/libbloodengine_vulkan.so",

@@ -6861,10 +6861,7 @@ static bool forward_causal_internal(
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             ok_f = e->qwen4_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
-            ok_f = e->hy41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
-            if (ok_f && !d_start_pos && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
-                (void)e->hy41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
-            }
+            ok_f = e->hy41_rt->forward_rows_slot(e, slot, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 3u && e->ling33_rt) {
             ok_f = e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
@@ -12327,7 +12324,7 @@ static bool spark_copy_state_tail(
         }
     } else {
 #if defined(__CUDACC__)
-        if (slot != 0u) return false;
+        if (slot != 0u && !(e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u)) return false;
         if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->loaded) {
             auto* rt = e->qwen4_rt;
             if (!restore && rt->ple.active) rt->ple.sync_hist_from_gpu(e->stream);
@@ -12372,6 +12369,9 @@ static bool spark_copy_state_tail(
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
             namespace hy = bloodengine::spark::hy41;
             auto* rt = e->hy41_rt;
+            if (!restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot()) {
+                if (!rt->bind_slot_kv_to_solo(e, slot, seq_len)) return false;
+            }
             /* SWA circular-ring overwrite guard on Hy4.1 ring layers! */
             // DFly normally rolls back at the next forward. A save can come first.
             // The slot check above already requires the exact committed position.
@@ -12404,6 +12404,9 @@ static bool spark_copy_state_tail(
                 if (L.d_kpe_scale && !xfer_dev(L.d_kpe_scale, static_cast<size_t>(rows) * 2ULL * sizeof(float), true, false)) return false;
                 if (L.d_k_tok_cache && !xfer_dev(L.d_k_tok_cache, static_cast<size_t>(seq_len) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
                 if (L.d_k_grp_cache && !xfer_dev(L.d_k_grp_cache, static_cast<size_t>(std::min<uint32_t>(seq_len / hy::kIdxCompress, L.max_groups)) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
+            }
+            if (restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot() && seq_len > 0u) {
+                (void)rt->sync_slot_kv_from_solo(e, slot, 0u, seq_len, tmp_h.data());
             }
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->loaded) {
             using namespace bloodengine::spark::ling33;
@@ -15924,6 +15927,8 @@ extern "C" int32_t be_engine_decode_step_greedy(
             }
 #endif
         } else if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->has_native_spec()) {
+            const bool hy41_multi = (e->opts.max_batch_size > 1u && e->hy41_rt->supports_multi_slot());
+            if (hy41_multi && !e->hy41_rt->bind_slot_kv_to_solo(e, 0u, pos)) return BE_ERR_DISPATCH_FAILED;
             std::vector<int32_t> draft, verify_in;
             const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
             const uint32_t K = (spec_room && budget > 1u) ? std::min(max_k, budget - 1u) : 0u;
@@ -15957,6 +15962,10 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     }
                 }
                 commit_rows(n_emit);
+                if (hy41_multi) {
+                    if (n_emit < W) e->hy41_rt->rollback_if_needed(e, pos + n_emit);
+                    (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, n_emit, verify_in.data());
+                }
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -15969,6 +15978,9 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             commit_rows(1u);
+            if (hy41_multi) {
+                (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, 1u, &cur_token);
+            }
             return BE_OK;
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
             std::vector<int32_t> draft, verify_in;

@@ -28,3 +28,8 @@ test "probing devices works with and without a Vulkan driver" {
         }
     }
 }
+
+test "the unpacked release archive finds the library it came with" {
+    // bloodengine sits at the top of the archive, the library in lib/ (.github/workflows/release.yml).
+    assert engine_lib_candidates().contains("$$ORIGIN/lib/libbloodengine_vulkan.so")
+}

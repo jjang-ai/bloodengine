@@ -37,6 +37,7 @@ typedef uint64_t VkDeviceSize;
 #define VK_API_VERSION_MINOR(v) (((uint32_t)(v) >> 12) & 0x3FFu)
 #define VK_API_VERSION_1_1 VK_MAKE_API_VERSION(0, 1, 1, 0)
 #define VK_API_VERSION_1_2 VK_MAKE_API_VERSION(0, 1, 2, 0)
+#define VK_API_VERSION_1_3 VK_MAKE_API_VERSION(0, 1, 3, 0)
 
 /* Dispatchable handles */
 typedef struct VkInstance_T*       VkInstance;
@@ -91,7 +92,18 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_MEMORY_BARRIER                           = 46,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO        = 18,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2             = 1000059001,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES      = 1000094000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2                         = 1000059000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES       = 1000082000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES             = 1000083000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES                = 1000094000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR       = 1000141000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES              = 1000177000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES   = 1000225000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES     = 1000225002,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES = 1000280000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR    = 1000506000,
+    VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR                  = 1000506001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR  = 1000506002,
 } VkStructureType;
 
 typedef enum VkPhysicalDeviceType {
@@ -222,6 +234,101 @@ typedef struct VkPhysicalDeviceSubgroupProperties {
     VkFlags         supportedOperations;
     VkBool32        quadOperationsInAllStages;
 } VkPhysicalDeviceSubgroupProperties;
+
+typedef struct VkPhysicalDeviceFeatures2 {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        features[55];
+} VkPhysicalDeviceFeatures2;
+
+typedef struct VkPhysicalDevice16BitStorageFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        storageBuffer16BitAccess;
+    VkBool32        uniformAndStorageBuffer16BitAccess;
+    VkBool32        storagePushConstant16;
+    VkBool32        storageInputOutput16;
+} VkPhysicalDevice16BitStorageFeatures;
+
+typedef struct VkPhysicalDevice8BitStorageFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        storageBuffer8BitAccess;
+    VkBool32        uniformAndStorageBuffer8BitAccess;
+    VkBool32        storagePushConstant8;
+} VkPhysicalDevice8BitStorageFeatures;
+
+typedef struct VkPhysicalDeviceShaderFloat16Int8Features {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderFloat16;
+    VkBool32        shaderInt8;
+} VkPhysicalDeviceShaderFloat16Int8Features;
+
+typedef struct VkPhysicalDeviceSubgroupSizeControlFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        subgroupSizeControl;
+    VkBool32        computeFullSubgroups;
+} VkPhysicalDeviceSubgroupSizeControlFeatures;
+
+typedef struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        minSubgroupSize;
+    uint32_t        maxSubgroupSize;
+    uint32_t        maxComputeWorkgroupSubgroups;
+    VkFlags         requiredSubgroupSizeStages;
+} VkPhysicalDeviceSubgroupSizeControlProperties;
+
+typedef struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderIntegerDotProduct;
+} VkPhysicalDeviceShaderIntegerDotProductFeatures;
+
+typedef struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderBFloat16Type;
+    VkBool32        shaderBFloat16DotProduct;
+    VkBool32        shaderBFloat16CooperativeMatrix;
+} VkPhysicalDeviceShaderBfloat16FeaturesKHR;
+
+typedef struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        cooperativeMatrix;
+    VkBool32        cooperativeMatrixRobustBufferAccess;
+} VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
+
+typedef struct VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkFlags         cooperativeMatrixSupportedStages;
+} VkPhysicalDeviceCooperativeMatrixPropertiesKHR;
+
+#define VK_COMPONENT_TYPE_FLOAT16_KHR  0u
+#define VK_COMPONENT_TYPE_FLOAT32_KHR  1u
+#define VK_COMPONENT_TYPE_SINT8_KHR    3u
+#define VK_COMPONENT_TYPE_SINT32_KHR   5u
+#define VK_COMPONENT_TYPE_UINT8_KHR    7u
+#define VK_COMPONENT_TYPE_BFLOAT16_KHR 1000141000u
+#define VK_SCOPE_SUBGROUP_KHR          3u
+
+typedef struct VkCooperativeMatrixPropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        MSize;
+    uint32_t        NSize;
+    uint32_t        KSize;
+    uint32_t        AType;
+    uint32_t        BType;
+    uint32_t        CType;
+    uint32_t        ResultType;
+    VkBool32        saturatingAccumulation;
+    uint32_t        scope;
+} VkCooperativeMatrixPropertiesKHR;
 
 typedef struct VkExtensionProperties {
     char     extensionName[VK_MAX_EXTENSION_NAME_SIZE];
@@ -475,6 +582,8 @@ typedef void (*PFN_vkDestroyInstance)(VkInstance, const void*);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
 typedef void (*PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2*);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures2)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
+typedef VkResult (*PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)(VkPhysicalDevice, uint32_t*, VkCooperativeMatrixPropertiesKHR*);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);

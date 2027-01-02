@@ -1917,34 +1917,60 @@ kernel void be_m_fpi_fp8_gemv_fast(
     device const float *xr = x + ulong(m) * p.K;
     float a0 = 0.0f, a1 = 0.0f;
 
-    for (uint i = lane; i < k16; i += 32u) {
-        uint c = i << 4u;
-        float4 x0 = float4(*(device const packed_float4 *)(xr + c + 0u));
-        float4 x1 = float4(*(device const packed_float4 *)(xr + c + 4u));
-        float4 x2 = float4(*(device const packed_float4 *)(xr + c + 8u));
-        float4 x3 = float4(*(device const packed_float4 *)(xr + c + 12u));
-        uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
-        #define FPI_FP8_DOT16(WP, SF, SM, ACC) do { \
-            uint4 q = uint4(*(device const packed_uint4 *)((WP) + c)); \
-            float sc = is_mx ? fpi_ue8m0_ns((SM)[g]) : (SF)[g]; \
-            float d = dot(fpi_fp8_dec4_ns(q.x, is_e5m2), x0) + dot(fpi_fp8_dec4_ns(q.y, is_e5m2), x1) \
-                    + dot(fpi_fp8_dec4_ns(q.z, is_e5m2), x2) + dot(fpi_fp8_dec4_ns(q.w, is_e5m2), x3); \
-            (ACC) = fma(d, sc, (ACC)); \
-        } while (0)
-        FPI_FP8_DOT16(w0, sf0, sm0, a0);
-        if (v1) FPI_FP8_DOT16(w1, sf1, sm1, a1);
-        #undef FPI_FP8_DOT16
-    }
-    uint tail0 = k16 << 4u;
-    if (tail0 + lane < p.K) {
-        uint c = tail0 + lane;
-        uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
-        float xv = xr[c];
-        float sc0 = is_mx ? fpi_ue8m0_ns(sm0[g]) : sf0[g];
-        a0 = fma((is_e5m2 ? fpi_fp8_e5m2_ns(w0[c]) : fpi_fp8_e4m3_ns(w0[c])) * sc0, xv, a0);
-        if (v1) {
-            float sc1 = is_mx ? fpi_ue8m0_ns(sm1[g]) : sf1[g];
-            a1 = fma((is_e5m2 ? fpi_fp8_e5m2_ns(w1[c]) : fpi_fp8_e4m3_ns(w1[c])) * sc1, xv, a1);
+    if ((p.K & 15u) == 0u) {
+        device const uint4 *w0q = (device const uint4 *)w0;
+        device const uint4 *w1q = (device const uint4 *)w1;
+        device const float4 *x4 = (device const float4 *)xr;
+        for (uint i = lane; i < k16; i += 32u) {
+            uint c = i << 4u;
+            uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+            float4 x0 = x4[i * 4u + 0u];
+            float4 x1 = x4[i * 4u + 1u];
+            float4 x2 = x4[i * 4u + 2u];
+            float4 x3 = x4[i * 4u + 3u];
+            uint4 q0 = w0q[i];
+            float sc0 = is_mx ? fpi_ue8m0_ns(sm0[g]) : sf0[g];
+            float d0 = dot(fpi_fp8_dec4_ns(q0.x, is_e5m2), x0) + dot(fpi_fp8_dec4_ns(q0.y, is_e5m2), x1);
+            d0 += dot(fpi_fp8_dec4_ns(q0.z, is_e5m2), x2) + dot(fpi_fp8_dec4_ns(q0.w, is_e5m2), x3);
+            a0 = fma(d0, sc0, a0);
+            if (v1) {
+                uint4 q1 = w1q[i];
+                float sc1 = is_mx ? fpi_ue8m0_ns(sm1[g]) : sf1[g];
+                float d1 = dot(fpi_fp8_dec4_ns(q1.x, is_e5m2), x0) + dot(fpi_fp8_dec4_ns(q1.y, is_e5m2), x1);
+                d1 += dot(fpi_fp8_dec4_ns(q1.z, is_e5m2), x2) + dot(fpi_fp8_dec4_ns(q1.w, is_e5m2), x3);
+                a1 = fma(d1, sc1, a1);
+            }
+        }
+    } else {
+        for (uint i = lane; i < k16; i += 32u) {
+            uint c = i << 4u;
+            float4 x0 = float4(*(device const packed_float4 *)(xr + c + 0u));
+            float4 x1 = float4(*(device const packed_float4 *)(xr + c + 4u));
+            float4 x2 = float4(*(device const packed_float4 *)(xr + c + 8u));
+            float4 x3 = float4(*(device const packed_float4 *)(xr + c + 12u));
+            uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+            #define FPI_FP8_DOT16(WP, SF, SM, ACC) do { \
+                uint4 q = uint4(*(device const packed_uint4 *)((WP) + c)); \
+                float sc = is_mx ? fpi_ue8m0_ns((SM)[g]) : (SF)[g]; \
+                float d = dot(fpi_fp8_dec4_ns(q.x, is_e5m2), x0) + dot(fpi_fp8_dec4_ns(q.y, is_e5m2), x1) \
+                        + dot(fpi_fp8_dec4_ns(q.z, is_e5m2), x2) + dot(fpi_fp8_dec4_ns(q.w, is_e5m2), x3); \
+                (ACC) = fma(d, sc, (ACC)); \
+            } while (0)
+            FPI_FP8_DOT16(w0, sf0, sm0, a0);
+            if (v1) FPI_FP8_DOT16(w1, sf1, sm1, a1);
+            #undef FPI_FP8_DOT16
+        }
+        uint tail0 = k16 << 4u;
+        if (tail0 + lane < p.K) {
+            uint c = tail0 + lane;
+            uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+            float xv = xr[c];
+            float sc0 = is_mx ? fpi_ue8m0_ns(sm0[g]) : sf0[g];
+            a0 = fma((is_e5m2 ? fpi_fp8_e5m2_ns(w0[c]) : fpi_fp8_e4m3_ns(w0[c])) * sc0, xv, a0);
+            if (v1) {
+                float sc1 = is_mx ? fpi_ue8m0_ns(sm1[g]) : sf1[g];
+                a1 = fma((is_e5m2 ? fpi_fp8_e5m2_ns(w1[c]) : fpi_fp8_e4m3_ns(w1[c])) * sc1, xv, a1);
+            }
         }
     }
     float s0 = simd_sum(a0) + ((p.p2 != 0u) ? bias[r0] : 0.0f);
@@ -1952,6 +1978,73 @@ kernel void be_m_fpi_fp8_gemv_fast(
     if (lane == 0u) {
         y[ulong(m) * p.N + r0] = s0;
         if (v1) y[ulong(m) * p.N + r1] = s1;
+    }
+}
+
+/* Sprint 42A: 4-SG Split-K FP8/MXFP8 M=1 GEMV (2 rows/TG, 16B uint4/float4 loads, 32 B TG SRAM GOLD!) */
+kernel void be_m_fpi_fp8_gemv_sk4(
+    device const uint8_t *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant FpiDenseP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float2 sm[4];
+    uint r0 = tgid.x * 2u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    bool v1 = (r0 + 1u < p.N);
+    const bool is_mx = (FC_FPI_MODE == 2u);
+    const bool is_e5m2 = (FC_FPI_MODE == 1u);
+    const uint bn = is_mx ? 1u : max(1u, p.p0);
+    const uint bk = is_mx ? 32u : ((p.p1 > 0u) ? p.p1 : p.K);
+    const bool bk_p2 = ((bk & (bk - 1u)) == 0u);
+    const uint bk_sh = bk_p2 ? ctz(bk) : 0u;
+    const uint gpr = (p.K + bk - 1u) / bk;
+    const uint k16 = p.K >> 4u;
+    device const uint4 *w0q = (device const uint4 *)(w + ulong(r0) * p.K);
+    device const uint4 *w1q = v1 ? (device const uint4 *)(w + ulong(r0 + 1u) * p.K) : w0q;
+    device const float *sf0 = !is_mx ? (((device const float *)s) + ulong(r0 / bn) * gpr) : nullptr;
+    device const float *sf1 = (!is_mx && v1) ? (((device const float *)s) + ulong((r0 + 1u) / bn) * gpr) : sf0;
+    device const uint8_t *sm0 = is_mx ? (s + ulong(r0) * gpr) : nullptr;
+    device const uint8_t *sm1 = (is_mx && v1) ? (s + ulong(r0 + 1u) * gpr) : sm0;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint i = sg * 32u + lane; i < k16; i += 128u) {
+        uint c = i << 4u;
+        uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+        uint4 q0 = w0q[i];
+        uint4 q1 = v1 ? w1q[i] : uint4(0u);
+        float sc0 = is_mx ? fpi_ue8m0_ns(sm0[g]) : sf0[g];
+        float sc1 = v1 ? (is_mx ? fpi_ue8m0_ns(sm1[g]) : sf1[g]) : 0.0f;
+        float4 xv = x4[i * 4u + 0u];
+        float d0 = dot(fpi_fp8_dec4_ns(q0.x, is_e5m2), xv);
+        float d1 = v1 ? dot(fpi_fp8_dec4_ns(q1.x, is_e5m2), xv) : 0.0f;
+        xv = x4[i * 4u + 1u];
+        d0 += dot(fpi_fp8_dec4_ns(q0.y, is_e5m2), xv);
+        if (v1) d1 += dot(fpi_fp8_dec4_ns(q1.y, is_e5m2), xv);
+        xv = x4[i * 4u + 2u];
+        d0 += dot(fpi_fp8_dec4_ns(q0.z, is_e5m2), xv);
+        if (v1) d1 += dot(fpi_fp8_dec4_ns(q1.z, is_e5m2), xv);
+        xv = x4[i * 4u + 3u];
+        d0 += dot(fpi_fp8_dec4_ns(q0.w, is_e5m2), xv);
+        if (v1) d1 += dot(fpi_fp8_dec4_ns(q1.w, is_e5m2), xv);
+        a0 = fma(d0, sc0, a0);
+        if (v1) a1 = fma(d1, sc1, a1);
+    }
+    a0 = simd_sum(a0);
+    if (v1) a1 = simd_sum(a1);
+    if (lane == 0u) sm[sg] = float2(a0, a1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float2 tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+        ulong yb = ulong(m) * p.N + r0;
+        y[yb + 0u] = tot.x + ((p.p2 != 0u) ? bias[r0] : 0.0f);
+        if (v1) y[yb + 1u] = tot.y + ((p.p2 != 0u) ? bias[r0 + 1u] : 0.0f);
     }
 }
 
@@ -3402,27 +3495,39 @@ kernel void be_m5_fpi_deq_fp8_row_i8(
 
     if (mode == 0u && bk == 128u && ((p.K & 127u) == 0u)) {
         device const float *sr = ((device const float *)s) + ulong(n / bn) * gpr;
-        float amax = 0.0f;
-        for (uint kb = 0u; kb < gpr; ++kb) {
+        device const uint4 *w16 = (device const uint4 *)wr;
+        device uint4 *d16 = (device uint4 *)(w_i8 + ulong(n) * p.K);
+        const uint k16 = p.K >> 4u;
+        float lam = 0.0f;
+        for (uint i = lane; i < k16; i += 32u) {
+            uint kb = i >> 3u;
             float sb = fabs(sr[kb]);
-            uint q = *(device const uint *)(wr + (kb << 7u) + lane * 4u);
-            uchar4 b = as_type<uchar4>(q) & uchar4(0x7Fu);
-            b = select(b, uchar4(0u), b == uchar4(0x7Fu));
-            uint wmax = simd_max(max(uint(max(b.x, b.y)), uint(max(b.z, b.w))));
+            uint4 q = w16[i];
+            uchar4 b0 = as_type<uchar4>(q.x) & uchar4(0x7Fu); b0 = select(b0, uchar4(0u), b0 == uchar4(0x7Fu));
+            uchar4 b1 = as_type<uchar4>(q.y) & uchar4(0x7Fu); b1 = select(b1, uchar4(0u), b1 == uchar4(0x7Fu));
+            uchar4 b2 = as_type<uchar4>(q.z) & uchar4(0x7Fu); b2 = select(b2, uchar4(0u), b2 == uchar4(0x7Fu));
+            uchar4 b3 = as_type<uchar4>(q.w) & uchar4(0x7Fu); b3 = select(b3, uchar4(0u), b3 == uchar4(0x7Fu));
+            uchar4 bm = max(max(b0, b1), max(b2, b3));
+            uint wmax = max(uint(max(bm.x, bm.y)), uint(max(bm.z, bm.w)));
             if (wmax > 0u) {
                 float fv = (wmax < 8u) ? (float(wmax) * 0x1p-9f) : float(as_type<half>(ushort((wmax + 0x40u) << 7u)));
-                amax = max(amax, fv * sb);
+                lam = max(lam, fv * sb);
             }
         }
+        float amax = simd_max(lam);
         float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;
         float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
         if (lane == 0u) w_sc[n] = sc;
-        for (uint kb = 0u; kb < gpr; ++kb) {
+        for (uint i = lane; i < k16; i += 32u) {
+            uint kb = i >> 3u;
             float msc = sr[kb] * inv;
-            uint k0 = kb << 7u;
-            uint q = *(device const uint *)(wr + k0 + lane * 4u);
-            float4 v = float4(fpn_e4m3x4_to_h4(q)) * msc;
-            dst[(k0 >> 2u) + lane] = as_type<uint>(char4(clamp(rint(v), -127.0f, 127.0f)));
+            uint4 q = w16[i];
+            uint4 out;
+            out.x = as_type<uint>(char4(clamp(rint(float4(fpn_e4m3x4_to_h4(q.x)) * msc), -127.0f, 127.0f)));
+            out.y = as_type<uint>(char4(clamp(rint(float4(fpn_e4m3x4_to_h4(q.y)) * msc), -127.0f, 127.0f)));
+            out.z = as_type<uint>(char4(clamp(rint(float4(fpn_e4m3x4_to_h4(q.z)) * msc), -127.0f, 127.0f)));
+            out.w = as_type<uint>(char4(clamp(rint(float4(fpn_e4m3x4_to_h4(q.w)) * msc), -127.0f, 127.0f)));
+            d16[i] = out;
         }
         return;
     }
@@ -5452,6 +5557,7 @@ struct BeMetalFpIntEngine {
     id<MTLComputePipelineState> p_v16_fp[2] = {nil};
     id<MTLComputePipelineState> p_fgu_fp[2] = {nil};
     id<MTLComputePipelineState> p_gemv_fp8[3] = {nil};
+    id<MTLComputePipelineState> p_gemv_fp8_sk4[3] = {nil};
     id<MTLComputePipelineState> p_v16_fp8[3] = {nil};
     id<MTLComputePipelineState> p_v16_fp4[2] = {nil};
     id<MTLComputePipelineState> p_gemv_int8[2] = {nil};
@@ -5701,6 +5807,7 @@ struct BeMetalFpIntEngine {
             p_m3_sf_xh_64x64[m] = mk_fc(lib_base_, "be_m3_fpi_sf_mm_xh_64x64", m);
             p_m3_sf_fgu_xh[m]   = mk_fc(lib_base_, "be_m3_fpi_sf_fgu_xh_64x32", m);
             p_gemv_fp8[m]       = mk_fc(lib_base_, "be_m_fpi_fp8_gemv_fast", m);
+            p_gemv_fp8_sk4[m]   = mk_fc(lib_base_, "be_m_fpi_fp8_gemv_sk4", m);
             p_v16_fp8[m]        = mk_fc(lib_base_, "be_m_fpi_fp8_verify16", m);
         }
         const uint32_t aff_bits[6] = { 2u, 3u, 4u, 5u, 6u, 8u };
@@ -6002,6 +6109,16 @@ struct BeMetalFpIntEngine {
             const uint32_t smode = (kind == 22u) ? 2u : (is_fp8_e5m2 ? 1u : 0u);
             const uint32_t bn = (kind == 22u) ? 1u : (bits & 0x7FFFFFFFu);
             const uint32_t bk = (kind == 22u) ? 32u : ((gs > 0u) ? gs : K);
+            if (M == 1u && !strict_m1_parity && N < 8192u && K >= 1024u && ((K & 15u) == 0u) && p_gemv_fp8_sk4[smode]) {
+                BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
+                [enc setComputePipelineState:p_gemv_fp8_sk4[smode]];
+                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
+                [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 1u) / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (bias_done_out) *bias_done_out = true;
+                return true;
+            }
             if (M == 1u && p_gemv_fp8[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp8[smode]];
@@ -6041,9 +6158,10 @@ struct BeMetalFpIntEngine {
                 return true;
             }
             if (M >= 17u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u)) {
-                /* Sprint 31A: SLC-Resident Row-INT8 NAX for FP8/MXFP8 (82-85 TOPS, 0 B TG SRAM GOLD, 4-outlier FP32 exact -> safe on down_proj too!) */
+                /* Sprint 31A / 42A: SLC-Resident Row-INT8 NAX for FP8/MXFP8 (82-85 TOPS, 0 B TG SRAM GOLD, VecB=16B deq!) */
                 const uint64_t nk_bytes = (uint64_t)N * (uint64_t)K;
-                if (nk_bytes <= (64ULL << 20) && p_nax_deq_fp8_i8[smode] && p_nax_int8_dir_128[0] &&
+                const uint32_t fp8_2pass_min_m = getenv("BE_FP8_2PASS_MIN_M") ? (uint32_t)atoi(getenv("BE_FP8_2PASS_MIN_M")) : 0u;
+                if (M >= fp8_2pass_min_m && nk_bytes <= (64ULL << 20) && p_nax_deq_fp8_i8[smode] && p_nax_int8_dir_128[0] &&
                     p_nax_quant_row_kl && ensure_quant_scratch(M, K) && ensure_wi8_scratch(N, K)) {
                     const bool x_hit = allow_x_cache && (xq_enc_ == enc) && (xq_src_buf_ == x) &&
                                        (xq_src_off_ == x_off) && (xq_src_M_ == M) && (xq_src_K_ == K);
@@ -6099,13 +6217,21 @@ struct BeMetalFpIntEngine {
                                          (p_nax_fp8_128[fp8_idx] != nil);
                 id<MTLComputePipelineState> pl_fp8 = use_fp8_128 ? p_nax_fp8_128[fp8_idx] : p_nax_fp8_64[fp8_idx];
                 if (pl_fp8 && p_nax_cast_x_fp[0] && ensure_xfp_scratch(M, K)) {
-                    uint32_t sh[2] = { M, K };
-                    uint64_t tot4 = ((uint64_t)M * (uint64_t)K) >> 2u;
-                    [enc setComputePipelineState:p_nax_cast_x_fp[0]];
-                    [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
-                    [enc setBytes:sh length:sizeof(sh) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake((NSUInteger)tot4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    bar();
+                    const bool xfp_hit = allow_x_cache && (xfp_enc_ == enc) && (xfp_src_buf_ == x) &&
+                                         (xfp_src_off_ == x_off) && (xfp_src_M_ == M) && (xfp_src_K_ == K);
+                    if (!xfp_hit) {
+                        uint32_t sh[2] = { M, K };
+                        uint64_t tot4 = ((uint64_t)M * (uint64_t)K) >> 2u;
+                        bar();
+                        [enc setComputePipelineState:p_nax_cast_x_fp[0]];
+                        [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
+                        [enc setBytes:sh length:sizeof(sh) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake((NSUInteger)tot4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        bar();
+                        if (allow_x_cache) {
+                            xfp_enc_ = enc; xfp_src_buf_ = x; xfp_src_off_ = x_off; xfp_src_M_ = M; xfp_src_K_ = K;
+                        }
+                    }
                     const uint32_t bm = use_fp8_128 ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl_fp8];

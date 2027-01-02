@@ -186,6 +186,11 @@ struct Hy41Runtime {
     template <class... A> void reset_state(A&&...) {}
     template <class... A> void reset_slot_state(A&&...) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool bind_slot_kv_to_solo(A&&...) { return true; }
+    template <class E, class... A> bool forward_rows_slot(E* e, uint32_t, A&&... a) {
+        return forward_rows(e, std::forward<A>(a)...);
+    }
+    template <class... A> void rollback_if_needed(A&&...) {}
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }

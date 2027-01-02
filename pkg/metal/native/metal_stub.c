@@ -11,6 +11,9 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+/* On macOS metal_bridge.m has the real functions, so this file is empty there. */
+#if !defined(__APPLE__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN)
+
 #if defined(__linux__)
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -2461,3 +2464,5 @@ int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_
 }
 
 #endif /* defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */
+
+#endif /* !defined(__APPLE__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */
