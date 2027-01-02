@@ -1477,7 +1477,8 @@ static const float kHostIq4NlLut[16] = {
  * would split shared scales from their values. Columns past the last whole block stay
  * zero; MAT_GGUF_EXT delegates to be_dequant_gguf_ext_row (be_gguf_iq_grids.h). */
 static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_t* w,
-                                  uint32_t n_rows, uint32_t k, std::vector<float>& out) {
+                                  uint32_t n_rows, uint32_t k, std::vector<float>& out,
+                                  const std::string& name = "gguf") {
     out.assign(static_cast<size_t>(n_rows) * k, 0.0f);
     if (!w || !n_rows || !k) return;
     auto h2f = [](uint16_t bits) -> float { __half h; memcpy(&h, &bits, sizeof(h)); return __half2float(h); };
@@ -1496,11 +1497,12 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
         case MAT_GGUF_Q6_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ6K)); break;
         case MAT_GGUF_EXT: {
             uint32_t qk32 = 0u, b32 = 0u;
-            if (!be_gguf_ext_geom(ext_gtype, &qk32, &b32) || qk32 == 0u) return;
+            if (!be_gguf_ext_geom(ext_gtype, &qk32, &b32) || qk32 == 0u)
+                throw TensorLoadError{name, "unknown GGUF EXT quantization type"};
             qblk = qk32; bsz = b32;
             break;
         }
-        default: return;   // unknown codec stays zero-filled
+        default: throw TensorLoadError{name, "unsupported GGUF quantization kind"};
     }
     const uint64_t row_bytes = (static_cast<uint64_t>(k) / qblk) * bsz;
     for (uint32_t r = 0; r < n_rows; ++r) {
@@ -1516,10 +1518,10 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
             switch (kind) {
                 case MAT_GGUF_Q4_0: {
                     const EngGgufQ40* p = reinterpret_cast<const EngGgufQ40*>(bk);
-                    const float d = h2f(p->d), mn = 0.0f;   // symmetric: no min field
+                    const float d = h2f(p->d);   // symmetric, signed nibbles centered at -8
                     for (uint32_t c = 0; c < 16u; ++c) {
-                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) - 8u) + mn;
-                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   - 8) + mn;
+                        o[c]       = d * static_cast<float>(static_cast<int32_t>(p->qs[c] & 15u) - 8);
+                        o[16u + c] = d * static_cast<float>(static_cast<int32_t>(p->qs[c] >> 4)   - 8);
                     }
                     break;
                 }
@@ -1532,12 +1534,12 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
                     }
                     break;
                 }
-                case MAT_GGUF_Q5_0: {   // mirrors k_eng_gemv_gguf_q5_0: nibble + high bit from qh
+                case MAT_GGUF_Q5_0: {   // mirrors k_eng_gemv_gguf_q5_0: nibble + high bit from qh, centered at -16
                     const EngGgufQ50* p = reinterpret_cast<const EngGgufQ50*>(bk);
-                    const float d = h2f(p->d), mn = 0.0f;
+                    const float d = h2f(p->d);
                     for (uint32_t c = 0; c < 16u; ++c) {
-                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) + mn;
-                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) + mn;
+                        o[c]       = d * static_cast<float>(static_cast<int32_t>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) - 16);
+                        o[16u + c] = d * static_cast<float>(static_cast<int32_t>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) - 16);
                     }
                     break;
                 }
@@ -1568,7 +1570,7 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
                 case MAT_GGUF_Q2_K: {
                     const EngGgufQ2K* p = reinterpret_cast<const EngGgufQ2K*>(bk);
                     const float d = h2f(p->d), dmin = h2f(p->dmin);
-                    for (uint32_t c = 0; c < 128u; ++c) {
+                    for (uint32_t c = 0; c < 256u; ++c) {   // k_eng_gemv_gguf_q2_k: b*256 + g*128 + s*32 + lane
                         const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
                         const uint8_t sc = p->scales[g * 8u + 2u * s + (l >> 4u)];
                         const uint32_t q = (p->qs[g * 32u + l] >> (2u * s)) & 3u;
@@ -1580,7 +1582,7 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
                 case MAT_GGUF_Q3_K: {
                     const EngGgufQ3K* p = reinterpret_cast<const EngGgufQ3K*>(bk);
                     const float d = h2f(p->d);
-                    for (uint32_t c = 0; c < 128u; ++c) {
+                    for (uint32_t c = 0; c < 256u; ++c) {   // k_eng_gemv_gguf_q3_k: b*256 + g*128 + s*32 + lane
                         const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
                         const uint32_t is = g * 8u + 2u * s + (l >> 4u);
                         const uint32_t low4 = (is < 8u) ? (p->scales[is] & 15u)
@@ -1588,8 +1590,9 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
                         const uint32_t hi2  = (p->scales[8u + (is & 3u)] >> (2u * (is >> 2u))) & 3u;
                         const int32_t sc6 = static_cast<int32_t>(low4 | (hi2 << 4)) - 32;
                         const uint8_t hm = p->hmask[l];
-                        const uint32_t q = (((p->qs[g * 32u + l] >> (2u * s)) & 3u)
-                                          | (((hm >> (4u * g + s)) & 1u) << 2u)) - 4u;
+                        // Signed like the kernel: cast BEFORE subtracting so negative levels stay negative.
+                        const int32_t q = static_cast<int32_t>(((p->qs[g * 32u + l] >> (2u * s)) & 3u)
+                                                             | (((hm >> (4u * g + s)) & 1u) << 2u)) - 4;
                         o[c] = d * static_cast<float>(sc6) * static_cast<float>(q);
                     }
                     break;
@@ -1634,11 +1637,12 @@ static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_
                     for (uint32_t h = 0u; h < 2u; ++h) {          // two 128-value halves per block
                         for (uint32_t l = 0u; l < 32u; ++l) {     // four 6-bit strips per half
                             const uint32_t is = l >> 4u, hb = h * 32u + l, b64 = h * 64u + l;
-                            const float sc0 = static_cast<float>(p->scales[h * 8u + is]);
-                            o[h * 128u + l]      = d * sc0 * static_cast<float>((int32_t)((p->ql[b64] & 15u) | (((p->qh[hb] >> 0) & 3u) << 4)) - 32);
-                            o[h * 128u + 32u + l] = d * static_cast<float>(p->scales[h * 8u + is + 2u]) * static_cast<float>((int32_t)((p->ql[b64] & 15u) | (((p->qh[hb] >> 2) & 3u) << 4)) - 32);
-                            o[h * 128u + 64u + l] = d * static_cast<float>(p->scales[h * 8u + is + 4u]) * static_cast<float>((int32_t)((p->ql[b64] >> 4) | (((p->qh[hb] >> 4) & 3u) << 4)) - 32);
-                            o[h * 128u + 96u + l] = d * static_cast<float>(p->scales[h * 8u + is + 6u]) * static_cast<float>((int32_t)((p->ql[b64] >> 4) | (((p->qh[hb] >> 6) & 3u) << 4)) - 32);
+                            // Strips 1/3 read ql[b64] (low/high nibble), strips 2/4 read ql[b64+32],
+                            // exactly like q1..q4 in k_eng_gemv_gguf_q6_k.
+                            o[h * 128u + l]       = d * static_cast<float>(p->scales[h * 8u + is])      * static_cast<float>((int32_t)((p->ql[b64]       & 15u) | (((p->qh[hb] >> 0) & 3u) << 4)) - 32);
+                            o[h * 128u + 32u + l] = d * static_cast<float>(p->scales[h * 8u + is + 2u]) * static_cast<float>((int32_t)((p->ql[b64 + 32u] & 15u) | (((p->qh[hb] >> 2) & 3u) << 4)) - 32);
+                            o[h * 128u + 64u + l] = d * static_cast<float>(p->scales[h * 8u + is + 4u]) * static_cast<float>((int32_t)((p->ql[b64]       >> 4)   | (((p->qh[hb] >> 4) & 3u) << 4)) - 32);
+                            o[h * 128u + 96u + l] = d * static_cast<float>(p->scales[h * 8u + is + 6u]) * static_cast<float>((int32_t)((p->ql[b64 + 32u] >> 4)   | (((p->qh[hb] >> 6) & 3u) << 4)) - 32);
                         }
                     }
                     break;
@@ -2558,7 +2562,7 @@ static bool read_matrix(
          * reorder_gdn_value_heads permute uniform-width rows instead. */
         if (pairs.gdn_cols && pairs.gdn_per && (pairs.gdn_per % qblk) != 0u) {
             std::vector<float> dec(static_cast<size_t>(n_loc) * k_loc);
-            host_gguf_decode_rows(out.kind, out.bits, hw.data(), n_loc, k_loc, dec);
+            host_gguf_decode_rows(out.kind, out.bits, hw.data(), n_loc, k_loc, dec, prefix);
             reorder_gdn_value_heads(dec.data(), dec.size() * sizeof(float));
             std::vector<uint16_t> bf16(dec.size());
             for (size_t i = 0; i < dec.size(); ++i) bf16[i] = host_f32_to_bf16(dec[i]);

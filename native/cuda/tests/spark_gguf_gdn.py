@@ -6,14 +6,20 @@ Exercises the Spark GGUF loader's GDN path on the CPU host loader (no GPU):
   * GGUF tiles value heads over key heads (value head v pairs with key head
     v % HK); the loader must regroup them into the grouped order the kernels
     expect, grouped[k*G + j] = tiled[k + j*HK] with G = HV/HK.
-  * ssm_out value-head columns are regrouped too -- once in plain F32 and
-    once as a Q4_K tensor whose 128-column heads are half of a 256-value
-    K-quant block, which forces the loader to decode before moving columns.
+  * ssm_out value-head columns are regrouped too -- once in plain F32 and once
+    as a Q4_K tensor whose 128-column heads are half of a 256-value K-quant
+    block, which forces the loader to decode before moving columns.
 
 With HK=2 / HV=4 the regrouping is non-trivial, so a missing sign conversion,
 a wrong permutation or split quant scales show up in the printed values.
+
+Phase three cross-checks every GGUF quant codec: random block bytes are encoded
+per the EngGguf* layouts and compared against an independent plain-Python decode
+of the same bytes (mirroring the k_eng_gemv_gguf_* kernels), so intra-block
+mix-ups cannot hide behind one uniform level per head.
 """
 import math
+import random
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
@@ -150,11 +156,270 @@ def check(result, out_cols_want, nk_want):
         assert abs(got - exp) < 1e-2, (got, exp, out)
 
 
+# ---------------------------------------------------------------------------
+# Phase three: random-bytes cross-check of every quant codec.
+# Encoders fill the EngGguf* block layouts with random payload bytes; the
+# reference decoders below are independent plain-Python mirrors of the
+# k_eng_gemv_gguf_* kernels, so a loader decode bug shows up as a value mismatch.
+# ---------------------------------------------------------------------------
+
+IQ4_NL_LUT = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+
+# fp16 bit patterns used for random d / dmin fields.
+FP16_D = [0x3C00, 0x3EAA, 0x3800, 0x4000, 0x3B00]        # ~1.0, 1.33, 0.5, 2.0, 0.625
+FP16_MIN = [0x0000, 0x3400, 0x3C00, 0xBA00]              # 0.0, 0.25, 1.0, -0.25
+
+
+def h2f(bits):
+    """Decode fp16 bit pattern to float (mirrors __half2float)."""
+    sign = -1.0 if bits >> 15 else 1.0
+    exp = (bits >> 10) & 0x1F
+    mant = bits & 0x3FF
+    if exp == 0:
+        return sign * (mant / 1024.0) * 2.0 ** -14       # subnormal
+    return sign * (1.0 + mant / 1024.0) * 2.0 ** (exp - 15)
+
+
+def k_scale_fields(sc, is0):
+    """Mirror of gguf_k_scale_fields for Q4_K/Q5_K scale bytes."""
+    def field(is_):
+        if is_ < 4:
+            s = sc[is_] & 63
+            m = sc[is_ + 4] & 63
+        else:
+            s = (sc[is_ + 4] & 15) | ((sc[is_ - 4] >> 6) << 4)
+            m = (sc[is_ + 4] >> 4) | ((sc[is_] >> 6) << 4)
+        return s, m
+    s0, m0 = field(is0)
+    s1, m1 = field(is0 + 1)
+    return s0, m0, s1, m1
+
+
+# Codec table: name -> (gguf type id, values per block, bytes per block).
+CODECS = {
+    "Q4_0":   (2, 32, 18),
+    "Q4_1":   (3, 32, 20),
+    "Q5_0":   (6, 32, 22),
+    "Q5_1":   (7, 32, 24),
+    "Q8_0":   (8, 32, 34),
+    "IQ4_NL": (20, 32, 18),
+    "Q2_K":   (10, 256, 84),
+    "Q3_K":   (11, 256, 110),
+    "Q4_K":   (12, 256, 144),
+    "Q5_K":   (13, 256, 176),
+    "Q6_K":   (14, 256, 210),
+}
+
+
+def encode_blocks(fmt, rng, n_cols):
+    """One ssm_out row: random EngGguf blocks covering n_cols columns."""
+    qblk, bsz = CODECS[fmt][1], CODECS[fmt][2]
+    blob = bytearray()
+    for _b in range((n_cols + qblk - 1) // qblk):
+        blk = bytearray(bsz)
+        if fmt in ("Q4_0", "IQ4_NL"):                       # d@0, qs[16]@2
+            blk[0:2] = pack("<H", rng.choice(FP16_D))
+            for i in range(16):
+                blk[2 + i] = rng.randrange(256)
+        elif fmt == "Q4_1":                                 # d@0, m@2, qs[16]@4
+            blk[0:2] = pack("<H", rng.choice(FP16_D))
+            blk[2:4] = pack("<H", rng.choice(FP16_MIN))
+            for i in range(16):
+                blk[4 + i] = rng.randrange(256)
+        elif fmt in ("Q5_0", "Q5_1"):                       # d@0, [m@2,] qh[4], qs[16]
+            blk[0:2] = pack("<H", rng.choice(FP16_D))       # d always at byte 0
+            if fmt == "Q5_1":
+                blk[2:4] = pack("<H", rng.choice(FP16_MIN))  # m at bytes 2-3
+                qh_at, qs_at = 4, 8                          # Q5_1: d, m, qh[4], qs[16]
+            else:
+                qh_at, qs_at = 2, 6                          # Q5_0: d, qh[4], qs[16] (no min)
+            for i in range(4):
+                blk[qh_at + i] = rng.randrange(256)          # qh high-bit words
+            for i in range(16):
+                blk[qs_at + i] = rng.randrange(256)          # qs nibbles
+        elif fmt == "Q8_0":                                 # d@0, int8 qs[32]@2
+            blk[0:2] = pack("<H", rng.choice(FP16_D))
+            for i in range(32):
+                blk[2 + i] = rng.randrange(256)
+        elif fmt == "Q2_K":                                 # scales[16], qs[64], d@80, dmin@82
+            for i in range(16):
+                blk[i] = rng.randrange(256)
+            for i in range(64):
+                blk[16 + i] = rng.randrange(256)
+            blk[80:82] = pack("<H", rng.choice(FP16_D))
+            blk[82:84] = pack("<H", rng.choice(FP16_MIN))
+        elif fmt == "Q3_K":                                 # hmask[32], qs[64], scales[12], d@108
+            for i in range(32):
+                blk[i] = rng.randrange(256)
+            for i in range(64):
+                blk[32 + i] = rng.randrange(256)
+            for i in range(12):
+                blk[96 + i] = rng.randrange(256)
+            blk[108:110] = pack("<H", rng.choice(FP16_D))
+        elif fmt == "Q4_K":                                 # d@0, dmin@2, scales[12]@4, qs[128]@16
+            blk[0:2] = pack("<H", rng.choice(FP16_D))
+            blk[2:4] = pack("<H", rng.choice(FP16_MIN))
+            for i in range(12):
+                blk[4 + i] = rng.randrange(256)
+            for i in range(128):
+                blk[16 + i] = rng.randrange(256)
+        elif fmt == "Q5_K":                                 # d@0, dmin@2, scales[12]@4, qh[32]@16, qs[128]@48
+            blk[0:2] = pack("<H", rng.choice(FP16_D))
+            blk[2:4] = pack("<H", rng.choice(FP16_MIN))
+            for i in range(12):
+                blk[4 + i] = rng.randrange(256)
+            for i in range(32):
+                blk[16 + i] = rng.randrange(256)
+            for i in range(128):
+                blk[48 + i] = rng.randrange(256)
+        elif fmt == "Q6_K":                                 # ql[128], qh[64], int8 scales[16]@192, d@208
+            for i in range(128):
+                blk[i] = rng.randrange(256)
+            for i in range(64):
+                blk[128 + i] = rng.randrange(256)
+            for i in range(16):
+                blk[192 + i] = rng.randrange(256)
+            blk[208:210] = pack("<H", rng.choice(FP16_D))
+        else:
+            raise AssertionError(fmt)
+        blob += blk
+    return bytes(blob[: (n_cols // qblk) * bsz])
+
+
+def decode_row(fmt, blob, n_cols):
+    """Independent reference decode of one encoded row (mirrors the kernels)."""
+    qblk = CODECS[fmt][1]
+    out = []
+    for b in range(n_cols // qblk):
+        bk = blob[b * CODECS[fmt][2]:(b + 1) * CODECS[fmt][2]]
+        vals = [0.0] * qblk
+        if fmt == "Q4_0":
+            d = h2f(int.from_bytes(bk[0:2], "little"))
+            for c in range(16):
+                q = bk[2 + c]
+                vals[c] = d * ((q & 15) - 8)
+                vals[16 + c] = d * ((q >> 4) - 8)
+        elif fmt == "Q4_1":
+            d = h2f(int.from_bytes(bk[0:2], "little"))
+            m = h2f(int.from_bytes(bk[2:4], "little"))
+            for c in range(16):
+                q = bk[4 + c]
+                vals[c] = d * (q & 15) + m
+                vals[16 + c] = d * (q >> 4) + m
+        elif fmt in ("Q5_0", "Q5_1"):
+            is_q51 = fmt == "Q5_1"
+            d = h2f(int.from_bytes(bk[0:2], "little"))      # d at byte 0 in both variants
+            m = h2f(int.from_bytes(bk[2:4], "little")) if is_q51 else 0.0
+            qh_at = 4 if is_q51 else 2                      # qh[4] after d[,m]
+            qs_at = qh_at + 4                               # qs[16] after qh
+            qh = int.from_bytes(bk[qh_at:qh_at + 4], "little")
+            for c in range(32):
+                byte = bk[qs_at + (c & 15)]
+                lo4 = (byte & 15) if c < 16 else (byte >> 4)
+                q = lo4 | (((qh >> c) & 1) << 4)
+                if not is_q51:
+                    q -= 16                                # centered like k_eng_gemv_gguf_q5_0
+                vals[c] = d * q + m
+        elif fmt == "Q8_0":
+            d = h2f(int.from_bytes(bk[0:2], "little"))
+            for c in range(32):
+                q = bk[2 + c]
+                vals[c] = d * (q - 256 if q > 127 else q)  # int8 payload
+        elif fmt == "IQ4_NL":
+            d = h2f(int.from_bytes(bk[0:2], "little"))
+            for c in range(16):
+                byte = bk[2 + c]
+                vals[c] = IQ4_NL_LUT[byte & 15] * d
+                vals[16 + c] = IQ4_NL_LUT[byte >> 4] * d
+        elif fmt == "Q2_K":
+            scales, qs = bk[0:16], bk[16:80]
+            d = h2f(int.from_bytes(bk[80:82], "little"))
+            dmin = h2f(int.from_bytes(bk[82:84], "little"))
+            for c in range(256):                           # b*256 + g*128 + s*32 + lane
+                g, i = c >> 7, c & 127
+                s, l = i >> 5, i & 31
+                sc = scales[g * 8 + 2 * s + (l >> 4)]
+                q = (qs[g * 32 + l] >> (2 * s)) & 3
+                vals[c] = d * (sc & 15) * q - dmin * (sc >> 4)
+        elif fmt == "Q3_K":
+            hm_all, qs, scales = bk[0:32], bk[32:96], bk[96:108]
+            d = h2f(int.from_bytes(bk[108:110], "little"))
+            for c in range(256):
+                g, i = c >> 7, c & 127
+                s, l = i >> 5, i & 31
+                is_ = g * 8 + 2 * s + (l >> 4)             # 0..15
+                low4 = scales[is_] & 15 if is_ < 8 else (scales[is_ - 8] >> 4) & 15
+                hi2 = (scales[8 + (is_ & 3)] >> (2 * (is_ >> 2))) & 3
+                sc6 = (low4 | (hi2 << 4)) - 32             # signed, like the kernel
+                hm = hm_all[l]
+                q = (((qs[g * 32 + l] >> (2 * s)) & 3) | (((hm >> (4 * g + s)) & 1) << 2)) - 4
+                vals[c] = d * sc6 * q
+        elif fmt in ("Q4_K", "Q5_K"):
+            scales = bk[4:16]
+            qs = bk[16:144] if fmt == "Q4_K" else bk[48:176]
+            qh = bk[16:48] if fmt == "Q5_K" else None
+            d = h2f(int.from_bytes(bk[0:2], "little"))
+            dmin = h2f(int.from_bytes(bk[2:4], "little"))
+            for grp in range(4):
+                s0, m0, s1, m1 = k_scale_fields(scales, grp * 2)
+                base = grp * 64
+                for l in range(32):
+                    qb = qs[grp * 32 + l]
+                    q0, q1 = qb & 15, qb >> 4
+                    if fmt == "Q5_K":
+                        q0 += ((qh[l] >> (2 * grp)) & 1) << 4
+                        q1 += ((qh[l] >> (2 * grp + 1)) & 1) << 4
+                    vals[base + l] = d * s0 * q0 - dmin * m0
+                    vals[base + 32 + l] = d * s1 * q1 - dmin * m1
+        elif fmt == "Q6_K":
+            ql, qh, scales = bk[0:128], bk[128:192], bk[192:208]
+            d = h2f(int.from_bytes(bk[208:210], "little"))
+
+            def sgn(v):                                    # int8 scale payload
+                return v - 256 if v > 127 else v
+
+            for h in range(2):                             # two 128-value halves per block
+                for l in range(32):
+                    is_ = l >> 4
+                    qhb = qh[h * 32 + l]
+                    vals[h * 128 + l] = d * sgn(scales[h * 8 + is_]) * \
+                        (((ql[h * 64 + l] & 15) | ((qhb >> 0 & 3) << 4)) - 32)
+                    vals[h * 128 + 32 + l] = d * sgn(scales[h * 8 + is_ + 2]) * \
+                        (((ql[h * 64 + l + 32] & 15) | ((qhb >> 2 & 3) << 4)) - 32)
+                    vals[h * 128 + 64 + l] = d * sgn(scales[h * 8 + is_ + 4]) * \
+                        (((ql[h * 64 + l] >> 4) | ((qhb >> 4 & 3) << 4)) - 32)
+                    vals[h * 128 + 96 + l] = d * sgn(scales[h * 8 + is_ + 6]) * \
+                        (((ql[h * 64 + l + 32] >> 4) | ((qhb >> 6 & 3) << 4)) - 32)
+        else:
+            raise AssertionError(fmt)
+        out.extend(vals[:qblk])
+    return out
+
+
+def check_codec(result, fmt, dv, expected_cols):
+    """Common assertions for one codec of the random sweep."""
+    out = result.stdout
+    v_dim = HV * dv
+    assert "GDN_HK 2" in out and "GDN_HV 4" in out and "GDN_A_PTR 1" in out, (fmt, out)
+    a_logs = [float(ln.split()[1]) for ln in out.splitlines() if ln.startswith("A_LOG")]
+    assert len(a_logs) == HV, (fmt, a_logs, out)
+    for got, exp in zip(a_logs, expected_a_log()):
+        assert abs(got - exp) < 1e-5, (fmt, got, exp, out)
+    assert f"OUT_NK {H} {v_dim}" in out, (fmt, out)
+    cols = [float(ln.split()[1]) for ln in out.splitlines() if ln.startswith("OUT_COL")]
+    assert len(cols) == v_dim, (fmt, len(cols), out)
+    for c, (got, exp) in enumerate(zip(cols, expected_cols)):
+        # Decoded values travel through a BF16 upload: allow bf16 rounding.
+        tol = max(0.05 * abs(exp), 0.01)
+        assert abs(got - exp) <= tol, (fmt, c, got, exp, out)
+
+
 def main():
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
         host_loader.build_loader(tmp, INSPECT)
 
+        # -- phases 1/2: structured F32 and Q4_K geometries ------------------
         layers = 2
         extra, norms, bare = {}, {}, set()
         for i in range(layers):
@@ -220,6 +485,54 @@ def main():
         )
         for p in host_loader.load(tmp, tmp / "gdn_q4k.gguf"):
             check(p, expected_out_cols_q4k(), (H, V_DIM_Q4K))
+
+        # -- phase 3: random-bytes sweep over every codec --------------------
+        # 32-column-block codecs use DV=80 (head width not a multiple of the
+        # block -> decode path); K-quant codecs use DV=128 (half a 256 block).
+        for idx, (fmt, (tid, qblk, _bsz)) in enumerate(CODECS.items()):
+            dv = 80 if qblk == 32 else 128
+            rng = random.Random(1234 + idx)                # deterministic per codec
+            v_dim_c = HV * dv
+            conv_dim_c = HK * dv * 2 + HV * dv
+
+            rows_blob = [encode_blocks(fmt, rng, v_dim_c) for _ in range(H)]
+            tiled = decode_row(fmt, rows_blob[0], v_dim_c)     # independent reference decode
+            expected = [0.0] * v_dim_c                         # apply the grouped permutation
+            for v in range(HV):
+                s = grouped_slot(v)
+                expected[s * dv:(s + 1) * dv] = tiled[v * dv:(v + 1) * dv]
+
+            extra_c, norms_c, bare_c, blobs_c = {}, {}, set(), {}
+            p = "blk.0."
+            extra_c[p + "attn_qkv"]    = (H, conv_dim_c)
+            extra_c[p + "attn_gate"]   = (H, v_dim_c)
+            extra_c[p + "ssm_alpha"]   = (H, HV)
+            extra_c[p + "ssm_beta"]    = (H, HV)
+            extra_c[p + "ssm_out"]     = (v_dim_c, H)      # blob below overrides the fill
+            extra_c[p + "ssm_conv1d"]  = (CONV_K, conv_dim_c)
+            extra_c[p + "ssm_a"]       = (HV,)
+            extra_c[p + "ssm_dt.bias"] = (HV,)
+            extra_c[p + "ssm_norm"]    = (dv,)
+            norms_c[p + "ssm_a"] = SSM_A
+            bare_c.add(p + "ssm_a")
+            bare_c.add(p + "ssm_dt.bias")
+            # H independent random rows; only row 0 is checked via OUT_COL.
+            blobs_c[p + "ssm_out"] = b"".join(rows_blob)
+
+            host_loader.gguf(
+                tmp / f"codec_{fmt}.gguf", ARCH,
+                layers=1, extra=extra_c, norms=norms_c, bare=bare_c, blobs=blobs_c,
+                kinds={p + "ssm_out": tid},
+                **{
+                    f"{ARCH}.ssm.group_count":    pack("<II", 4, HK),
+                    f"{ARCH}.ssm.time_step_rank": pack("<II", 4, HV),
+                    f"{ARCH}.ssm.state_size":     pack("<II", 4, dv),
+                    f"{ARCH}.ssm.conv_kernel":    pack("<II", 4, CONV_K),
+                },
+            )
+            for proc in host_loader.load(tmp, tmp / f"codec_{fmt}.gguf"):
+                check_codec(proc, fmt, dv, expected)
+            print(f"codec {fmt}: OK")
 
         print("spark_gguf_gdn: OK")
 
