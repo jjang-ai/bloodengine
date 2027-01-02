@@ -926,6 +926,35 @@ kernel void be_m_dfly2_conf_cat(
         out_probs[p.slot] = dfly2_sigmoid(tot);
     }
 }
+
+/* 6G. Hy4.1 Hidden Correction Residual Add: out[d] = h_all[slot * D + d] + delta[d] (0 B TG GOLD!) */
+struct DFly2HcAddP { uint D; uint slot; uint mode; uint pad; };
+kernel void be_m_dfly2_hc_add(
+    device const float *h_all [[buffer(0)]],
+    device const float *delta [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant DFly2HcAddP &p [[buffer(3)]],
+    uint d [[thread_position_in_grid]])
+{
+    if (d >= p.D) return;
+    float hv = h_all[ulong(p.slot) * p.D + d];
+    out[d] = (p.mode != 0u) ? (hv + delta[d]) : delta[d];
+}
+
+/* 6H. Hy4.1 Hidden Correction Argmax Copy: out_draft[slot] = in_argm[0]; out_prev[0] = in_argm[0]; */
+kernel void be_m_dfly2_hc_store_tok(
+    device const int *in_argm [[buffer(0)]],
+    device int *out_draft [[buffer(1)]],
+    device int *out_prev [[buffer(2)]],
+    constant uint &slot [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0u) {
+        int tok = in_argm[0];
+        out_draft[slot] = tok;
+        out_prev[0] = tok;
+    }
+}
 )MSL";
 
 /* Wave 22C: 4096 B Direct-File .dflykv Drafter Prefix Persistence Header (matching .df2kv BED1!) */
@@ -1193,28 +1222,43 @@ struct BeMetalDFly2Ctrl {
         observe_spec(depth, accepted, d_ms, v_ms);
     }
 
+    uint32_t full_acc_streak = 0u;
     uint32_t choose_depth(uint32_t rem_gen, uint32_t fixed_k) const {
         if (rem_gen <= 1u) return 0u;
         if (fixed_k > 0u) return std::min({ fixed_k, 15u, rem_gen - 1u });
         if (parked_ar_left > 0) return 0u;
         const uint32_t cap = std::min(max_depth, rem_gen - 1u);
-        if (spec_cycles < 2u) return std::min(start_depth, cap);
+        if (cap < 2u) return cap;
+        if (spec_cycles == 0u) return std::min(start_depth, cap);
+        static constexpr uint32_t kLadder[] = { 3u, 5u, 7u, 11u, 15u };
+        /* Immediate saturation climb on full acceptance (D5 -> D7 -> D11 -> D15) */
+        if (full_acc_streak >= 1u && last_depth < cap) {
+            for (uint32_t k : kLadder) {
+                if (k > last_depth) return std::min(k, cap);
+            }
+        }
         double est_ar = ar_ms;
-        if (est_ar <= 0.0) return std::min(last_depth, cap);
-        static constexpr uint32_t kLadder[] = { 2u, 3u, 4u, 5u, 6u, 8u };
-        uint32_t best_k = 0u;
-        double best_rate = (1.0 / est_ar) * 0.85;
+        if (est_ar <= 0.0) {
+            double ref_v = (last_depth + 1u <= 16u && verify_ms[last_depth + 1u] > 0.0) ? verify_ms[last_depth + 1u] : 60.0;
+            est_ar = ref_v / (1.0 + 0.10 * (double)last_depth);
+        }
+        uint32_t best_k = std::min(start_depth, cap);
+        double best_rate = (ar_ms > 0.0) ? ((1.0 / est_ar) * 0.85) : 0.0;
+        double tail_p = 0.65;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if (pos_obs[j] > 0.5) tail_p = std::clamp(pos_acc[j] / pos_obs[j], 0.45, 0.96);
+        }
         for (uint32_t k : kLadder) {
             uint32_t kc = std::min(k, cap);
             if (kc < 2u) continue;
             double exp_tok = 1.0, reach = 1.0;
             for (uint32_t j = 0u; j < kc; ++j) {
-                double pj = (pos_obs[j] > 0.0) ? (pos_acc[j] / pos_obs[j]) : 0.65;
+                double pj = (pos_obs[j] > 0.5) ? (pos_acc[j] / pos_obs[j]) : tail_p;
                 reach *= pj;
                 exp_tok += reach;
             }
-            double v_ms = (verify_ms[kc + 1u] > 0.0) ? verify_ms[kc + 1u] : (est_ar * (1.0 + 0.06 * (double)kc));
-            double d_ms = (draft_ms[kc] > 0.0) ? draft_ms[kc] : (0.12 * est_ar);
+            double v_ms = (kc + 1u <= 16u && verify_ms[kc + 1u] > 0.0) ? verify_ms[kc + 1u] : (est_ar * (1.0 + 0.10 * (double)kc));
+            double d_ms = (kc <= 15u && draft_ms[kc] > 0.0) ? draft_ms[kc] : (0.14 * est_ar * (0.6 + 0.08 * (double)kc));
             double rate = exp_tok / std::max(d_ms + v_ms, 1e-4);
             if (rate > best_rate) { best_rate = rate; best_k = kc; }
         }
@@ -1230,6 +1274,7 @@ struct BeMetalDFly2Ctrl {
     void observe_spec(uint32_t depth, uint32_t accepted, double d_ms, double v_ms) {
         ++spec_cycles;
         last_depth = depth;
+        full_acc_streak = (depth >= 2u && accepted >= depth) ? (full_acc_streak + 1u) : 0u;
         for (uint32_t j = 0u; j < depth && j < 16u; ++j) {
             if (j < accepted) {
                 pos_acc[j] = pos_acc[j] * 0.90 + 1.0;
@@ -1304,7 +1349,7 @@ struct BeMetalDFly2 {
     MetalMatrix m_eh_proj;
 
     /* Hy4.1 Logit Correction (MLP 6144->3072->128 + BF16 out_proj[V,128] + exact Cauchy-Schwarz row_l2) */
-    bool has_hy_lc = false, lc_is_swiglu = true;
+    bool has_hy_lc = false, has_hy_hc = false, lc_is_swiglu = true;
     uint32_t lc_inter = 3072u, lc_rank = 128u;
     id<MTLBuffer> lc_hnorm = nil, lc_enorm = nil, lc_slot_scale = nil;
     id<MTLBuffer> lc_out_w_bf16 = nil, lc_out_row_l2 = nil;
@@ -1336,7 +1381,7 @@ struct BeMetalDFly2 {
     id<MTLBuffer> b_df_mg = nil, b_df_mu = nil, b_df_ma = nil;
     id<MTLBuffer> b_df_lc_cat = nil, b_df_lc_g = nil, b_df_lc_u = nil, b_df_lc_a = nil;
     id<MTLBuffer> b_df_lc_feat = nil, b_df_lc_bound = nil, b_df_lc_ctav = nil, b_df_lc_ctai = nil;
-    id<MTLBuffer> b_df_prev_tok = nil, b_df_prev_emb = nil;
+    id<MTLBuffer> b_df_prev_tok = nil, b_df_prev_emb = nil, b_df_hc_out = nil, b_df_hc_argm = nil;
     id<MTLBuffer> b_last_topk[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
     bool has_last_topk[8] = { false, false, false, false, false, false, false, false };
     uint32_t last_h_row = 0u;
@@ -1364,7 +1409,7 @@ struct BeMetalDFly2 {
     id<MTLComputePipelineState> p_lc_bound_bf16 = nil;
     id<MTLComputePipelineState> p_lc_pruned_scan = nil;
     id<MTLComputePipelineState> p_lc_final_argmax = nil;
-    id<MTLComputePipelineState> p_conf_cat = nil;
+    id<MTLComputePipelineState> p_conf_cat = nil, p_hc_add = nil, p_hc_store_tok = nil;
 
     BeMetalDFly2Ctrl ctrl;
     BeLiLiCorrScorer lilicorr;
@@ -1524,6 +1569,8 @@ struct BeMetalDFly2 {
         p_lc_pruned_scan = mk_pso("be_m_dfly2_lc_pruned_scan_bf16");
         p_lc_final_argmax = mk_pso("be_m_dfly2_lc_final_argmax");
         p_conf_cat       = mk_pso("be_m_dfly2_conf_cat");
+        p_hc_add         = mk_pso("be_m_dfly2_hc_add");
+        p_hc_store_tok   = mk_pso("be_m_dfly2_hc_store_tok");
         b_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 64);
         (void)lilicorr.init(dev, aot_cache);
@@ -1695,7 +1742,7 @@ struct BeMetalDFly2 {
         b_verify_picks = [dev newBufferWithLength:(size_t)(kcap + 1u) * 4u options:MTLResourceStorageModeShared];
         b_verify_acc   = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
         if (full_hy41_ready) {
-            const uint32_t W_max = std::max<uint32_t>(8u, block_size);
+            const uint32_t W_max = std::max<uint32_t>(16u, block_size);
             const uint32_t ctx_cap = 2048u + W_max;
             const uint32_t lat_str = dfly_kv_lora + dfly_pe;
             b_target_h    = [dev newBufferWithLength:(size_t)16u * H * 4u options:MTLResourceStorageModeShared];
@@ -1726,12 +1773,14 @@ struct BeMetalDFly2 {
             b_df_lc_g      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
             b_df_lc_u      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
             b_df_lc_a      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
-            b_df_lc_feat   = [dev newBufferWithLength:(size_t)std::max(lc_rank, 128u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_feat   = [dev newBufferWithLength:(size_t)std::max({lc_rank, H, 128u}) * 4u options:MTLResourceStorageModePrivate];
             b_df_lc_bound  = [dev newBufferWithLength:64u options:MTLResourceStorageModePrivate];
             b_df_lc_ctav   = [dev newBufferWithLength:256u * 4u options:MTLResourceStorageModePrivate];
             b_df_lc_ctai   = [dev newBufferWithLength:256u * 4u options:MTLResourceStorageModePrivate];
             b_df_prev_tok  = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
             b_df_prev_emb  = [dev newBufferWithLength:(size_t)H * 4u options:MTLResourceStorageModePrivate];
+            b_df_hc_out    = [dev newBufferWithLength:(size_t)H * 4u options:MTLResourceStorageModePrivate];
+            b_df_hc_argm   = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
             for (uint32_t s = 0u; s < num_inline_layers && s < 8u; ++s) {
                 b_last_topk[s] = [dev newBufferWithLength:(size_t)16u * 2048u * 4u options:MTLResourceStorageModeShared];
                 has_last_topk[s] = false;
@@ -2008,6 +2057,39 @@ struct BeMetalDFly2 {
             if (has_hy_lc) break;
         }
 
+        /* 4b. Hy4.1 Hidden Correction (`hidden_correction.{hidden_norm, embed_norm, gate_proj, up_proj, down_proj}`) */
+        if (!has_hy_lc) {
+            for (const std::string& hcp : { dl_pfx + "hidden_correction", std::string("model.hidden_correction"), std::string("hidden_correction") }) {
+                if (!use_ts->count(hcp + ".hidden_norm.weight")) continue;
+                lc_hnorm = load_vec_any({ hcp + ".hidden_norm.weight" });
+                lc_enorm = load_vec_any({ hcp + ".embed_norm.weight" });
+                if (lc_hnorm && lc_enorm && mtl_has_any(*use_ts, hcp + ".gate_proj") &&
+                    mtl_has_any(*use_ts, hcp + ".up_proj") && mtl_has_any(*use_ts, hcp + ".down_proj")) {
+                    if (auto it = use_ts->find(hcp + ".gate_proj.weight"); it != use_ts->end() && !it->second.shape.empty()) {
+                        lc_inter = (uint32_t)it->second.shape[0];
+                    }
+                    if (auto it = use_ts->find(hcp + ".down_proj.weight"); it != use_ts->end() && !it->second.shape.empty()) {
+                        lc_rank = (uint32_t)it->second.shape[0];
+                    }
+                    uint64_t hcb = 0ULL;
+                    bool ok = load_mtl_matrix(dev, *use_ts, hcp + ".gate_proj", lc_inter, 2u * H, lc_gate, hcb, 0u, false) &&
+                              load_mtl_matrix(dev, *use_ts, hcp + ".up_proj",   lc_inter, 2u * H, lc_up,   hcb, 0u, false) &&
+                              load_mtl_matrix(dev, *use_ts, hcp + ".down_proj", lc_rank,  lc_inter, lc_down, hcb, 0u, false);
+                    if (ok && lc_rank == H) {
+                        if (want_q4) {
+                            (void)quantize_bf16_to_q4_g64(dev, lc_gate, weight_bytes);
+                            (void)quantize_bf16_to_q4_g64(dev, lc_up, weight_bytes);
+                            (void)quantize_bf16_to_q4_g64(dev, lc_down, weight_bytes);
+                        } else {
+                            weight_bytes += hcb;
+                        }
+                        has_hy_hc = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         /* Legacy optional rank-128 logit correction matrices (corr_u / corr_v) */
         for (const char* u_key : { "model.dfly_corr_u", "dfly_corr_u", "corr_u", "logit_corr.u" }) {
             if (mtl_has_any(*use_ts, u_key)) {
@@ -2057,7 +2139,7 @@ struct BeMetalDFly2 {
             }
         }
         if (!allocate_scratch(dev, std::max(16u, block_size))) return false;
-        ctrl.max_depth = std::min<uint32_t>(7u, std::max<uint32_t>(2u, block_size > 1u ? (block_size - 1u) : 5u));
+        ctrl.max_depth = full_hy41_ready ? 15u : std::min<uint32_t>(7u, std::max<uint32_t>(2u, block_size > 1u ? (block_size - 1u) : 5u));
         ctrl.start_depth = std::min<uint32_t>(ctrl.max_depth, 5u);
         {
             std::string cid = "DFLY2|" + draft_dir + "|" + std::to_string(num_inline_layers) + "|" +
@@ -2066,9 +2148,9 @@ struct BeMetalDFly2 {
             checkpoint = be_ssd_fnv1a_64(cid.data(), cid.size());
         }
         loaded = true;
-        printf("METAL_DFLY2_LOADED layers=%u full_hy41=%d block=%u zero_kv=%d fuse012=%d hy_lc=%d(r=%u) conf=%d(lc=%u) q4=%d wt=%.1fMB\n",
+        printf("METAL_DFLY2_LOADED layers=%u full_hy41=%d block=%u zero_kv=%d fuse012=%d hy_lc=%d(r=%u) hy_hc=%d conf=%d(lc=%u) q4=%d wt=%.1fMB\n",
                num_inline_layers, full_hy41_ready ? 1 : 0, block_size, zero_kv_reuse ? 1 : 0,
-               fuse012 ? 1 : 0, has_hy_lc ? 1 : 0, lc_rank, has_conf_head ? 1 : 0, conf_lc_rank,
+               fuse012 ? 1 : 0, has_hy_lc ? 1 : 0, lc_rank, has_hy_hc ? 1 : 0, has_conf_head ? 1 : 0, conf_lc_rank,
                want_q4 ? 1 : 0, (double)weight_bytes / (1024.0 * 1024.0));
         return true;
     }
