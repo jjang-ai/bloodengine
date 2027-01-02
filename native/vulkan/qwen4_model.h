@@ -1,5 +1,5 @@
 /*
- * qwen4_model.h — Qwen4 linear-attention layers (hyper-connections, Gated DeltaNet, MoE) on Vulkan.
+ * qwen4_model.h — Qwen4 models (hyper-connections, Gated DeltaNet, QSA indexed attention, MoE) on Vulkan.
  *
  * Licensed under the MIT License.
  */
@@ -54,10 +54,15 @@ public:
 
 private:
     struct Layer {
+        bool is_qsa = false;
         Buf attn_hc_norm;
         Matrix attn_mix_down, attn_mix_up, attn_inject;
         Buf gdn_norm, A_log, dt_bias, conv_w, conv_state, gdn_state;
         Matrix in_qkv, in_z, in_b, in_a, out_proj;
+        /* QSA (indexed_attention) layer weights and caches. */
+        Matrix q_proj, k_proj, v_proj, o_proj, idx_qk_proj;
+        Buf q_norm, k_norm, idx_q_norm, idx_k_norm;
+        Buf k_cache, v_cache, idx_k_raw, idx_k_pool;
         Buf mlp_hc_norm;
         Matrix mlp_mix_down, mlp_mix_up, mlp_inject;
         Matrix gate, up, down; /* dense MLP */
@@ -71,17 +76,25 @@ private:
     uint32_t D_ = 0, L_ = 0, V_ = 0, hc_ = 0, hc_lowrank_ = 0;
     uint32_t K_conv_ = 0, H_k_ = 0, H_v_ = 0, D_k_ = 0, D_v_ = 0, conv_dim_ = 0, v_dim_ = 0;
     uint32_t experts_ = 0, chosen_ = 0, moe_inter_ = 0, shared_inter_ = 0, inter_ = 0;
+    uint32_t Hq_ = 0, Hkv_ = 0, Hd_ = 0;
+    uint32_t idx_hq_ = 0, idx_hd_ = 0, idx_compress_ = 0, idx_budget_ = 0, block_top_k_ = 0;
+    uint32_t rotary_dim_ = 0, max_blocks_ = 0, pos_ = 0;
     uint32_t max_seq_ = 0, cap_ = 0;
     bool moe_ = false, norm_topk_ = false, tied_ = false, z_sigmoid_ = false;
+    bool has_gdn_ = false, has_qsa_ = false, attn_bias_ = false;
     float eps_ = 1e-6f;
+    double rope_scale_ = 1.0;
+    std::vector<double> inv_freq_;
     uint64_t state_bytes_ = 0;
     Matrix embed_, head_;
     std::vector<Layer> layers_;
     Buf final_hc_norm;
     Matrix final_mix_down, final_mix_up;
 
-    Buf rows_, x_emb_, h_, hc_normed_, hc_low_, hc_mix_raw_, x_sub_, hc_inj_raw_;
+    Buf rows_, rope_, idx_block_rope_;
+    Buf x_emb_, h_, hc_normed_, hc_low_, hc_mix_raw_, x_sub_, hc_inj_raw_;
     Buf qkv_proj_, qkv_, z_, bproj_, aproj_, gdn_y_, gdn_out_, sub_out_;
+    Buf q_gate_, k_proj_, v_proj_, q_rot_, attn_gate_, attn_out_, idx_qk_proj_, idx_q_rot_, idx_scores_, top_blocks_;
     Buf gate_, up_, act_;
     Buf router_, expert_ids_, expert_w_, exp_gate_, exp_up_, exp_act_, exp_out_;
     Buf sh_gate_, sh_up_, sh_act_, sh_out_, sh_logit_;

@@ -1,0 +1,67 @@
+#version 450
+// QSA indexer block pooling: mean the raw indexer keys over one complete compress_ratio block,
+// RMSNorm with (1 + w), and apply split-half partial RoPE at position b * compress_ratio.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InKRaw { float idx_k_raw[]; };
+layout(set = 0, binding = 1) readonly buffer InKNorm { float k_norm_w[]; };
+layout(set = 0, binding = 2) readonly buffer InBlockRope { float block_rope[]; };
+layout(set = 0, binding = 3) writeonly buffer OutKPool { float idx_k_pool[]; };
+
+layout(push_constant) uniform Params {
+    uint b_begin;
+    uint b_count;
+    uint compress_ratio;
+    uint idx_hd;
+    uint rotary_dim;
+    float eps;
+} p;
+
+shared float s_red[64];
+shared float s_tmp[512];
+
+void main() {
+    uint bi = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (bi >= p.b_count || p.idx_hd == 0u || p.idx_hd > 512u || p.compress_ratio == 0u ||
+        p.rotary_dim == 0u || p.rotary_dim > p.idx_hd || (p.rotary_dim & 1u) != 0u) return;
+
+    uint b = p.b_begin + bi;
+    uint first = b * p.compress_ratio;
+    float inv_c = 1.0 / float(p.compress_ratio);
+    float ss = 0.0;
+    for (uint d = tid; d < p.idx_hd; d += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < p.compress_ratio; ++j) {
+            acc += idx_k_raw[(first + j) * p.idx_hd + d];
+        }
+        float km = acc * inv_c;
+        s_tmp[d] = km;
+        ss = fma(km, km, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+
+    float tot = 0.0;
+    for (uint i = 0u; i < 64u; ++i) tot += s_red[i];
+    float inv = inversesqrt(tot / float(p.idx_hd) + p.eps);
+    for (uint d = tid; d < p.idx_hd; d += 64u) {
+        s_tmp[d] = s_tmp[d] * inv * (1.0 + k_norm_w[d]);
+    }
+    barrier();
+
+    uint dst_base = b * p.idx_hd;
+    uint half_r = p.rotary_dim >> 1u;
+    uint rope_base = bi * p.rotary_dim;
+    for (uint d = tid; d < half_r; d += 64u) {
+        float c = block_rope[rope_base + 2u * d];
+        float s = block_rope[rope_base + 2u * d + 1u];
+        float x0 = s_tmp[d];
+        float x1 = s_tmp[d + half_r];
+        idx_k_pool[dst_base + d] = x0 * c - x1 * s;
+        idx_k_pool[dst_base + d + half_r] = x1 * c + x0 * s;
+    }
+    for (uint d = p.rotary_dim + tid; d < p.idx_hd; d += 64u) {
+        idx_k_pool[dst_base + d] = s_tmp[d];
+    }
+}

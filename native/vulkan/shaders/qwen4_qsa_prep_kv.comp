@@ -1,0 +1,65 @@
+#version 450
+// KV cache prep: RMSNorm the key with (1 + w), apply split-half partial RoPE, store at start_pos + m,
+// and copy the value into the cache.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InKProj { float k_proj[]; };
+layout(set = 0, binding = 1) readonly buffer InVProj { float v_proj[]; };
+layout(set = 0, binding = 2) readonly buffer InKNorm { float k_norm_w[]; };
+layout(set = 0, binding = 3) readonly buffer InRope { float rope[]; };
+layout(set = 0, binding = 4) writeonly buffer OutKCache { float k_cache[]; };
+layout(set = 0, binding = 5) writeonly buffer OutVCache { float v_cache[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint start_pos;
+    uint Hkv;
+    uint Hd;
+    uint rotary_dim;
+    float eps;
+} p;
+
+shared float s_red[64];
+shared float s_tmp[512];
+
+void main() {
+    uint hkv = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || hkv >= p.Hkv || p.Hd == 0u || p.Hd > 512u ||
+        p.rotary_dim == 0u || p.rotary_dim > p.Hd || (p.rotary_dim & 1u) != 0u) return;
+
+    uint src_base = (m * p.Hkv + hkv) * p.Hd;
+    uint pos = p.start_pos + m;
+    uint dst_base = (pos * p.Hkv + hkv) * p.Hd;
+    float ss = 0.0;
+    for (uint d = tid; d < p.Hd; d += 64u) {
+        float v = k_proj[src_base + d];
+        ss = fma(v, v, ss);
+        v_cache[dst_base + d] = v_proj[src_base + d];
+    }
+    s_red[tid] = ss;
+    barrier();
+
+    float tot = 0.0;
+    for (uint i = 0u; i < 64u; ++i) tot += s_red[i];
+    float inv = inversesqrt(tot / float(p.Hd) + p.eps);
+    for (uint d = tid; d < p.Hd; d += 64u) {
+        s_tmp[d] = k_proj[src_base + d] * inv * (1.0 + k_norm_w[d]);
+    }
+    barrier();
+
+    uint half_r = p.rotary_dim >> 1u;
+    uint rope_base = m * p.rotary_dim;
+    for (uint d = tid; d < half_r; d += 64u) {
+        float c = rope[rope_base + 2u * d];
+        float s = rope[rope_base + 2u * d + 1u];
+        float x0 = s_tmp[d];
+        float x1 = s_tmp[d + half_r];
+        k_cache[dst_base + d] = x0 * c - x1 * s;
+        k_cache[dst_base + d + half_r] = x1 * c + x0 * s;
+    }
+    for (uint d = p.rotary_dim + tid; d < p.Hd; d += 64u) {
+        k_cache[dst_base + d] = s_tmp[d];
+    }
+}

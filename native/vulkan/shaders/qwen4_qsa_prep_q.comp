@@ -1,0 +1,62 @@
+#version 450
+// QSA attention prep: one workgroup per (query head, row). Splits q_proj output [Hq, 2, Hd] into the
+// query (RMSNorm with (1 + w), split-half partial RoPE) and the attention gate, which is copied as-is.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQGate { float q_gate[]; };
+layout(set = 0, binding = 1) readonly buffer InQNorm { float q_norm_w[]; };
+layout(set = 0, binding = 2) readonly buffer InRope { float rope[]; };
+layout(set = 0, binding = 3) writeonly buffer OutQRot { float q_rot[]; };
+layout(set = 0, binding = 4) writeonly buffer OutGate { float attn_gate[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint Hq;
+    uint Hd;
+    uint rotary_dim;
+    float eps;
+} p;
+
+shared float s_red[64];
+shared float s_tmp[512];
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || hq >= p.Hq || p.Hd == 0u || p.Hd > 512u ||
+        p.rotary_dim == 0u || p.rotary_dim > p.Hd || (p.rotary_dim & 1u) != 0u) return;
+
+    uint out_base = (m * p.Hq + hq) * p.Hd;
+    uint gate_base = ((m * p.Hq + hq) * 2u) * p.Hd;
+    float ss = 0.0;
+    for (uint d = tid; d < p.Hd; d += 64u) {
+        float v = q_gate[gate_base + d];
+        ss = fma(v, v, ss);
+        attn_gate[out_base + d] = q_gate[gate_base + p.Hd + d];
+    }
+    s_red[tid] = ss;
+    barrier();
+
+    float tot = 0.0;
+    for (uint i = 0u; i < 64u; ++i) tot += s_red[i];
+    float inv = inversesqrt(tot / float(p.Hd) + p.eps);
+    for (uint d = tid; d < p.Hd; d += 64u) {
+        s_tmp[d] = q_gate[gate_base + d] * inv * (1.0 + q_norm_w[d]);
+    }
+    barrier();
+
+    uint half_r = p.rotary_dim >> 1u;
+    uint rope_base = m * p.rotary_dim;
+    for (uint d = tid; d < half_r; d += 64u) {
+        float c = rope[rope_base + 2u * d];
+        float s = rope[rope_base + 2u * d + 1u];
+        float x0 = s_tmp[d];
+        float x1 = s_tmp[d + half_r];
+        q_rot[out_base + d] = x0 * c - x1 * s;
+        q_rot[out_base + d + half_r] = x1 * c + x0 * s;
+    }
+    for (uint d = p.rotary_dim + tid; d < p.Hd; d += 64u) {
+        q_rot[out_base + d] = s_tmp[d];
+    }
+}
