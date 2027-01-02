@@ -12,6 +12,23 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
+/// Format a single CUDA Blackwell device line for `discover`, omitting unset optional fields
+/// and unwrapping present values so raw `Option.None` / `Option.Some(...)` never appear.
+pub fn format_blackwell_discover_line(dev: bloodengine.cuda.blackwell.BlackwellDeviceInfo) -> str {
+    let isa_part = match dev.kernel_isa {
+        .Some(.Tcgen05Tmem) => ", isa=tcgen05",
+        .Some(.Sm120aWorkstation) => ", isa=sm_120a_workstation",
+        .None => "",
+    }
+    let mem_part = match dev.memory_model {
+        .Some(.CoherentHbm3eNvLinkC2C) => ", mem=HBM3e+NVLink-C2C",
+        .Some(.DiscreteHbm3e) => ", mem=HBM3e",
+        .Some(.DiscreteGddr7Pcie) => ", mem=GDDR7-PCIe",
+        .None => "",
+    }
+    "[3] CUDA Blackwell [gpu${dev.device_index}]: READY  | ${dev.name} (${dev.arch}, ${dev.sm_count} SMs, default_kv=FP8 E4M3, vram=${gib_text(dev.vram_bytes_per_gpu)}${isa_part}${mem_part})\n"
+}
+
 /// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, and the Hexagon NPU).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
@@ -54,7 +71,7 @@ pub fn format_discover_report() -> str needs {
             if dev.sku is .Some(sk) {
                 skus.push(sk)
             }
-            out.push("[3] CUDA Blackwell [gpu${dev.device_index}]: READY  | ${dev.name} (${dev.arch}, ${dev.sm_count} SMs, default_kv=FP8 E4M3, vram=${gib_text(dev.vram_bytes_per_gpu)}, isa=${dev.kernel_isa}, mem=${dev.memory_model})\n")
+            out.push(format_blackwell_discover_line(dev))
         }
         let summary = bloodengine.cuda.blackwell.classify_heterogeneous_pool(skus)
         if summary.is_heterogeneous {
