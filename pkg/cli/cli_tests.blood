@@ -1553,3 +1553,182 @@ test "the startup line shows spec off when the Metal engine turns auto off when 
         }
     }
 }
+
+test "x13: diffusion prompt family detection, ChatML/CLIP/T5/UMT5 templates, and dual-tokenizer encoding" {
+    // 1. Prompt template formatting per diffusion family
+    assert format_diffusion_prompt("flux2", "red fox", .ChatMlThink)
+        == "<|im_start|>user\nred fox<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert format_diffusion_prompt("flux2", "red fox", .ChatMl)
+        == "<|im_start|>user\nred fox<|im_end|>\n<|im_start|>assistant\n"
+    assert format_diffusion_prompt("zimage", "red fox", .ChatMlThink)
+        == "<|im_start|>user\nred fox<|im_end|>\n<|im_start|>assistant\n"
+    assert format_diffusion_prompt("magi2", "red fox", .ChatMlThink)
+        == "<|im_start|>user\nred fox<|im_end|>\n"
+    assert format_diffusion_prompt("wan", "red fox", .ChatMlThink) == "red fox"
+    assert format_diffusion_prompt("flux1", "red fox", .ChatMlThink) == "red fox"
+    assert format_diffusion_prompt("flux2", "red fox", .Plain) == "red fox"
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodengine_x13_tok_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        // 2. FLUX.2 Klein 4B directory (Qwen3 ChatML + empty think tags)
+        let flux2_dir = td.join("flux2_klein")?
+        let flux2_tok = std.path.join(flux2_dir, "tokenizer")
+        std.sys.Fs.make_dir_all(flux2_tok)?
+        std.sys.write_text(std.path.join(flux2_dir, "model_index.json"), "{\"_class_name\":\"Flux2KleinPipeline\"}")?
+        let qwen_tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"user\":872,\"assistant\":77091,\"\\u010a\":198,\"\\u010a\\u010a\":271,\"red\":10,\"fox\":11,\"\\u0120fox\":12,\"blurry\":13},\"merges\":[[\"\\u010a\",\"\\u010a\"]]},\"added_tokens\":[{\"id\":151644,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":151645,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":151667,\"content\":\"<think>\",\"special\":true},{\"id\":151668,\"content\":\"</think>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        std.sys.write_text(std.path.join(flux2_tok, "tokenizer.json"), qwen_tok_json)?
+
+        assert detect_diffusion_prompt_family(flux2_dir, "txt2img") == "flux2"
+        let f2_args = encode_diffusion_prompt_args(DiffusionPromptSpec {
+            model_dir: flux2_dir,
+            mode: "txt2img",
+            prompt: "red fox",
+            negative_prompt: "blurry",
+        })
+        assert f2_args.len() == 4u64
+        assert f2_args[0u64] == "--tokens"
+        assert f2_args[1u64].starts_with("151644,872,198,")
+        assert f2_args[1u64].ends_with(",151645,198,151644,77091,198,151667,271,151668,271")
+        assert f2_args[2u64] == "--neg-ids"
+        assert f2_args[3u64].contains(",13,")
+
+        // 3. FLUX.1 dual-tokenizer directory (CLIP-L BOS/EOS + T5-XXL EOS)
+        let flux1_dir = td.join("flux1_dev")?
+        let f1_t1 = std.path.join(flux1_dir, "tokenizer")
+        let f1_t2 = std.path.join(flux1_dir, "tokenizer_2")
+        let f1_dit = std.path.join(flux1_dir, "transformer")
+        std.sys.Fs.make_dir_all(f1_t1)?
+        std.sys.Fs.make_dir_all(f1_t2)?
+        std.sys.Fs.make_dir_all(f1_dit)?
+        std.sys.write_text(std.path.join(f1_dit, "config.json"), "{\"_class_name\":\"FluxTransformer2DModel\"}")?
+        let clip_tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"sun\":320,\"<|startoftext|>\":49406,\"<|endoftext|>\":49407},\"merges\":[]},\"added_tokens\":[{\"id\":49406,\"content\":\"<|startoftext|>\",\"special\":true},{\"id\":49407,\"content\":\"<|endoftext|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        let clip_cfg_json = "{\"bos_token\":\"<|startoftext|>\",\"eos_token\":\"<|endoftext|>\"}"
+        std.sys.write_text(std.path.join(f1_t1, "tokenizer.json"), clip_tok_json)?
+        std.sys.write_text(std.path.join(f1_t1, "tokenizer_config.json"), clip_cfg_json)?
+        let t5_tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"</s>\":1,\"sun\":71},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"</s>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        std.sys.write_text(std.path.join(f1_t2, "tokenizer.json"), t5_tok_json)?
+        std.sys.write_text(std.path.join(f1_t2, "tokenizer_config.json"), "{\"eos_token\":\"</s>\"}")?
+
+        assert detect_diffusion_prompt_family(flux1_dir, "txt2img") == "flux1"
+        let f1_args = encode_diffusion_prompt_args(DiffusionPromptSpec {
+            model_dir: flux1_dir,
+            mode: "txt2img",
+            prompt: "sun",
+            negative_prompt: "",
+        })
+        assert f1_args.len() == 4u64
+        assert f1_args[0u64] == "--tokens" && f1_args[1u64] == "49406,320,49407"
+        assert f1_args[2u64] == "--tokens-2" && f1_args[3u64] == "71,1"
+
+        // 4. Wan 2.1 video directory (UMT5 trailing EOS + negative prompt)
+        let wan_dir = td.join("wan21")?
+        let wan_tok = std.path.join(wan_dir, "tokenizer")
+        std.sys.Fs.make_dir_all(wan_tok)?
+        std.sys.write_text(std.path.join(wan_dir, "model_index.json"), "{\"_class_name\":\"WanPipeline\"}")?
+        std.sys.write_text(std.path.join(wan_tok, "tokenizer.json"), t5_tok_json)?
+        std.sys.write_text(std.path.join(wan_tok, "tokenizer_config.json"), "{\"eos_token\":\"</s>\"}")?
+
+        assert detect_diffusion_prompt_family(wan_dir, "txt2vid") == "wan"
+        let w_args = encode_diffusion_prompt_args(DiffusionPromptSpec {
+            model_dir: wan_dir,
+            mode: "txt2vid",
+            prompt: "sun",
+            negative_prompt: "sun",
+        })
+        assert w_args.len() == 4u64
+        assert w_args[0u64] == "--tokens" && w_args[1u64] == "71,1"
+        assert w_args[2u64] == "--neg-ids" && w_args[3u64] == "71,1"
+    }
+}
+
+test "x13: dispatch_native_media_cmd passes tokenized --tokens and --neg-ids to diffusion runner" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodengine_x13_dispatch_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let model_dir = td.join("flux2_model")?
+        let tok_dir = std.path.join(model_dir, "tokenizer")
+        std.sys.Fs.make_dir_all(tok_dir)?
+        std.sys.write_text(std.path.join(model_dir, "model_index.json"), "{\"_class_name\":\"Flux2Pipeline\"}")?
+        let tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"user\":872,\"assistant\":77091,\"\\u010a\":198,\"\\u010a\\u010a\":271,\"cat\":42,\"fog\":55},\"merges\":[[\"\\u010a\",\"\\u010a\"]]},\"added_tokens\":[{\"id\":151644,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":151645,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":151667,\"content\":\"<think>\",\"special\":true},{\"id\":151668,\"content\":\"</think>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        std.sys.write_text(std.path.join(tok_dir, "tokenizer.json"), tok_json)?
+
+        let cap_path = td.join("captured_args.txt")?
+        let runner = td.join("mock_x13_diffusion.sh")?
+        let body = "#!/bin/sh\n"
+        body.push("OUT=\"\"; MODE=\"\"; TOK=\"\"; NEG=\"\"; FMT=\"\"; MODEL=\"\"\n")
+        body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        body.push("  case \"$$1\" in\n")
+        body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        body.push("    --mode) MODE=\"$$2\"; shift 2 ;;\n")
+        body.push("    --tokens) TOK=\"$$2\"; shift 2 ;;\n")
+        body.push("    --neg-ids) NEG=\"$$2\"; shift 2 ;;\n")
+        body.push("    --format) FMT=\"$$2\"; shift 2 ;;\n")
+        body.push("    --model) MODEL=\"$$2\"; shift 2 ;;\n")
+        body.push("    *) shift ;;\n")
+        body.push("  esac\n")
+        body.push("done\n")
+        body.push("printf 'MODEL=%s\\nMODE=%s\\nTOK=%s\\nNEG=%s\\nFMT=%s\\n' \"$$MODEL\" \"$$MODE\" \"$$TOK\" \"$$NEG\" \"$$FMT\" > \"${cap_path}\"\n")
+        body.push("if [ \"$$MODE\" = \"txt2vid\" ]; then\n")
+        body.push("  printf '\\000\\000\\000\\024ftypisom\\000\\000\\002\\000isom' > \"$$OUT\"\n")
+        body.push("else\n")
+        body.push("  printf '\\211PNG\\015\\012\\032\\012\\000\\000\\000\\015IHDR\\000\\000\\000\\001\\000\\000\\000\\001\\010\\002\\000\\000\\000\\220\\167\\123\\336\\000\\000\\000\\000IEND\\256B\\140\\202' > \"$$OUT\"\n")
+        body.push("fi\n")
+        write_test_exec_script(runner, body)?
+
+        let .Ok(cfg) = parse_run_config(
+            ["serve", "--model", model_dir.clone(), "--diffusion-bin", runner.clone()],
+            true,
+        ) else {
+            assert false
+            return
+        }
+
+        // Request passes an API alias ("flux2") while server --model points to the real directory!
+        let rep = dispatch_native_media_cmd(cfg, .GenerateImage {
+            model: "flux2",
+            prompt: "cat",
+            negative_prompt: "fog",
+            n: 1u32,
+            width: 512u32,
+            height: 512u32,
+            steps: 4u32,
+            guidance_scale: 4.0,
+            seed: 42u64,
+            output_format: "png",
+            lora: "",
+        })
+        assert rep is .OkBytes { .. }
+        let cap = std.sys.Fs.read_text(cap_path)?
+        assert cap.contains("MODEL=${model_dir}\n")
+        assert cap.contains("MODE=txt2img\n")
+        assert cap.contains("TOK=151644,872,198,42,151645,198,151644,77091,198,151667,271,151668,271\n")
+        assert cap.contains("NEG=151644,872,198,55,151645,198,151644,77091,198,151667,271,151668,271\n")
+        assert cap.contains("FMT=png\n")
+
+        let rep_v = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "flux2",
+            prompt: "cat",
+            negative_prompt: "fog",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 5u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 7u64,
+            tiled_vae: true,
+        })
+        assert rep_v is .OkJson { .. }
+        let cap_v = std.sys.Fs.read_text(cap_path)?
+        assert cap_v.contains("MODE=txt2vid\n")
+        assert cap_v.contains("TOK=151644,872,198,42,151645,198,151644,77091,198,151667,271,151668,271\n")
+        assert cap_v.contains("NEG=151644,872,198,55,151645,198,151644,77091,198,151667,271,151668,271\n")
+    }
+}

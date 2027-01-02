@@ -276,7 +276,7 @@ native/metal/build/be_metal_diffusion --selftest
 
 Post the whole output with your machine (`X14`), also if it doesn't build.
 
-**Not there yet:** a picture from your own words. Both programs take the text as token numbers (`--tokens`), and the server doesn't turn a prompt into those. That's job `X13`.
+**In progress (`X13`):** the server now tokenizes prompts with the model's tokenizer (`--tokens` / `--tokens-2` / `--neg-ids`) and both `be_metal_diffusion` and `be_diffusion_cli` share `--model` and CLI flags; live Mac and Spark runs are still needed to confirm end-to-end draws.
 
 ### No graphics card
 
@@ -401,7 +401,7 @@ Good places to make a mark. Open an issue with a short plan first.
 | X10 | **AMD's own path (HIP / ROCm),** as an engine next to Vulkan. It starts with one kernel on an MI210; the plan is agreed in [283](https://github.com/jjang-ai/bloodengine/issues/283). | vk | busy; other AMD cards can help, ask there | Qwen4 answers correctly on an MI210, faster than through Vulkan |
 | X11 | **Phones and tablets:** the Metal engine on iPad and iPhone. | mac | open | A small model answers on the device |
 | X12 | **The NPU in Snapdragon phones** as an engine of its own. A prototype runs one small model. The plan is agreed ([270](https://github.com/jjang-ai/bloodengine/issues/270)), `discover` finds the NPU ([how](HEXAGON.md)), and its matrix multiplication is in review ([299](https://github.com/jjang-ai/bloodengine/pull/299)). | any | busy | `serve` answers a chat on the phone's NPU |
-| X13 | **Images and video from your own words.** The image and video programs on Mac and Spark take token numbers, and the server hands them the prompt as text. On a Mac it's ignored, and on a Spark the program doesn't know that setting or `--model`. Missing: turn the prompt into tokens with the model's tokenizer, and the same settings for both programs. | mac, spark; the first half on any | open | `/v1/images/generations` and `/v1/videos` draw what the prompt says, on both |
+| X13 | **Images and video from your own words.** Server-side prompt tokenization (`--tokens`, `--tokens-2`, `--neg-ids`) and shared `--model` / CLI flags (plus PNG output in `be_diffusion_cli`) are wired; missing live Mac and Spark runs confirming `/v1/images/generations` and `/v1/videos` draw from text end to end. | mac, spark | part | `/v1/images/generations` and `/v1/videos` draw what the prompt says, on both |
 | X14 | **Images and video on more machines.** First a report from an RTX 50 card with Linux ([steps](#images-and-video)), then the Windows build, then Vulkan for AMD, Intel and older NVIDIA cards. | bw, vk | open; tests need no issue first | A picture that matches a Mac's or Spark's from the same seed |
 
 ## Priority 7: server and language polish
