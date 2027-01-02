@@ -19020,6 +19020,7 @@ kernel void be_m5_nax_bf16_coop(
             std::unordered_map<std::string, std::string> gstr;
             std::unordered_map<std::string, uint64_t> gu64;
             std::unordered_map<std::string, double> gf64;
+            std::vector<uint8_t> muse_swa_pattern;
             for (size_t fi = 0; fi < gguf_files.size(); ++fi) {
                 FILE* f = fopen(gguf_files[fi].c_str(), "rb");
                 if (!f) { fprintf(stderr, "Cannot open GGUF %s\n", gguf_files[fi].c_str()); return 1; }
@@ -19030,7 +19031,16 @@ kernel void be_m5_nax_bf16_coop(
                     fread(&kl, 8, 1, f); std::string key(kl, '\0'); if (kl) fread(key.data(), 1, kl, f);
                     fread(&vt, 4, 1, f);
                     std::string sv; uint64_t uv = 0; double fv = 0.0;
-                    mtl_gguf_skip_val(f, vt, (vt == 8) ? &sv : nullptr, &uv, &fv);
+                    if (fi == 0u && (key == "muse-glimmer.attention.sliding_window_pattern" || key == "muse_glimmer.attention.sliding_window_pattern") && vt == 9u) {
+                        uint32_t et = 0; uint64_t cnt = 0;
+                        if (fread(&et, 4, 1, f) != 1 || fread(&cnt, 8, 1, f) != 1 || et != 7u || cnt == 0u || cnt > 4096u) {
+                            fprintf(stderr, "Unsupported Muse GGUF sliding-window pattern\n"); fclose(f); return 1;
+                        }
+                        muse_swa_pattern.resize(cnt);
+                        if (fread(muse_swa_pattern.data(), 1, cnt, f) != cnt) { fclose(f); return 1; }
+                    } else if (!mtl_gguf_skip_val(f, vt, (vt == 8) ? &sv : nullptr, &uv, &fv)) {
+                        fclose(f); return 1;
+                    }
                     if (fi == 0u || !gu64.count(key)) {
                         if (vt == 8) gstr[key] = sv;
                         else if (vt == 6 || vt == 12) gf64[key] = fv;
@@ -19435,18 +19445,26 @@ kernel void be_m5_nax_bf16_coop(
                     KVH = std::max(1u, (uint32_t)(ts.at("blk.0.attn_k.weight").shape[0] / HD));
                 }
             }
-            if (arch == "muse_glimmer" || arch == "muse-glimmer") {
+            const bool is_gguf_muse = (arch == "muse_glimmer" || arch == "muse-glimmer");
+            if (is_gguf_muse) {
                 is_muse = true;
                 embed_rmsnorm = true;
                 post_norm_eps = gf64.count(arch + ".attention.post_norm_rms_epsilon")
                     ? (float)gf64[arch + ".attention.post_norm_rms_epsilon"] : 1e-8f;
+                unit_off = 0u; // GGUF converter already folds weight+1 into layer norms.
+                if (!muse_swa_pattern.empty() && muse_swa_pattern.size() != L) {
+                    fprintf(stderr, "Muse GGUF SWA pattern length mismatch\n"); return 1;
+                }
+                local_theta = gf64.count(arch + ".rope.freq_base_swa") ? (float)gf64[arch + ".rope.freq_base_swa"] : theta;
+                if (gf64.count(arch + ".final_logit_softcapping")) final_softcap = (float)gf64[arch + ".final_logit_softcapping"];
             }
             if (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss") mlp_act = 5u;
             else if (arch == "ergo") mlp_act = 6u;
             if (gf64.count(arch + ".embedding_scale")) emb_scale = (float)gf64[arch + ".embedding_scale"];
             if (gf64.count(arch + ".residual_scale"))  residual_mult = (float)gf64[arch + ".residual_scale"];
             if (gf64.count(arch + ".attention.scale")) direct_attn_scale = (float)gf64[arch + ".attention.scale"];
-            if (gf64.count(arch + ".logit_scale") && gf64[arch + ".logit_scale"] > 0.0) output_mult = (float)(1.0 / gf64[arch + ".logit_scale"]);
+            if (gf64.count(arch + ".logit_scale") && gf64[arch + ".logit_scale"] > 0.0)
+                output_mult = is_gguf_muse ? (float)gf64[arch + ".logit_scale"] : (float)(1.0 / gf64[arch + ".logit_scale"]);
             id<MTLBuffer> gguf_rope_inv = nil;
             id<MTLBuffer> g4_full_rope_inv = nil;
             float gguf_rope_mscale = 1.0f;
@@ -19568,7 +19586,11 @@ kernel void be_m5_nax_bf16_coop(
             layers.resize(L);
             for (uint32_t li = 0; li < L; ++li) {
                 auto& ly = layers[li]; ly.rope_theta = theta; ly.window = swa_win;
-                if (is_gguf_gemma) {
+                if (is_gguf_muse) {
+                    const bool is_swa_ly = muse_swa_pattern.empty() ? ((li + 1u) % 4u != 0u) : (muse_swa_pattern[li] != 0u);
+                    ly.window = is_swa_ly ? swa_win : 0u;
+                    ly.rope_theta = is_swa_ly ? local_theta : 0.0f;
+                } else if (is_gguf_gemma) {
                     std::string lp_g4 = "blk." + std::to_string(li);
                     bool is_swa_ly = (arch == "gemma2") ? ((li & 1u) == 0u) : (((li + 1u) % 6u) != 0u);
                     if (is_gguf_gemma4 && ts.count(lp_g4 + ".attn_q.weight") && !ts.at(lp_g4 + ".attn_q.weight").shape.empty() && QH > 0u) {
@@ -19781,6 +19803,12 @@ kernel void be_m5_nax_bf16_coop(
                         }
                     }
                     load_mtl_matrix(dev, ts, lp + ".attn_output", H, QH * l_hd, ly.o, tot_bytes);
+                    if (is_gguf_muse) {
+                        if (!ts.count(lp + ".attn_gate.weight")) { fprintf(stderr, "Missing Muse GGUF attention gate: %s\n", lp.c_str()); return 1; }
+                        ly.gate_mode = 1u;
+                        load_mtl_matrix(dev, ts, lp + ".attn_gate", QH * l_hd, H, ly.agate, tot_bytes);
+                        if (!ly.agate.kind) { fprintf(stderr, "Could not load Muse GGUF attention gate: %s\n", lp.c_str()); return 1; }
+                    }
                     ly.attn_sinks = load_vec_f32_mtl(dev, ts, lp + ".attn_sinks.weight", tot_bytes);
                     if (!ly.attn_sinks) ly.attn_sinks = load_vec_f32_mtl(dev, ts, lp + ".attn_sink.weight", tot_bytes);
                     if (!ly.attn_sinks) ly.attn_sinks = load_vec_f32_mtl(dev, ts, lp + ".attn_sinks", tot_bytes);
