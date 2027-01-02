@@ -22923,6 +22923,11 @@ kernel void be_m5_nax_bf16_coop(
             final_norm = load_vec_f32_mtl(dev, ts, mpref + "norm.weight", tot_bytes);
             if (!final_norm) final_norm = load_vec_f32_mtl(dev, ts, mpref + "norm_f.weight", tot_bytes);
             if (!final_norm) final_norm = load_vec_f32_mtl(dev, ts, mpref + "embedding_norm.weight", tot_bytes);
+            if (is_muse && unit_off != 0u && final_norm) {
+                /* Muse stores its layer norms as weight - 1, but its last norm plain. Every pass adds 1 to both. */
+                float* fw = (float*)[final_norm contents];
+                for (uint32_t i = 0u; i < H; ++i) fw[i] -= 1.0f;
+            }
             if (is_inkling2) {
                 ink_embed_norm = load_vec_f32_mtl(dev, ts, mpref + "embed_norm.weight", tot_bytes);
                 ink_final_q    = load_vec_f32_mtl(dev, ts, mpref + "final_input.query", tot_bytes);
