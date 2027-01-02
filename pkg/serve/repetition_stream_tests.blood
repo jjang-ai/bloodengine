@@ -41,6 +41,7 @@ test "repetition-only CPU fallback streams before its final EvalLogits step" {
                     let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                         .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 159u64 },
                         .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+                        .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                         .EvalLogits { .. } => {
                             evals += 1u32
                             let lg: Vec<f32> = Vec.filled(3u64, -10.0f32)
@@ -140,6 +141,7 @@ test "repetition CPU slot remains separate from CUDA sampled group" {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 159u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .EvalLogits { session_id, .. } => {
                     cpu_session = session_id
                     evals += 1u32

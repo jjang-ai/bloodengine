@@ -1,0 +1,140 @@
+namespace bloodengine.serve
+
+/// Every mixed group has one prompt-aware CPU repetition request and two
+/// sampled GPU requests. A mocked backend verifies slot parameters and returns
+/// distinguishable tokens, so the test detects both lost grouping and wrong
+/// routing (rather than treating a successful SSE response as sufficient).
+priv fn verify_penalty_group_policy(backend: str, path: str, min_p: f32, presence: f32, frequency: f32, mixed: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":1,\"B\":2},\"merges\":[]},\"added_tokens\":[],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1", port: 0u16, model_id: "policy-regression", model_arch: "qwen2",
+        prefix_cache_mode: "off", metal_backend_name: backend.clone(),
+        max_batch_slots: 4u32, engine_batch_slots: 4u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(159u64)
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let client_fds = Vec.new_linear<std.os.Fd>()
+    let client_rx: Vec<std.bytes.Bytes> = []
+    let requests: Vec<bool> = []
+    if mixed { requests.push(true) }
+    requests.push(false)
+    requests.push(false)
+    let expected_done = requests.len().to_u32()
+    for is_rep in requests {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let settings = if is_rep {
+            "\"repetition_penalty\":2.0,\"repetition_penalty_prompt\":true"
+        } else {
+            "\"repetition_penalty\":1.0,\"min_p\":${min_p},\"presence_penalty\":${presence},\"frequency_penalty\":${frequency}"
+        }
+        let body = "{\"model\":\"policy-regression\",\"prompt\":\"AAA\",\"temperature\":0,\"max_tokens\":4,\"stream\":true,\"enable_thinking\":false,\"stream_options\":{\"include_usage\":true},${settings}}"
+        let wire = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        std.Vec.push_linear(mut client_fds, move c)
+        client_rx.push(std.bytes.Bytes.with_capacity(8192u64))
+    }
+    let groups: u32 = 0u32
+    let wrong_groups: u32 = 0u32
+    let evals: u32 = 0u32
+    let done: u32 = 0u32
+    let until = std.perf.now_ns() + 10_000_000_000u64
+    while done < expected_done && std.perf.now_ns() < until {
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 159u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .EvalLogits { .. } => {
+                evals += 1u32
+                let lg: Vec<f32> = Vec.filled(3u64, -10.0f32)
+                lg[1] = 5.0f32
+                lg[2] = 4.5f32
+                let stats = LiveStepTelemetry.zero()
+                stats.ttft_or_step_us = 1000.0
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: stats } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } },
+            .DecodeBatch { session_ids, slot_params, .. } => {
+                groups += 1u32
+                if session_ids.len() != 2u64 || slot_params.len() != 2u64 {
+                    wrong_groups += 1u32
+                }
+                for sp in slot_params {
+                    if sp.repetition_penalty != 1.0f32
+                    || std.f64.abs((sp.min_p - min_p).to_f64()) > 1.0e-6
+                    || std.f64.abs((sp.presence_penalty - presence).to_f64()) > 1.0e-6
+                    || std.f64.abs((sp.frequency_penalty - frequency).to_f64()) > 1.0e-6 {
+                        wrong_groups += 1u32
+                    }
+                }
+                let toks: Vec<i32> = []
+                for sid in session_ids { toks.push(2i32) }
+                .DecodeBatch { res: LiveDecodeBatchResult {
+                    supported: true, ok: true, sampled_supported: true, tokens: toks, stats: LiveStepTelemetry.zero(),
+                } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }, |_| .Unavailable)
+        done = 0u32
+        let ci: u64 = 0u64
+        while ci < client_fds.len() {
+            let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+            if std.text.from_utf8_lossy(client_rx[ci].view_of()).contains("data: [DONE]") { done += 1u32 }
+            ci += 1u64
+        }
+    }
+    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    srv.close()
+    assert done == expected_done
+    assert groups == 3u32 && wrong_groups == 0u32
+    // First token from the CPU sampler for each request; 3 more for repetition.
+    assert evals == (if mixed { 6u32 } else { 2u32 })
+    let i: u64 = 0u64
+    for rx in client_rx {
+        let txt = std.text.from_utf8_lossy(rx.view_of())
+        let content_key = if path == "/v1/completions" { "text" } else { "content" }
+        let said = ""
+        for piece in txt.split("\"${content_key}\":\"") {
+            if !piece.starts_with("HTTP") {
+                let end = piece.find("\"") ?? 0u64
+                said.push(piece[0u64..end])
+            }
+        }
+        assert said == (if mixed && i == 0u64 { "BAAA" } else { "ABBB" })
+        if mixed && i == 0u64 && path == "/v1/chat/completions" {
+            assert txt.contains("\"predicted_ms\":3")
+        }
+        i += 1u64
+    }
+}
+
+test "CUDA min_p presence frequency controls preserve sampled groups alongside repetition" {
+    provide { std.sys.Net.Live } {
+        for backend in ["CUDA Spark V2", "GB10", "cuda-blackwell"] {
+            for path in ["/v1/completions", "/v1/chat/completions"] {
+                verify_penalty_group_policy(backend, path, 0.2f32, 0.0f32, 0.0f32, true)?
+                verify_penalty_group_policy(backend, path, 0.0f32, 0.4f32, 0.0f32, true)?
+                verify_penalty_group_policy(backend, path, 0.0f32, 0.0f32, 0.3f32, true)?
+                verify_penalty_group_policy(backend, path, 0.2f32, 0.4f32, 0.3f32, true)?
+                verify_penalty_group_policy(backend, path, 0.2f32, -0.4f32, -0.3f32, true)?
+            }
+        }
+    }
+}
+
+test "two min_p chats preserve the CUDA sampled group without repetition" {
+    provide { std.sys.Net.Live } {
+        verify_penalty_group_policy("CUDA Spark V2", "/v1/chat/completions", 0.2f32, 0.0f32, 0.0f32, false)?
+    }
+}

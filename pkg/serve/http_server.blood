@@ -15538,9 +15538,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         greedy_sids.push(rt.session_id)
                         greedy_last_toks.push(rt.last_tok)
                     }
-                    // A slot using EvalLogits must not silently join a GPU-sampled
-                    // group: CPU repetition sampling may include the prompt history.
-                    if !rt.try_logits_hook && !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
+                    // Preserve the CPU repetition sampler's prompt-history semantics.
+                    // Other supported sampling controls (min_p, presence/frequency
+                    // penalties) can still use the existing shared GPU step.
+                    let cpu_repetition = rt.try_logits_hook && rt.parsed.validated_sampling.repetition_penalty != 1.0f32
+                    if !cpu_repetition && !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
                         let has_pen_i = rt.parsed.presence_penalty != 0.0
                             || rt.parsed.frequency_penalty != 0.0
                             || (rt.parsed.repetition_penalty != 0.0 && rt.parsed.repetition_penalty != 1.0)
