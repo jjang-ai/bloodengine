@@ -13762,7 +13762,7 @@ static size_t spark_frontier_kv_delta_bytes(const be_engine* e, uint32_t row_cou
             if (L.d_v_cache) total += static_cast<size_t>(row_count) * kv_d;
             if (L.d_k_scale) total += static_cast<size_t>(row_count) * kv_s;
             if (L.d_v_scale) total += static_cast<size_t>(row_count) * kv_s;
-            if (L.d_idx_k_cache_f32) total += static_cast<size_t>(row_count) * rt->idx_hd * sizeof(float);
+            // The raw index keys of a partial block are in the compact tail, as spark_state_tail_bytes counts them.
         }
     } else if (e->frontier_kind == 2u && e->hy41_rt) {
         namespace hy = bloodengine::spark::hy41;
@@ -13900,7 +13900,6 @@ static bool spark_copy_frontier_kv_delta(
             if (L.d_v_cache && !xfer_rows(L.d_v_cache, kv_d, false, is_bf16)) return false;
             if (L.d_k_scale && !xfer_rows(L.d_k_scale, kv_s, true,  false))   return false;
             if (L.d_v_scale && !xfer_rows(L.d_v_scale, kv_s, true,  false))   return false;
-            if (L.d_idx_k_cache_f32 && !xfer_rows(L.d_idx_k_cache_f32, rt->idx_hd * sizeof(float), true, false)) return false;
         }
     } else if (e->frontier_kind == 2u && e->hy41_rt) {
         namespace hy = bloodengine::spark::hy41;
@@ -14048,14 +14047,26 @@ static bool spark_copy_frontier_compact_tail(
         if (!restore && rt->ple.active) rt->ple.sync_hist_from_gpu(e->stream);
         const size_t gdn_cb = static_cast<size_t>(rt->gdn_conv_dim) * (rt->gdn_conv_k - 1u) * sizeof(float);
         const size_t gdn_sb = static_cast<size_t>(rt->gdn_hv) * rt->gdn_dk * rt->gdn_dv * sizeof(float);
-        const uint32_t idx_blks = seq_len / rt->idx_block_size;
+        if (rt->idx_block_size == 0u) return false;
+        const uint32_t idx_blks       = seq_len / rt->idx_block_size;
+        const uint32_t idx_tail_start = idx_blks * rt->idx_block_size;
+        if (!restore) {
+            for (const auto& L : rt->layers) {
+                if (L.is_qsa && L.d_idx_k_cache_f32 && L.idx_pooled_done != idx_blks) return false;
+            }
+        }
         for (auto& L : rt->layers) {
             if (!L.is_qsa) {
                 if (L.d_gdn_conv_st && !xfer_dev(L.d_gdn_conv_st, gdn_cb, true, false)) return false;
                 if (L.d_gdn_ssm_st  && !xfer_dev(L.d_gdn_ssm_st,  gdn_sb, true, false)) return false;
             } else {
+                if (L.d_idx_k_cache_f32) {
+                    if (!xfer_dev(L.d_idx_k_cache_f32 + static_cast<size_t>(idx_tail_start) * rt->idx_hd,
+                                  static_cast<size_t>(seq_len - idx_tail_start) * rt->idx_hd * sizeof(float), true, false)) return false;
+                    if (restore) L.idx_raw_valid_from = idx_tail_start;
+                }
                 if (!xfer_pod(&L.idx_pooled_done, sizeof(uint32_t))) return false;
-                if (restore && L.idx_pooled_done > idx_blks) return false;
+                if (restore && (L.d_idx_k_cache_f32 ? (L.idx_pooled_done != idx_blks) : (L.idx_pooled_done > idx_blks))) return false;
                 if (L.d_idx_k_pool && !xfer_dev(L.d_idx_k_pool, static_cast<size_t>(idx_blks) * rt->idx_hd * sizeof(float), true, false)) return false;
             }
         }
@@ -14069,7 +14080,7 @@ static bool spark_copy_frontier_compact_tail(
         }
         uint32_t has_h4 = rt->has_prev_h4 ? 1u : 0u;
         if (!xfer_pod(&rt->last_h4_pos, sizeof(uint32_t)) || !xfer_pod(&has_h4, sizeof(uint32_t))) return false;
-        if (restore) { rt->has_prev_h4 = (has_h4 != 0u); rt->mtp.kv_len = 0u; rt->mtp.engaged = false; }
+        if (restore) { rt->has_prev_h4 = (has_h4 != 0u); rt->mtp.kv_len = 0u; rt->mtp.kv_valid_start = seq_len; rt->mtp.engaged = false; }
         if (rt->d_last_h4 && !xfer_dev(rt->d_last_h4, static_cast<size_t>(rt->hc_flat) * sizeof(float), true, false)) return false;
     } else if (e->frontier_kind == 2u && e->hy41_rt) {
         namespace hy = bloodengine::spark::hy41;
