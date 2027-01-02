@@ -33,7 +33,9 @@ struct Qwen4Runtime {
     float keys[max_seq]{}, pool[max_seq/idx_block_size]{};
     struct Layer {
         bool is_qsa=false;
+        bool has_indexer=false;
         unsigned idx_pooled_done=0;
+        unsigned idx_raw_valid_from=0;
         float *d_gdn_conv_st=nullptr, *d_gdn_ssm_st=nullptr;
         float *d_idx_k_cache_f32=nullptr, *d_idx_k_pool=nullptr;
         void *d_k_cache=nullptr, *d_v_cache=nullptr, *d_k_scale=nullptr, *d_v_scale=nullptr;
@@ -63,6 +65,7 @@ struct Qwen4Runtime {
         layers[0].d_gdn_conv_st=&conv;
         layers[0].d_gdn_ssm_st=&state;
         layers[1].is_qsa=true;
+        layers[1].has_indexer=true;
         layers[1].d_idx_k_cache_f32=keys;
         layers[1].d_idx_k_pool=pool;
         ple.d_conv_st=&tail;
@@ -76,9 +79,19 @@ struct Qwen4Runtime {
         state=last=conv=tail=0;
         ple.hist={};
         layers[1].idx_pooled_done=mtp.layers[0].idx_pooled_done=mtp.kv_len=0;
+        layers[1].idx_raw_valid_from=mtp.layers[0].idx_raw_valid_from=0;
         has_prev_h4=false;
     }
     void free_gpu() { free_snap_gpu(); }
+    bool idx_rewind_blocked(uint32_t pos) const noexcept {
+        if (pos == 0u) return false;
+        if (idx_block_size == 0u) return true;
+        const uint32_t blk_start = (pos / idx_block_size) * idx_block_size;
+        for (const auto& L : layers) {
+            if (L.is_qsa && L.has_indexer && blk_start < L.idx_raw_valid_from) return true;
+        }
+        return false;
+    }
     bool has_native_spec() const { return mtp.loaded; }
     template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
     template <class... A> bool generate_dflash2_spec_step(A&&...) { return false; }

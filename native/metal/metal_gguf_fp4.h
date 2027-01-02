@@ -5073,7 +5073,114 @@ kernel void be_m_moe_fp4_micro_dn(
     }
 }
 
-/* 3b2. MXFP8 (E4M3 + UE8M0 gs=32) 3D MoE Gate+Up+Act & Down+Combine (M>=1, 0 B alloca, 16B coalesced uint4 loads!) */
+/* 3b1b. Strided-Slot Offload FP4 (MXFP4/NVFP4) 1-row/SG Micro Kernels (0-ULP bit-exact with be_m_moe_fp4_micro_{gu,dn}!) */
+struct GfMoeOffFp4P {
+    ulong slot_stride; ulong off_w0; ulong off_s0; ulong off_w1; ulong off_s1;
+    uint top_k; uint N; uint K; uint bits; uint ak;
+    float rsc; uint has_sh; uint has_sg; uint pad;
+};
+kernel void be_m_moe_offload_fp4_micro_gu(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *g_gm [[buffer(1)]],
+    device const float *u_gm [[buffer(2)]],
+    device const int *moe_slots [[buffer(3)]],
+    device const int *top_ids [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device float *act [[buffer(6)]],
+    constant GfMoeOffFp4P &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, gslot = tgid.y;
+    if (row >= p.N) return;
+    uint m_tok = gslot / p.top_k;
+    uint sid = uint(max(moe_slots[gslot], 0));
+    uint ex = uint(max(top_ids[gslot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    bool is_nv = (p.bits != 0u);
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    device const uint4 *gw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w0)) + ulong(row) * (p.K >> 3u));
+    device const uint4 *uw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w1)) + ulong(row) * (p.K >> 3u));
+    device const uint8_t *gs = pool + sb + p.off_s0 + ulong(row) * gpr;
+    device const uint8_t *us = pool + sb + p.off_s1 + ulong(row) * gpr;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m_tok) * p.K);
+    float ag = 0.0f, au = 0.0f;
+    for (uint i = lane; i < n32; i += 32u) {
+        float4 xv0 = x4[i * 8u + 0u], xv1 = x4[i * 8u + 1u], xv2 = x4[i * 8u + 2u], xv3 = x4[i * 8u + 3u];
+        float4 xv4 = x4[i * 8u + 4u], xv5 = x4[i * 8u + 5u], xv6 = x4[i * 8u + 6u], xv7 = x4[i * 8u + 7u];
+        #define GF_OFF_MFP4_D(W_P, S_P, A) do { \
+            uint4 q = (W_P)[i]; \
+            float sca = is_nv ? gf_fp8_e4m3((S_P)[i * 2u]) : gf_ue8m0((S_P)[i]); \
+            float scb = is_nv ? gf_fp8_e4m3((S_P)[i * 2u + 1u]) : sca; \
+            float d0 = dot(gf_e2m1x4_to_f4(q.x), xv0) + dot(gf_e2m1x4_to_f4(q.x >> 16u), xv1) \
+                     + dot(gf_e2m1x4_to_f4(q.y), xv2) + dot(gf_e2m1x4_to_f4(q.y >> 16u), xv3); \
+            float d1 = dot(gf_e2m1x4_to_f4(q.z), xv4) + dot(gf_e2m1x4_to_f4(q.z >> 16u), xv5) \
+                     + dot(gf_e2m1x4_to_f4(q.w), xv6) + dot(gf_e2m1x4_to_f4(q.w >> 16u), xv7); \
+            (A) = fma(d0, sca, fma(d1, scb, (A))); \
+        } while (0)
+        GF_OFF_MFP4_D(gw, gs, ag);
+        GF_OFF_MFP4_D(uw, us, au);
+        #undef GF_OFF_MFP4_D
+    }
+    ag = simd_sum(ag) * g_gm[ex];
+    au = simd_sum(au) * u_gm[ex];
+    if (lane == 0u) act[ulong(gslot) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_moe_offload_fp4_micro_dn(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *d_gm [[buffer(1)]],
+    device const int *moe_slots [[buffer(2)]],
+    device const int *top_ids [[buffer(3)]],
+    device const float *top_w [[buffer(4)]],
+    device const float *act [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    device const float *sh_out [[buffer(7)]],
+    device const float *sh_gate [[buffer(8)]],
+    constant GfMoeOffFp4P &p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m_tok = tgid.y;
+    if (row >= p.N) return;
+    bool is_nv = (p.bits != 0u);
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    float tot = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+        uint gslot = m_tok * p.top_k + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot] * d_gm[ex];
+        ulong sb = ulong(sid) * p.slot_stride;
+        device const uint4 *dw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w0)) + ulong(row) * (p.K >> 3u));
+        device const uint8_t *ds = pool + sb + p.off_s0 + ulong(row) * gpr;
+        device const float4 *x4 = (device const float4 *)(act + ulong(gslot) * p.K);
+        float acc = 0.0f;
+        for (uint i = lane; i < n32; i += 32u) {
+            uint4 q = dw[i];
+            float sca = is_nv ? gf_fp8_e4m3(ds[i * 2u]) : gf_ue8m0(ds[i]);
+            float scb = is_nv ? gf_fp8_e4m3(ds[i * 2u + 1u]) : sca;
+            float d0 = dot(gf_e2m1x4_to_f4(q.x), x4[i*8u+0u]) + dot(gf_e2m1x4_to_f4(q.x >> 16u), x4[i*8u+1u])
+                     + dot(gf_e2m1x4_to_f4(q.y), x4[i*8u+2u]) + dot(gf_e2m1x4_to_f4(q.y >> 16u), x4[i*8u+3u]);
+            float d1 = dot(gf_e2m1x4_to_f4(q.z), x4[i*8u+4u]) + dot(gf_e2m1x4_to_f4(q.z >> 16u), x4[i*8u+5u])
+                     + dot(gf_e2m1x4_to_f4(q.w), x4[i*8u+6u]) + dot(gf_e2m1x4_to_f4(q.w >> 16u), x4[i*8u+7u]);
+            acc = fma(d0, sca, fma(d1, scb, acc));
+        }
+        tot = fma(simd_sum(acc), ew, tot);
+    }
+    if (lane == 0u) {
+        float val = tot * p.rsc;
+        if (p.has_sh != 0u) {
+            float sh = sh_out[ulong(m_tok) * p.N + row];
+            val += (p.has_sg != 0u) ? (gf_sigmoid(sh_gate[m_tok]) * sh) : sh;
+        }
+        out[ulong(m_tok) * p.N + row] = val;
+    }
+}
 kernel void be_m_moe_mxfp8_gu(
     device const uint *gq [[buffer(0)]], device const uint8_t *gs_b [[buffer(1)]],
     device const uint *uq [[buffer(2)]], device const uint8_t *us_b [[buffer(3)]],
@@ -5929,6 +6036,123 @@ kernel void be_m_moe_gguf_dn(
             }
         }
         tot = fma(simd_sum(acc), ew, tot);
+    }
+    if (lane == 0u) {
+        float val = tot * p.rsc;
+        if (p.has_sh != 0u) {
+            float sh = sh_out[ulong(m_tok) * p.N + row];
+            val += (p.has_sg != 0u) ? (gf_sigmoid(sh_gate[m_tok]) * sh) : sh;
+        }
+        out[ulong(m_tok) * p.N + row] = val;
+    }
+}
+
+/* 3d2. Strided-Slot Universal SSD-Offloaded GGUF MoE Gate+Up+Act & Down+Combine
+ *      (exact 0-ULP parity across ALL 24 GGUF codecs via FC_DEQ_KIND, supports interleaved gpt-oss & per-expert biases!) */
+inline float gf_off_act_mul(float g, float u, uint ak) {
+    if (ak == 1u) {
+        float gc = clamp(g, -15.0f, 15.0f);
+        float inner = clamp(0.7978845608028654f * (gc + 0.044715f * gc * gc * gc), -15.0f, 15.0f);
+        return 0.5f * g * (1.0f + metal::precise::tanh(inner)) * u;
+    }
+    if (ak == 2u) {
+        float gc = min(g, 10.0f);
+        return (gc * gf_sigmoid(gc)) * clamp(u, -10.0f, 10.0f);
+    }
+    if (ak == 3u) return min(g * gf_sigmoid(g), 10.0f) * clamp(u, -10.0f, 10.0f);
+    if (ak == 4u) {
+        float gc = min(g, 20.0f);
+        return (gc * gf_sigmoid(gc)) * clamp(u, -20.0f, 20.0f);
+    }
+    if (ak == 5u) { /* GPT-OSS clamp-7 QuickGELU/SwiGLU */
+        float cg = min(g, 7.0f);
+        float cu = clamp(u, -7.0f, 7.0f);
+        return cg * gf_sigmoid(1.702f * cg) * (cu + 1.0f);
+    }
+    if (ak == 6u) {
+        float r = max(g, 0.0f);
+        return (r * r) * u;
+    }
+    if (ak == 7u) return min(g * gf_sigmoid(g), 4.0f) * clamp(u, -4.0f, 4.0f);
+    return (g * gf_sigmoid(g)) * u;
+}
+
+struct GfMoeOffP {
+    ulong slot_stride; ulong off_w0; ulong off_w1;
+    uint top_k; uint N; uint K; uint bsz_row; uint ak;
+    uint interleaved; uint has_gb; uint has_ub; uint has_db;
+    float rsc; uint has_sh; uint has_sg; uint pad;
+};
+
+kernel void be_m_moe_offload_gu_gguf(
+    device const uint8_t *pool [[buffer(0)]],
+    device const int *moe_slots [[buffer(1)]],
+    device const int *top_ids [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const float *gbias [[buffer(4)]],
+    device const float *ubias [[buffer(5)]],
+    device float *act [[buffer(6)]],
+    constant GfMoeOffP &p [[buffer(7)]],
+    device const GfIqGrids *iq_gr [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, gslot = tgid.y;
+    if (row >= p.N) return;
+    uint m_tok = gslot / p.top_k;
+    uint sid = uint(max(moe_slots[gslot], 0));
+    uint ex  = uint(max(top_ids[gslot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    device const uint8_t *gb = (p.interleaved != 0u)
+        ? (pool + sb + p.off_w0 + ulong(2u * row) * p.bsz_row)
+        : (pool + sb + p.off_w0 + ulong(row) * p.bsz_row);
+    device const uint8_t *ub = (p.interleaved != 0u)
+        ? (pool + sb + p.off_w0 + ulong(2u * row + 1u) * p.bsz_row)
+        : (pool + sb + p.off_w1 + ulong(row) * p.bsz_row);
+    device const float *xr = x + ulong(m_tok) * p.K;
+    float ag = 0.0f, au = 0.0f;
+    gf_moe_gguf_dot_fc(FC_DEQ_KIND, gb, ub, true, iq_gr, xr, p.K, lane, ag, au);
+    ag = simd_sum(ag);
+    au = simd_sum(au);
+    if (lane == 0u) {
+        if (p.has_gb != 0u) ag += gbias[ulong(ex) * p.N + row];
+        if (p.has_ub != 0u) au += ubias[ulong(ex) * p.N + row];
+        act[ulong(gslot) * p.N + row] = gf_off_act_mul(ag, au, p.ak);
+    }
+}
+
+kernel void be_m_moe_offload_dn_gguf(
+    device const uint8_t *pool [[buffer(0)]],
+    device const int *moe_slots [[buffer(1)]],
+    device const int *top_ids [[buffer(2)]],
+    device const float *top_w [[buffer(3)]],
+    device const float *act [[buffer(4)]],
+    device const float *dbias [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    device const float *sh_out [[buffer(7)]],
+    device const float *sh_gate [[buffer(8)]],
+    constant GfMoeOffP &p [[buffer(9)]],
+    device const GfIqGrids *iq_gr [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m_tok = tgid.y;
+    if (row >= p.N) return;
+    float tot = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+        uint gslot = m_tok * p.top_k + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex  = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot];
+        device const uint8_t *db = pool + ulong(sid) * p.slot_stride + p.off_w0 + ulong(row) * p.bsz_row;
+        device const float *xr = act + ulong(gslot) * p.K;
+        float acc = 0.0f, dummy = 0.0f;
+        gf_moe_gguf_dot_fc(FC_DEQ_KIND, db, db, false, iq_gr, xr, p.K, lane, acc, dummy);
+        float dv = simd_sum(acc);
+        if (p.has_db != 0u) dv += dbias[ulong(ex) * p.N + row];
+        tot = fma(dv, ew, tot);
     }
     if (lane == 0u) {
         float val = tot * p.rsc;
@@ -12934,6 +13158,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_ple_gguf_vram_hash_gather = nil;
     id<MTLComputePipelineState> p_moe_fp4_gu = nil;
     id<MTLComputePipelineState> p_moe_fp4_dn = nil;
+    id<MTLComputePipelineState> p_moe_off_fp4_micro_gu = nil;
+    id<MTLComputePipelineState> p_moe_off_fp4_micro_dn = nil;
     id<MTLComputePipelineState> p_moe_mxfp8_gu = nil;
     id<MTLComputePipelineState> p_moe_mxfp8_dn = nil;
     id<MTLComputePipelineState> p_moe_gguf_gu = nil;
@@ -13002,6 +13228,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_m3_moe_dn_gguf[44] = {nil};
     id<MTLComputePipelineState> p_m5_moe_gu_gguf[44] = {nil};
     id<MTLComputePipelineState> p_m5_moe_dn_gguf[44] = {nil};
+    id<MTLComputePipelineState> p_moe_off_gu_gguf_fc[44] = {nil};
+    id<MTLComputePipelineState> p_moe_off_dn_gguf_fc[44] = {nil};
     id<MTLComputePipelineState> p_moe_gguf_unsort_comb = nil;
 
     /* Wave 29E: Universal M3.2 h8x8 (32x64 & 64x64), Universal 0-ULP Verify16,
@@ -13134,6 +13362,18 @@ struct MetalGgufFp4Engine {
         if (idx == 0u) return p_moe_gguf_dn;
         if (!p_moe_gguf_dn_fc[idx]) p_moe_gguf_dn_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_dn", idx);
         return p_moe_gguf_dn_fc[idx] ? p_moe_gguf_dn_fc[idx] : p_moe_gguf_dn;
+    }
+    id<MTLComputePipelineState> get_m_moe_offload_gu_gguf(uint32_t gt) {
+        uint32_t idx = (gt > 0u && gt < 44u) ? gt : 0u;
+        if (idx == 0u) return nil;
+        if (!p_moe_off_gu_gguf_fc[idx]) p_moe_off_gu_gguf_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_offload_gu_gguf", idx);
+        return p_moe_off_gu_gguf_fc[idx];
+    }
+    id<MTLComputePipelineState> get_m_moe_offload_dn_gguf(uint32_t gt) {
+        uint32_t idx = (gt > 0u && gt < 44u) ? gt : 0u;
+        if (idx == 0u) return nil;
+        if (!p_moe_off_dn_gguf_fc[idx]) p_moe_off_dn_gguf_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_offload_dn_gguf", idx);
+        return p_moe_off_dn_gguf_fc[idx];
     }
     id<MTLComputePipelineState> get_m3_moe_gu_gguf(uint32_t gt) {
         uint32_t idx = (gt < 44u) ? gt : 0u;
@@ -13395,6 +13635,8 @@ struct MetalGgufFp4Engine {
         p_ple_gguf_vram_hash_gather = mk("be_m_ple_gguf_vram_hash_gather");
         p_moe_fp4_gu       = mk("be_m_moe_fp4_micro_gu");
         p_moe_fp4_dn       = mk("be_m_moe_fp4_micro_dn");
+        p_moe_off_fp4_micro_gu = mk("be_m_moe_offload_fp4_micro_gu");
+        p_moe_off_fp4_micro_dn = mk("be_m_moe_offload_fp4_micro_dn");
         p_moe_mxfp8_gu     = mk("be_m_moe_mxfp8_gu");
         p_moe_mxfp8_dn     = mk("be_m_moe_mxfp8_dn");
         p_moe_gguf_gu      = mk_fc("be_m_moe_gguf_gu", 0u);
@@ -13527,7 +13769,7 @@ struct MetalGgufFp4Engine {
         uint32_t kind, uint32_t ext_gt, uint32_t N, uint32_t K,
         id<MTLBuffer> w_buf, id<MTLBuffer> iq_grids_buf, id<MTLBuffer> bias_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
-        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out)
+        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, NSUInteger w_off = 0u)
     {
         if (!enc || !w_buf || !x || !y || M == 0u || N == 0u || K == 0u) return false;
         const uint32_t gt = be_gguf_kind_to_gt(kind, ext_gt);
@@ -13554,7 +13796,7 @@ struct MetalGgufFp4Engine {
                 v29e_xq_enc_ = nil;
                 BeGfNaxDenseP dp = { M, N, K, gt, bsz_row, hb };
                 [enc setComputePipelineState:pv];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                 [enc setBuffer:b_v29e_xq_ offset:0 atIndex:2]; [enc setBuffer:b_v29e_xm32_ offset:0 atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -13583,11 +13825,11 @@ struct MetalGgufFp4Engine {
                 if (psk4) {
                     [enc setComputePipelineState:psk4];
                     if (needs_iq) {
-                        [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                        [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                         [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                         [enc setBytes:&fp length:sizeof(fp) atIndex:4];
                     } else {
-                        [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                        [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                         [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                     }
                     [enc dispatchThreadgroups:MTLSizeMake((N + 1u) / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -13617,11 +13859,11 @@ struct MetalGgufFp4Engine {
             if (pfast) {
                 [enc setComputePipelineState:pfast];
                 if (needs_iq) {
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                     [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
                 } else {
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                     [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                 }
                 [enc dispatchThreadgroups:MTLSizeMake((N + rpt - 1u) / rpt, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
@@ -13638,38 +13880,38 @@ struct MetalGgufFp4Engine {
             if (gt == 12u && p_gguf_verify16_q4k) {
                 fp.bits = 8u;
                 [enc setComputePipelineState:p_gguf_verify16_q4k];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else if (gt == 14u && p_gguf_verify16_q6k) {
                 fp.bits = 10u;
                 [enc setComputePipelineState:p_gguf_verify16_q6k];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else if (gt == 8u && p_gguf_verify16_q8_0) {
                 fp.bits = 7u; fp.gs = 32u;
                 [enc setComputePipelineState:p_gguf_verify16_q8_0];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else if (gt == 23u && p_gguf_verify16_iq4xs) {
                 fp.bits = 23u;
                 [enc setComputePipelineState:p_gguf_verify16_iq4xs];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else if (gt == 13u && p_gguf_verify16_q5k) {
                 fp.bits = 13u;
                 [enc setComputePipelineState:p_gguf_verify16_q5k];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else if ((gt == 2u || gt == 20u) && p_gguf_verify16_iq4nl) {
                 fp.bits = (gt == 20u) ? 1u : 0u; fp.gs = 32u;
                 [enc setComputePipelineState:p_gguf_verify16_iq4nl];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
             } else {
                 id<MTLComputePipelineState> pu = get_verify16_univ(gt);
                 if (!pu) return false;
                 [enc setComputePipelineState:pu];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&fp length:sizeof(fp) atIndex:4];
             }
@@ -13706,7 +13948,7 @@ struct MetalGgufFp4Engine {
                     }
                     BeGfNaxDenseP dp = { M, N, K, gt, bsz_row, hb | 2u };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                     [enc setBuffer:b_v29e_xq_ offset:0 atIndex:2]; [enc setBuffer:b_v29e_xsc_ offset:0 atIndex:3];
                     [enc setBuffer:b_v29e_ocol_ offset:0 atIndex:4]; [enc setBuffer:b_v29e_oval_ offset:0 atIndex:5];
                     [enc setBuffer:bi_use offset:0 atIndex:6]; [enc setBuffer:y offset:y_off atIndex:7];
@@ -13736,7 +13978,7 @@ struct MetalGgufFp4Engine {
                     }
                     BeGfNaxDenseP dp = { M, N, K, gt, bsz_row, hb };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                     [enc setBuffer:b_v29e_xq_ offset:0 atIndex:2]; [enc setBuffer:b_v29e_xm32_ offset:0 atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -13756,7 +13998,7 @@ struct MetalGgufFp4Engine {
                 const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
                 struct { uint32_t M, N, K, bsz_row, p2; } xp = { M, N, K, bsz_row, hb | (sw_log << 8u) };
                 [enc setComputePipelineState:p_m3_q8_0_xh_64x64];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:b_m3_xh_ offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:b_m3_xh_ offset:0 atIndex:1];
                 [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&xp length:sizeof(xp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1)
@@ -13771,7 +14013,7 @@ struct MetalGgufFp4Engine {
                     const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
                     struct { uint32_t M, N, K, gt, bsz_row, p2; } xp = { M, N, K, gt, bsz_row, hb | (sw_log << 8u) };
                     [enc setComputePipelineState:pxh];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                     [enc setBuffer:b_m3_xh_ offset:0 atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                     [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&xp length:sizeof(xp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1)
@@ -13786,7 +14028,7 @@ struct MetalGgufFp4Engine {
                 const uint32_t bm = use_64 ? 64u : 32u;
                 BeGfM3V29eP mp = { M, N, K, gt, bsz_row, hb };
                 [enc setComputePipelineState:pl];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&mp length:sizeof(mp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + bm - 1u) / bm, 1)
@@ -13804,7 +14046,7 @@ struct MetalGgufFp4Engine {
         uint32_t N, uint32_t K, uint32_t act_kind,
         id<MTLBuffer> wg, id<MTLBuffer> wu,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> act, NSUInteger act_off,
-        uint32_t M, bool allow_x_cache)
+        uint32_t M, bool allow_x_cache, NSUInteger wg_off = 0u, NSUInteger wu_off = 0u)
     {
         if (has_m5_nax || !enc || !wg || !wu || !x || !act || M < 17u || N == 0u || K == 0u || (K & 31u) != 0u) return false;
         if (!p_m3_fgu_q8_0_xh_64x32 || !prepare_m3_xh(enc, is_conc, x, x_off, M, K, allow_x_cache)) return false;
@@ -13813,7 +14055,7 @@ struct MetalGgufFp4Engine {
         const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
         struct { uint32_t M, N, K, bsz_row, p2; } xp = { M, N, K, bsz_row, (act_kind & 0xFFu) | (sw_log << 8u) };
         [enc setComputePipelineState:p_m3_fgu_q8_0_xh_64x32];
-        [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+        [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
         [enc setBuffer:b_m3_xh_ offset:0 atIndex:2]; [enc setBuffer:act offset:act_off atIndex:3];
         [enc setBytes:&xp length:sizeof(xp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1)
@@ -13827,12 +14069,12 @@ struct MetalGgufFp4Engine {
         uint32_t kind, uint32_t ext_gt, uint32_t N, uint32_t K, uint32_t act_kind,
         id<MTLBuffer> wg, id<MTLBuffer> wu, id<MTLBuffer> iq_grids_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> act, NSUInteger act_off,
-        uint32_t M, bool allow_x_cache)
+        uint32_t M, bool allow_x_cache, NSUInteger wg_off = 0u, NSUInteger wu_off = 0u)
     {
         if (has_m5_nax || !enc || !wg || !wu || !x || !act || M < 17u || N == 0u || K == 0u) return false;
         const uint32_t gt = be_gguf_kind_to_gt(kind, ext_gt);
         if (gt == 0u || !gguf_k_aligned(gt, K) || (K & 31u) != 0u) return false;
-        if (gt == 8u) return try_dispatch_fgu_m3_q8_0(enc, is_conc, N, K, act_kind, wg, wu, x, x_off, act, act_off, M, allow_x_cache);
+        if (gt == 8u) return try_dispatch_fgu_m3_q8_0(enc, is_conc, N, K, act_kind, wg, wu, x, x_off, act, act_off, M, allow_x_cache, wg_off, wu_off);
         const uint32_t bsz_row = be_gguf_row_bytes(gt, K);
         if (bsz_row == 0u) return false;
         id<MTLComputePipelineState> pl = get_m3_gguf_fgu_xh_64x32(gt);
@@ -13842,7 +14084,7 @@ struct MetalGgufFp4Engine {
         const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
         struct { uint32_t M, N, K, gt, bsz_row, p2; } xp = { M, N, K, gt, bsz_row, (act_kind & 0xFFu) | (sw_log << 8u) };
         [enc setComputePipelineState:pl];
-        [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+        [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
         [enc setBuffer:iq_use offset:0 atIndex:2]; [enc setBuffer:b_m3_xh_ offset:0 atIndex:3];
         [enc setBuffer:act offset:act_off atIndex:4]; [enc setBytes:&xp length:sizeof(xp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1)
@@ -13856,7 +14098,7 @@ struct MetalGgufFp4Engine {
         uint32_t kind, uint32_t ext_gt, uint32_t N, uint32_t K, uint32_t act_kind,
         id<MTLBuffer> wg, id<MTLBuffer> wu, id<MTLBuffer> iq_grids_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> act, NSUInteger act_off,
-        uint32_t M)
+        uint32_t M, NSUInteger wg_off = 0u, NSUInteger wu_off = 0u)
     {
         if (!has_m5_nax || !enc || !wg || !wu || !x || !act || M < 128u || N == 0u || K == 0u || (K & 63u) != 0u) return false;
         if ((uint64_t)N * (uint64_t)K < 2000000ULL || p_nax_gguf_quant_row_kl == nil) return false;
@@ -13886,7 +14128,7 @@ struct MetalGgufFp4Engine {
         const uint32_t bm = use_bm128 ? 128u : 64u;
         BeGfNaxDenseP dp = { M, N, K, gt, bsz_row, 2u | ((act_kind & 0xFFu) << 8u) };
         [enc setComputePipelineState:pl];
-        [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+        [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
         [enc setBuffer:iq_use offset:0 atIndex:2];
         [enc setBuffer:b_v29e_xq_ offset:0 atIndex:3]; [enc setBuffer:b_v29e_xsc_ offset:0 atIndex:4];
         [enc setBuffer:b_v29e_ocol_ offset:0 atIndex:5]; [enc setBuffer:b_v29e_oval_ offset:0 atIndex:6];
@@ -13908,7 +14150,7 @@ struct MetalGgufFp4Engine {
         id<MTLBuffer> gw, id<MTLBuffer> uw, id<MTLBuffer> dw,
         id<MTLBuffer> iq_grids, id<MTLBuffer> x_in,
         id<MTLBuffer> stoks, id<MTLBuffer> tiles, id<MTLBuffer> ntiles,
-        id<MTLBuffer> sdn)
+        id<MTLBuffer> sdn, NSUInteger gw_off = 0u, NSUInteger uw_off = 0u, NSUInteger dw_off = 0u)
     {
         if (!has_m5_nax || !enc || !p_nax_moe_gather_quant_g32) return false;
         /* Empirical guard: keep IQ4_XS (gt == 23u) routed MoE on half NAX! */
@@ -13933,7 +14175,7 @@ struct MetalGgufFp4Engine {
         /* 2. Fused Gate+Up+Act INT8 NAX -> direct act_xq + act_xmeta (ZERO act_f32 write!) */
         BeGfMoeGrpP gup = { top_k, inter, H, gu_gt, gu_bsz_row, cur_act };
         [enc setComputePipelineState:p_gu];
-        [enc setBuffer:gw offset:0 atIndex:0]; [enc setBuffer:uw offset:0 atIndex:1];
+        [enc setBuffer:gw offset:gw_off atIndex:0]; [enc setBuffer:uw offset:uw_off atIndex:1];
         [enc setBuffer:iq_use offset:0 atIndex:2]; [enc setBuffer:b_v29e_moe_xq_ offset:0 atIndex:3];
         [enc setBuffer:b_v29e_moe_xm_ offset:0 atIndex:4]; [enc setBuffer:tiles offset:0 atIndex:5];
         [enc setBuffer:ntiles offset:0 atIndex:6]; [enc setBuffer:b_v29e_moe_axq_ offset:0 atIndex:7];
@@ -13944,7 +14186,7 @@ struct MetalGgufFp4Engine {
         /* 3. Down INT8 NAX -> sdn (float) */
         BeGfMoeGrpP dnp = { top_k, H, inter, dn_gt, dn_bsz_row, 0u };
         [enc setComputePipelineState:p_dn];
-        [enc setBuffer:dw offset:0 atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
+        [enc setBuffer:dw offset:dw_off atIndex:0]; [enc setBuffer:iq_use offset:0 atIndex:1];
         [enc setBuffer:b_v29e_moe_axq_ offset:0 atIndex:2]; [enc setBuffer:b_v29e_moe_axm_ offset:0 atIndex:3];
         [enc setBuffer:tiles offset:0 atIndex:4]; [enc setBuffer:ntiles offset:0 atIndex:5];
         [enc setBuffer:sdn offset:0 atIndex:6]; [enc setBytes:&dnp length:sizeof(dnp) atIndex:7];

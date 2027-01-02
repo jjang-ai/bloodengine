@@ -482,6 +482,8 @@ pub struct HttpServerState {
     pub render_memo: RenderMemoCache,
     pub engine_handle: u64,
     pub tokenizers: Vec<LoadedTokenizer>,
+    /// Token texts for JSON schema masks, made with the tokenizer.
+    pub fsm_vocab: FsmVocabTable,
     pub terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController,
     pub ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool,
     pub saved_prefix_keys: Map<str, u64>,
@@ -576,6 +578,7 @@ pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
         render_memo: RenderMemoCache.new(32u32),
         engine_handle: 0u64,
         tokenizers: [],
+        fsm_vocab: FsmVocabTable.empty(),
         terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController.new(tier_mode, 0u64, 32u32),
         ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool.new(ssd_budget, 64u32),
         saved_prefix_keys: Map.new(),
@@ -635,7 +638,9 @@ pub fn HttpServerState.attach_tokenizer(mut state: HttpServerState, move tok: Lo
         }
     }
     state.tokenizers.clear()
+    let vocab = tok.id_to_vocab.len()
     state.tokenizers.push(move tok)
+    state.fsm_vocab = build_fsm_vocab_table(state, vocab)
 }
 
 /// Attach bundle-declared reasoning effort metadata (`jang_config.json` / `config.json`) to `HttpServerState`.
@@ -3422,10 +3427,16 @@ priv fn extract_inference_request(
     }
     if (cur.opt_field("seed") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
         if (sc.kind() catch { std.json.Bad { .. } => .Null }) != .Null {
-            let sd = sc.as_u64() catch {
-                std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be an unsigned integer" }) }
+            // The API allows any 64-bit integer. -1 means "no fixed seed", as other servers read it.
+            let neg = sc.as_i64() catch { std.json.Bad { .. } => 0i64 }
+            if neg < -1i64 {
+                ov.seed = .Some((neg + 9223372036854775807i64 + 1i64).to_u64())
+            } else if neg != -1i64 {
+                let sd = sc.as_u64() catch {
+                    std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be a 64-bit integer" }) }
+                }
+                ov.seed = .Some(sd)
             }
-            ov.seed = .Some(sd)
         }
     }
 
@@ -4100,7 +4111,8 @@ priv fn extract_inference_request(
     let rep_pen_f64 = validated_sampling.repetition_penalty.to_f64()
     let freq_pen_f64 = validated_sampling.frequency_penalty.to_f64()
     let pres_pen_f64 = validated_sampling.presence_penalty.to_f64()
-    let seed = validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()
+    // Each of several answers adds its number to the seed, so the top bit stays free.
+    let seed = (validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()) & 9223372036854775807u64
 
     // Parse declared `tools` preserving full JSON schemas + declared property order + parameter schema types!
     let declared_tools: Vec<str> = []
@@ -4677,6 +4689,63 @@ priv fn slice_contains_i32(xs: [i32], want: i32) -> bool {
     false
 }
 
+/// Every token's text once, so a schema step doesn't decode the vocabulary again.
+pub struct FsmVocabTable {
+    pub bytes: Vec<u8>,
+    pub starts: Vec<u32>,
+    /// Text that only continues an open JSON string: no quote, backslash or control byte.
+    pub plain: Vec<bool>,
+}
+
+priv fn build_fsm_vocab_table(state: HttpServerState, vocab: u64) -> FsmVocabTable {
+    let bytes: Vec<u8> = Vec.with_capacity(vocab * 8u64)
+    let starts: Vec<u32> = Vec.with_capacity(vocab + 1u64)
+    let plain: Vec<bool> = Vec.with_capacity(vocab)
+    let i: u64 = 0u64
+    while i < vocab {
+        starts.push(bytes.len().to_u32())
+        let piece = decode_token_text_for_fsm(state, i.to_i32())
+        let pb: [u8] = piece
+        let ok = !pb.is_empty()
+        let j: u64 = 0u64
+        while j < pb.len() {
+            if pb[j] < 32u8 || pb[j] == 34u8 || pb[j] == 92u8 {
+                ok = false
+            }
+            bytes.push(pb[j])
+            j += 1u64
+        }
+        plain.push(ok)
+        i += 1u64
+    }
+    starts.push(bytes.len().to_u32())
+    FsmVocabTable { bytes: bytes, starts: starts, plain: plain }
+}
+
+pub fn FsmVocabTable.empty() -> FsmVocabTable {
+    FsmVocabTable { bytes: [], starts: [], plain: [] }
+}
+
+/// True while every live branch sits in a string without an enum or a length limit.
+priv fn fsm_in_free_string(fsm: CompiledJsonSchemaFsm) -> bool {
+    if fsm.state != .InString || fsm.lane_count == 0u32 {
+        return false
+    }
+    let l: u32 = 0u32
+    while l < fsm.lane_count {
+        let k = l.to_u64()
+        if fsm.lanes[k].state != .InString
+            || fsm.lanes[k].str_has_enum
+            || fsm.lanes[k].str_max_len != std.u32.MAX
+            || fsm.lanes[k].pending_surrogate != 0u32
+        {
+            return false
+        }
+        l += 1u32
+    }
+    true
+}
+
 priv fn apply_compiled_fsm_mask_to_logits(
     mut logits: [f32],
     schema: CompiledJsonSchema,
@@ -4705,6 +4774,9 @@ priv fn apply_compiled_fsm_mask_to_logits(
     }
 
     let fb_mask = fsm.query_first_byte_mask(schema)
+    let free_string = fsm_in_free_string(fsm)
+    let cp = fsm.checkpoint()
+    let known = state.fsm_vocab.plain.len()
     let i: u64 = 0u64
     while i < logits.len() {
         if !std.f32.is_finite(logits[i]) {
@@ -4718,6 +4790,32 @@ priv fn apply_compiled_fsm_mask_to_logits(
             i += 1u64
             continue
         }
+        if i < known {
+            if free_string && state.fsm_vocab.plain[i] {
+                kept_any = true
+                i += 1u64
+                continue
+            }
+            let s = state.fsm_vocab.starts[i].to_u64()
+            let e = state.fsm_vocab.starts[i + 1u64].to_u64()
+            if s == e || !fb_mask.allows_byte(state.fsm_vocab.bytes[s]) {
+                logits[i] = std.f32.NEG_INFINITY
+                i += 1u64
+                continue
+            }
+            let fits = true
+            while s < e {
+                if fsm.step_byte(schema, state.fsm_vocab.bytes[s]) == .Error {
+                    fits = false
+                    break
+                }
+                s += 1u64
+            }
+            fsm.rollback(cp)
+            if fits { kept_any = true } else { logits[i] = std.f32.NEG_INFINITY }
+            i += 1u64
+            continue
+        }
         let piece = decode_token_text_for_fsm(state, tid)
         let pb: [u8] = piece
         if pb.is_empty() || !fb_mask.allows_byte(pb[0]) {
@@ -4725,7 +4823,6 @@ priv fn apply_compiled_fsm_mask_to_logits(
             i += 1u64
             continue
         }
-        let cp = fsm.checkpoint()
         let ok = true
         let bi: u64 = 0u64
         while bi < pb.len() {
@@ -5926,6 +6023,7 @@ priv fn resolve_live_turn_stops(
     syntax: ReasoningSyntax,
     user_stops: [str],
     model: str,
+    prompt: str,
 ) -> ResolvedStopConfig {
     if !state.tokenizers.is_empty() {
         let tok = state.tokenizers[0]
@@ -5948,9 +6046,12 @@ priv fn resolve_live_turn_stops(
         let harmony_call_id: Option<i32> = if syntax == .HarmonyChannels { tok.exact_token_id("<|call|>") } else { .None }
         let muse_eom_id: Option<i32> = if syntax == .MuseGlimmer { tok.exact_token_id("<|eom|>") } else { .None }
         let muse_eot_id: Option<i32> = tok.exact_token_id("<|eot|>")
+        // Muse ends its thinking and each call with <|eom|>. Where the prompt has opened the answer already,
+        // the first <|eom|> ends the answer, and what follows would be thoughts and a second answer.
+        let answer_open = prompt.ends_with(" to=user<|message|>")
         let filtered_eos: Vec<i32> = []
         for eid in cfg.eos_token_ids {
-            if harmony_end_id == .Some(eid) || harmony_call_id == .Some(eid) || muse_eom_id == .Some(eid) {
+            if harmony_end_id == .Some(eid) || harmony_call_id == .Some(eid) || (muse_eom_id == .Some(eid) && !answer_open) {
                 continue
             }
             if !filtered_eos.contains(eid) {
@@ -5960,6 +6061,11 @@ priv fn resolve_live_turn_stops(
         if muse_eot_id is .Some(eot) {
             if !filtered_eos.contains(eot) {
                 filtered_eos.push(eot)
+            }
+        }
+        if answer_open && muse_eom_id is .Some(eom) {
+            if !filtered_eos.contains(eom) {
+                filtered_eos.push(eom)
             }
         }
         return ResolvedStopConfig {
@@ -6002,7 +6108,9 @@ priv fn configure_turn_pipeline_tools_for_family(
     let strip_only = !tools_enabled && has_native_envelope
     pipe.tools.set_enabled(tools_enabled || strip_only)
     pipe.tools.set_strip_only(strip_only)
-    pipe.tools.set_fallback_raw_on_malformed(tools_enabled && !has_native_envelope)
+    // A call nobody can read is shown as text: an empty reply with "stop" looks like a finished answer.
+    pipe.tools.set_fallback_raw_on_malformed(tools_enabled)
+    pipe.tools.set_hand_on_wrong_calls(tools_enabled)
     pipe.tools.set_bare_json_array_fallback(tools_enabled && (family == .MistralStrict || family == .Mistral5))
     pipe.tools.set_xml_literal_string_mode(family == .MiMo)
     if tools_enabled {
@@ -6172,12 +6280,18 @@ priv struct PreparedPromptPlan {
     render_opts: ChatRenderOptions,
 }
 
-priv fn compute_cache_salt_hash(cache_group: str) -> u64 {
-    if cache_group.is_empty() {
-        return 0u64
+priv fn compute_cache_salt_hash(cache_group: str, media_hash: u64) -> u64 {
+    let base: u64 = if cache_group.is_empty() {
+        0u64
+    } else {
+        let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:${cache_group}"))
+        if h == 0u64 { 1u64 } else { h }
     }
-    let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:${cache_group}"))
-    if h == 0u64 { 1u64 } else { h }
+    if media_hash == 0u64 {
+        return base
+    }
+    let mh = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_media_salt_v1:${base}:${media_hash}"))
+    if mh == 0u64 { 1u64 } else { mh }
 }
 
 priv fn detect_trailing_thinking_strip_offset(prompt: str) -> u64 {
@@ -7077,7 +7191,7 @@ priv fn save_turn_prefix_ssd_checkpoint(
     if !should_save_ssd {
         return saved_key_hex
     }
-    let save_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let save_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     let sstats = match on_engine(.SavePrefixSsd {
         engine_handle: state.engine_handle,
         session_id: session_id,
@@ -7200,7 +7314,7 @@ priv fn execute_live_turn_seeded_with(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -7214,10 +7328,10 @@ priv fn execute_live_turn_seeded_with(
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
-    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+    // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+    // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+    // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+    if parsed.bypass_cache_read || (cache_salt_hash != 0u64 && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
@@ -7280,7 +7394,7 @@ priv fn execute_live_turn_seeded_with(
 
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -9579,6 +9693,16 @@ priv fn handle_ollama_chat(
             })
             return ndjson_response(200u16, line)
         }
+        // Ollama's documented "load a model" request. The model is already up or comes back with the next reply.
+        if state.has_live_engine() || allow_stub {
+            return ndjson_response(200u16, format_ollama_chat_ndjson(OllamaChatLine {
+                model: model,
+                created_at: "2026-12-31T00:00:00Z",
+                content: "",
+                done: true,
+                done_reason: "load",
+            }))
+        }
         return error_door_response(.Ollama, .InvalidRequest { param: "messages", message: "messages array must not be empty" })
     }
 
@@ -9731,6 +9855,16 @@ priv fn handle_ollama_generate(
             done_reason: "unload",
         })
         return ndjson_response(200u16, line)
+    }
+    // Ollama's documented "load a model" request (`ollama run` sends it first) gets no reply text.
+    if (state.has_live_engine() || allow_stub) && parsed.prompt_text.is_empty() && parsed.messages.is_empty() {
+        return ndjson_response(200u16, format_ollama_generate_ndjson(OllamaGenerateLine {
+            model: model,
+            created_at: "2026-12-31T00:00:00Z",
+            response: "",
+            done: true,
+            done_reason: "load",
+        }))
     }
 
     if state.has_live_engine() {
@@ -11963,7 +12097,7 @@ priv fn try_stream_live_tcp_request(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -11977,10 +12111,10 @@ priv fn try_stream_live_tcp_request(
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
-    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+    // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+    // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+    // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+    if parsed.bypass_cache_read || (cache_salt_hash != 0u64 && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
@@ -12095,7 +12229,7 @@ priv fn try_stream_live_tcp_request(
     }
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -13818,7 +13952,7 @@ priv fn close_peer_at(
                     sess_id,
                     st_rt.plan.full_prompt_key_hex,
                     st_rt.prompt_ids,
-                    compute_cache_salt_hash(st_rt.parsed.cache_group),
+                    compute_cache_salt_hash(st_rt.parsed.cache_group, st_rt.parsed.multimodal.combined_media_hash),
                     on_engine,
                 )
             }
@@ -14221,7 +14355,10 @@ priv fn close_batch_slot_thinking(
     if emitted >= limit {
         return false
     }
-    let rec_salt_hash = compute_cache_salt_hash(srv.peers[idx].stream_opt[0].parsed.cache_group)
+    let rec_salt_hash = compute_cache_salt_hash(
+        srv.peers[idx].stream_opt[0].parsed.cache_group,
+        srv.peers[idx].stream_opt[0].parsed.multimodal.combined_media_hash,
+    )
     let pf_rec = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
         session_id: srv.peers[idx].stream_opt[0].session_id,
@@ -14694,7 +14831,7 @@ priv fn try_admit_streaming_request_into_batch(
             session_id,
             plan,
             prompt_ids,
-            compute_cache_salt_hash(parsed.cache_group),
+            compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash),
             on_engine,
         )
     }
@@ -14706,7 +14843,7 @@ priv fn try_admit_streaming_request_into_batch(
     }
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
     let eff_max_tokens = match compute_effective_output_budget(eff_ctx, prompt_tokens, parsed, eff_think) {
@@ -15367,7 +15504,10 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[pidx].stream_opt[0].try_fused_logprobs = false
                 srv.peers[pidx].stream_opt[0].try_logits_hook = true
                 let delta1: Vec<i32> = [seed_t]
-                let d1_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
+                let d1_salt_hash = compute_cache_salt_hash(
+                    srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                    srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+                )
                 let pf1 = match on_engine(.Prefill {
                     engine_handle: state.engine_handle,
                     session_id: sess_id,
@@ -15434,7 +15574,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 break
             }
             let bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
-            let salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
+            let part_salt_hash = compute_cache_salt_hash(
+                srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+            )
+            let salted = part_salt_hash != 0u64
             // The same cold start as before an ordinary first read below.
             if comp == 0u32 && !explicit_delta && (bypass || (salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
@@ -15444,7 +15588,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 session_id: sess_id,
                 prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.clone(),
                 end_pos: cut.end_pos,
-                cache_salt_hash: compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group),
+                cache_salt_hash: part_salt_hash,
                 bypass_cache_read: comp == 0u32 && bypass,
             }) {
                 .Prefill { res } => res,
@@ -15510,12 +15654,15 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
         if use_live {
             let slot_bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
-            let slot_salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
-            let slot_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
+            let slot_salt_hash = compute_cache_salt_hash(
+                srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+            )
+            let slot_salted = slot_salt_hash != 0u64
             // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-            // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-            // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-            // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+            // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+            // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+            // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
             if comp == 0u32 && !explicit_delta && (slot_bypass || (slot_salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
             }
@@ -16370,4 +16517,93 @@ test "w24a_spark_streaming_fused_decode_next_logprobs_avoids_eval_logits" {
     assert resp_fb.status == 200u16 && fb_eval_calls == 1u32
     let fb_body = std.text.from_utf8_lossy(resp_fb.body)
     assert fb_body.contains("\"content\":\"Hi\"") && fb_body.contains("\"logprobs\":{\"content\":[")
+}
+
+priv fn fsm_bench_state(vocab: u64) -> HttpServerState {
+    // Made-up words with the mix a real vocabulary has: most plain, about 6 % with a quote,
+    // backslash or line break, a few digits and brackets.
+    let j = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<eos>\":0"
+    let rng: u64 = 88172645463325252u64
+    let i: u64 = 1u64
+    while i < vocab {
+        j.push(",\"")
+        if i % 97u64 == 0u64 { j.push("\\\"") } else if i % 89u64 == 0u64 { j.push("{\\\"") } else if i % 83u64 == 0u64 { j.push("5") } else if i % 79u64 == 0u64 { j.push("Ã") } else if i % 3u64 != 0u64 { j.push("Ġ") }
+        let n = i
+        while n > 0u64 {
+            let c: Vec<u8> = [97u8 + (n % 26u64).to_u8()]
+            j.push(std.text.from_utf8_lossy(c))
+            n = n / 26u64
+        }
+        rng = rng ^ (rng << 13u64)
+        rng = rng ^ (rng >> 7u64)
+        rng = rng ^ (rng << 17u64)
+        let r = rng % 100u64
+        if r < 2u64 { j.push("\\\"") } else if r < 4u64 { j.push("\\\\n") } else if r < 6u64 { j.push("Ċ") } else if r < 9u64 { j.push("\\\":") } else if r < 11u64 { j.push("\\\",") } else if r < 13u64 { j.push("}") }
+        j.push("\":${i}")
+        i += 1u64
+    }
+    j.push("},\"merges\":[]},\"decoder\":{\"type\":\"ByteLevel\"},\"added_tokens\":[{\"id\":0,\"content\":\"<eos>\",\"special\":true}]}")
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "fsm-bench", metal_backend_name: "NVIDIA GB10 Spark", kv_precision: "FP8_E4M3", prefix_cache_mode: "off",
+    })
+    match parse_tokenizer_json(std.bytes.of_str(j)) {
+        .Ok(t) => st.attach_tokenizer(move t),
+        .Err(_) => assert false,
+    }
+    st
+}
+
+/// The mask runs once per written token, so with stored token texts it may not allocate.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn masked_without_allocating(mut logits: [f32], schema: CompiledJsonSchema, mut fsm: CompiledJsonSchemaFsm, state: HttpServerState, eos: [i32]) -> bool {
+    apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm, state, eos)
+}
+
+test "the schema mask with stored token texts allocates nothing" {
+    let v: u64 = 1000u64
+    let st = fsm_bench_state(v)
+    let schema = match CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"alpha\",\"beta\"]},\"n\":{\"type\":\"integer\"}},\"additionalProperties\":false}") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let eos: Vec<i32> = [0i32]
+    // Start, inside a key, a free string, an enum, a number and the end.
+    let prefixes: Vec<str> = ["", "{\"na", "{\"name\":\"hello", "{\"kind\":\"al", "{\"n\":12", "{\"name\":\"a\"}"]
+    for p in prefixes {
+        let fsm = CompiledJsonSchemaFsm.new(schema, false)
+        assert advance_compiled_fsm_str(mut fsm, schema, p)
+        let logits: Vec<f32> = Vec.filled(v, 1.0f32)
+        let _ = masked_without_allocating(mut logits, schema, mut fsm, st, eos)
+    }
+}
+
+test "the schema mask with stored token texts equals the mask that decodes every token" {
+    let v: u64 = 6000u64
+    let st = fsm_bench_state(v)
+    let slow = fsm_bench_state(v)
+    slow.fsm_vocab = FsmVocabTable.empty()
+    let schema = match CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"alpha\",\"beta\"]},\"short\":{\"type\":\"string\",\"maxLength\":5},\"n\":{\"type\":\"integer\"},\"u\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"string\",\"enum\":[\"xa\"]},{\"type\":\"null\"}]}},\"additionalProperties\":false}") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let prefixes: Vec<str> = ["", "{", "{\"na", "{\"name\":", "{\"name\":\"", "{\"name\":\"hello wor", "{\"name\":\"a\\", "{\"name\":\"\\ud83d", "{\"name\":\"é", "{\"kind\":\"al", "{\"short\":\"abc", "{\"n\":12", "{\"u\":\"x", "{\"name\":\"a\"", "{\"name\":\"a\"}"]
+    for p in prefixes {
+        let fsm = CompiledJsonSchemaFsm.new(schema, false)
+        assert advance_compiled_fsm_str(mut fsm, schema, p)
+        // 50 more logits than known tokens, as with padded output layers.
+        let a: Vec<f32> = Vec.filled(v + 50u64, 1.0f32)
+        let b: Vec<f32> = Vec.filled(v + 50u64, 1.0f32)
+        a[7] = std.f32.NAN
+        b[7] = std.f32.NAN
+        let ka = apply_compiled_fsm_mask_to_logits(mut a, schema, mut fsm, slow, [0i32])
+        let kb = apply_compiled_fsm_mask_to_logits(mut b, schema, mut fsm, st, [0i32])
+        assert ka == kb
+        let i: u64 = 0u64
+        while i < a.len() {
+            assert a[i] == b[i]
+            i += 1u64
+        }
+        // The state is untouched: the next byte still works as before.
+        assert p != "{\"name\":\"" || advance_compiled_fsm_str(mut fsm, schema, "ok\"}")
+    }
 }

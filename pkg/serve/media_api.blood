@@ -2112,7 +2112,8 @@ pub fn handle_image_generations(
         if si.to_u64() < req_seeds.len() {
             effective_seeds.push(req_seeds[si.to_u64()])
         } else {
-            effective_seeds.push(base_seed + si.to_u64())
+            // Wraps past the end of the range, so the first picture keeps the seed it was asked for.
+            effective_seeds.push(std.u64.wrapping_add(base_seed, si.to_u64()))
         }
         si += 1u32
     }

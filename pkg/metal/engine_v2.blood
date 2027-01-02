@@ -179,6 +179,7 @@ pub const BE_CFG_FLAG_VISION_ON: u32 = 16u32
 pub const BE_CFG_FLAG_SPEC_PARITY: u32 = 32u32
 pub const BE_CFG_FLAG_PURE_SSD_ZERO_RAM: u32 = 64u32
 pub const BE_CFG_FLAG_VISION_OFF: u32 = 512u32
+pub const BE_CFG_FLAG_MAX_BATCH_EXPLICIT: u32 = 1024u32
 
 /// Single-crossing C ABI v2 step result envelope (`@repr(C)`, exact 64 B, zero padding holes)
 /// matching `be_step_result_v2_t` in `native/include/bloodengine_engine_abi.h`.

@@ -5912,7 +5912,7 @@ struct BeMetalFpIntEngine {
         float global_mult, bool is_fp8_e5m2,
         id<MTLBuffer> w_buf, id<MTLBuffer> s_buf, id<MTLBuffer> b_buf, id<MTLBuffer> bias_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
-        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, bool allow_x_cache = false)
+        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, bool allow_x_cache = false, NSUInteger w_off = 0u)
     {
         if (!enc || !w_buf || !x || !y || M == 0u || N == 0u || K == 0u) return false;
         auto bar = [&]() { if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
@@ -5929,7 +5929,7 @@ struct BeMetalFpIntEngine {
             if (M == 1u && p_gemv_fp[fm]) {
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp[fm]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5949,7 +5949,7 @@ struct BeMetalFpIntEngine {
                     bar();
                     BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pv];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                     [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5960,7 +5960,7 @@ struct BeMetalFpIntEngine {
             if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_fp[fm]) {
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_fp[fm]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -5979,7 +5979,7 @@ struct BeMetalFpIntEngine {
                     bar();
                     BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl128];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                     [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5990,7 +5990,7 @@ struct BeMetalFpIntEngine {
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                     [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6004,7 +6004,7 @@ struct BeMetalFpIntEngine {
                 const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb | (sw_log << 8u), 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_fp_xh_64x64[fm]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                 [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6014,7 +6014,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && !has_m5_nax && p_m3_fp_64x64[fm]) {
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_fp_64x64[fm]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6029,7 +6029,7 @@ struct BeMetalFpIntEngine {
             if (M == 1u && ((K & 15u) == 0u) && p_gemv_int8[0]) {
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_int8[0]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6048,7 +6048,7 @@ struct BeMetalFpIntEngine {
                 bar();
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb | 2u, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_int8_dir_v16];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_xq_ offset:0 atIndex:2]; [enc setBuffer:b_xsc_ offset:0 atIndex:3];
                 [enc setBuffer:b_ocol_ offset:0 atIndex:4]; [enc setBuffer:b_oval_ offset:0 atIndex:5];
                 [enc setBuffer:bi_use offset:0 atIndex:6]; [enc setBuffer:y offset:y_off atIndex:7];
@@ -6060,7 +6060,7 @@ struct BeMetalFpIntEngine {
             if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && ((K & 15u) == 0u) && p_v16_int8[0]) {
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_int8[0]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6080,7 +6080,7 @@ struct BeMetalFpIntEngine {
                 id<MTLComputePipelineState> pl = use_64x128 ? p_nax_int8_dir_128[0] : p_nax_int8_dir_64[0];
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb | 2u, 1.0f, 1.0f };
                 [enc setComputePipelineState:pl];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_xq_ offset:0 atIndex:2]; [enc setBuffer:b_xsc_ offset:0 atIndex:3];
                 [enc setBuffer:b_ocol_ offset:0 atIndex:4]; [enc setBuffer:b_oval_ offset:0 atIndex:5];
                 [enc setBuffer:bi_use offset:0 atIndex:6]; [enc setBuffer:y offset:y_off atIndex:7];
@@ -6093,7 +6093,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && !has_m5_nax && ((K & 7u) == 0u) && p_m3_int8_64x64[0]) {
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_int8_64x64[0]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6112,7 +6112,7 @@ struct BeMetalFpIntEngine {
             if (M == 1u && !strict_m1_parity && N < 8192u && K >= 1024u && ((K & 15u) == 0u) && p_gemv_fp8_sk4[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp8_sk4[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 1u) / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6122,7 +6122,7 @@ struct BeMetalFpIntEngine {
             if (M == 1u && p_gemv_fp8[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp8[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6139,7 +6139,7 @@ struct BeMetalFpIntEngine {
                 bar();
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                 [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
@@ -6150,7 +6150,7 @@ struct BeMetalFpIntEngine {
             if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_fp8[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_fp8[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6179,7 +6179,7 @@ struct BeMetalFpIntEngine {
                     }
                     BeFpiDenseP wp = { M, N, K, bn, bk, 0u, 1.0f, 1.0f };
                     [enc setComputePipelineState:p_nax_deq_fp8_i8[smode]];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_wi8_ offset:0 atIndex:2]; [enc setBuffer:b_wsc_ offset:0 atIndex:3];
                     [enc setBytes:&wp length:sizeof(wp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6235,7 +6235,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = use_fp8_128 ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl_fp8];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_xfp_ offset:0 atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                     [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + bm - 1u) / bm, 1)
@@ -6255,7 +6255,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = (pl == p_nax_sf_fullk_128[smode]) ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, bn, bk, hb | 2u, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:4]; [enc setBuffer:b_ocol_ offset:0 atIndex:5];
                     [enc setBuffer:b_oval_ offset:0 atIndex:6]; [enc setBuffer:bi_use offset:0 atIndex:7];
@@ -6268,7 +6268,7 @@ struct BeMetalFpIntEngine {
                 if (p_nax_sf_bf16_64[smode]) {
                     BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:p_nax_sf_bf16_64[smode]];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6284,7 +6284,7 @@ struct BeMetalFpIntEngine {
                 const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb | (sw_log << 8u), 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_sf_xh_64x64[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_xfp_ offset:0 atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6294,7 +6294,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && !has_m5_nax && p_m3_sf_64x64[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_sf_64x64[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6317,7 +6317,7 @@ struct BeMetalFpIntEngine {
                 bar();
                 BeFpiDenseP dp = { M, N, K, is_nv, gs, hb, global_mult, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[smode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                 [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
@@ -6328,7 +6328,7 @@ struct BeMetalFpIntEngine {
             if (M >= 1u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_fp4[is_nv]) {
                 BeFpiDenseP dp = { M, N, K, is_nv, gs, hb, global_mult, 1.0f };
                 [enc setComputePipelineState:p_v16_fp4[is_nv]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6348,7 +6348,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = (pl == p_nax_sf_fullk_128[smode]) ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, is_nv, gs, hb | 2u, global_mult, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:4]; [enc setBuffer:b_ocol_ offset:0 atIndex:5];
                     [enc setBuffer:b_oval_ offset:0 atIndex:6]; [enc setBuffer:bi_use offset:0 atIndex:7];
@@ -6361,7 +6361,7 @@ struct BeMetalFpIntEngine {
                 if (p_nax_sf_bf16_64[smode]) {
                     BeFpiDenseP dp = { M, N, K, is_nv, gs, hb, global_mult, 1.0f };
                     [enc setComputePipelineState:p_nax_sf_bf16_64[smode]];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6373,7 +6373,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && !has_m5_nax && p_m3_fp4_64x64[is_nv]) {
                 BeFpiDenseP dp = { M, N, K, is_nv, gs, hb, global_mult, 1.0f };
                 [enc setComputePipelineState:p_m3_fp4_64x64[is_nv]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
                 [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6389,7 +6389,7 @@ struct BeMetalFpIntEngine {
             if (M == 1u && p_gemv_int4_nf4[1]) {
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_int4_nf4[1]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6406,7 +6406,7 @@ struct BeMetalFpIntEngine {
                 bar();
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[5]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                 [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
@@ -6417,7 +6417,7 @@ struct BeMetalFpIntEngine {
             if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_int4_nf4[1]) {
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_int4_nf4[1]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6438,7 +6438,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = (pl == p_nax_sf_fullk_128[5]) ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb | 2u, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:4]; [enc setBuffer:b_ocol_ offset:0 atIndex:5];
                     [enc setBuffer:b_oval_ offset:0 atIndex:6]; [enc setBuffer:bi_use offset:0 atIndex:7];
@@ -6451,7 +6451,7 @@ struct BeMetalFpIntEngine {
                 if (p_nax_sf_bf16_64[5]) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:p_nax_sf_bf16_64[5]];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6463,7 +6463,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && !has_m5_nax && p_m3_int4_nf4_64x64[1]) {
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_int4_nf4_64x64[1]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                 [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6487,7 +6487,7 @@ struct BeMetalFpIntEngine {
             const uint32_t sw_log = m3_swizzle_log(tiles_m), sw = 1u << sw_log;
             BeFpiDenseP dp = { M, N, K, eff_wpr, gsh, hb | (sw_log << 8u), 1.0f, 1.0f };
             [enc setComputePipelineState:p_m3_aff_xh_64x64[bits]];
-            [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+            [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
             [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xfp_ offset:0 atIndex:3];
             [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
             [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6507,7 +6507,7 @@ struct BeMetalFpIntEngine {
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6525,7 +6525,7 @@ struct BeMetalFpIntEngine {
                 bar();
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[6u + imode]];
-                [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                 [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                 [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
@@ -6538,7 +6538,7 @@ struct BeMetalFpIntEngine {
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6561,7 +6561,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = (pl == p_nax_sf_fullk_128[fk_mode]) ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb | 2u, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:4]; [enc setBuffer:b_ocol_ offset:0 atIndex:5];
                     [enc setBuffer:b_oval_ offset:0 atIndex:6]; [enc setBuffer:bi_use offset:0 atIndex:7];
@@ -6582,7 +6582,7 @@ struct BeMetalFpIntEngine {
                     const uint32_t bm = (pl == p_nax_int_grp_128[imode]) ? 128u : 64u;
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
                     [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                     [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
@@ -6597,7 +6597,7 @@ struct BeMetalFpIntEngine {
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                     [enc setComputePipelineState:pl];
-                    [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
                     [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
                     [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:6];
@@ -6615,14 +6615,14 @@ struct BeMetalFpIntEngine {
         id<MTLComputeCommandEncoder> enc,
         uint32_t kind, uint32_t N, uint32_t K, uint32_t act_kind,
         id<MTLBuffer> wg, id<MTLBuffer> wu, id<MTLBuffer> x, NSUInteger x_off,
-        id<MTLBuffer> act, NSUInteger act_off, uint32_t M, bool strict_m1_parity)
+        id<MTLBuffer> act, NSUInteger act_off, uint32_t M, bool strict_m1_parity, NSUInteger wg_off = 0u, NSUInteger wu_off = 0u)
     {
         if (!enc || !wg || !wu || !x || !act || (kind != 2u && kind != 3u) || M == 0u) return false;
         const uint32_t fm = (kind == 3u) ? 1u : 0u;
         if ((M <= 16u || strict_m1_parity) && p_fgu_fp[fm]) {
             BeFpiDenseP dp = { M, N, K, fm, act_kind, 0u, 1.0f, 1.0f };
             [enc setComputePipelineState:p_fgu_fp[fm]];
-            [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+            [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
             [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:act offset:act_off atIndex:3];
             [enc setBytes:&dp length:sizeof(dp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6633,7 +6633,7 @@ struct BeMetalFpIntEngine {
             if (pl) {
                 BeFpiDenseP dp = { M, N, K, fm, act_kind, 0u, 1.0f, 1.0f };
                 [enc setComputePipelineState:pl];
-                [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+                [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
                 [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:act offset:act_off atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6643,7 +6643,7 @@ struct BeMetalFpIntEngine {
         if (M >= 17u && !strict_m1_parity && !has_m5_nax && p_m3_fp_fgu[fm]) {
             BeFpiDenseP dp = { M, N, K, fm, act_kind, 0u, 1.0f, 1.0f };
             [enc setComputePipelineState:p_m3_fp_fgu[fm]];
-            [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+            [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
             [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:act offset:act_off atIndex:3];
             [enc setBytes:&dp length:sizeof(dp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6663,7 +6663,7 @@ struct BeMetalFpIntEngine {
         id<MTLBuffer> wg, id<MTLBuffer> sg_buf, id<MTLBuffer> bg_buf,
         id<MTLBuffer> wu, id<MTLBuffer> su_buf, id<MTLBuffer> bu_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> act, NSUInteger act_off,
-        uint32_t M, bool allow_x_cache = true)
+        uint32_t M, bool allow_x_cache = true, NSUInteger wg_off = 0u, NSUInteger wu_off = 0u)
     {
         if (!enc || has_m5_nax || !wg || !wu || !x || !act || M < 17u || N == 0u || ((K & 31u) != 0u)) return false;
         const uint32_t tiles_m = (M + 63u) / 64u, tiles_n = (N + 31u) / 32u;
@@ -6678,8 +6678,8 @@ struct BeMetalFpIntEngine {
             const uint32_t eff_wpr = wpr ? wpr : ((K * bits) >> 5u);
             BeFpiDenseP dp = { M, N, K, eff_wpr, gsh, p2, 1.0f, 1.0f };
             [enc setComputePipelineState:p_m3_aff_fgu_xh[bits]];
-            [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:sg_buf offset:0 atIndex:1]; [enc setBuffer:bg_buf offset:0 atIndex:2];
-            [enc setBuffer:wu offset:0 atIndex:3]; [enc setBuffer:su_buf offset:0 atIndex:4]; [enc setBuffer:bu_buf offset:0 atIndex:5];
+            [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:sg_buf offset:0 atIndex:1]; [enc setBuffer:bg_buf offset:0 atIndex:2];
+            [enc setBuffer:wu offset:wu_off atIndex:3]; [enc setBuffer:su_buf offset:0 atIndex:4]; [enc setBuffer:bu_buf offset:0 atIndex:5];
             [enc setBuffer:b_xfp_ offset:0 atIndex:6]; [enc setBuffer:act offset:act_off atIndex:7];
             [enc setBytes:&dp length:sizeof(dp) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6693,8 +6693,8 @@ struct BeMetalFpIntEngine {
                 p_m3_sf_fgu_xh[smode] && prepare_m3_xh(enc, is_conc, x, x_off, M, K, allow_x_cache)) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, p2, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_m3_sf_fgu_xh[smode]];
-                [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:sg_buf offset:0 atIndex:1];
-                [enc setBuffer:wu offset:0 atIndex:2]; [enc setBuffer:su_buf offset:0 atIndex:3];
+                [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:sg_buf offset:0 atIndex:1];
+                [enc setBuffer:wu offset:wu_off atIndex:2]; [enc setBuffer:su_buf offset:0 atIndex:3];
                 [enc setBuffer:b_xfp_ offset:0 atIndex:4]; [enc setBuffer:act offset:act_off atIndex:5];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -6706,7 +6706,7 @@ struct BeMetalFpIntEngine {
             const uint32_t fm = (kind == 3u) ? 1u : 0u;
             BeFpiDenseP dp = { M, N, K, fm, act_kind, p2, 1.0f, 1.0f };
             [enc setComputePipelineState:p_m3_fp_fgu_xh[fm]];
-            [enc setBuffer:wg offset:0 atIndex:0]; [enc setBuffer:wu offset:0 atIndex:1];
+            [enc setBuffer:wg offset:wg_off atIndex:0]; [enc setBuffer:wu offset:wu_off atIndex:1];
             [enc setBuffer:b_xfp_ offset:0 atIndex:2]; [enc setBuffer:act offset:act_off atIndex:3];
             [enc setBytes:&dp length:sizeof(dp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(tiles_n * sw, (tiles_m + sw - 1u) / sw, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

@@ -2,7 +2,7 @@
 
 The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in through the same C ABI v2 (`be_engine_v2_*`) as the CUDA engines.
 
-**Status:** every shader and model check passes on real hardware across all three GPU vendors: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 on Linux, an Intel Arc 140T on Linux, and an RX 7900 XTX and a Quadro RTX 4000 on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201)). Qwen2-0.5B gives the reference's words on the four Linux machines (plus Qwen3-1.7B server checks on the Arc 140T), and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Early speed work has started (16-byte weight reads in #227; `V5` plan in #206).
+**Status:** every shader and model check passes on real hardware across all three GPU vendors: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 on Linux, an Intel Arc 140T and an Arc Pro B70 on Linux, and an RX 7900 XTX and a Quadro RTX 4000 on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201), [351](https://github.com/jjang-ai/bloodengine/issues/351)). Qwen2-0.5B gives the reference's words on the four Linux machines (plus Qwen3-1.7B server checks on the Arc 140T), and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Early speed work has started (16-byte weight reads in #227; `V5` plan in #206).
 
 ## What runs
 
@@ -29,7 +29,7 @@ bloodengine run --backend vulkan --model path/to/model --prompt "Hello"
 
 The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, in `native/vulkan/build` and `build` there, in `~/.bloodengine/lib`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
 
-Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered chats there on an RTX 4070 Laptop ([290](https://github.com/jjang-ai/bloodengine/issues/290)), started with `--engine-lib native/vulkan/build/bloodengine_vulkan.dll`, because it doesn't find that file by itself yet ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
+Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered chats there on an RTX 4070 Laptop ([290](https://github.com/jjang-ai/bloodengine/issues/290)), started with `--engine-lib native/vulkan/build/bloodengine_vulkan.dll`. On Windows it now finds `bloodengine_vulkan.dll` and `libbloodengine_vulkan.dll` by itself ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
 
 | Variable | Meaning |
 |---|---|

@@ -1,0 +1,32 @@
+namespace bloodengine.serve
+
+priv fn bare_call_reads(text: str, step: u64, visible: str) -> bool {
+    let tp = StreamingToolParser.new(true)
+    tp.set_bare_json_array_fallback(true)
+    tp.set_allowed_tool_names(["write_file"])
+    let shown = ""
+    let calls: u64 = 0u64
+    let whole = false
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = if at + step < text.len() { at + step } else { text.len() }
+        let d = tp.feed(text[at..end])
+        shown = "${shown}${d.visible_delta}"
+        for c in d.tool_calls {
+            calls += 1u64
+            whole = c.name == "write_file" && c.arguments_json.len() > 600u64
+        }
+        at = end
+    }
+    calls == 1u64 && whole && shown == visible
+}
+
+// The parser carries its code-span and JSON state along, so the size of the pieces must not change what it finds.
+test "a long call in Mistral's bare form reads the same in pieces of any size" {
+    let body = "abc {\\\"x\\\": [1, `2`]} ".repeat(30u64)
+    let call = "[{\"name\":\"write_file\",\"arguments\":{\"text\":\"${body}\"}}]"
+    for step in [1u64, 3u64, 7u64, 64u64, 5000u64] {
+        assert bare_call_reads(call, step, "")
+        assert bare_call_reads("See `[1]` and {\"a\": \"[2]\"}: ${call}", step, "See `[1]` and {\"a\": \"[2]\"}: ")
+    }
+}

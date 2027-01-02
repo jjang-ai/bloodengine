@@ -2002,6 +2002,7 @@ struct Qwen4Runtime {
         float*   d_idx_k_cache_f32 = nullptr; /* [max_seq, idx_hd] */
         float*   d_idx_k_pool = nullptr;      /* [max_blocks, idx_hd] */
         uint32_t idx_pooled_done = 0u;
+        uint32_t idx_raw_valid_from = 0u;
 
         /* MoE (256E top-8) + Shared Expert + Sigmoid Shared Gate */
         BeMatrix moe_router;
@@ -7041,6 +7042,22 @@ struct Qwen4Runtime {
         return true;
     }
 
+    bool idx_rewind_blocked(uint32_t pos) const noexcept {
+        if (pos == 0u) return false;
+        if (idx_block_size == 0u) return true;
+        const uint32_t blk_start = (pos / idx_block_size) * idx_block_size;
+        for (const auto& L : layers) {
+            if (L.is_qsa && L.has_indexer && blk_start < L.idx_raw_valid_from) return true;
+        }
+        return false;
+    }
+
+    void clear_idx_raw_valid_from() noexcept {
+        for (auto& L : layers) {
+            if (L.is_qsa && L.has_indexer) L.idx_raw_valid_from = 0u;
+        }
+    }
+
     bool forward_rows(
         be_engine* e,
         const int32_t* d_ids,
@@ -7052,6 +7069,7 @@ struct Qwen4Runtime {
     {
         using namespace bloodengine::spark::qwen4;
         if (!loaded || !e || M == 0u) return false;
+        if (d_start_pos == nullptr && idx_rewind_blocked(start_pos)) return false;
         // The trunk and MTP graphs both capture scratch addresses. MoE buffers
         // can grow even within the same rounded-up trunk allocation.
         if (q4_graph_prealloc_done && M > graph_scratch_rows) {
@@ -7231,6 +7249,7 @@ struct Qwen4Runtime {
                 }
                 last_h4_pos = start_pos + M - 1u;
                 has_prev_h4 = true;
+                if (start_pos == 0u) clear_idx_raw_valid_from();
                 return true;
             }
         }
@@ -7544,6 +7563,7 @@ struct Qwen4Runtime {
                                 cudaMemcpyDeviceToDevice, e->stream);
             }
         }
+        if (d_start_pos == nullptr && start_pos == 0u) clear_idx_raw_valid_from();
         e->prof_mark(be_engine::PB_NONE);
         return true;
     }
@@ -7872,7 +7892,7 @@ struct Qwen4Runtime {
     {
         out_count = 0u;
         out_accepted = false;
-        if (!loaded || !e) return false;
+        if (!loaded || !e || idx_rewind_blocked(pos)) return false;
         if (!mtp.loaded || pos + 2u >= max_seq) {
             if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
@@ -7977,6 +7997,7 @@ struct Qwen4Runtime {
                 if (L.d_gdn_ssm_st)  cudaMemsetAsync(L.d_gdn_ssm_st,  0, gdn_sb, e->stream);
             } else {
                 L.idx_pooled_done = 0u;
+                L.idx_raw_valid_from = 0u;
             }
         }
         if (ple.active) {
@@ -8130,6 +8151,7 @@ struct Qwen4Runtime {
         using namespace bloodengine::spark::qwen4;
         using namespace bloodengine::spark::mtp;
         if (!loaded || !e || !plan.validate() || start_pos + plan.num_nodes > max_seq) return false;
+        if (idx_rewind_blocked(start_pos)) return false;
         const uint32_t M = plan.num_nodes;
         if (!ensure_scratch(M) || !ensure_tree_gdn_scratch(M)) return false;
 
@@ -8650,6 +8672,7 @@ struct Qwen4Runtime {
         out_win = BeYTreeWinPath{};
         if (out_drafted) *out_drafted = 0u;
         if (!loaded || !e || start_pos >= max_seq) return false;
+        if (idx_rewind_blocked(start_pos)) return false;
         const uint32_t max_emit = std::min<uint32_t>(
             remaining_tokens, (max_seq > start_pos) ? (max_seq - start_pos) : 0u);
         if (max_emit == 0u) return false;
@@ -9008,7 +9031,7 @@ struct Qwen4Runtime {
 #else
         using namespace bloodengine::spark::sampling;
         using namespace bloodengine::spark::certified_sampler;
-        if (!loaded || !mtp.loaded || !e || !sampling || !has_prev_h4 || pos + 2u >= max_seq) return false;
+        if (!loaded || !mtp.loaded || !e || !sampling || !has_prev_h4 || pos + 2u >= max_seq || idx_rewind_blocked(pos)) return false;
         if (!e->leviathan_mtp.ensure(V) || !e->cert_sampler.ensure()) return false;
 
         const SparkGpuSampleParams sp = make_sample_params(V, sampling, static_cast<uint64_t>(pos));
@@ -9355,7 +9378,7 @@ struct Qwen4Runtime {
         return false;
 #else
         using namespace bloodengine::spark::specdec_tpos;
-        if (!loaded || !e || !draft_toks || draft_k == 0u || draft_k > kSpecDecMaxDepth || !out_toks) return false;
+        if (!loaded || !e || !draft_toks || draft_k == 0u || draft_k > kSpecDecMaxDepth || !out_toks || idx_rewind_blocked(pos)) return false;
         const uint32_t W = draft_k + 1u;
         if (W > 16u || pos + W > max_seq) return false;
         if (!specdec_tpos_ws.ensure(V, kSpecDecMaxDepth) || !e->cert_sampler.ensure()) return false;
@@ -9530,7 +9553,7 @@ struct Qwen4Runtime {
         out_count = 0u;
         out_drafted = 0u;
         out_accepted = 0u;
-        if (!loaded || !e || !e->df2.loaded || !out_toks) return false;
+        if (!loaded || !e || !e->df2.loaded || !out_toks || idx_rewind_blocked(pos)) return false;
         const uint32_t k_lim = std::min<uint32_t>(
             std::min<uint32_t>(max_burst > 1u ? (max_burst - 1u) : 0u, 15u),
             (pos + 2u < max_seq) ? (max_seq - pos - 1u) : 0u);
@@ -9584,6 +9607,7 @@ struct Qwen4Runtime {
         out_drafted = 0u;
         out_accepted = 0u;
         if (!loaded || !e || !e->df2.loaded || !out_toks || pos >= max_seq) return false;
+        if (idx_rewind_blocked(pos)) return false;
         const uint32_t ctx_rem = max_seq - pos;
         const uint32_t budget  = std::min<uint32_t>(remaining_tokens, ctx_rem);
         if (budget == 0u) return false;

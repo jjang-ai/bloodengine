@@ -43,7 +43,7 @@ test "discover roofline and model plan reports render cleanly" {
             tie_word_embeddings: false,
             native_kv_hint: .CompressedMlaFp4,
         }
-        let plan = format_model_plan(ds_cfg)
+        let plan = format_model_plan(ds_cfg, "")
         assert plan.contains("FP4Paged")
         assert plan.contains("UnevenH128Tp")
         assert plan.contains("PlanarExactRescore")
@@ -79,7 +79,7 @@ test "cli model plan formats frontier hybrid kda and loop sparse families" {
         tie_word_embeddings: false,
         native_kv_hint: .None,
     }
-    let plan = format_model_plan(kimi_cfg)
+    let plan = format_model_plan(kimi_cfg, "")
     assert plan.contains("HybridKda")
     assert plan.contains("ssm=true")
     assert plan.contains("mla=true")
@@ -1005,6 +1005,38 @@ test "serve: a named context stays the limit when the engine holds more, and shr
     assert context_to_serve(0u32, 0u32) == 0u32
 }
 
+test "issue293: serve distinguishes implicit default max_batch from explicit --max-batch flag" {
+    provide { std.sys.Host } {
+        assert bloodengine.metal.BE_CFG_FLAG_VISION_OFF == 512u32
+        assert bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT == 1024u32
+        assert (bloodengine.metal.BE_CFG_FLAG_VISION_OFF & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+
+        let r_impl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off"],
+            true,
+        )
+        assert r_impl.is_ok()
+        if r_impl is .Ok(c_impl) {
+            assert c_impl.max_batch == 16u32 && !c_impl.max_batch_explicit
+            let rt_impl = build_metal_runtime_config(c_impl)
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+        }
+
+        let r_expl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off", "--max-batch", "4"],
+            true,
+        )
+        assert r_expl.is_ok()
+        if r_expl is .Ok(c_expl) {
+            assert c_expl.max_batch == 4u32 && c_expl.max_batch_explicit
+            let rt_expl = build_metal_runtime_config(c_expl)
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) != 0u32
+        }
+    }
+}
+
 test "servers that share a model keep one seed, however the node count was given" {
     assert default_request_seed(1u32, "") is .None
     assert default_request_seed(1u32, "0") is .None && default_request_seed(1u32, "1") is .None
@@ -1143,6 +1175,17 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
     }
 }
 
+test "--backend takes any spelling of its names and refuses others" {
+    provide { std.sys.Host } {
+        let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
+        assert upper is .Ok(u) && u.backend == "metal"
+        // No engine, for trying the server alone.
+        assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
+        let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+    }
+}
+
 test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupported values" {
     provide { std.sys.Host } {
         let r_voff = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "off"], false)
@@ -1183,4 +1226,57 @@ test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupporte
             assert rt_pssd.ple_mode == bloodengine.metal.BE_PLE_MODE_SSD
         }
     }
+}
+
+test "inspect: rejects non-model config without model_type and 0 layers (faster-whisper)" {
+    let whisper_json = "{\"alignment_heads\":[[6,6],[7,0]],\"suppress_ids\":[1,2]}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(whisper_json))?
+    assert cfg.model_type.is_empty()
+    assert cfg.num_hidden_layers == 0u32
+    assert inspect_config_problem(cfg) is .Some(_)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-t9-whisper-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let p = td.join("config.json")?
+        std.sys.write_text(p, whisper_json)?
+        assert run_inspect(p)? == 1u8
+    }
+}
+
+test "inspect: bge bert encoder prints reasoning=none and includes Vulkan KV plan" {
+    let bge_json = "{\"architectures\":[\"BertModel\"],\"model_type\":\"bert\",\"num_hidden_layers\":12,\"hidden_size\":384,\"vocab_size\":30522}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(bge_json))?
+    assert inspect_config_problem(cfg) is .None
+    let plan = format_model_plan(cfg, "")
+    assert plan.contains("type=bert")
+    assert plan.contains("family=ArchFamily.EncoderBidirectional")
+    assert plan.contains("reasoning=none")
+    assert !plan.contains("DeepSeekThink")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: qwen3_tts reads talker_config dimensions and includes Vulkan KV plan" {
+    let tts_json = "{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"],\"model_type\":\"qwen3_tts\",\"talker_config\":{\"model_type\":\"qwen3_tts_talker\",\"num_hidden_layers\":28,\"hidden_size\":2048,\"vocab_size\":3072}}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(tts_json))?
+    assert inspect_config_problem(cfg) is .None
+    assert cfg.num_hidden_layers == 28u32
+    assert cfg.hidden_size == 2048u32
+    assert cfg.vocab_size == 3072u32
+    let plan = format_model_plan(cfg, "")
+    assert plan.contains("type=qwen3_tts")
+    assert plan.contains("layers=28, hidden=2048, vocab=3072")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detection" {
+    let r1_json = "{\"_name_or_path\":\"deepseek-ai/DeepSeek-R1\",\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"
+    let detailed = bloodengine.formats.read_model_config_bytes(std.bytes.of_str(r1_json))?
+    assert detailed.model_id_hint == "deepseek-ai/DeepSeek-R1"
+    let plan = format_model_plan(detailed.core, detailed.model_id_hint)
+    assert plan.contains("reasoning=ReasoningSyntax.DeepSeekThink")
+
+    let plain_v3 = bloodengine.formats.read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"))?
+    let plain_plan = format_model_plan(plain_v3.core, plain_v3.model_id_hint)
+    assert plain_plan.contains("reasoning=none")
 }

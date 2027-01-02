@@ -1525,6 +1525,23 @@ struct Mistral5Runtime {
     const uint8_t** d_strata_ptrs_ep = nullptr;
     size_t   strata_ep_ptrs_cap   = 0u;
     std::vector<uint32_t> strata_eids_tmp;
+    /* Discrete TP1 opt-in only; stock/default and decode keep the previous cap. */
+    uint32_t strata_experiment_wave = 0u;
+    bool strata_profile = false;
+    std::vector<uint8_t> strata_wave_seen;
+    bool strata_expert_major = false;
+    using M5ExpertMajorPlan = bloodengine::spark::mistral5::M5ExpertMajorPlan;
+    using M5ExpertMajorTile = bloodengine::spark::mistral5::M5ExpertMajorTile;
+    template<uint32_t R> using M5ExpertMajorPlanT = bloodengine::spark::mistral5::M5ExpertMajorPlanT<R>;
+    template<uint32_t R> using M5ExpertMajorTileT = bloodengine::spark::mistral5::M5ExpertMajorTileT<R>;
+    M5ExpertMajorPlan strata_major_plan{};
+    M5ExpertMajorPlanT<1u> strata_major_plan1{};
+    M5ExpertMajorPlanT<2u> strata_major_plan2{};
+    M5ExpertMajorPlanT<8u> strata_major_plan8{};
+    uint32_t strata_major_tile_refs = 4u;
+    void* d_strata_major_tiles = nullptr;
+    float* d_strata_major_down = nullptr;
+    size_t strata_major_tiles_cap_bytes = 0u, strata_major_down_cap = 0u;
 
     /* Wave 24C: Wave 23 4x Relay-Free RoCE & 3x Triangle Ring staging buffers */
     float*         d_roce_shard_f32  = nullptr;
@@ -2234,6 +2251,190 @@ struct Mistral5Runtime {
         return true;
     }
 
+    void free_strata_major_scratch() {
+        if (d_strata_major_tiles) cudaFree(d_strata_major_tiles);
+        if (d_strata_major_down) cudaFree(d_strata_major_down);
+        d_strata_major_tiles = nullptr;
+        d_strata_major_down = nullptr;
+        strata_major_tiles_cap_bytes = strata_major_down_cap = 0u;
+    }
+
+    /* Prepare before any pager admission. Bound the full original-slot down
+     * scratch to 128 MiB, keep compact activation scratch already bounded by
+     * the normal wave allocation, and reject unsupported slab packing. */
+    enum class M5MajorPrepare { Ready, Fallback, Error };
+    template<uint32_t R>
+    M5MajorPrepare prepare_strata_major(uint32_t M, uint32_t exp_dim, uint32_t I_dim, uint32_t& tile_chunk,
+                                      M5ExpertMajorPlanT<R>& plan) {
+        using namespace bloodengine::spark::mistral5;
+        constexpr size_t kMaxDownBytes = 128ULL << 20u;
+        if (strata_pool.slab_packing_active() || !M || M > 65535u || !exp_dim || !I_dim ||
+            (exp_dim & 31u) != 0u || (I_dim & 31u) != 0u) return M5MajorPrepare::Fallback;
+        const size_t routes = static_cast<size_t>(M) * moe_top_k;
+        if (!routes || routes > kMaxDownBytes / sizeof(float) / exp_dim) return M5MajorPrepare::Fallback;
+        const size_t need_down = routes * exp_dim;
+        // Cap compact activation rows identically (640 for Nano), at the selected tile width.
+        tile_chunk = static_cast<uint32_t>(std::min<size_t>(640u / R, m5_strata_sc.cap_act / I_dim / R));
+        if (!tile_chunk) return M5MajorPrepare::Fallback;
+        const uint32_t cap = std::min(strata_pool.total_gpu_slots(), strata_experiment_wave * moe_top_k);
+        try {
+            if (!m5_build_expert_major_plan(h_strata_top_ids, M, moe_top_k,
+                                           moe_num_experts, cap, plan)) return M5MajorPrepare::Error;
+        } catch (const std::bad_alloc&) {
+            plan.clear();
+            return M5MajorPrepare::Fallback;
+        }
+        const size_t need_tiles = plan.tiles.size();
+        if (!need_tiles || need_tiles > std::numeric_limits<size_t>::max() / sizeof(M5ExpertMajorTileT<R>))
+            return M5MajorPrepare::Fallback;
+        const size_t need_tile_bytes = need_tiles * sizeof(M5ExpertMajorTileT<R>);
+        if (need_tile_bytes > strata_major_tiles_cap_bytes || need_down > strata_major_down_cap) {
+            // Route D2H synchronization already completed all previous consumers.
+            size_t free_b = 0u, total_b = 0u;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return M5MajorPrepare::Error;
+            free_strata_major_scratch();
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return M5MajorPrepare::Error;
+            constexpr size_t kReserve = 64ULL << 20u;
+            if (free_b < kReserve || need_down * sizeof(float) > free_b - kReserve ||
+                need_tile_bytes > free_b - kReserve - need_down * sizeof(float))
+                return M5MajorPrepare::Fallback;
+            cudaError_t alloc_err = cudaMalloc(&d_strata_major_tiles, need_tile_bytes);
+            if (alloc_err == cudaSuccess)
+                alloc_err = cudaMalloc(&d_strata_major_down, need_down * sizeof(float));
+            if (alloc_err != cudaSuccess) {
+                free_strata_major_scratch();
+                if (alloc_err != cudaErrorMemoryAllocation) return M5MajorPrepare::Error;
+                (void)cudaGetLastError();
+                return M5MajorPrepare::Fallback;
+            }
+            strata_major_tiles_cap_bytes = need_tile_bytes;
+            strata_major_down_cap = need_down;
+        }
+        return M5MajorPrepare::Ready;
+    }
+
+    /* Stage each active expert once in a unique-expert wave. Tile subchunks
+     * share weight decode between up to four routed slots; compact activations
+     * are reused on the compute stream, while down results scatter to the
+     * original slot and reduce in the original k order. */
+    template<uint32_t R>
+    bool run_strata_expert_major(be_engine* e, Node& N, const float* exp_in, float* exp_out,
+                                uint32_t M, uint32_t tile_chunk, bool profile,
+                                const bloodengine::spark::strata_gpu::SparkStrataGpuTelemetry& t0,
+                                double scratch_us, double route_us, double plan_us,
+                                const M5ExpertMajorPlanT<R>& plan)
+    {
+        using namespace bloodengine::spark::mistral5;
+        using Clock = std::chrono::steady_clock;
+        auto us = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        };
+        Clock::time_point t{};
+        double map_us = 0.0, resolve_us = 0.0, dma_us = 0.0, gate_us = 0.0,
+               down_us = 0.0, reduce_us = 0.0, reuse_us = 0.0;
+        const bool pdl = frontier_pdl_enabled();
+        auto* d_tiles = static_cast<M5ExpertMajorTileT<R>*>(d_strata_major_tiles);
+        const uint32_t I_dim = N.strata_layout.I, exp_dim = N.strata_layout.L;
+        const float inv_clamp = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
+        if (profile) t = Clock::now();
+        if (cudaMemcpyAsync(d_strata_major_tiles, plan.tiles.data(),
+                            plan.tiles.size() * sizeof(M5ExpertMajorTileT<R>),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess ||
+            cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+        if (profile) map_us = us(t);
+
+        for (size_t w = 0u; w < plan.waves.size(); ++w) {
+            const auto& wave = plan.waves[w];
+            if (w != 0u) {
+                if (profile) t = Clock::now();
+                // Both the host-pinned pointer table and device pointer/weight
+                // slots remain live until the last tile consumer has completed.
+                if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                if (profile) reuse_us += us(t);
+            }
+            if (profile) t = Clock::now();
+            const auto rr = strata_pool.resolve_layer_batch(
+                N.strata_layer_idx, plan.experts.data() + wave.first_expert,
+                1u, wave.expert_count, e->stream);
+            if (profile) resolve_us += us(t);
+            if (rr.status != 0 || !rr.d_active_ptrs) return false;
+            if (profile) {
+                t = Clock::now();
+                if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                dma_us += us(t);
+            }
+            for (uint32_t off = 0u; off < wave.tile_count; ) {
+                const uint32_t n = std::min(tile_chunk, wave.tile_count - off);
+                const M5ExpertMajorTileT<R>* tiles = d_tiles + wave.first_tile + off;
+                if (profile) t = Clock::now();
+                if constexpr (R == 4u) {
+                    if (N.strata_layout.is_relu2) {
+                        if (m5_pdl_launch(e->stream, dim3((I_dim + 15u) >> 4u, n), dim3(128u), 0u, pdl,
+                            k_m5_strata_expertmajor_w1_relu2_pdl, rr.d_active_ptrs, N.strata_layout,
+                            tiles, exp_in, m5_strata_sc.d_act, n, moe_top_k, relu2_clamp_scale, inv_clamp)
+                            != cudaSuccess) return false;
+                    } else {
+                        if (m5_pdl_launch(e->stream, dim3((I_dim + 3u) >> 2u, n), dim3(128u), 0u, pdl,
+                            k_m5_strata_expertmajor_gu_swiglu_pdl, rr.d_active_ptrs, N.strata_layout,
+                            tiles, exp_in, m5_strata_sc.d_act, n, moe_top_k) != cudaSuccess) return false;
+                    }
+                } else {
+                    if (m5_pdl_launch(e->stream, dim3((I_dim + 15u) >> 4u, n), dim3(128u), 0u, pdl,
+                        k_m5_strata_expertmajor_w1_relu2_tile_pdl<R>, rr.d_active_ptrs, N.strata_layout,
+                        tiles, exp_in, m5_strata_sc.d_act, n, moe_top_k, relu2_clamp_scale, inv_clamp)
+                        != cudaSuccess) return false;
+                }
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    gate_us += us(t);
+                    t = Clock::now();
+                }
+                if constexpr (R == 4u) {
+                    if (m5_pdl_launch(e->stream, dim3((exp_dim + 3u) >> 2u, n), dim3(128u), 0u, pdl,
+                        k_m5_strata_expertmajor_down_pdl, rr.d_active_ptrs, N.strata_layout,
+                        tiles, m5_strata_sc.d_act, d_strata_major_down, n) != cudaSuccess) return false;
+                } else {
+                    if (m5_pdl_launch(e->stream, dim3((exp_dim + 3u) >> 2u, n), dim3(128u), 0u, pdl,
+                        k_m5_strata_expertmajor_down_tile_pdl<R>, rr.d_active_ptrs, N.strata_layout,
+                        tiles, m5_strata_sc.d_act, d_strata_major_down, n) != cudaSuccess) return false;
+                }
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    down_us += us(t);
+                }
+                e->cur_launches += 2u;
+                off += n;
+            }
+        }
+        if (profile) t = Clock::now();
+        if (m5_pdl_launch(e->stream, dim3((exp_dim + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+            k_m5_moe_weighted_reduce_pdl, d_strata_major_down,
+            m5_strata_sc.d_top_ids, m5_strata_sc.d_top_w, exp_out,
+            M, moe_top_k, exp_dim, ep_start, ep_start + ep_count) != cudaSuccess) return false;
+        ++e->cur_launches;
+        if (profile) {
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+            reduce_us = us(t);
+            const auto t1 = strata_pool.telemetry();
+            fprintf(stderr, "[mistral5-expert-major-profile] layer=%u M=%u refs=%llu unique=%zu expert_waves=%zu tiles=%zu "
+                    "tile_chunk=%u misses=%llu unique_lookups=%llu h2d_bytes=%llu pager_read_bytes=%llu "
+                    "scratch_us=%.1f route_us=%.1f plan_us=%.1f map_us=%.1f reuse_us=%.1f resolve_host_us=%.1f "
+                    "dma_wait_us=%.1f gate_us=%.1f down_us=%.1f reduce_us=%.1f tile_refs=%u\n",
+                    N.strata_layer_idx, M, static_cast<unsigned long long>(M) * moe_top_k,
+                    plan.experts.size(), plan.waves.size(), plan.tiles.size(), tile_chunk,
+                    static_cast<unsigned long long>(t1.nvme_misses - t0.nvme_misses),
+                    static_cast<unsigned long long>(t1.lookups - t0.lookups),
+                    static_cast<unsigned long long>(t1.h2d_bytes - t0.h2d_bytes),
+                    static_cast<unsigned long long>(t1.nvme_read_bytes - t0.nvme_read_bytes),
+                    scratch_us, route_us, plan_us, map_us, reuse_us, resolve_us, dma_us,
+                    gate_us, down_us, reduce_us, R);
+        } else if (N.strata_layer_idx == 0u) {
+            fprintf(stderr, "[mistral5-expert-major] active M=%u unique=%zu waves=%zu tiles=%zu tile_refs=%u\n",
+                    M, plan.experts.size(), plan.waves.size(), plan.tiles.size(), R);
+        }
+        return true;
+    }
+
     /* Live SparkStrataGpuPool NVMe MoE Execution (0 B UMA RAM tier, 7ms APST keepalive,
      * prefill histogram warmup, L+1/L+2 lookahead, exact 0-ULP vs Full-VRAM!). */
     bool run_strata_moe_node(
@@ -2245,7 +2446,26 @@ struct Mistral5Runtime {
         const uint32_t exp_dim = N.strata_layout.L;
         const uint32_t I_dim   = N.strata_layout.I;
         const uint32_t ep_end  = ep_start + ep_count;
-        if (!m5_strata_sc.ensure(M, moe_top_k, I_dim, exp_dim)) return false;
+        const bool grouped = strata_experiment_wave != 0u && M > 1u;
+        const uint32_t wave_cap = grouped ? strata_experiment_wave : kM5StrataWaveTokens;
+        const bool profile = strata_profile && (M > 1u || strata_prefill_dirty);
+        using Clock = std::chrono::steady_clock;
+        auto us = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        };
+        double scratch_us = 0.0, route_us = 0.0, warm_us = 0.0, plan_us = 0.0, resolve_us = 0.0;
+        double dma_wait_us = 0.0, gate_us = 0.0, down_us = 0.0, reduce_us = 0.0, reuse_wait_us = 0.0;
+        uint64_t waves = 0u, retries = 0u, refs = 0u, unique = 0u;
+        uint32_t max_wave = 0u;
+        SparkStrataGpuTelemetry t0{};
+        Clock::time_point t{};
+        if (profile) {
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+            t0 = strata_pool.telemetry();
+            t = Clock::now();
+        }
+        if (!m5_strata_sc.ensure(M, moe_top_k, I_dim, exp_dim, wave_cap)) return false;
+        if (profile) { scratch_us = us(t); t = Clock::now(); }
 
         m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
             k_m5_moe_router_norm_sigmoid_pdl,
@@ -2255,9 +2475,10 @@ struct Mistral5Runtime {
 
         const size_t total_mk = static_cast<size_t>(M) * moe_top_k;
         if (!ensure_strata_host_top_ids(total_mk)) return false;
-        cudaMemcpyAsync(h_strata_top_ids, m5_strata_sc.d_top_ids, total_mk * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (cudaMemcpyAsync(h_strata_top_ids, m5_strata_sc.d_top_ids, total_mk * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+        if (profile) route_us = us(t);
 
         if (M > 1u) {
             const size_t hist_base = static_cast<size_t>(N.strata_layer_idx) * strata_e_loc;
@@ -2272,16 +2493,65 @@ struct Mistral5Runtime {
                 }
             }
         } else if (strata_prefill_dirty) {
+            if (profile) t = Clock::now();
             (void)strata_pool.warm_from_prefill(strata_prefill_hist, e->stream);
+            if (profile) {
+                if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                warm_us = us(t);
+            }
             std::fill(strata_prefill_hist.begin(), strata_prefill_hist.end(), 0u);
             strata_prefill_dirty = false;
         }
 
         const bool full_local = (ep_start == 0u && ep_end == moe_num_experts);
+        if (strata_expert_major && grouped && full_local) {
+            if (profile) t = Clock::now();
+            // Alternative widths intentionally apply only to the Nano ReLU2 path.
+            // The original 4-reference GU kernel and arithmetic stay unchanged.
+            const uint32_t refs = N.strata_layout.is_relu2 ? strata_major_tile_refs : 4u;
+            auto try_major = [&](auto& plan, auto width) {
+                constexpr uint32_t R = decltype(width)::value;
+                uint32_t tile_chunk = 0u;
+                const auto prepared = prepare_strata_major<R>(M, exp_dim, I_dim, tile_chunk, plan);
+                if (prepared != M5MajorPrepare::Ready) return prepared;
+                if (profile) plan_us = us(t);
+                return run_strata_expert_major<R>(e, N, exp_in, exp_out, M, tile_chunk,
+                                                 profile, t0, scratch_us, route_us, plan_us, plan)
+                    ? M5MajorPrepare::Ready : M5MajorPrepare::Error;
+            };
+            M5MajorPrepare prepared = M5MajorPrepare::Error;
+            switch (refs) {
+                case 1u: prepared = try_major(strata_major_plan1, std::integral_constant<uint32_t, 1u>{}); break;
+                case 2u: prepared = try_major(strata_major_plan2, std::integral_constant<uint32_t, 2u>{}); break;
+                case 8u: prepared = try_major(strata_major_plan8, std::integral_constant<uint32_t, 8u>{}); break;
+                default: prepared = try_major(strata_major_plan, std::integral_constant<uint32_t, 4u>{}); break;
+            }
+            if (prepared == M5MajorPrepare::Error) return false;
+            if (prepared == M5MajorPrepare::Ready) return true;
+            fprintf(stderr, "[mistral5-expert-major] fallback M=%u layer=%u: unsupported or scratch unavailable before admission\n",
+                    M, N.strata_layer_idx);
+        }
         const float inv_clamp = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
         uint32_t m0 = 0u;
         while (m0 < M) {
-            uint32_t mc = std::min<uint32_t>(M - m0, kM5StrataWaveTokens);
+            uint32_t mc = std::min<uint32_t>(M - m0, wave_cap);
+            if (grouped) {
+                /* The previous compute wave holds shared device and host-pinned pager
+                 * pointer arrays. Consume its DMA event + kernels before reusing
+                 * either array or admitting/evicting another expert. */
+                if (m0 != 0u) {
+                    if (profile) t = Clock::now();
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    if (profile) reuse_wait_us += us(t);
+                }
+                if (profile) t = Clock::now();
+                const uint32_t fit = m5_strata_fit_wave(
+                    h_strata_top_ids + static_cast<size_t>(m0) * moe_top_k, mc, moe_top_k,
+                    moe_num_experts, strata_pool.total_gpu_slots(), strata_wave_seen);
+                if (fit == 0u) return false;
+                mc = fit;
+                if (profile) plan_us += us(t);
+            }
             while (mc >= 1u) {
                 const size_t sub_mk = static_cast<size_t>(mc) * moe_top_k;
                 strata_eids_tmp.clear();
@@ -2300,18 +2570,30 @@ struct Mistral5Runtime {
                                     static_cast<size_t>(mc) * exp_dim * sizeof(float), e->stream);
                     break;
                 }
+                if (profile) t = Clock::now();
                 const SparkStrataResolveResult rr = strata_pool.resolve_layer_batch(
                     N.strata_layer_idx,
                     strata_eids_tmp.data(),
                     full_local ? mc : 1u,
                     full_local ? moe_top_k : static_cast<uint32_t>(strata_eids_tmp.size()),
                     e->stream);
+                if (profile) resolve_us += us(t);
                 if (rr.status == -10 && mc > 1u) {
+                    if (profile) ++retries;
                     mc = std::max<uint32_t>(1u, mc >> 1u);
                     continue;
                 }
                 if (rr.status != 0 || rr.d_active_ptrs == nullptr) return false;
 
+                if (profile) {
+                    t = Clock::now();
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    dma_wait_us += us(t);
+                    ++waves;
+                    refs += sub_mk;
+                    unique += rr.unique_experts;
+                    max_wave = std::max(max_wave, mc);
+                }
                 const uint8_t* const* d_ptrs = rr.d_active_ptrs;
                 if (any_remote) {
                     if (!ensure_strata_ep_ptrs(sub_mk)) return false;
@@ -2338,6 +2620,7 @@ struct Mistral5Runtime {
                 const int32_t* ids_sub = m5_strata_sc.d_top_ids + static_cast<size_t>(m0) * moe_top_k;
                 const float*   wts_sub = m5_strata_sc.d_top_w   + static_cast<size_t>(m0) * moe_top_k;
 
+                if (profile) t = Clock::now();
                 if (N.strata_layout.is_relu2) {
                     m5_pdl_launch(e->stream, dim3((I_dim + 15u) >> 4u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                         k_m5_strata_mxfp4_w1_relu2_pdl,
@@ -2347,16 +2630,46 @@ struct Mistral5Runtime {
                         k_m5_strata_mxfp4_gu_swiglu_pdl,
                         d_ptrs, N.strata_layout, x_sub, m5_strata_sc.d_act, mc, moe_top_k);
                 }
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    gate_us += us(t);
+                    t = Clock::now();
+                }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 3u) >> 2u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                     k_m5_strata_mxfp4_down_pdl,
                     d_ptrs, N.strata_layout, m5_strata_sc.d_act, m5_strata_sc.d_down_slots, mc, moe_top_k);
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    down_us += us(t);
+                    t = Clock::now();
+                }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 255u) >> 8u, mc), dim3(256u), 0u, pdl,
                     k_m5_moe_weighted_reduce_pdl,
                     m5_strata_sc.d_down_slots, ids_sub, wts_sub, y_sub, mc, moe_top_k, exp_dim, ep_start, ep_end);
                 e->cur_launches += 3u;
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    reduce_us += us(t);
+                }
                 break;
             }
             m0 += mc;
+        }
+        if (profile) {
+            const auto t1 = strata_pool.telemetry();
+            fprintf(stderr, "[mistral5-grouped-profile] layer=%u M=%u cap=%u max_wave=%u waves=%llu retries=%llu "
+                    "refs=%llu unique=%llu hits=%llu misses=%llu prefetch_hits=%llu h2d_bytes=%llu pager_read_bytes=%llu "
+                    "scratch_us=%.1f route_us=%.1f warm_us=%.1f plan_us=%.1f reuse_wait_us=%.1f resolve_host_us=%.1f dma_wait_us=%.1f "
+                    "gate_us=%.1f down_us=%.1f reduce_us=%.1f\n",
+                    N.strata_layer_idx, M, wave_cap, max_wave,
+                    static_cast<unsigned long long>(waves), static_cast<unsigned long long>(retries),
+                    static_cast<unsigned long long>(refs), static_cast<unsigned long long>(unique),
+                    static_cast<unsigned long long>(t1.vram_hits - t0.vram_hits),
+                    static_cast<unsigned long long>(t1.nvme_misses - t0.nvme_misses),
+                    static_cast<unsigned long long>(t1.prefetch_hits - t0.prefetch_hits),
+                    static_cast<unsigned long long>(t1.h2d_bytes - t0.h2d_bytes),
+                    static_cast<unsigned long long>(t1.nvme_read_bytes - t0.nvme_read_bytes),
+                    scratch_us, route_us, warm_us, plan_us, reuse_wait_us, resolve_us, dma_wait_us, gate_us, down_us, reduce_us);
         }
         return true;
     }
@@ -3961,7 +4274,29 @@ struct Mistral5Runtime {
             scfg.num_layers            = static_cast<uint32_t>(pending_strata.size());
             scfg.experts_per_layer     = e_loc_s;
             scfg.top_k                 = moe_top_k;
-            scfg.max_batch_tokens      = bloodengine::spark::mistral5::kM5StrataWaveTokens;
+            strata_experiment_wave = 0u;
+            strata_profile = false;
+            strata_expert_major = false;
+            strata_major_tile_refs = 4u;
+            const uint32_t requested_wave = m5_strata_experiment_wave(std::getenv("BE_M5_STRATA_PREFILL_WAVE"));
+            if (requested_wave && tp_ws == 1u && ep_start == 0u && ep_count == moe_num_experts &&
+                moe_top_k <= 65535u / requested_wave) {
+                int dev = -1, integrated = 1;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                    integrated == 0) {
+                    strata_experiment_wave = requested_wave;
+                    strata_profile = be_strata_env_truthy("BE_M5_STRATA_PREFILL_PROFILE");
+                    strata_expert_major = requested_wave == 64u && be_strata_env_truthy("BE_M5_STRATA_EXPERT_MAJOR");
+                    if (strata_expert_major) {
+                        const char* tile_env = std::getenv("BE_M5_STRATA_EXPERT_TILE_REFS");
+                        if (tile_env && std::strcmp(tile_env, "1") == 0) strata_major_tile_refs = 1u;
+                        else if (tile_env && std::strcmp(tile_env, "2") == 0) strata_major_tile_refs = 2u;
+                        else if (tile_env && std::strcmp(tile_env, "8") == 0) strata_major_tile_refs = 8u;
+                    }
+                }
+            }
+            scfg.max_batch_tokens      = strata_experiment_wave ? strata_experiment_wave : kM5StrataWaveTokens;
             scfg.max_expert_bytes      = max_exp_b;
             scfg.total_expert_bytes    = tot_exp_b;
             scfg.vram_budget_bytes     = vram_budget_b;
@@ -4014,6 +4349,11 @@ struct Mistral5Runtime {
             strata_prefill_hist.assign(static_cast<size_t>(strata_num_layers) * strata_e_loc, 0u);
             strata_prefill_dirty = false;
             const SparkStrataGpuTelemetry st = strata_pool.telemetry();
+            if (strata_experiment_wave && tp_rank == 0u) {
+                fprintf(stderr, "[mistral5-grouped] wave=%u lifetime=sync profile=%u pool_slots=%u\n",
+                        strata_experiment_wave, strata_profile ? 1u : 0u, st.num_vram_slots);
+                if (strata_expert_major) fprintf(stderr, "[mistral5-expert-major] enabled grouped FP32 tiles=%u\n", strata_major_tile_refs);
+            }
             tot_bytes += st.vram_pool_bytes;
             if (tp_rank == 0u) {
                 fprintf(stderr,
@@ -6173,6 +6513,16 @@ struct Mistral5Runtime {
         weight_pool.free_all();
         strata_prefill_hist.clear();
         strata_eids_tmp.clear();
+        strata_wave_seen.clear();
+        strata_major_plan.clear();
+        strata_major_plan1.clear();
+        strata_major_plan2.clear();
+        strata_major_plan8.clear();
+        strata_major_tile_refs = 4u;
+        free_strata_major_scratch();
+        strata_experiment_wave = 0u;
+        strata_profile = false;
+        strata_expert_major = false;
         strata_enabled = strata_prefill_dirty = false;
         strata_num_layers = strata_e_loc = 0u;
         h_strata_top_cap = strata_ep_ptrs_cap = roce_buf_cap = exl3_grp_x_cap = exl3_grp_i_cap = 0u;

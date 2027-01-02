@@ -950,32 +950,33 @@ def render_install_main(t: dict[str, str]) -> str:
         </div>
         <div class="pkg-grid">
           <article class="pkg-card plate">
-            <div class="pkg-card-head"><h3>Quick Shell Script</h3>{copy_button(t, text="curl -fsSL https://bloodengine.ai/install.sh | sh")}</div>
-            <p>Auto-detects Apple Silicon, DGX Spark, Blackwell, or Vulkan and verifies SHA-256 checksums.</p>
-            <pre class="term-box"><code>curl -fsSL https://bloodengine.ai/install.sh | sh</code></pre>
+            <div class="pkg-card-head"><h3>Quick Shell Script</h3>{copy_button(t, text='curl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH="$HOME/.bloodengine/bin:$PATH"')}</div>
+            <p>Auto-detects Apple Silicon, DGX Spark, Blackwell, or Vulkan, verifies SHA-256 checksums, and falls back to building from source for CUDA.</p>
+            <pre class="term-box"><code>curl -fsSL https://bloodengine.ai/install.sh | sh
+export PATH="$HOME/.bloodengine/bin:$PATH"</code></pre>
           </article>
           <article class="pkg-card plate">
             <div class="pkg-card-head"><h3>Homebrew</h3>{copy_button(t, text="brew install jjang-ai/bloodengine/bloodengine")}</div>
-            <p>Prebuilt Apple Silicon Metal &amp; Linux Vulkan bottles via official tap.</p>
+            <p>Prebuilt Apple Silicon Metal &amp; Linux Vulkan bottles via official tap (not CUDA or Windows yet).</p>
             <pre class="term-box"><code>brew install jjang-ai/bloodengine/bloodengine</code></pre>
           </article>
           <article class="pkg-card plate">
             <div class="pkg-card-head"><h3>PyPI (pip / uv)</h3>{copy_button(t, text="uv tool install bloodengine")}</div>
-            <p>Platform wheels + Python launcher API + <code>bloodengine install-backend cuda-spark</code>.</p>
+            <p>Prebuilt wheels for Apple Silicon (macOS 15+) &amp; Linux Vulkan (no Windows or CUDA wheels yet).</p>
             <pre class="term-box"><code>uv tool install bloodengine
 # or: pip install bloodengine</code></pre>
           </article>
           <article class="pkg-card plate">
             <div class="pkg-card-head"><h3>npm / npx</h3>{copy_button(t, text="npm install -g bloodengine")}</div>
-            <p>Native platform optionalDependencies for JS/TS and agent toolchains.</p>
+            <p>Native platform packages for Apple Silicon Metal &amp; Linux Vulkan (no Windows or CUDA packages yet).</p>
             <pre class="term-box"><code>npm install -g bloodengine
 npx bloodengine doctor</code></pre>
           </article>
           <article class="pkg-card plate">
-            <div class="pkg-card-head"><h3>Docker (GHCR)</h3>{copy_button(t, text="docker run --gpus all -p 8080:8080 ghcr.io/jjang-ai/bloodengine:spark")}</div>
-            <p>Container images for Spark, Blackwell, and Vulkan (Roadmap D3).</p>
-            <pre class="term-box"><code>docker run --gpus all -p 8080:8080 \
-  ghcr.io/jjang-ai/bloodengine:spark</code></pre>
+            <div class="pkg-card-head"><h3>Docker (Build Locally)</h3>{copy_button(t, text="git clone https://github.com/jjang-ai/bloodengine.git && ls bloodengine/packaging/docker")}</div>
+            <p>Dockerfiles in <code>packaging/docker/</code> (Roadmap D3). Prebuilt GHCR images are not published yet.</p>
+            <pre class="term-box"><code>git clone https://github.com/jjang-ai/bloodengine.git
+ls bloodengine/packaging/docker</code></pre>
           </article>
           <article class="pkg-card plate">
             <div class="pkg-card-head"><h3>Nix Flake</h3>{copy_button(t, text="nix develop github:jjang-ai/bloodengine")}</div>
@@ -993,7 +994,8 @@ npx bloodengine doctor</code></pre>
         </div>
         <div class="plate" style="padding:18px">
           <pre class="term-box"><code>bloodengine discover
-bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080</code></pre>
+bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080
+# On Vulkan (AMD / Intel / older NVIDIA), add --backend vulkan and use Qwen3-0.6B-Q8_0.gguf</code></pre>
         </div>
       </div>
     </section>
@@ -1203,10 +1205,11 @@ def generate_llms_txt(contrib_data: dict[str, Any]) -> str:
 
 ## Fast Install (Humans & Agents)
 
-- Auto-detect script: `curl -fsSL {BASE_URL}/install.sh | sh`
-- Homebrew: `brew install jjang-ai/bloodengine/bloodengine`
-- PyPI / uv: `uv tool install bloodengine` or `pip install bloodengine`
-- npm / npx: `npm install -g bloodengine` or `npx bloodengine doctor`
+- Auto-detect script (macOS / Linux): `curl -fsSL {BASE_URL}/install.sh | sh`
+- Homebrew (macOS Metal / Linux Vulkan): `brew install jjang-ai/bloodengine/bloodengine`
+- PyPI / uv (macOS Metal / Linux Vulkan; no Windows binary yet): `uv tool install bloodengine` or `pip install bloodengine`
+- npm / npx (macOS Metal / Linux Vulkan; no Windows binary yet): `npm install -g bloodengine` or `npx bloodengine doctor`
+- Windows: build from source (see {BASE_URL}/install.md) or run `irm {BASE_URL}/install.ps1 | iex` for guidance
 - Full deterministic agent install specification: {BASE_URL}/install.md
 - Complete technical specification: {BASE_URL}/llms-full.txt
 """

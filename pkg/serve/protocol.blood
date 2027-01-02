@@ -2213,8 +2213,10 @@ pub fn validate_local_media_url_with_root(
     }
 
     let root_trim = allowed_local_root.trim()
+    // The base64 of every JPEG starts with "/9j/", that of many MP3 files with "//". Nothing is opened for these.
+    let slash_base64 = (t.starts_with("/9j/") || (t.starts_with("//") && t.len() > 256u64)) && is_valid_nonempty_base64(t)
     let is_local_candidate = lower.starts_with("file:")
-        || t.starts_with("/")
+        || (t.starts_with("/") && !slash_base64)
         || t.starts_with("./")
         || t.starts_with("../")
         || t.starts_with("~")

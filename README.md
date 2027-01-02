@@ -46,24 +46,25 @@ Pick your machine interactively at **[`bloodengine.ai/install`](https://bloodeng
 ```sh
 # Auto-detect installer (macOS Apple Silicon, DGX Spark, Blackwell, Linux Vulkan)
 curl -fsSL https://bloodengine.ai/install.sh | sh
-export PATH="$HOME/.bloodengine/bin:$PATH"
+export PATH="$HOME/.bloodengine/bin:$PATH"   # add to ~/.bashrc or ~/.zshrc to keep it
 
-# Or with a package manager, on a Mac or a Vulkan card (not DGX Spark or Blackwell yet)
+# Or with a package manager (macOS Apple Silicon Metal & Linux Vulkan; not Windows or CUDA yet)
 brew install jjang-ai/bloodengine/bloodengine        # Homebrew (macOS / Linux)
 uv tool install bloodengine                          # PyPI (or: pip install bloodengine)
+npm install -g bloodengine                           # npm (or: npx bloodengine discover)
 
 # See what this machine can run, then start the 5-door API server with a small model
 bloodengine discover
 bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080
+# On AMD, Intel, or older NVIDIA (Vulkan), add --backend vulkan and use Qwen3-0.6B-Q8_0.gguf
 ```
 
 - **No ready-made build for your machine yet?** The installer then builds from source. That needs Git, plus Apple's command line tools on a Mac (`xcode-select --install`), or Clang 18+ and CMake on Linux. NVIDIA Blackwell cards and DGX Spark also need CUDA 13. Vulkan needs a C++ compiler, `glslang-tools`, `spirv-tools` and your card's Vulkan driver.
-- **First model:** [`Qwen3-1.7B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF) (1.8 GB). On AMD, Intel and older NVIDIA cards, take [`Qwen3-0.6B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) (0.6 GB).
+- **First model:** [`Qwen3-1.7B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF) (1.8 GB). On AMD, Intel and older NVIDIA cards, take [`Qwen3-0.6B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) (0.6 GB). Download the `.gguf` file from Hugging Face (or with `curl -L` / `hf download`) and pass its path to `--model`.
 - **More room?** Raise `--max-batch` and `--max-context`. Without them the server plans for 16 chats, which can fill a Mac or a card with little memory.
 - **On a DGX Spark:** use `--max-context 32768`, so long prompts fit.
-- **Windows:** you build it yourself. RTX 50 cards run [in Windows itself](docs/ROADMAP.md#rtx-50-in-windows-itself) (new, tried on an RTX 5070 Ti) or through WSL. AMD, Intel and older NVIDIA cards can [chat through Vulkan](docs/ROADMAP.md#amd-intel-and-older-nvidia-cards) with one extra flag.
-- **DGX Spark, RTX 50 and RTX PRO Blackwell:** use the installer. The Homebrew and PyPI packages carry the Metal and Vulkan engines, not CUDA.
-- **npm** comes later; the package doesn't include the program yet.
+- **Windows:** you build it yourself (there is no prebuilt Windows binary on PyPI, npm, or GitHub Releases yet). RTX 50 cards run [in Windows itself](docs/ROADMAP.md#rtx-50-in-windows-itself) (new, tried on an RTX 5070 Ti) or through WSL. AMD, Intel and older NVIDIA cards can [chat through Vulkan](docs/ROADMAP.md#amd-intel-and-older-nvidia-cards) with one extra flag.
+- **DGX Spark, RTX 50 and RTX PRO Blackwell:** use the installer (`install.sh`). Homebrew, PyPI and npm carry the Metal and Vulkan engines, not CUDA yet.
 
 > Want to test your GPU or pick an open task? Run `python3 scripts/contribute.py` (zero dependencies) or read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
@@ -123,9 +124,11 @@ Median of $\ge 3$ warmup-discarded runs with `0-ULP` greedy parity. See **[`docs
 > **Linux prerequisite:** `blood test` and `blood build` require **Clang 18+** in `PATH` (`clang --version`).
 
 ```sh
-# 1. Install Blood v0.0.30 and verify the workspace
+# 1. Install Blood v0.0.30, clone the repo, and verify the workspace
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
+git clone https://github.com/jjang-ai/bloodengine.git
+cd bloodengine
 blood check && blood lint && blood test --show-output
 blood build bloodengine.cli.main -o ./bloodengine
 
