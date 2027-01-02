@@ -1,0 +1,26 @@
+namespace bloodengine.serve
+
+/// What the model is given for one request to Ollama's `/api/generate`.
+priv fn generate_prompt(arch: str, body: str) -> str {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: arch.clone() })
+    match extract_inference_request(st, std.bytes.of_str(body), true) {
+        .Ok(parsed) => prepare_rendered_prompt_plan(mut st, parsed, "local").rendered_prompt,
+        .Err(_) => "refused",
+    }
+}
+
+test "ollama generate puts prompt and system into the chat form" {
+    // `system` alone used to go to the model, without the question.
+    assert generate_prompt("qwen3", "{\"system\":\"Answer in one word.\",\"prompt\":\"What colour is the sky?\",\"think\":false}")
+        == "<|im_start|>system\nAnswer in one word.<|im_end|>\n<|im_start|>user\nWhat colour is the sky?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+    // Without `system` the bare words went to the model, which then carried on the sentence.
+    assert generate_prompt("qwen3", "{\"prompt\":\"Hi\",\"think\":false}")
+        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+    // A picture's own user turn isn't doubled.
+    assert generate_prompt("qwen3", "{\"system\":\"S\",\"prompt\":\"Look\",\"images\":[\"iVBORw0KGgo=\"]}").split("<|im_start|>user").len() <= 2u64
+}
+
+test "ollama generate leaves a raw prompt and a fill in the middle alone" {
+    assert generate_prompt("qwen3", "{\"system\":\"S\",\"prompt\":\"<|im_start|>user\\nHi\",\"raw\":true}") == "<|im_start|>user\nHi"
+    assert generate_prompt("qwen3", "{\"prompt\":\"def f(\",\"suffix\":\"return x\"}") == "def f("
+}
