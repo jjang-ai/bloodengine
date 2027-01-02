@@ -732,6 +732,9 @@ static const char *be_stub_expand_path(const char *path, char *buf, size_t buf_c
 #endif
     if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
         const char *home = getenv("HOME");
+#if defined(_WIN32)
+        if (!home || home[0] == '\0') home = getenv("USERPROFILE");
+#endif
         if (home && home[0] != '\0') {
             int w = snprintf(buf, buf_cap, "%s%s", home, path + 1);
             if (w > 0 && (size_t)w < buf_cap) return buf;
