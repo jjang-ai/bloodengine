@@ -116,18 +116,33 @@ pub fn has_hardware_device(devices: [VulkanDeviceInfo]) -> bool {
 }
 
 /// Where `libbloodengine_vulkan` may be when the user names no path, best first.
+/// On Windows the same places are tried with the DLL names: `bloodengine_vulkan.dll` from the
+/// MSVC build, and `libbloodengine_vulkan.dll` from the MinGW build.
 pub fn engine_lib_candidates() -> Vec<str> {
-    [
-        "$$ORIGIN/libbloodengine_vulkan.so",
+    let dirs: Vec<str> = [
+        // Next to the program.
+        "$$ORIGIN/",
         // The unpacked release archive.
-        "$$ORIGIN/lib/libbloodengine_vulkan.so",
-        "$$ORIGIN/../lib/libbloodengine_vulkan.so",
-        "$$ORIGIN/../lib/bloodengine/libbloodengine_vulkan.so",
+        "$$ORIGIN/lib/",
+        "$$ORIGIN/../lib/",
+        "$$ORIGIN/../lib/bloodengine/",
         // The program in the source folder.
-        "$$ORIGIN/native/vulkan/build/libbloodengine_vulkan.so",
-        "$$ORIGIN/build/libbloodengine_vulkan.so",
-        "~/.bloodengine/lib/libbloodengine_vulkan.so",
-        "/usr/local/lib/libbloodengine_vulkan.so",
-        "libbloodengine_vulkan.so",
+        "$$ORIGIN/native/vulkan/build/",
+        "$$ORIGIN/build/",
+        "~/.bloodengine/lib/",
+        "/usr/local/lib/",
+        "",
     ]
+    let names: Vec<str> = if std.os.target() is .Windows {
+        ["bloodengine_vulkan.dll", "libbloodengine_vulkan.dll", "libbloodengine_vulkan.so"]
+    } else {
+        ["libbloodengine_vulkan.so"]
+    }
+    let out: Vec<str> = []
+    for dir in dirs {
+        for name in names {
+            out.push("${dir}${name}")
+        }
+    }
+    out
 }
