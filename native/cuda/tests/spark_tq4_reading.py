@@ -78,19 +78,33 @@ static std::vector<double> decode(const std::vector<uint32_t>& w, const std::vec
     }
     return out;
 }
-template <class Key, class Value> static std::vector<double> attend(const double* q, uint32_t from, uint32_t to, uint32_t HD, Key key, Value val) {
+/* With `picks`, Qwen4's sparse reading: only the blocks of 4 positions with the best sum of scores, and the newest one.
+ * The engine picks them with keys of their own, so both sides of the comparison read the same blocks: `seen` is filled once. */
+template <class Key, class Value> static std::vector<double> attend(const double* q, uint32_t from, uint32_t to, uint32_t HD, uint32_t picks, std::vector<char>& seen, Key key, Value val) {
     std::vector<double> dots, out(HD, 0.0);
+    const bool pick = seen.empty() && picks;
+    if (seen.empty()) seen.assign(to / 4 + 1, picks == 0);
+    if (pick) {
+        std::vector<std::pair<double, uint32_t>> order;
+        for (uint32_t b = 0; b < seen.size(); ++b) {
+            double d = 0;
+            for (uint32_t p = b * 4; p < std::min(b * 4 + 4, to + 1); ++p) for (uint32_t i = 0; i < HD; ++i) d += q[i] * key(p, i);
+            order.push_back({b + 1 == seen.size() ? -1e300 : -d, b});
+        }
+        std::sort(order.begin(), order.end());
+        for (uint32_t n = 0; n < std::min<size_t>(picks, order.size()); ++n) seen[order[n].second] = 1;
+    }
     double top = -1e300, sum = 0;
     for (uint32_t p = from; p <= to; ++p) {
         double d = 0;
         for (uint32_t i = 0; i < HD; ++i) d += q[i] * key(p, i);
-        dots.push_back(d / std::sqrt(double(HD))); top = std::max(top, dots.back());
+        dots.push_back(seen[p / 4] ? d / std::sqrt(double(HD)) : -1e300); top = std::max(top, dots.back());
     }
-    for (double& d : dots) sum += d = std::exp(d - top);
+    for (double& d : dots) sum += d = d > -1e299 ? std::exp(d - top) : 0.0;
     for (uint32_t p = from; p <= to; ++p) for (uint32_t i = 0; i < HD; ++i) out[i] += dots[p - from] / sum * val(p, i);
     return out;
 }
-static void attention(uint32_t total, uint32_t prefix, uint32_t win) {
+static void attention(uint32_t total, uint32_t prefix, uint32_t win, uint32_t picks = 0) {
     const uint32_t HD = 64, KVH = 1, MAX = total + 3, rows = total - prefix;
     const size_t groups = size_t(MAX) * 2 * KVH * HD / 32;
     std::vector<float> k(size_t(total) * HD), v(k.size()), ks(groups), vs(groups);
@@ -114,19 +128,22 @@ static void attention(uint32_t total, uint32_t prefix, uint32_t win) {
         std::vector<double> q(HD);
         for (auto& e : q) e = (rand() / double(RAND_MAX) - 0.5) * 3;
         const uint32_t from = (win && m + 1 > win) ? m + 1 - win : 0;
-        const auto want = attend(q.data(), from, m, HD, [&](uint32_t p, uint32_t i) { return kd[slot + size_t(p) * HD + i]; }, [&](uint32_t p, uint32_t i) { return vd[slot + size_t(p) * HD + i]; });
-        const auto got = attend(q.data(), from, m, HD, [&](uint32_t p, uint32_t i) { return value(ko[size_t(p) * HD + i]); }, [&](uint32_t p, uint32_t i) { return value(vo[size_t(p) * HD + i]); });
+        std::vector<char> seen;
+        const auto want = attend(q.data(), from, m, HD, picks, seen, [&](uint32_t p, uint32_t i) { return kd[slot + size_t(p) * HD + i]; }, [&](uint32_t p, uint32_t i) { return vd[slot + size_t(p) * HD + i]; });
+        const auto got = attend(q.data(), from, m, HD, picks, seen, [&](uint32_t p, uint32_t i) { return value(ko[size_t(p) * HD + i]); }, [&](uint32_t p, uint32_t i) { return value(vo[size_t(p) * HD + i]); });
         for (uint32_t i = 0; i < HD; ++i) { assert(std::isfinite(got[i])); err += (got[i] - want[i]) * (got[i] - want[i]); all += want[i] * want[i]; }
     }
-    printf("attention, %u positions after a prefix of %u, window %u: %.3f%% off FP64\n", rows, prefix, win, 100 * std::sqrt(err / all));
+    printf("attention, %u positions after a prefix of %u, window %u, %u blocks picked: %.3f%% off FP64\n", rows, prefix, win, picks, 100 * std::sqrt(err / all));
     assert(std::sqrt(err / all) < 0.01);
 }
 int main() {
     for (uint32_t win : {0u, 128u}) {
         attention(137, 0, win); attention(317, 137, win); attention(1025, 317, win); attention(1025, 1008, win);
-        attention(2317, 2051, win);   /* past the length from which Qwen4 picks blocks */
         attention(1025, 1024, win);   /* a full hit: only the last word is read again */
     }
+    attention(2317, 2051, 0, 64);     /* past the length from which Qwen4 picks blocks: a partial hit, */
+    attention(2053, 2052, 0, 64);     /* a full one */
+    attention(2317, 2051, 0);
     for (uint32_t HD : {64u, 128u, 256u}) {
         const uint32_t KVH = 3, MAX = 29, SLOT = 1, M = 23, AT = 4, T0 = 7, gph = HD / 32;
         const size_t per = size_t(KVH) * HD, groups = size_t(MAX) * 2 * KVH * gph;
