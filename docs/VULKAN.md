@@ -29,7 +29,7 @@ bloodengine run --backend vulkan --model path/to/model --prompt "Hello"
 
 The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, `native/vulkan/build`, `build`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
 
-Windows: see [On Windows](#on-windows). The `bloodengine` program itself hasn't been tried there.
+Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered chats there on an RTX 4070 Laptop ([290](https://github.com/jjang-ai/bloodengine/issues/290)), started with `--engine-lib native/vulkan/build/bloodengine_vulkan.dll`, because it doesn't find that file by itself yet ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
 
 | Variable | Meaning |
 |---|---|
