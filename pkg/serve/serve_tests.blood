@@ -5476,6 +5476,66 @@ priv fn build_w18c_minimal_gguf_v3() -> Vec<u8> {
     b.into_vec()
 }
 
+/// Synthetic GPT-2 BPE vocab with merges that cross GPT-2 regex boundaries but
+/// not Qwen2 boundaries, and a digit merge that Qwen2 must prevent.
+priv fn build_qwen2_pretokenizer_gguf(pre: str) -> Vec<u8> {
+    let toks: Vec<str> = ["(", "a", "(a", ")", "Ċ", ")Ċ", "2", "0", "20", "Ġ", "Ġa", "ĉ", "ĉa"]
+    let merges: Vec<str> = ["( a", ") Ċ", "2 0", "Ġ a", "ĉ a"]
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(if pre.is_empty() { 4u64 } else { 5u64 })
+    push_w18c_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_w18c_gguf_str(mut b, "qwen2")
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.model")
+    b.push_u32_le(8u32)
+    push_w18c_gguf_str(mut b, "gpt2")
+    if !pre.is_empty() {
+        push_w18c_gguf_str(mut b, "tokenizer.ggml.pre")
+        b.push_u32_le(8u32)
+        push_w18c_gguf_str(mut b, pre)
+    }
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(toks.len())
+    for token in toks { push_w18c_gguf_str(mut b, token) }
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.merges")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(merges.len())
+    for merge in merges { push_w18c_gguf_str(mut b, merge) }
+    b.into_vec()
+}
+
+test "qwen2 GGUF embedded tokenizer preserves code and whitespace boundaries" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "synthetic-qwen2-gguf",
+        model_arch: "generic",
+        prefix_cache_mode: "off",
+    })
+    assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf("qwen2")) == .Ok(())
+    assert st.tokenizers[0].encode("(a)\n20") == [2i32, 5i32, 6i32, 7i32]
+    assert st.tokenizers[0].encode("\ta") == [12i32]
+    assert st.tokenizers[0].encode(" a") == [10i32]
+    let resp = dispatch_http_request(mut st, make_test_http_req(
+        .Post, "/tokenize", "{\"content\":\"(a)\\n20\",\"add_special_tokens\":false}", [], true))
+    assert resp.status == 200u16
+    assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,6,7]")
+
+    // An architecture name alone must not force Qwen2 splitting: preserve the
+    // legacy ByteLevel behavior for absent or other GGUF pre-tokenizer tags.
+    for pre in ["", "gpt2"] {
+        let fallback = HttpServerState.new(HttpServerConfig {
+            model_id: "synthetic-gpt2-gguf", model_arch: "generic", prefix_cache_mode: "off",
+        })
+        assert fallback.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf(pre)) == .Ok(())
+        assert fallback.tokenizers[0].encode("(a)\n20") == [0i32, 1i32, 3i32, 4i32, 8i32]
+    }
+}
+
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
     let gguf_bytes = build_w18c_minimal_gguf_v3()
 

@@ -737,6 +737,7 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
 
     let architecture = ""
     let tok_model = ""
+    let tok_pre = ""
     let tokens: Vec<str> = []
     let scores: Vec<f64> = []
     let merges: Vec<str> = []
@@ -761,6 +762,10 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
             "tokenizer.ggml.model" => {
                 if vtype != 8u32 { return .Err("tokenizer.ggml.model must be STRING") }
                 tok_model = gguf_read_str_le(raw, mut pos)?
+            },
+            "tokenizer.ggml.pre" => {
+                if vtype != 8u32 { return .Err("tokenizer.ggml.pre must be STRING") }
+                tok_pre = gguf_read_str_le(raw, mut pos)?
             },
             "tokenizer.ggml.tokens" => {
                 if vtype != 9u32 { return .Err("tokenizer.ggml.tokens must be ARRAY") }
@@ -927,12 +932,36 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
     } else {
         let add_sp = add_space_prefix ?? false
         w.key("pre_tokenizer")
-        w.begin_object()
-        w.field_str("type", "ByteLevel")
-        w.field_bool("add_prefix_space", add_sp)
-        w.field_bool("trim_offsets", true)
-        w.field_bool("use_regex", true)
-        w.end_object()
+        if std.text.ascii_lower_str(tok_pre.trim()) == "qwen2" {
+            w.begin_object()
+            w.field_str("type", "Sequence")
+            w.key("pretokenizers")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "Split")
+            w.key("pattern")
+            w.begin_object()
+            w.field_str("Regex", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            w.end_object()
+            w.field_str("behavior", "Isolated")
+            w.field_bool("invert", false)
+            w.end_object()
+            w.begin_object()
+            w.field_str("type", "ByteLevel")
+            w.field_bool("add_prefix_space", false)
+            w.field_bool("trim_offsets", false)
+            w.field_bool("use_regex", false)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        } else {
+            w.begin_object()
+            w.field_str("type", "ByteLevel")
+            w.field_bool("add_prefix_space", add_sp)
+            w.field_bool("trim_offsets", true)
+            w.field_bool("use_regex", true)
+            w.end_object()
+        }
 
         w.key("decoder")
         w.begin_object()
