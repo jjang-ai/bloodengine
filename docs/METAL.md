@@ -63,3 +63,17 @@ Apple Silicon spans two fundamentally different matrix architectures that MUST h
 ### 4. MFlashKV & Compact KV
 - Support `BF16`, `Q8_0`, `FP8 E4M3`, and `FP4`/MLA KV caches with zero-dequant tile reads and 4K-block delta SSD prefix cache restore.
 - Split long prefill command buffers cleanly (`~250 ms` ceiling) to stay well clear of macOS GPU watchdog timeouts while maintaining zero-bubble wave pipelining (immediate flush on layer 0 + 4-layer async waves).
+
+## Building for iOS (arm64 static library)
+
+The native Metal engine also builds as an iOS arm64 static library that exposes the same C ABI v2 (`be_engine_v2_*`):
+
+```sh
+./scripts/build_metal_ios_lib.sh [--out native/metal/build/libbloodengine_metal_ios.a]
+```
+
+- Requires Xcode with the iPhoneOS SDK (`xcrun --sdk iphoneos`). Compiles `native/metal/metal_engine.mm` with `clang++ -std=c++17 -O2 -fobjc-arc -DBLOODENGINE_METAL_LIB -target arm64-apple-ios17.4`, then archives it with `libtool -static`.
+- **Use `-O2` (the script does).** At `-O0` engine creation crashes on iOS with `SIGBUS` ("Thread stack size exceeded"): the engine worker is a `std::thread` and iOS secondary threads default to a 512 KB stack.
+- First on-device check (iPhone 12, A14 / Apple GPU family 7, iOS 27.2): Qwen3-0.6B Q4_K_M GGUF, `max_context` 2048, greedy, spec off, prefix cache off. Decode 46.6-48.6 tok/s over a 97-token answer (six runs), prefill 0.14-0.19 s warm (0.71 s for the first request after launch), maximum sampled process footprint 232.8 MB, KV 126 MiB. Two short prompts match the Mac on the `BE_EMULATE_NO_NAX=1` path token for token; the longer answer diverges at token 3 on a near-tie and is deterministic per device. Link with `-lc++`. Tested on iOS 27.2 only, not the deployment target iOS 17.4.
+- Not in this repo yet: the app-side bridge/export layer and on-device tokenization. No Blood package builds for `--target ios-arm64 --emit staticlib` yet because packages expose no `@export` functions, and `package.blood` has no `ios:` link section.
+- Compiling emits 19 `-Wunguarded-availability-new` warnings (for example `newResidencySetWithDescriptor:error:` is iOS 18+).
