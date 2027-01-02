@@ -954,6 +954,31 @@ test "wave17c: --kv-cache int4, --spark-so, --engram-cache-mb, --expert-lookahea
     }
 }
 
+test "printed settings show no_nax=true when BE_EMULATE_NO_NAX turns the fast paths off" {
+    provide { std.sys.Env.Test } {
+        let args: Vec<str> = ["serve", "--model", "/models/qwen3"]
+        for value in ["", "0", "false", "no", "1", "true"] {
+            std.sys.Env.Test.set("BE_EMULATE_NO_NAX", value)
+            let parsed = parse_run_config(args, true)
+            assert parsed.is_ok()
+            if parsed is .Ok(cfg) {
+                let want = value == "1" || value == "true"
+                assert cfg.emulate_no_nax == want
+                assert format_run_config_summary(cfg).contains("no_nax=${want}")
+            }
+        }
+
+        std.sys.Env.Test.unset("BE_EMULATE_NO_NAX")
+        let by_default = parse_run_config(args, true)
+        assert by_default.is_ok()
+        if by_default is .Ok(cfg) { assert !cfg.emulate_no_nax }
+
+        let by_flag = parse_run_config(["serve", "--model", "/models/qwen3", "--emulate-no-nax"], true)
+        assert by_flag.is_ok()
+        if by_flag is .Ok(cfg) { assert cfg.emulate_no_nax }
+    }
+}
+
 test "wave21e-live-bug1: --max-context auto preserves 0u32 in BeRuntimeConfigV2 instead of hardcoded 32768u32" {
     provide { std.sys.Host } {
         // Explicit `--max-context auto` at `--max-batch 16` must pass `0u32` (auto) to native v2 engine!
