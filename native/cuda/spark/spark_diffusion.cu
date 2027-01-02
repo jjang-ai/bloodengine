@@ -7124,6 +7124,89 @@ static bool ends_with_ppm(const std::string& p) {
     return p.size() >= 4u && p.compare(p.size() - 4u, 4u, ".ppm") == 0;
 }
 
+static bool ends_with_png(const std::string& p) {
+    if (p.size() < 4u) return false;
+    const std::string tail = p.substr(p.size() - 4u);
+    return tail == ".png" || tail == ".PNG";
+}
+
+/* Zero-dependency 8-bit RGB PNG encoder (RFC 1950 stored deflate blocks + IEEE CRC-32), matching metal_diffusion. */
+static bool write_rgb_png(const std::string& path, const std::vector<float>& rgb, uint32_t H, uint32_t W) {
+    if (W == 0u || H == 0u || rgb.size() < static_cast<size_t>(W) * H * 3u) return false;
+    auto put_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >>  8u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto crc32_png = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            c ^= static_cast<uint32_t>(data[i]);
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto append_chunk = [&](std::vector<uint8_t>& out, const char type[4], const uint8_t* payload, size_t len) {
+        put_be32(out, static_cast<uint32_t>(len));
+        const size_t type_pos = out.size();
+        out.insert(out.end(), type, type + 4);
+        if (len > 0u && payload) out.insert(out.end(), payload, payload + len);
+        put_be32(out, crc32_png(out.data() + type_pos, 4u + len));
+    };
+
+    const size_t row_bytes = 1u + static_cast<size_t>(W) * 3u;
+    std::vector<uint8_t> raw(static_cast<size_t>(H) * row_bytes, 0u);
+    for (uint32_t y = 0u; y < H; ++y) {
+        uint8_t* dst = raw.data() + static_cast<size_t>(y) * row_bytes;
+        dst[0] = 0u;
+        for (uint32_t x = 0u; x < W; ++x) {
+            const float* sp = rgb.data() + (static_cast<size_t>(y) * W + x) * 3u;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const float v = std::isfinite(sp[c]) ? std::max(0.0f, std::min(1.0f, sp[c])) : 0.0f;
+                dst[1u + static_cast<size_t>(x) * 3u + c] = static_cast<uint8_t>(std::lround(v * 255.0f));
+            }
+        }
+    }
+
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+    std::vector<uint8_t> zstream;
+    zstream.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 6u);
+    zstream.push_back(0x78u);
+    zstream.push_back(0x01u);
+    for (size_t pos = 0u; pos < raw.size();) {
+        const size_t blk = std::min<size_t>(65535u, raw.size() - pos);
+        const uint16_t len16 = static_cast<uint16_t>(blk);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zstream.push_back((pos + blk == raw.size()) ? 1u : 0u);
+        zstream.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>(len16 >> 8u));
+        zstream.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>(nlen16 >> 8u));
+        zstream.insert(zstream.end(), raw.begin() + static_cast<ptrdiff_t>(pos), raw.begin() + static_cast<ptrdiff_t>(pos + blk));
+        pos += blk;
+    }
+    put_be32(zstream, (s2 << 16u) | s1);
+
+    std::vector<uint8_t> png;
+    static const uint8_t kPngSig[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    png.insert(png.end(), kPngSig, kPngSig + 8);
+    std::vector<uint8_t> ihdr;
+    put_be32(ihdr, W);
+    put_be32(ihdr, H);
+    ihdr.push_back(8u); ihdr.push_back(2u); ihdr.push_back(0u); ihdr.push_back(0u); ihdr.push_back(0u);
+    append_chunk(png, "IHDR", ihdr.data(), ihdr.size());
+    append_chunk(png, "IDAT", zstream.data(), zstream.size());
+    append_chunk(png, "IEND", nullptr, 0u);
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (std::fwrite(png.data(), 1, png.size(), f) == png.size());
+    std::fclose(f);
+    return ok;
+}
+
 static bool write_rgb_ppm(const std::string& path, const std::vector<float>& rgb, uint32_t H, uint32_t W) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
@@ -7526,7 +7609,9 @@ static int run_flux2_pipeline(
     double edit_mae = is_edit ? (edit_l1 / static_cast<double>(out_rgb.size())) : 0.0;
 
     if (!out_path.empty()) {
-        if (ends_with_ppm(out_path)) {
+        if (ends_with_png(out_path)) {
+            write_rgb_png(out_path, out_rgb, H_img, W_img);
+        } else if (ends_with_ppm(out_path)) {
             write_rgb_ppm(out_path, out_rgb, H_img, W_img);
         } else {
             FILE* f = std::fopen(out_path.c_str(), "wb");
@@ -8928,29 +9013,71 @@ static bool fit_image_size(uint32_t& height, uint32_t& width) {
     return true;
 }
 
+/* Expand `--model <dir>` into standard diffusers sub-directories, matching `be_metal_diffusion`. */
+static void expand_spark_model_dir(const std::string& mdir, std::string& dit_path, std::string& te_path, std::string& vae_path) {
+    if (mdir.empty()) return;
+    std::string base = mdir;
+    while (base.size() > 1u && (base.back() == '/' || base.back() == '\\')) base.pop_back();
+    if (dit_path.empty()) dit_path = base + "/transformer";
+    if (te_path.empty())  te_path  = base + "/text_encoder";
+    if (vae_path.empty()) vae_path = base + "/vae";
+}
+
+/* Auto-detect pipeline family from `model_index.json` or `transformer/config.json` when `--pipeline auto`. */
+static std::string detect_spark_diffusion_pipeline(const std::string& dit_path, const std::string& mode) {
+    auto read_class = [](const std::string& path) -> std::string {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return "";
+        std::string raw;
+        char buf[1024];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0u && raw.size() < 65536u) raw.append(buf, n);
+        std::fclose(f);
+        const size_t k = raw.find("\"_class_name\"");
+        if (k == std::string::npos) return "";
+        const size_t c = raw.find(':', k + 13u);
+        if (c == std::string::npos) return "";
+        const size_t q0 = raw.find('"', c + 1u);
+        if (q0 == std::string::npos) return "";
+        const size_t q1 = raw.find('"', q0 + 1u);
+        if (q1 == std::string::npos) return "";
+        return raw.substr(q0 + 1u, q1 - (q0 + 1u));
+    };
+    const std::string c1 = read_class(dit_path + "/../model_index.json");
+    const std::string c2 = read_class(dit_path + "/config.json");
+    for (const std::string& cls : {c1, c2}) {
+        if (cls.find("Magi2") != std::string::npos || cls.find("MAGI2") != std::string::npos ||
+            cls.find("Magi-2") != std::string::npos || cls.find("MAGI-2") != std::string::npos) return "magi2";
+        if (cls.find("Wan") != std::string::npos) return "wan";
+        if (cls.find("Flux2") != std::string::npos) return "flux2";
+    }
+    return (mode == "txt2vid") ? "wan" : "flux2";
+}
+
 } /* namespace */
 
 #ifndef BE_DIFFUSION_NO_MAIN
 static void print_diffusion_cli_usage(FILE* f) {
     std::fprintf(f,
-        "Usage: be_diffusion_cli --pipeline <flux2|wan|magi2> --mode <txt2img|edit|txt2vid>\n"
-        "       --transformer <path> [--text-encoder <path>] --vae <path>\n"
-        "       [--tokens <csv>] [--txt-len <n>] [--aud-len <n>] [--height <px>] [--width <px>] [--frames <n>]\n"
-        "       [--steps <n>] [--shift <f>] [--seed <u64>] [--ref-in <path>] [--out <path>] [--audio-out <path>]\n"
+        "Usage: be_diffusion_cli [--model <dir>] [--pipeline|--arch <auto|flux2|wan|magi2>] [--mode <txt2img|edit|txt2vid>]\n"
+        "       [--transformer <path>] [--text-encoder <path>] [--vae <path>]\n"
+        "       [--tokens <csv>] [--tokens-2 <csv>] [--neg-ids <csv>] [--txt-len <n>] [--aud-len <n>]\n"
+        "       [--height <px>] [--width <px>] [--frames <n>] [--fps <n>] [--steps <n>] [--guidance <f>] [--shift <f>] [--seed <u64>]\n"
+        "       [--ref-in <path>] [--out <path>] [--format <png|ppm|f32>] [--audio-out <path>]\n"
         "       [--requant <none|int8|fp8|mxfp4|mflux8|mflux4>]\n"
         "       [--tiled-vae | --no-tiled-vae] [--vae-tile-size <latent>] [--vae-tile-overlap <latent>] [--vae-t-chunk <latent>]\n"
         "       [--magi2] [--magi2-self-test] [--tp-world-size <1..4>] [--tp-rank <r>] [--peer <host>] [--roce-port <p>]\n"
         "       [--strata-budget-gb <f>] [--bench-probes <n>]\n"
-        "       [--self-test] [--help]\n");
+        "       [--self-test|--selftest] [--help]\n");
 }
 
 int main(int argc, char** argv) {
-    std::string pipeline = "flux2", mode = "txt2img", dit_path, te_path, vae_path;
-    std::string ids_str, requant = "none", ref_in, out_path, audio_out_path, peer_host;
+    std::string pipeline = "auto", mode = "txt2img", model_dir, dit_path, te_path, vae_path;
+    std::string ids_str, ids2_str, neg_ids_str, requant = "none", ref_in, out_path, out_format, audio_out_path, peer_host;
     std::string magi2_vop, magi2_vin, magi2_vout;
-    uint32_t txt_len = 0, aud_len = 16, height = 0, width = 0, frames = 5, steps = 4;
+    uint32_t txt_len = 0, aud_len = 16, height = 0, width = 0, frames = 5, fps = 24, steps = 4;
     uint32_t tp_world_size = 1, tp_rank = 0, roce_port = 29500, bench_probes = 0;
-    float shift = 3.0f;
+    float shift = 3.0f, guidance = -1.0f;
     double strata_budget_gb = 0.0;
     uint64_t seed = 42ULL;
     bool self_test = false, magi2_self_test = false, explicit_magi2 = false, explicit_steps = false;
@@ -8961,27 +9088,33 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--help" || a == "-h") { print_diffusion_cli_usage(stdout); return 0; }
-        else if (a == "--self-test") self_test = true;
+        else if (a == "--self-test" || a == "--selftest") self_test = true;
         else if (a == "--magi2-self-test") magi2_self_test = true;
         else if (a == "--magi2") { explicit_magi2 = true; pipeline = "magi2"; }
         else if (a == "--magi2-verify-op") { magi2_vop = nxt(); magi2_vin = nxt(); magi2_vout = nxt(); }
-        else if (a == "--pipeline") pipeline = nxt();
+        else if (a == "--pipeline" || a == "--arch") pipeline = nxt();
         else if (a == "--mode") mode = nxt();
+        else if (a == "--model") model_dir = nxt();
         else if (a == "--transformer") dit_path = nxt();
         else if (a == "--text-encoder") te_path = nxt();
         else if (a == "--vae") vae_path = nxt();
         else if (a == "--tokens") ids_str = nxt();
+        else if (a == "--tokens-2") ids2_str = nxt();
+        else if (a == "--neg-ids" || a == "--neg-tokens") neg_ids_str = nxt();
         else if (a == "--txt-len") txt_len = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--aud-len") aud_len = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--height") height = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--width") width = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--frames") frames = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--fps") fps = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--steps") { steps = static_cast<uint32_t>(std::atoi(nxt())); explicit_steps = true; }
+        else if (a == "--guidance" || a == "--cfg") guidance = static_cast<float>(std::atof(nxt()));
         else if (a == "--shift") shift = static_cast<float>(std::atof(nxt()));
         else if (a == "--seed") seed = static_cast<uint64_t>(std::strtoull(nxt(), nullptr, 10));
         else if (a == "--requant") requant = nxt();
         else if (a == "--ref-in") ref_in = nxt();
         else if (a == "--out") out_path = nxt();
+        else if (a == "--format" || a == "--output-format") out_format = nxt();
         else if (a == "--audio-out") audio_out_path = nxt();
         else if (a == "--tp-world-size") tp_world_size = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--tp-rank") tp_rank = static_cast<uint32_t>(std::atoi(nxt()));
@@ -8999,12 +9132,25 @@ int main(int argc, char** argv) {
             vae_tcfg.overlap_lat = v; vae3d_cfg.overlap_lat = v;
         } else if (a == "--vae-t-chunk") {
             vae3d_cfg.t_chunk_lat = static_cast<uint32_t>(std::atoi(nxt()));
+        } else if (a == "--prompt" || a == "--negative-prompt" || a == "--mask" || a == "--n" ||
+                   a == "--strength" || a == "--lora") {
+            (void)nxt(); /* accepted for Blood CLI parity; prompts arrive tokenized via --tokens / --neg-ids */
+        } else if (a == "--kv-edit") {
+            /* accepted for Blood CLI parity */
         }
     }
+    (void)ids2_str; (void)neg_ids_str; (void)out_format; (void)fps; (void)guidance;
 
     if (!magi2_vop.empty()) return bloodengine::spark::magi2::run_magi2_verify_op(magi2_vop, magi2_vin, magi2_vout);
     if (magi2_self_test) return bloodengine::spark::magi2::run_magi2_self_test();
     if (self_test) return run_diffusion_cli_self_test();
+
+    expand_spark_model_dir(model_dir, dit_path, te_path, vae_path);
+    if (pipeline == "auto" && !dit_path.empty()) {
+        pipeline = bloodengine::spark::magi2::magi2_is_checkpoint(dit_path)
+            ? "magi2"
+            : detect_spark_diffusion_pipeline(dit_path, mode);
+    }
 
     if (!dit_path.empty() && (explicit_magi2 || pipeline == "magi2" || bloodengine::spark::magi2::magi2_is_checkpoint(dit_path))) {
         bloodengine::spark::magi2::Magi2RunOpts mopts{};
@@ -9039,18 +9185,21 @@ int main(int argc, char** argv) {
     std::vector<int32_t> ids = parse_csv_ids(ids_str);
 
     if (pipeline == "flux2") {
-        if (txt_len == 0u) txt_len = 64u;
-        if (height == 0u)  height = 256u;
-        if (width == 0u)   width = 256u;
-        const uint32_t ref_h = height, ref_w = width; /* the reference image has the size that was asked for */
-        if (!fit_image_size(height, width)) return 2;
         if (ids.empty()) {
             /* Default ChatML Qwen3 prompt: "<|im_start|>user\nA glowing golden sun over mountain peaks<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" */
             ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271 };
         }
+        if (txt_len == 0u) txt_len = std::min<uint32_t>(512u, std::max<uint32_t>(64u, static_cast<uint32_t>(ids.size())));
+        if (height == 0u)  height = 256u;
+        if (width == 0u)   width = 256u;
+        const uint32_t ref_h = height, ref_w = width; /* the reference image has the size that was asked for */
+        if (!fit_image_size(height, width)) return 2;
         return run_flux2_pipeline(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, seed, requant, ref_in, ref_h, ref_w, out_path, vae_tcfg);
     } else if (pipeline == "wan") {
-        if (txt_len == 0u) txt_len = 128u;
+        if (ids.empty()) {
+            ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
+        }
+        if (txt_len == 0u) txt_len = std::min<uint32_t>(512u, std::max<uint32_t>(128u, static_cast<uint32_t>(ids.size())));
         if (height == 0u)  height = 128u;
         if (width == 0u)   width = 128u;
         if (!fit_image_size(height, width)) return 2;

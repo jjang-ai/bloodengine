@@ -3029,6 +3029,277 @@ priv fn eff_media_model(cmd_model: str, cfg_model: str) -> str {
     "bloodengine-default"
 }
 
+priv fn extract_json_string_field(raw: str, key: str) -> str {
+    let needle = "\"${key}\""
+    let pos_opt: Option<u64> = try { .Some(raw.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return "" }
+    let b: [u8] = raw
+    let i = pos + needle.len()
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= b.len() || b[i] != 58u8 {
+        return ""
+    }
+    i += 1u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= b.len() || b[i] != 34u8 {
+        return ""
+    }
+    i += 1u64
+    let start = i
+    while i < b.len() && b[i] != 34u8 {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if i > start { raw[start..i].clone() } else { "" }
+}
+
+priv fn classify_diffusion_class_name(cls: str) -> str {
+    if cls.is_empty() {
+        return ""
+    }
+    if cls.contains("MiniMaxH3") || cls.contains("MinimaxH3") {
+        return "wan"
+    }
+    if cls.contains("Magi2") || cls.contains("MAGI2") || cls.contains("Magi-2") || cls.contains("MAGI-2") {
+        return "magi2"
+    }
+    if cls.contains("HunyuanVideo") {
+        return "hunyuan_video"
+    }
+    if cls.contains("Flux3") {
+        return "flux3"
+    }
+    if cls.contains("ZImage") {
+        return "zimage"
+    }
+    if cls.contains("Ideogram") {
+        return "ideogram4"
+    }
+    if cls.contains("QwenImage21") {
+        return "qwen_image21"
+    }
+    if cls.contains("QwenImage") {
+        return "qwen_image"
+    }
+    if cls.contains("Ernie") {
+        return "ernie_image"
+    }
+    if cls.contains("Flux2") {
+        return "flux2"
+    }
+    if cls.contains("FluxTransformer") || cls.contains("FluxPipeline") {
+        return "flux1"
+    }
+    if cls.contains("Wan22") || cls.contains("Wan2.2") {
+        return "wan22"
+    }
+    if cls.contains("Wan") {
+        return "wan"
+    }
+    ""
+}
+
+/// Detect the diffusion prompt family from `<model_dir>/model_index.json` or
+/// `<model_dir>/transformer/config.json` (matching `detect_diffusion_pipeline`).
+pub fn detect_diffusion_prompt_family(model_dir: str, mode: str) -> str needs { std.sys.Fs } {
+    if !model_dir.is_empty() {
+        let midx_path = std.path.join(model_dir, "model_index.json")
+        let midx_opt: Option<str> = try std.sys.Fs.read_text(midx_path)
+        if midx_opt is .Some(raw) {
+            let fam = classify_diffusion_class_name(extract_json_string_field(raw, "_class_name"))
+            if !fam.is_empty() {
+                return fam
+            }
+        }
+        let dit_cfg = std.path.join(std.path.join(model_dir, "transformer"), "config.json")
+        let cfg_opt: Option<str> = try std.sys.Fs.read_text(dit_cfg)
+        if cfg_opt is .Some(raw) {
+            let fam = classify_diffusion_class_name(extract_json_string_field(raw, "_class_name"))
+            if !fam.is_empty() {
+                return fam
+            }
+        }
+    }
+    if mode == "txt2vid" { "wan" } else { "" }
+}
+
+@derive(Copy)
+pub enum DiffusionChatMlStyle {
+    Plain,
+    ChatMl,
+    ChatMlThink,
+}
+
+pub struct DiffusionPromptSpec {
+    pub model_dir: str,
+    pub mode: str,
+    pub prompt: str,
+    pub negative_prompt: str,
+}
+
+/// Wrap a user prompt in the exact template expected by each diffusion family's text encoder.
+pub fn format_diffusion_prompt(family: str, prompt: str, style: DiffusionChatMlStyle) -> str {
+    if style is .Plain {
+        return prompt.clone()
+    }
+    match family {
+        "flux2" => match style {
+            .ChatMlThink => "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            _ => "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n",
+        },
+        "zimage" | "flux3" | "ideogram4" | "qwen_image" | "qwen_image21" =>
+            "<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n",
+        "magi2" | "hunyuan_video" =>
+            "<|im_start|>user\n${prompt}<|im_end|>\n",
+        _ => prompt.clone(),
+    }
+}
+
+priv fn format_csv_token_ids(ids: [i32]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${ids[i]}")
+        i += 1u64
+    }
+    out
+}
+
+priv fn has_diffusion_dir_layout(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || dir == "bloodengine-default" {
+        return false
+    }
+    (std.sys.Fs.exists(std.path.join(dir, "model_index.json")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "transformer")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "tokenizer")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "text_encoder")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "tokenizer.json")) ?? false)
+}
+
+priv fn resolve_diffusion_model_dir(cmd_model: str, cfg_model: str) -> str needs { std.sys.Fs } {
+    let cm = cmd_model.trim()
+    if has_diffusion_dir_layout(cm) {
+        return cm.clone()
+    }
+    let gm = cfg_model.trim()
+    if has_diffusion_dir_layout(gm) {
+        return gm.clone()
+    }
+    ""
+}
+
+priv fn load_diffusion_tokenizer(model_dir: str, secondary: bool) -> Option<bloodengine.serve.LoadedTokenizer> needs { std.sys.Fs } {
+    if model_dir.is_empty() {
+        return .None
+    }
+    let candidates: Vec<str> = if secondary {
+        [
+            std.path.join(model_dir, "tokenizer_2"),
+            std.path.join(model_dir, "text_encoder_2"),
+        ]
+    } else {
+        [
+            std.path.join(model_dir, "tokenizer"),
+            std.path.join(model_dir, "text_encoder"),
+            model_dir.clone(),
+        ]
+    }
+    for dir in candidates {
+        if (std.sys.Fs.exists(std.path.join(dir, "tokenizer.json")) ?? false)
+            || (std.sys.Fs.exists(std.path.join(dir, "tiktoken.model")) ?? false)
+            || (std.sys.Fs.exists(std.path.join(dir, "qwen.tiktoken")) ?? false)
+        {
+            if bloodengine.serve.load_tokenizer_for_model_dir(dir) is .Ok(tok) {
+                return .Some(tok)
+            }
+        }
+    }
+    .None
+}
+
+/// Encode `text` with `tok` for diffusion `family` (applying family ChatML template and BOS/EOS conventions).
+pub fn encode_diffusion_prompt_ids(
+    tok: bloodengine.serve.LoadedTokenizer,
+    family: str,
+    text: str,
+    secondary: bool,
+) -> Vec<i32> {
+    let style = if secondary || !tok.has_exact_token("<|im_start|>") || !tok.has_exact_token("<|im_end|>") {
+        DiffusionChatMlStyle.Plain
+    } else if tok.has_exact_token("<think>") && tok.has_exact_token("</think>") {
+        DiffusionChatMlStyle.ChatMlThink
+    } else {
+        DiffusionChatMlStyle.ChatMl
+    }
+    let formatted = format_diffusion_prompt(family, text, style)
+    let raw = tok.encode(formatted)
+    let needs_bos = !secondary && (family == "flux1" || family == "ernie_image")
+    let needs_eos = secondary || family == "flux1" || family == "wan" || family == "wan22" || family == "ernie_image"
+    let out: Vec<i32> = Vec.with_capacity(raw.len() + 2u64)
+    if needs_bos {
+        if tok.bos_id is .Some(bid) {
+            if raw.is_empty() || raw[0u64] != bid {
+                out.push(bid)
+            }
+        }
+    }
+    for id in raw {
+        out.push(id)
+    }
+    if needs_eos {
+        if tok.eos_id is .Some(eid) {
+            if out.is_empty() || out[out.len() - 1u64] != eid {
+                out.push(eid)
+            }
+        }
+    }
+    out
+}
+
+/// Tokenize `prompt` (and optional `negative_prompt`) using the diffusion model directory's tokenizer(s)
+/// into CLI flags (`--tokens`, optional `--tokens-2`, optional `--neg-ids`).
+pub fn encode_diffusion_prompt_args(spec: DiffusionPromptSpec) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if spec.model_dir.is_empty() {
+        return out
+    }
+    let family = detect_diffusion_prompt_family(spec.model_dir, spec.mode)
+    if load_diffusion_tokenizer(spec.model_dir, false) is .Some(tok1) {
+        if !spec.prompt.is_empty() {
+            let ids = encode_diffusion_prompt_ids(tok1, family, spec.prompt, false)
+            if !ids.is_empty() {
+                out.push("--tokens")
+                out.push(format_csv_token_ids(ids))
+            }
+        }
+        if !spec.negative_prompt.is_empty() {
+            let neg_ids = encode_diffusion_prompt_ids(tok1, family, spec.negative_prompt, false)
+            if !neg_ids.is_empty() {
+                out.push("--neg-ids")
+                out.push(format_csv_token_ids(neg_ids))
+            }
+        }
+    }
+    if !spec.prompt.is_empty() {
+        if load_diffusion_tokenizer(spec.model_dir, true) is .Some(tok2) {
+            let ids2 = encode_diffusion_prompt_ids(tok2, family, spec.prompt, true)
+            if !ids2.is_empty() {
+                out.push("--tokens-2")
+                out.push(format_csv_token_ids(ids2))
+            }
+        }
+    }
+    out
+}
+
 priv fn safe_image_ext(raw_fmt: str) -> str {
     match std.text.ascii_lower_str(raw_fmt.trim()) {
         "jpeg" | "jpg" => "jpeg",
@@ -3226,8 +3497,10 @@ pub fn dispatch_native_media_cmd(
                 },
             }
             let eff_m = eff_media_model(model, cfg.model)
+            let tok_dir = resolve_diffusion_model_dir(eff_m, cfg.model)
+            let runner_model = if !tok_dir.is_empty() { tok_dir.clone() } else { eff_m }
             let argv: Vec<str> = [
-                "--model", eff_m,
+                "--model", runner_model,
                 "--mode", "txt2img",
                 "--prompt", prompt.clone(),
                 "--width", "${width}",
@@ -3235,8 +3508,17 @@ pub fn dispatch_native_media_cmd(
                 "--steps", "${steps}",
                 "--guidance", "${guidance_scale}",
                 "--seed", "${seed}",
+                "--format", ext.clone(),
                 "--out", out_path.clone(),
             ]
+            for ta in encode_diffusion_prompt_args(DiffusionPromptSpec {
+                model_dir: tok_dir,
+                mode: "txt2img",
+                prompt: prompt.clone(),
+                negative_prompt: negative_prompt.clone(),
+            }) {
+                argv.push(ta.clone())
+            }
             if !negative_prompt.is_empty() {
                 argv.push("--negative-prompt")
                 argv.push(negative_prompt.clone())
@@ -3303,12 +3585,14 @@ pub fn dispatch_native_media_cmd(
                 e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
             }
             let eff_m = eff_media_model(model, cfg.model)
+            let tok_dir = resolve_diffusion_model_dir(eff_m, cfg.model)
+            let runner_model = if !tok_dir.is_empty() { tok_dir.clone() } else { eff_m }
             let eff_strength: Option<f64> = match strength_opt {
                 .Some(sv) => .Some(sv),
                 .None => if strength > 0.0 { .Some(strength) } else { .None },
             }
             let argv: Vec<str> = [
-                "--model", eff_m,
+                "--model", runner_model,
                 "--mode", "edit",
                 "--prompt", prompt.clone(),
                 "--ref-in", in_img,
@@ -3317,8 +3601,17 @@ pub fn dispatch_native_media_cmd(
                 "--steps", "${steps}",
                 "--guidance", "${guidance_scale}",
                 "--seed", "${seed}",
+                "--format", ext.clone(),
                 "--out", out_path.clone(),
             ]
+            for ta in encode_diffusion_prompt_args(DiffusionPromptSpec {
+                model_dir: tok_dir,
+                mode: "edit",
+                prompt: prompt.clone(),
+                negative_prompt: "",
+            }) {
+                argv.push(ta.clone())
+            }
             if eff_strength is .Some(sv) {
                 argv.push("--strength")
                 argv.push("${sv}")
@@ -3371,9 +3664,11 @@ pub fn dispatch_native_media_cmd(
                 e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
             }
             let eff_m = eff_media_model(model, cfg.model)
+            let tok_dir = resolve_diffusion_model_dir(eff_m, cfg.model)
+            let runner_model = if !tok_dir.is_empty() { tok_dir.clone() } else { eff_m.clone() }
             let has_i2v = !image_bytes.is_empty()
             let argv: Vec<str> = [
-                "--model", eff_m.clone(),
+                "--model", runner_model,
                 "--mode", "txt2vid",
                 "--prompt", prompt.clone(),
                 "--width", "${width}",
@@ -3385,6 +3680,14 @@ pub fn dispatch_native_media_cmd(
                 "--seed", "${seed}",
                 "--out", out_path.clone(),
             ]
+            for ta in encode_diffusion_prompt_args(DiffusionPromptSpec {
+                model_dir: tok_dir,
+                mode: "txt2vid",
+                prompt: prompt.clone(),
+                negative_prompt: negative_prompt.clone(),
+            }) {
+                argv.push(ta.clone())
+            }
             if !negative_prompt.is_empty() {
                 argv.push("--negative-prompt")
                 argv.push(negative_prompt.clone())

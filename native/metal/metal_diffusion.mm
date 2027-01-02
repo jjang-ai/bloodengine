@@ -14296,7 +14296,7 @@ int main(int argc, char** argv) {
                        "  [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
                 return 0;
             }
-            else if (a == "--selftest") selftest = true;
+            else if (a == "--selftest" || a == "--self-test") selftest = true;
             else if (a == "--w8a8-wht") w8a8_wht = true;
             else if (a == "--attn-i8") attn_i8 = true;
             else if (a == "--pipeline" || a == "--arch") pipeline = nxt();
@@ -14535,67 +14535,71 @@ int main(int argc, char** argv) {
             width  = fw;
         }
 
+        auto fit_txt_len = [&](uint32_t def_len, size_t n_tok) -> uint32_t {
+            if (txt_len != 0u) return txt_len;
+            return std::min<uint32_t>(512u, std::max<uint32_t>(def_len, static_cast<uint32_t>(n_tok)));
+        };
         if (pipeline == "flux2") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271 };
+            txt_len = fit_txt_len(64u, ids.size());
             float g = (guidance < 0.0f) ? 4.0f : guidance;
             return run_flux2_pipeline_mtl(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, g, teacache, kv_edit, seed, requant, ref_in, out_path, psnr_ref);
         } else if (pipeline == "zimage") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            txt_len = fit_txt_len(64u, ids.size());
             return run_zimage_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, shift, teacache, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "flux1") {
-            if (txt_len == 0u) txt_len = 256u;
             if (ids.empty())  ids  = { 49406, 320, 1125, 539, 320, 2368, 1929, 49407 };
             if (ids2.empty()) ids2 = { 71, 1202, 13, 3, 9, 1712, 4695, 1 };
+            txt_len = fit_txt_len(256u, ids2.size());
             float g = (guidance < 0.0f) ? 3.5f : guidance;
             return run_flux1_pipeline_mtl(ctx, mode, dit_path, te_path, te2_path, vae_path, ids, ids2, txt_len, height, width, steps, g, teacache, seed, requant, ref_in, out_path, psnr_ref);
         } else if (pipeline == "flux3") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            txt_len = fit_txt_len(64u, ids.size());
             return run_flux3_pipeline_mtl(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, teacache, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "ideogram4") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            txt_len = fit_txt_len(64u, ids.size());
             float g = (guidance < 0.0f) ? 4.5f : guidance;
             return run_ideogram4_pipeline_mtl(ctx, dit_path, uncond_path, te_path, vae_path, ids, txt_len, height, width, steps, g, teacache, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "qwen_image21") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            txt_len = fit_txt_len(64u, ids.size());
             return run_qwen_image21_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, teacache, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "qwen_image") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            txt_len = fit_txt_len(64u, std::max(ids.size(), neg_ids.size()));
             float g = (guidance < 0.0f) ? 1.0f : guidance;
             return run_qwen_image_pipeline_mtl(ctx, mode, dit_path, te_path, vae_path, ids, neg_ids, txt_len, height, width, steps, g, teacache, seed, requant, ref_in, out_path, psnr_ref);
         } else if (pipeline == "ernie_image") {
-            if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 1, 1014, 4923, 1280, 1278, 3557, 2 };
+            txt_len = fit_txt_len(64u, ids.size());
             return run_ernie_image_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, teacache, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "wan22") {
-            if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
+            txt_len = fit_txt_len(128u, std::max(ids.size(), neg_ids.size()));
             float g = (guidance < 0.0f) ? (turbo_mode ? 1.0f : 5.0f) : guidance;
             float w22_shift = has_shift ? shift : 5.0f;
             return run_wan22_pipeline_mtl(ctx, dit_path, dit2_path, te_path, vae_path, ids, neg_ids, txt_len, frames, height, width, steps, w22_shift, g, t_split, teacache, seed, requant, ref_in, out_path, psnr_ref);
         } else if (pipeline == "magi2" || pipeline == "magi2_preview") {
             const bool is_prev = (pipeline == "magi2_preview");
-            if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198 };
+            txt_len = fit_txt_len(128u, ids.size());
             uint32_t m2_steps = has_steps ? steps : 16u;
             return run_magi2_pipeline_mtl(ctx, is_prev, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, m2_steps, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "hunyuan_video" || pipeline == "hunyuan_video_15") {
             const bool is_v15 = (pipeline == "hunyuan_video_15");
-            if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198 };
+            txt_len = fit_txt_len(128u, ids.size());
             return run_hunyuan_video_pipeline_mtl(ctx, is_v15, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "wan" || pipeline == "minimax_h3") {
             if (pipeline == "minimax_h3" && !be_minimax_h3_validate_dims(width, height, fps, duration_sec)) {
                 std::fprintf(stderr, "Invalid MiniMax-H3 dims/fps/duration: %ux%u @ %u fps (dur=%.2fs)\n", width, height, fps, duration_sec);
                 return 2;
             }
-            if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
+            txt_len = fit_txt_len(128u, std::max(ids.size(), neg_ids.size()));
             float g = (guidance < 0.0f) ? (turbo_mode ? 1.0f : 1.0f) : guidance;
             return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, neg_ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, ref_in, out_path, psnr_ref);
         }
