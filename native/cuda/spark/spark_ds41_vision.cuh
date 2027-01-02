@@ -39,7 +39,9 @@
 #include <vector>
 
 #if defined(__CUDACC__)
+#ifdef BE_HAS_CUBLASLT
 #include <cublasLt.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include "spark_roce.h"
@@ -778,6 +780,20 @@ __global__ __launch_bounds__(256, 4) void k_ds41_vit_f32_to_bf16_pdl(
     DS41V_PDL_TAIL();
 }
 
+/* 2a-bis. BF16 -> F32 conversion (strict PDL). */
+__global__ __launch_bounds__(256, 4) void k_ds41_vit_bf16_to_f32_pdl(
+    const __nv_bfloat16* __restrict__ src,
+    float*               __restrict__ dst,
+    size_t n)
+{
+    DS41V_PDL_ENTRY();
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __bfloat162float(__ldg(src + i));
+    }
+    DS41V_PDL_TAIL();
+}
+
 /* 2b. Vision RMSNorm BF16 (eps=1e-6f, handles arbitrary D including D=1024 and odd shapes).
  * Grid: dim3(N), Block: 256. */
 __global__ __launch_bounds__(256, 4) void k_ds41_vit_rms_norm_bf16_pdl(
@@ -1367,6 +1383,9 @@ struct Ds41VisionLtLayoutKeyHash {
     }
 };
 
+#ifdef BE_HAS_CUBLASLT
+using Ds41VisionLtHandle = cublasLtHandle_t;
+
 struct Ds41VisionLtAlgoCache {
     cublasLtHandle_t           bound_lt   = nullptr;
     cublasLtMatmulDesc_t       op_desc    = nullptr;
@@ -1438,6 +1457,13 @@ struct Ds41VisionLtAlgoCache {
         return desc;
     }
 };
+#else
+using Ds41VisionLtHandle = void*;
+
+struct Ds41VisionLtAlgoCache {
+    void destroy() noexcept {}
+};
+#endif
 
 struct Ds41VisionWorkspace {
     uint32_t       max_patches_cap = 0u;
@@ -1460,11 +1486,15 @@ struct Ds41VisionWorkspace {
     __nv_bfloat16* d_al2           = nullptr; /* [max_llm, 5120] */
     __nv_bfloat16* d_wtmp          = nullptr; /* [5120, 9216] reusable affine dequant buffer */
     void*          d_lt_ws         = nullptr; /* 8 MiB cuBLASLt workspace */
+    cudaEvent_t    ev_patch_h2d    = nullptr;
+    bool           patch_h2d_pending = false;
     Ds41VisionLtAlgoCache lt_cache;
 
     void free() {
         lt_cache.destroy();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        if (ev_patch_h2d)  { cudaEventDestroy(ev_patch_h2d); ev_patch_h2d = nullptr; }
+        patch_h2d_pending = false;
         if (h_patches_pin) { cudaFreeHost(h_patches_pin); h_patches_pin = nullptr; }
         cf(d_inv_freq_16);
         cf(d_p_f32); cf(d_p_bf16);
@@ -1500,6 +1530,10 @@ struct Ds41VisionWorkspace {
             };
             if (cudaHostAlloc(&h_patches_pin, static_cast<size_t>(cap) * kVisionPatchDim * sizeof(float),
                               cudaHostAllocDefault) != cudaSuccess || !h_patches_pin) {
+                free();
+                return false;
+            }
+            if (cudaEventCreateWithFlags(&ev_patch_h2d, cudaEventDisableTiming) != cudaSuccess) {
                 free();
                 return false;
             }
@@ -1546,7 +1580,7 @@ struct Ds41VisionWorkspace {
 /* cuBLASLt BF16 Row-Major GEMM with persistent (M_bucket, N, K, dtype) heuristic & descriptor cache:
  *   Y[M, N] = X[M, K] @ W[N, K]^T (+ optional BF16 bias[N]). */
 static inline bool ds41v_cublaslt_bf16_linear(
-    cublasLtHandle_t       lt,
+    Ds41VisionLtHandle     lt,
     void*                  d_lt_ws,
     size_t                 lt_ws_bytes,
     const __nv_bfloat16*   d_x,
@@ -1557,6 +1591,11 @@ static inline bool ds41v_cublaslt_bf16_linear(
     const __nv_bfloat16*   d_bias = nullptr,
     Ds41VisionLtAlgoCache* lt_cache = nullptr)
 {
+#ifndef BE_HAS_CUBLASLT
+    (void)lt; (void)d_lt_ws; (void)lt_ws_bytes; (void)d_x; (void)d_w; (void)d_y;
+    (void)M; (void)N; (void)K; (void)stream; (void)d_bias; (void)lt_cache;
+    return false;
+#else
     if (!lt || !d_x || !d_w || !d_y || M <= 0 || N <= 0 || K <= 0) return false;
     Ds41VisionLtAlgoCache local_cache;
     Ds41VisionLtAlgoCache& cache = lt_cache ? *lt_cache : local_cache;
@@ -1613,6 +1652,7 @@ static inline bool ds41v_cublaslt_bf16_linear(
                          k_ds41_vit_add_bias_bf16_pdl, d_y, d_bias, M, N);
     }
     return ok;
+#endif
 }
 
 #endif /* __CUDACC__ */
@@ -1629,7 +1669,7 @@ static inline bool ds41v_cublaslt_bf16_linear(
 struct Ds41VisionRuntime {
     bloodengine::spark::ds41_vision::Ds41VisionWeights   weights{};
     bloodengine::spark::ds41_vision::Ds41VisionWorkspace ws{};
-    cublasLtHandle_t                                     lt_handle  = nullptr;
+    bloodengine::spark::ds41_vision::Ds41VisionLtHandle  lt_handle  = nullptr;
     uint32_t                                             tp_rank    = 0u;
     uint32_t                                             tp_ws      = 1u;
     bool                                                 has_affine = false;
@@ -1640,7 +1680,7 @@ struct Ds41VisionRuntime {
     Ds41VisionRuntime& operator=(const Ds41VisionRuntime&) = delete;
 
     bool init(
-        cublasLtHandle_t                                          lt,
+        bloodengine::spark::ds41_vision::Ds41VisionLtHandle       lt,
         const bloodengine::spark::ds41_vision::Ds41VisionWeights& w,
         uint32_t                                                  rank,
         uint32_t                                                  world_size) noexcept
@@ -1684,11 +1724,19 @@ struct Ds41VisionRuntime {
         if (!ws.ensure_workspace(N, has_affine)) return false;
 
         /* Stage patches through persistent pinned host buffer -> async H2D (zero stream sync!) */
+        if (ws.patch_h2d_pending && ws.ev_patch_h2d != nullptr) {
+            (void)cudaEventSynchronize(ws.ev_patch_h2d);
+            ws.patch_h2d_pending = false;
+        }
         const size_t patch_floats = static_cast<size_t>(N) * kVisionPatchDim;
         const size_t patch_bytes  = patch_floats * sizeof(float);
         std::memcpy(ws.h_patches_pin, h_patches_f32, patch_bytes);
         if (cudaMemcpyAsync(ws.d_p_f32, ws.h_patches_pin, patch_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             return false;
+        }
+        if (ws.ev_patch_h2d != nullptr) {
+            (void)cudaEventRecord(ws.ev_patch_h2d, stream);
+            ws.patch_h2d_pending = true;
         }
         ds41v_launch_pdl(stream, dim3(static_cast<unsigned>((patch_floats + 255ULL) / 256ULL)), dim3(256u), 0u,
                          k_ds41_vit_f32_to_bf16_pdl, ws.d_p_f32, ws.d_p_bf16, patch_floats);

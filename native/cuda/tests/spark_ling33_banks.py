@@ -241,6 +241,31 @@ int main() {
         int id=9;
         assert(m.forward_rows(&e,&id,&id,1,137,nullptr,true));
     }
+    // Verify Rule-0 verify-cost gating: auto-parks when 512E verify_ms/(1+E[acc]) >= ar_ms,
+    // and wakes up / scales freely to K=15 when acceptance justifies K!
+    {
+        Model::AdaptiveCtrl ctrl;
+        ctrl.configure_moe(512u, 8u);
+        ctrl.reset(5u);
+        ctrl.observe_ar_ms(35.66);
+        // Simulate low-acceptance 512E regime where W=6 verify costs 115ms (>> 35.66ms AR).
+        for (int s = 0; s < 4; ++s) {
+            ctrl.observe_timing(5u, 6.0, 115.0);
+            ctrl.observe(5u, 0u);
+        }
+        assert(ctrl.choose_depth(64u, 0u) == 0u); // Auto-parked! Never degrades below AR!
+        // Exhaust park cooldown, then simulate high-acceptance regime where verify wins easily.
+        for (int i = 0; i < 40; ++i) (void)ctrl.choose_depth(64u, 0u);
+        ctrl.reset(5u);
+        ctrl.observe_ar_ms(35.66);
+        for (int s = 0; s < 8; ++s) {
+            const uint32_t k = ctrl.choose_depth(64u, 0u);
+            assert(k >= 1u);
+            ctrl.observe_timing(k, 4.0, 42.0 + 3.0 * k);
+            ctrl.observe(k, k);
+        }
+        assert(ctrl.choose_depth(64u, 0u) >= 10u); // Scales freely beyond seed_k=5 without hard cap!
+    }
 }
 """
 with TemporaryDirectory() as tmp:

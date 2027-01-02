@@ -192,6 +192,7 @@ struct Hy41Runtime {
     template <class... A> bool dfly_propose(A&&...) { return false; }
 };
 struct Ling33Runtime {
+    bool loaded = false;
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
@@ -208,9 +209,20 @@ struct Ling33Runtime {
     template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 struct Ds41Runtime {
+    bool loaded = false;
+    void* d_ctrl_i8_slab = nullptr;
+    void* d_dense_w4 = nullptr;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return 1u; }
+    bool has_native_vision() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    template <class... A> bool run_lm_head_argmax(A&&...) { return false; }
+    template <class... A> bool encode_vision_forward_compat(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dspark_step(A&&...) { return false; }

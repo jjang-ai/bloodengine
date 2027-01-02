@@ -470,8 +470,12 @@ struct Hy41Runtime {
     bool     cert_head_checked = false;
     std::vector<uint8_t> h_row_image_mask;
 
+    /* One chat at a time. Reading a prompt and every single-chat step run on the one solo KV, whatever the
+     * slot, and rows are only copied from there into a slot, never back. With two chats the second prompt
+     * overwrites the first, which then goes on in the wrong chat. Once each slot keeps its own memory:
+     * loaded && use_bf16_act && (tp_ws == 1u). */
     bool supports_multi_slot() const noexcept {
-        return loaded && use_bf16_act && (tp_ws == 1u);
+        return false;
     }
 
     static inline uint64_t hy41_host_avail_bytes() noexcept {
@@ -3392,6 +3396,10 @@ struct Hy41Runtime {
     {
         namespace hy = bloodengine::spark::hy41;
         if (!e) return false;
+#ifdef BE_HAS_CUBLASLT
+        /* The shared FP8 path times its routines too; the same switch fixes both. */
+        e->fp8_pf.tune_plans = !hy::hy41_steady_fp8();
+#endif
         const JVal* c = cfg ? cfg : &root_cfg;
 
         tp_rank = e->opts.tp_rank;

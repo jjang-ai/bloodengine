@@ -6,13 +6,78 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#endif
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "blackwell_bridge.h"
 
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <unistd.h>
+
+static void *open_blackwell_lib(void) {
+    const char *env_path = getenv("BLOODENGINE_BLACKWELL_SO");
+    if (env_path && env_path[0] != '\0') {
+        void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    char exe_buf[4096];
+    ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+    if (n > 0 && (size_t)n < sizeof(exe_buf)) {
+        exe_buf[n] = '\0';
+        char *slash = strrchr(exe_buf, '/');
+        if (slash) {
+            if (slash == exe_buf) exe_buf[1] = '\0';
+            else *slash = '\0';
+            static const char *kSuffixes[] = {
+                "libbloodengine_cuda_blackwell.so",
+                "../lib/libbloodengine_cuda_blackwell.so",
+                "../lib/bloodengine/libbloodengine_cuda_blackwell.so",
+                "../native/cuda/build/libbloodengine_cuda_blackwell.so",
+            };
+            char cand[4352];
+            for (size_t i = 0; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); i++) {
+                snprintf(cand, sizeof(cand), "%s/%s", exe_buf, kSuffixes[i]);
+                void *h = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
+                if (h) return h;
+            }
+        }
+    }
+    const char *be_home = getenv("BLOODENGINE_HOME");
+    if (be_home && be_home[0] != '\0') {
+        char home_cand[4352];
+        snprintf(home_cand, sizeof(home_cand), "%s/lib/libbloodengine_cuda_blackwell.so", be_home);
+        void *h = dlopen(home_cand, RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char user_cand[4352];
+        snprintf(user_cand, sizeof(user_cand), "%s/.bloodengine/lib/libbloodengine_cuda_blackwell.so", home);
+        void *h = dlopen(user_cand, RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    static const char *kFallbacks[] = {
+        "./native/cuda/build/libbloodengine_cuda_blackwell.so",
+        "./build/libbloodengine_cuda_blackwell.so",
+        "/usr/local/lib/libbloodengine_cuda_blackwell.so",
+        "libbloodengine_cuda_blackwell.so",
+    };
+    for (size_t i = 0; i < sizeof(kFallbacks) / sizeof(kFallbacks[0]); i++) {
+        void *h = dlopen(kFallbacks[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return NULL;
+}
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -146,7 +211,7 @@ int32_t be_blackwell_rmsnorm_f32(
     const float *x, size_t x_len, const float *weight, size_t weight_len,
     float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = open_blackwell_lib();
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;
@@ -165,7 +230,7 @@ int32_t be_blackwell_rmsnorm_f32(
 static int32_t call_u4_verify(
     const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = open_blackwell_lib();
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;
@@ -184,7 +249,7 @@ static int32_t call_u4_verify(
 static int32_t call_u5_verify(
     const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = open_blackwell_lib();
     if (!lib) {
         if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
         return BE_ERR_UNAVAILABLE;

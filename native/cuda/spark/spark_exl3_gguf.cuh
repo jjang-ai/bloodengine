@@ -4767,6 +4767,156 @@ inline cudaError_t launch_gguf_dp4a_b32_impl(
     }
 }
 
+/* ----------------------------------------------------------------------------
+ * 2.4b Dense NVFP4 (E2M1, FP8 E4M3 scale per 16 values, one factor per matrix) and MXFP4 (UE8M0 scale per 32) from
+ *      safetensors. Weights and scales lie apart: w [N, K/8] u32, scales [N, K/16] or [N, K/32] bytes.
+ *      Twice an E2M1 value is a whole number up to 12, so the DP4A sums are exact. Input: Q8-g32, as for GGUF.
+ * ---------------------------------------------------------------------------- */
+static __device__ __forceinline__ void fp4_unpack8_i8(uint32_t w8, int32_t& lo, int32_t& hi)
+{
+    const uint32_t even = static_cast<uint32_t>(gguf_mxfp4_lut4(w8));       /* values 0, 2, 4, 6 */
+    const uint32_t odd  = static_cast<uint32_t>(gguf_mxfp4_lut4(w8 >> 4u)); /* values 1, 3, 5, 7 */
+    lo = static_cast<int32_t>(__byte_perm(even, odd, 0x5140u));
+    hi = static_cast<int32_t>(__byte_perm(even, odd, 0x7362u));
+}
+
+/* 32 weights of one row as 2x integers and the two half scales of their groups of 16. */
+template <bool NVFP4>
+static __device__ __forceinline__ void fp4_load32(
+    const uint32_t* __restrict__ wr, const uint8_t* __restrict__ sr, uint32_t b, float half_mult,
+    int32_t (&ql)[4], int32_t (&qh)[4], float& d0, float& d1)
+{
+    const uint4 v = ld_stream_u4_l256(reinterpret_cast<const uint4*>(wr), b);
+    fp4_unpack8_i8(v.x, ql[0], ql[1]);
+    fp4_unpack8_i8(v.y, ql[2], ql[3]);
+    fp4_unpack8_i8(v.z, qh[0], qh[1]);
+    fp4_unpack8_i8(v.w, qh[2], qh[3]);
+    if constexpr (NVFP4) {
+        const uint32_t s2 = __ldg(reinterpret_cast<const uint16_t*>(sr) + b);
+        d0 = ::bloodengine::cuda_math::fp8_e4m3_to_f32(static_cast<uint8_t>(s2 & 0xFFu)) * half_mult;
+        d1 = ::bloodengine::cuda_math::fp8_e4m3_to_f32(static_cast<uint8_t>(s2 >> 8u)) * half_mult;
+    } else {
+        d0 = d1 = ::bloodengine::cuda_math::decode_ue8m0_f32(__ldg(sr + b)) * half_mult;
+    }
+}
+
+template <bool NVFP4, int MB, int RPW>
+__global__ __launch_bounds__(256, (MB == 1 ? 3 : (MB <= 8 ? 2 : 1))) void k_fp4_micro_dp4a(
+    const uint32_t* __restrict__ w,
+    const uint8_t*  __restrict__ scales,
+    float half_mult,
+    const int8_t*  __restrict__ x_q8,
+    const float*   __restrict__ x_sc,
+    float*         __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row0 = (blockIdx.x * 8u + warp) * static_cast<uint32_t>(RPW);
+
+    if (blockIdx.x * (8u * static_cast<uint32_t>(RPW)) < N) {
+        const uint32_t bpr   = K >> 5u;
+        const uint32_t m_cnt = min(static_cast<uint32_t>(MB), M);
+        const int32_t* x_i32 = reinterpret_cast<const int32_t*>(x_q8);
+
+        const uint32_t* wr[RPW];
+        const uint8_t*  sr[RPW];
+        float acc[RPW][MB];
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint32_t rr = min(row0 + static_cast<uint32_t>(r), N - 1u);
+            wr[r] = w + static_cast<size_t>(rr) * bpr * 4u;
+            sr[r] = scales + static_cast<size_t>(rr) * bpr * (NVFP4 ? 2u : 1u);
+            #pragma unroll
+            for (int u = 0; u < MB; ++u) acc[r][u] = 0.0f;
+        }
+
+        const auto add = [](const int32_t (&ql)[4], const int32_t (&qh)[4], float d0, float d1,
+                            const int4& x_lo, const int4& x_hi, float xsc, float a) {
+            const int lo = gguf_dp4a_4(ql[0], ql[1], ql[2], ql[3], x_lo);
+            const int hi = gguf_dp4a_4(qh[0], qh[1], qh[2], qh[3], x_hi);
+            return fmaf(static_cast<float>(hi), d1 * xsc, fmaf(static_cast<float>(lo), d0 * xsc, a));
+        };
+
+        if constexpr (MB == 1) {
+            for (uint32_t b = lane; b < bpr; b += 32u) {
+                const int4  x_lo = __ldg(reinterpret_cast<const int4*>(x_i32 + static_cast<size_t>(b) * 8ULL));
+                const int4  x_hi = __ldg(reinterpret_cast<const int4*>(x_i32 + static_cast<size_t>(b) * 8ULL + 4ULL));
+                const float xsc  = __ldg(&x_sc[b]);
+                #pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    int32_t ql[4], qh[4];
+                    float d0, d1;
+                    fp4_load32<NVFP4>(wr[r], sr[r], b, half_mult, ql, qh, d0, d1);
+                    acc[r][0] = add(ql, qh, d0, d1, x_lo, x_hi, xsc, acc[r][0]);
+                }
+            }
+        } else {
+            __shared__ __align__(16) GgufB32Smem<MB> sm;
+            gguf_b32_zero_unused<MB>(sm, m_cnt, tid);
+            for (uint32_t b0 = 0u; b0 < bpr; b0 += 32u) {
+                gguf_b32_load_smem<MB>(sm, x_i32, x_sc, 0u, m_cnt, bpr, b0, tid);
+                __syncthreads();
+                const uint32_t b = b0 + lane;
+                if (b < bpr) {
+                    #pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        int32_t ql[4], qh[4];
+                        float d0, d1;
+                        fp4_load32<NVFP4>(wr[r], sr[r], b, half_mult, ql, qh, d0, d1);
+                        #pragma unroll
+                        for (int u = 0; u < MB; ++u) {
+                            const int4 x_lo = *reinterpret_cast<const int4*>(&sm.xq_lo[u][lane][0]);
+                            const int4 x_hi = *reinterpret_cast<const int4*>(&sm.xq_hi[u][lane][0]);
+                            acc[r][u] = add(ql, qh, d0, d1, x_lo, x_hi, sm.xsc[u][lane], acc[r][u]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint32_t out_row = row0 + static_cast<uint32_t>(r);
+            if (out_row < N) {
+                #pragma unroll
+                for (int u = 0; u < MB; ++u) {
+                    if (static_cast<uint32_t>(u) < m_cnt) {
+                        const float sum = warp_sum_f32(acc[r][u]);
+                        if (lane == 0u) y[static_cast<size_t>(u) * N + out_row] = sum;
+                    }
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* y [M, N] = x [M, K] * w^T for 1 to 16 rows; x comes from launch_gguf_quant_x_q8_g32. K must be a multiple of 32. */
+inline cudaError_t launch_fp4_micro_dp4a(
+    const uint32_t* w, const uint8_t* scales, bool nvfp4, float global_mult,
+    const int8_t* x_q8, const float* x_sc, float* y,
+    uint32_t M, uint32_t N, uint32_t K,
+    cudaStream_t stream = nullptr,
+    bool enable_pdl = true)
+{
+    if (M == 0u || M > 16u || N == 0u || K == 0u || (K & 31u) != 0u || !w || !scales || !x_q8 || !x_sc || !y) {
+        return cudaErrorInvalidValue;
+    }
+    const float half_mult = nvfp4 ? 0.5f * global_mult : 0.5f;
+    const auto  go = [&](auto kernel, uint32_t rows) {
+        return be_launch_pdl(stream, dim3((N + rows - 1u) / rows), dim3(256u), 0, enable_pdl,
+                             kernel, w, scales, half_mult, x_q8, x_sc, y, M, N, K);
+    };
+    if (M == 1u) return nvfp4 ? go(k_fp4_micro_dp4a<true, 1, 4>, 32u)  : go(k_fp4_micro_dp4a<false, 1, 4>, 32u);
+    if (M <= 4u) return nvfp4 ? go(k_fp4_micro_dp4a<true, 4, 2>, 16u)  : go(k_fp4_micro_dp4a<false, 4, 2>, 16u);
+    if (M <= 8u) return nvfp4 ? go(k_fp4_micro_dp4a<true, 8, 2>, 16u)  : go(k_fp4_micro_dp4a<false, 8, 2>, 16u);
+    return nvfp4 ? go(k_fp4_micro_dp4a<true, 16, 2>, 16u) : go(k_fp4_micro_dp4a<false, 16, 2>, 16u);
+}
+
 inline cudaError_t launch_gguf_dp4a_q4_0(
     const void* w,
     const int8_t* x_q8,
