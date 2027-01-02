@@ -2054,6 +2054,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef int32_t  (*fn_be_v2_prefill_part)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, uint32_t, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
+typedef uint32_t (*fn_be_v2_kv_mode)(be_engine_v2_t *);
 typedef int32_t  (*fn_be_v2_step_batch)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const uint32_t *, int32_t *, uint32_t *, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
@@ -2093,6 +2094,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_decode_batch_sampled_v2 decode_batch_sampled_v2;
     fn_be_v2_batch_slots batch_slots;
     fn_be_v2_context_tokens context_tokens;
+    fn_be_v2_kv_mode kv_mode;
     fn_be_v2_prefill_part prefill_part;
     fn_be_v2_step_batch step_batch;
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
@@ -2156,6 +2158,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
         (fn_be_v2_decode_batch_sampled_v2)dlsym(h, "be_engine_v2_decode_batch_sampled_v2");
     g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
     g_v2_api.context_tokens = (fn_be_v2_context_tokens)dlsym(h, "be_engine_v2_context_tokens");
+    g_v2_api.kv_mode = (fn_be_v2_kv_mode)dlsym(h, "be_engine_v2_kv_mode");
     g_v2_api.prefill_part = (fn_be_v2_prefill_part)dlsym(h, "be_engine_v2_prefill_part");
     g_v2_api.step_batch = (fn_be_v2_step_batch)dlsym(h, "be_engine_v2_step_batch");
     g_v2_api.decode_next_logprobs =
@@ -2836,6 +2839,14 @@ uint32_t be_metal_v2_context_tokens(uint64_t handle) {
     pthread_mutex_lock(&g_v2_lock);
     be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
     fn_be_v2_context_tokens fn = g_v2_api.context_tokens;
+    pthread_mutex_unlock(&g_v2_lock);
+    return (eng && fn) ? fn(eng) : 0u;
+}
+
+uint32_t be_metal_v2_kv_mode(uint64_t handle) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_kv_mode fn = g_v2_api.kv_mode;
     pthread_mutex_unlock(&g_v2_lock);
     return (eng && fn) ? fn(eng) : 0u;
 }

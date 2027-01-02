@@ -10743,3 +10743,38 @@ test "ollama weight quantization metadata follows individual catalog records" {
     assert first.str_or("quantization_level", "")? == "Q4_K_M"
     assert second.str_or("quantization_level", "")? == "unknown"
 }
+
+test "health reports the effective KV cache selected by the loaded engine" {
+    // Qwen2/Qwen2.5 switch the default FP8 cache to BF16 (#285).
+    let state = HttpServerState.new(HttpServerConfig { model_id: "qwen2.gguf", kv_precision: "FP8_E4M3" })
+    state.set_engine_kv_mode(3u32)
+    let health = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
+    assert health.status == 200u16
+    let text = std.text.from_utf8_lossy(health.body)
+    assert text.contains("\"kv_precision\":\"BF16\"")
+    assert !text.contains("FP8_E4M3")
+
+    // A model that keeps FP8 still reports FP8.
+    let fp8 = HttpServerState.new(HttpServerConfig { model_id: "qwen3.gguf", kv_precision: "FP8_E4M3" })
+    fp8.set_engine_kv_mode(2u32)
+    let fp8_health = dispatch_http_request(mut fp8, make_test_http_req(.Get, "/health", "", [], true))
+    assert std.text.from_utf8_lossy(fp8_health.body).contains("\"kv_precision\":\"FP8_E4M3\"")
+
+    // Older libraries and other backends don't report a mode: keep the startup label.
+    let unknown = HttpServerState.new(HttpServerConfig { model_id: "old.gguf", kv_precision: "Q8_0" })
+    unknown.set_engine_kv_mode(0u32)
+    let unknown_health = dispatch_http_request(mut unknown, make_test_http_req(.Get, "/health", "", [], true))
+    assert std.text.from_utf8_lossy(unknown_health.body).contains("\"kv_precision\":\"Q8_0\"")
+
+    // The explicit 4-bit cache stays when the engine keeps it.
+    let small = HttpServerState.new(HttpServerConfig { model_id: "small.gguf", kv_precision: "FP4" })
+    small.set_engine_kv_mode(4u32)
+    assert small.config.kv_precision == "FP4"
+    small.set_engine_kv_mode(3u32)
+    assert small.config.kv_precision == "BF16"
+
+    // Spark uses FP8 when INT8 is requested.
+    let int8 = HttpServerState.new(HttpServerConfig { model_id: "int8.gguf", kv_precision: "Q8_0" })
+    int8.set_engine_kv_mode(2u32)
+    assert int8.config.kv_precision == "FP8_E4M3"
+}
