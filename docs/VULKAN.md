@@ -41,6 +41,7 @@ Windows: see [On Windows](#on-windows). The `bloodengine` program itself hasn't 
 ## Tests
 
 ```sh
+ctest --test-dir native/vulkan/build -R be_vulkan_config_test --output-on-failure  # no GPU or model needed
 native/vulkan/build/be_vulkan_ops_test                      # every shader against FP64, under a second
 cd native/vulkan/tests
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers

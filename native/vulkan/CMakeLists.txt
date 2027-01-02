@@ -72,3 +72,26 @@ endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(be_vulkan_ops_test PRIVATE dl m)
 endif()
+
+# Configuration validation must run even on machines without a Vulkan driver.
+# Link the production ABI to a constructor double, never the live model.
+add_executable(be_vulkan_config_test tests/vulkan_config_test.cpp vulkan_engine_abi_v2.cpp)
+add_dependencies(be_vulkan_config_test be_vulkan_shaders)
+target_include_directories(be_vulkan_config_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+if(MSVC)
+    target_compile_options(be_vulkan_config_test PRIVATE /W3 /utf-8)
+    target_compile_definitions(be_vulkan_config_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(be_vulkan_config_test PRIVATE -Wall -Wextra -Werror)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(be_vulkan_config_test PRIVATE dl m pthread)
+elseif(WIN32)
+    target_link_libraries(be_vulkan_config_test PRIVATE psapi)
+endif()
+enable_testing()
+add_test(NAME be_vulkan_config_test COMMAND be_vulkan_config_test)
