@@ -6,12 +6,18 @@ from vulkan_gguf_q4_live import SHA256, DECODE_IDS, DECODE_PROMPT
 args=argparse.ArgumentParser(description=__doc__)
 args.add_argument("--model",type=pathlib.Path,required=True)
 args.add_argument("--output",type=pathlib.Path,required=True)
+args.add_argument("--q6-only",action="store_true",help="use official Q6_K")
+args.add_argument("--q5",action="store_true",help="use the official Qwen3-4B Q5_K_M file on the same forced prefixes")
+args.add_argument("--q50",action="store_true",help="use official Q5_0")
+args.add_argument("--single-token",action="store_true",help="reference for the first standard one-token prompt")
 cfg=args.parse_args()
 model=cfg.model
 with model.open("rb") as f:
-    assert hashlib.file_digest(f,"sha256").hexdigest()==SHA256
-ids=DECODE_PROMPT+DECODE_IDS
-assert len(ids)==41
+    expected = "7f99c1aeefbcf991f04f67104e3d6f7b899e95170359ce081b0618d4f11878f5" if cfg.q50 else "8a08533841623c2a689763b9318d8e27b3e052ad5b38015d4be4c04fa96f68a3" if cfg.q6_only else "aca596860e8cb40af6539e3f2ea40df305f42515deac56d49c08d39a02e6533f" if cfg.q5 else SHA256
+    assert hashlib.file_digest(f,"sha256").hexdigest()==expected
+from vulkan_gguf_q8_live import prompt
+ids=prompt(1) if cfg.single_token else DECODE_PROMPT+DECODE_IDS
+assert len(ids)==(1 if cfg.single_token else 41)
 torch.set_num_threads(4)
 torch.set_num_interop_threads(1)
 torch.set_grad_enabled(False)
@@ -64,12 +70,12 @@ for i in range(L):
     x=x+linear(F.silu(linear(a,p+"ffn_gate.weight"))*linear(a,p+"ffn_up.weight"),p+"ffn_down.weight")
     assert torch.isfinite(x).all()
     if i%3==2 or i==0: print("layer",i+1,"elapsed",round(time.monotonic()-t0,2),flush=True)
-x=norm(x[[24,40]],"output_norm.weight")
+x=norm(x[[0] if cfg.single_token else [24,40]],"output_norm.weight")
 head="output.weight" if "output.weight" in T else "token_embd.weight"
 logits=linear(x,head)
 lps=logits.log_softmax(dim=-1)
 results=[]
-for i,prefix in enumerate([25,41]):
+for i,prefix in enumerate([1] if cfg.single_token else [25,41]):
     values,indices=lps[i].topk(8)
     ans={"prefix":prefix,"winner":int(indices[0]),"top":[{"id":int(k),"logprob":float(v)} for k,v in zip(indices,values)]}
     print(ans,flush=True); results.append(ans)
