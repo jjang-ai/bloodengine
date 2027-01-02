@@ -13769,7 +13769,8 @@ struct MetalGgufFp4Engine {
         uint32_t kind, uint32_t ext_gt, uint32_t N, uint32_t K,
         id<MTLBuffer> w_buf, id<MTLBuffer> iq_grids_buf, id<MTLBuffer> bias_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
-        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, NSUInteger w_off = 0u)
+        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, NSUInteger w_off = 0u,
+        bool verify_q8_rows = false)
     {
         if (!enc || !w_buf || !x || !y || M == 0u || N == 0u || K == 0u) return false;
         const uint32_t gt = be_gguf_kind_to_gt(kind, ext_gt);
@@ -13808,8 +13809,10 @@ struct MetalGgufFp4Engine {
 
         /* 1A-0. Sprint 35A/37A/42A: High-Occupancy SOL M=1 Roofline GEMVs (sk4 for small/med N, 2r/4r for large N!)
          *       Never route M=1 (!strict_m1_parity) through 16-row register-bloated verify16 kernels! */
-        if (M == 1u && !strict_m1_parity) {
-            struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { 1u, N, K, gt, 256u, bsz_row, 1.0f, 0u };
+        // Qwen4 PLE uses Q8_0 projections. Its smaller value projection uses
+        // split-K at decode time, unlike the multi-row verify16 kernel.
+        if ((M == 1u && !strict_m1_parity) || (verify_q8_rows && gt == 8u && N <= 8192u)) {
+            struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, N, K, gt, 256u, bsz_row, 1.0f, 0u };
             if (N < 8192u && K >= 1024u) {
                 id<MTLComputePipelineState> psk4 = nil;
                 bool needs_iq = false;
@@ -13832,7 +13835,7 @@ struct MetalGgufFp4Engine {
                         [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                         [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                     }
-                    [enc dispatchThreadgroups:MTLSizeMake((N + 1u) / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 1u) / 2u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     if (bias_done_out) *bias_done_out = false;
                     return true;
                 }
@@ -13866,7 +13869,7 @@ struct MetalGgufFp4Engine {
                     [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                     [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake((N + rpt - 1u) / rpt, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((N + rpt - 1u) / rpt, M, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
                 if (bias_done_out) *bias_done_out = false;
                 return true;
             }
