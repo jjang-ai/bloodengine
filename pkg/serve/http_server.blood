@@ -6237,22 +6237,6 @@ priv fn merge_chained_responses_messages(
     merged
 }
 
-priv fn chat_template_mentions_reasoning(tpl: str) -> bool {
-    tpl.contains("<think>")
-        || tpl.contains("</think>")
-        || tpl.contains("enable_thinking")
-        || tpl.contains("reasoning_effort")
-        || tpl.contains("reasoning_strength")
-        || tpl.contains("<|channel>thought")
-        || tpl.contains("[THINK]")
-        || tpl.contains("◁think▷")
-        || tpl.contains("<|inner_prefix|>")
-        || tpl.contains("<seed:think>")
-        || tpl.contains("<ernie:think>")
-        || tpl.contains("<mm:think>")
-        || tpl.contains("<think:opensource>")
-}
-
 priv fn state_tokenizer_chat_template(state: HttpServerState) -> str {
     if !state.tokenizers.is_empty() && !state.tokenizers[0].chat_template.is_empty() {
         return state.tokenizers[0].chat_template.clone()
@@ -6274,14 +6258,19 @@ priv fn resolve_server_reasoning_syntax_for_state(
             return syn
         }
     }
-    if is_explicitly_non_reasoning_model(arch, model_id) {
+    if is_explicitly_non_reasoning_model(arch, model_id)
+        || is_explicitly_non_reasoning_model(arch, state.config.model_id)
+    {
         return .Disabled
     }
     let chat_tpl = state_tokenizer_chat_template(state)
-    if !chat_tpl.is_empty() && !chat_template_mentions_reasoning(chat_tpl) {
+    if !chat_tpl.is_empty() && !chat_template_has_reasoning_tags(chat_tpl) {
         return .Disabled
     }
     if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
+        return syn
+    }
+    if auto_detect_reasoning_syntax_opt(arch, state.config.model_id) is .Some(syn) {
         return syn
     }
     auto_detect_reasoning_syntax(arch, model_id)
