@@ -199,7 +199,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   # ---------------------------------------------------------------------------
-  # 4. Publish npm packages (root + platform optionalDependencies)
+  # 4. Stage npm packages (root + platform optionalDependencies)
   # ---------------------------------------------------------------------------
   publish-npm:
     needs: [publish-release]
@@ -218,16 +218,19 @@ jobs:
         with:
           name: release-npm
           path: dist-npm/
-      - name: Publish platform packages then root package
+      - name: Stage platform packages then root package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for dir in darwin-arm64 linux-x64 linux-arm64; do
+          npm install -g npm@^11.15
+          # npm takes automated releases only as staged versions: a maintainer approves them with 2FA.
+          # npm 11 asks for a tag on prereleases; latest is what npm 10 set by itself.
+          for dir in darwin-arm64 linux-x64 linux-arm64 bloodengine; do
             if [ -d "dist-npm/${dir}" ]; then
-              (cd "dist-npm/${dir}" && npm publish --access public --provenance)
+              (cd "dist-npm/${dir}" && npm stage publish --access public --provenance --tag latest)
             fi
           done
-          (cd dist-npm/bloodengine && npm publish --access public --provenance)
+          echo "Staged. Approve on npmjs.com (Staged Packages) or with npm stage approve: platform packages first, bloodengine last." >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # 5. Bump Homebrew Tap (jjang-ai/homebrew-bloodengine)

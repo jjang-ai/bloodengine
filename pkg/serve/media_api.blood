@@ -3092,6 +3092,9 @@ pub fn handle_load_model(mut state: HttpServerState, req: HttpRequest) -> HttpRe
 
 /// Handle `POST /v1/unload-model` marking active model unloaded and setting `/health` state to `"unloaded"`.
 pub fn handle_unload_model(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if state.active_requests > 1u64 {
+        return json_response(409u16, "{\"error\":{\"type\":\"conflict\",\"code\":\"model_busy\",\"message\":\"cannot unload model while other requests are active\"}}")
+    }
     let target = ""
     if !req.body.is_empty() {
         let cur = std.json.Cursor.new(req.body)

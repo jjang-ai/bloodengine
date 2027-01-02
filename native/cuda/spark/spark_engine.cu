@@ -20,6 +20,7 @@
 #include "spark_engine.h"
 #include "../../common/be_ct_scales.h"
 #include "bloodengine_abi.h"
+#include "spark_seat_plan.h"
 #include "be_ssd_cache.h"
 #include "be_engram.h"
 #include "spark_io_uring.h"
@@ -41,6 +42,7 @@
 #include "spark_roce.h"
 #include "spark_kernels.cuh"
 #include "spark_engine_kernels.cuh"
+#include "spark_ds41_seats.h"
 #ifdef BE_HAS_BLACKWELL
 #include "blackwell_dispatch.h"
 #endif
@@ -4225,7 +4227,14 @@ struct be_engine {
 
     /* Multi-slot (`B = 1..128`) recurrent offset verification, warm DFlash2 anchor, & cancel hook */
     static constexpr uint32_t kMaxSparkBatchSlots = 128u;
+    static_assert(kMaxSparkBatchSlots <= bloodengine::spark::kSeatMaxChats);
+    /* Running guess hit rate of every slot, for the row planner. */
+    bloodengine::spark::SeatStats seat_stats[kMaxSparkBatchSlots]{};
     uint32_t slot_recurrent_pos[kMaxSparkBatchSlots]{};
+    /* Scores a slot's last prompt ended with (be_engine_prefill_logits); next_pos 0 means none. */
+    struct PromptScores { uint32_t next_pos = 0u; std::vector<float> row; };
+    PromptScores prompt_scores[kMaxSparkBatchSlots];
+    uint32_t max_chats = kMaxSparkBatchSlots; /* as many as fit in memory; lowered at the end of loading */
     uint32_t df2_restored_pos = 0u;
     be_cancel_cb_t cancel_cb = nullptr;
     void* cancel_ctx = nullptr;
@@ -6861,17 +6870,13 @@ static bool forward_causal_internal(
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             ok_f = e->qwen4_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
-            ok_f = e->hy41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
-            if (ok_f && !d_start_pos && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
-                (void)e->hy41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
-            }
+            ok_f = e->hy41_rt->forward_rows_slot(e, slot, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 3u && e->ling33_rt) {
             ok_f = e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
-            ok_f = e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
-            if (ok_f && !d_start_pos && e->ds41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
-                (void)e->ds41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
-            }
+            /* The chat's own seat holds its pools, rings, history and drafter window. */
+            ok_f = e->ds41_rt->use_seat(e, slot) &&
+                   e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 5u && e->glm54_rt) {
             ok_f = e->glm54_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 6u && e->kimi31_rt) {
@@ -10568,7 +10573,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
-    if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u) {
+    if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u && e->frontier_kind != 4u) {
         fprintf(stderr, "[serve] %s uses %u active decode slot (requested max_batch=%u); concurrent requests queue cleanly\n",
                 e->info.arch_name, be_engine_max_batch_slots(e), e->opts.max_batch_size);
     }
@@ -11403,6 +11408,24 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     e->info.page_cache_delta_mb = (cached_after > cached_before)
         ? (static_cast<double>(cached_after - cached_before) / 1024.0) : 0.0;
 
+    if (e->opts.max_batch_size > 1u && e->frontier_kind == 4u) {
+        /* DeepSeek V4.1 starts with one chat's state and can add more, as many as fit in free memory with
+         * 4 GiB left over once the word tables' row cache has filled. */
+        uint32_t fit = 1u;
+        if (e->ds41_rt && e->ds41_rt->seats_can_batch()) {
+            const uint64_t avail = read_memavailable_kb() << 10;
+            const uint64_t one = e->ds41_rt->seat_bytes();
+            const uint64_t kKeepFree = (4ULL << 30) + e->ds41_rt->engram_cache_to_fill;
+            if (avail > kKeepFree && one > 0ULL) {
+                fit += static_cast<uint32_t>(std::min<uint64_t>((avail - kKeepFree) / one, be_engine::kMaxSparkBatchSlots));
+            }
+        }
+        if (fit < e->opts.max_batch_size) {
+            fprintf(stderr, "Spark: %u chat(s) at once instead of %u\n", fit, e->opts.max_batch_size);
+            e->max_chats = fit;
+        }
+    }
+
     if (out_info) *out_info = e->info;
     *out_eng = owner.release();
     return BE_OK;
@@ -11600,7 +11623,10 @@ static inline uint32_t spark_frontier_max_batch_slots(const be_engine* e) noexce
 
 extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
     if (!e) return 0u;
-    const uint32_t cap = spark_frontier_max_batch_slots(e);
+    if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch()) {
+        return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), e->max_chats);
+    }
+    const uint32_t cap = std::min<uint32_t>(spark_frontier_max_batch_slots(e), e->max_chats);
     return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), cap);
 }
 
@@ -11631,7 +11657,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->qwen4_rt)  e->qwen4_rt->reset_state(e);
     if (e->hy41_rt)   e->hy41_rt->reset_state(e);
     if (e->ling33_rt) e->ling33_rt->reset_state(e);
-    if (e->ds41_rt)   e->ds41_rt->reset_state(e);
+    if (e->ds41_rt)   e->ds41_rt->reset_all_seats(e);
+    for (auto& st : e->seat_stats) st.reset();
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt)   e->kimi31_rt->reset_state(e);
     if (e->mistral5_rt) e->mistral5_rt->reset_state(e);
@@ -11648,6 +11675,23 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
 extern "C" int32_t be_engine_reset_slot_state(be_engine_t *e, uint32_t slot_idx) {
     if (!e || slot_idx >= be_engine_max_batch_slots(e)) {
         return BE_ERR_INVALID_ARG;
+    }
+    if (e->frontier_kind == 4u && e->ds41_rt && e->opts.max_batch_size > 1u) {
+        /* Reset only this chat's seat. */
+        if (!e->ds41_rt->use_seat(e, slot_idx)) return BE_ERR_ALLOC_FAILED;
+        e->ds41_rt->reset_state(e);
+        e->slot_recurrent_pos[slot_idx] = 0u;
+        e->seat_stats[slot_idx].reset();
+        if (slot_idx == 0u) {
+            if (e->df2.loaded) {
+                e->df2.reset_kv();
+                e->df2.reset_active_vocab();
+            }
+            e->df2_restored_pos = 0u;
+            e->step_history.clear();
+        }
+        cudaStreamSynchronize(e->stream);
+        return BE_OK;
     }
     if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
         e->hy41_rt->reset_slot_state(slot_idx);
@@ -12327,7 +12371,10 @@ static bool spark_copy_state_tail(
         }
     } else {
 #if defined(__CUDACC__)
-        if (slot != 0u) return false;
+        if (slot != 0u && e->frontier_kind != 4u &&
+            !(e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u)) {
+            return false;
+        }
         if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->loaded) {
             auto* rt = e->qwen4_rt;
             if (!restore && rt->ple.active) rt->ple.sync_hist_from_gpu(e->stream);
@@ -12372,6 +12419,9 @@ static bool spark_copy_state_tail(
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
             namespace hy = bloodengine::spark::hy41;
             auto* rt = e->hy41_rt;
+            if (!restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot()) {
+                if (!rt->bind_slot_kv_to_solo(e, slot, seq_len)) return false;
+            }
             /* SWA circular-ring overwrite guard on Hy4.1 ring layers! */
             // DFly normally rolls back at the next forward. A save can come first.
             // The slot check above already requires the exact committed position.
@@ -12405,6 +12455,9 @@ static bool spark_copy_state_tail(
                 if (L.d_k_tok_cache && !xfer_dev(L.d_k_tok_cache, static_cast<size_t>(seq_len) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
                 if (L.d_k_grp_cache && !xfer_dev(L.d_k_grp_cache, static_cast<size_t>(std::min<uint32_t>(seq_len / hy::kIdxCompress, L.max_groups)) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
             }
+            if (restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot() && seq_len > 0u) {
+                (void)rt->sync_slot_kv_from_solo(e, slot, 0u, seq_len, tmp_h.data());
+            }
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->loaded) {
             using namespace bloodengine::spark::ling33;
             auto* rt = e->ling33_rt;
@@ -12436,6 +12489,8 @@ static bool spark_copy_state_tail(
         } else if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->loaded) {
             using namespace bloodengine::spark::ds41;
             auto* rt = e->ds41_rt;
+            /* Save and restore the slot's own seat. */
+            if (!rt->use_seat(e, slot)) return false;
             if (!xfer_pod(rt->engram_hist_prev3, sizeof(int32_t) * 3u)) return false;
             for (int s = 0; s < kNumKvSources; ++s) {
                 auto& kp = rt->kv_pools[s];
@@ -14435,6 +14490,7 @@ extern "C" int32_t be_engine_generate(
                 uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
                 int32_t bonus = next_tok;
                 const uint32_t max_em = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                if (!e->ds41_rt->use_seat(e, 0u)) return BE_ERR_ALLOC_FAILED;
                 if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus, &history))
                     return BE_ERR_COMM_FAILED;
                 if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;
@@ -14889,7 +14945,7 @@ extern "C" int32_t be_engine_bench_batch(
         return BE_ERR_INVALID_ARG;
     }
     if (B > 1u) {
-        bool one_state = e->frontier_kind != 0u;
+        bool one_state = B > be_engine_max_batch_slots(e);
         for (const auto& L : e->layers) {
             if (L.kind == LAYER_SHORTCONV && (!L.d_sc_state || L.sc_state_slots < B)) one_state = true;
             if (L.kind == LAYER_GDN && (!L.d_gdn_ssm_st || L.gdn_state_slots < B)) one_state = true;
@@ -15924,6 +15980,8 @@ extern "C" int32_t be_engine_decode_step_greedy(
             }
 #endif
         } else if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->has_native_spec()) {
+            const bool hy41_multi = (e->opts.max_batch_size > 1u && e->hy41_rt->supports_multi_slot());
+            if (hy41_multi && !e->hy41_rt->bind_slot_kv_to_solo(e, 0u, pos)) return BE_ERR_DISPATCH_FAILED;
             std::vector<int32_t> draft, verify_in;
             const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
             const uint32_t K = (spec_room && budget > 1u) ? std::min(max_k, budget - 1u) : 0u;
@@ -15957,6 +16015,10 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     }
                 }
                 commit_rows(n_emit);
+                if (hy41_multi) {
+                    if (n_emit < W) e->hy41_rt->rollback_if_needed(e, pos + n_emit);
+                    (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, n_emit, verify_in.data());
+                }
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -15969,6 +16031,9 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             commit_rows(1u);
+            if (hy41_multi) {
+                (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, 1u, &cur_token);
+            }
             return BE_OK;
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
             std::vector<int32_t> draft, verify_in;
@@ -16040,6 +16105,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             int32_t emitted[16]{};
             uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
             int32_t bonus = cur_token;
+            if (!e->ds41_rt->use_seat(e, 0u)) return BE_ERR_ALLOC_FAILED;
             if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus, &e->step_history)) {
                 return BE_ERR_COMM_FAILED;
             }
@@ -16823,6 +16889,16 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     /* The drafters read the prompt whenever the caller asks for it, also when the first token is drawn:
      * what they keep of a saved prompt serves later greedy replies too. */
     const bool use_df2 = (slot_idx == 0u) && (enable_spec != 0u) && e->df2.loaded;
+    /* A caller may ask for the scores after the prompt. Reading its last token again would move the state of
+     * DeepSeek V4.1 a second time, so the last pass makes the full scores and they are kept. */
+    const bool keep_scores = e->opts.tp_world_size == 1u && e->frontier_kind == 4u;
+    e->prompt_scores[slot_idx].next_pos = 0u;
+    struct CertHeadGuard {
+        bool& flag;
+        const bool saved;
+        bool& all;
+        ~CertHeadGuard() { flag = saved; all = false; }
+    } cert_guard{ e->cert_head_ready, e->cert_head_ready, e->need_all_logits };
     if (slot_idx == 0u && e->df2.loaded) {
         if (use_df2) {
             /* kv_len == start_pos: the next part of a prompt this chat is still reading. */
@@ -16923,6 +16999,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
         const uint32_t last_off = seq_len - 1u;
         const uint32_t last_pos = start_pos + last_off;
         if (!put_tokens(e, token_ids + last_off, 1u)) return BE_ERR_DISPATCH_FAILED;
+        if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
         if (!spark_forward_and_sample_slot(
                 e, slot_idx, e->d_tok_in, token_ids + last_off, 1u, last_pos, use_df2,
                 sampling, nullptr, 0u, static_cast<uint64_t>(last_pos), &sres, true)) {
@@ -16957,6 +17034,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
             const uint32_t cur_pos = start_pos + prefix_part;
             const bool need_df_chunk = use_df2 && (prefix_part + last_chunk + e->df2.sliding_window > seq_len);
             if (!put_tokens(e, token_ids + prefix_part, last_chunk)) return BE_ERR_DISPATCH_FAILED;
+            if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
             if (!spark_forward_and_sample_slot(
                     e, slot_idx, e->d_tok_in, token_ids + prefix_part, last_chunk, cur_pos, need_df_chunk,
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos + seq_len - 1u), &sres, true)) {
@@ -16984,6 +17062,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_CANCELLED;
             }
             if (!put_tokens(e, token_ids, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
             if (!spark_forward_and_sample_slot(
                     e, slot_idx, e->d_tok_in, token_ids, 1u, start_pos, use_df2,
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos), &sres, true)) {
@@ -17015,6 +17094,16 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
         }
     }
 
+    if (keep_scores) {
+        auto& kept = e->prompt_scores[slot_idx];
+        kept.row.resize(e->info.vocab_size);
+        if (cudaMemcpyAsync(kept.row.data(), e->d_logits, kept.row.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, e->stream) == cudaSuccess &&
+            cudaStreamSynchronize(e->stream) == cudaSuccess) {
+            kept.next_pos = start_pos + seq_len;
+        }
+    }
+
     if (use_df2) e->df2.note_token(sres.sampled_token_id);
     if (slot_idx == 0u) e->step_history.push_back(sres.sampled_token_id);
 
@@ -17023,6 +17112,26 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     if (out_prefill_ms) {
         *out_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
     }
+    return BE_OK;
+}
+
+extern "C" uint32_t be_engine_slots_share_pass(const be_engine_t *e) {
+    return (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch()) ? 1u : 0u;
+}
+
+extern "C" int32_t be_engine_prefill_logits(
+    const be_engine_t *e, uint32_t slot_idx, uint32_t next_pos,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    if (!e || !out_logits || vocab_cap == 0u || !out_vocab_len || slot_idx >= be_engine::kMaxSparkBatchSlots) {
+        return BE_ERR_INVALID_ARG;
+    }
+    *out_vocab_len = 0u;
+    const auto& kept = e->prompt_scores[slot_idx];
+    if (next_pos == 0u || kept.next_pos != next_pos || kept.row.empty()) return BE_ERR_UNAVAILABLE;
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(kept.row.size()), vocab_cap);
+    std::copy_n(kept.row.data(), n, out_logits);
+    *out_vocab_len = n;
     return BE_OK;
 }
 
@@ -17070,6 +17179,19 @@ extern "C" int32_t be_engine_decode_sampled_slot(
         return be_engine_decode_step_greedy(
             e, cur_token, pos, enable_spec, max_burst,
             out_tokens, out_count, out_drafted, out_accepted);
+    }
+    if (greedy_unconstrained && enable_spec != 0u && be_engine_slots_share_pass(e) != 0u) {
+        /* The drafter and copying work for every DeepSeek chat, not only slot 0. */
+        const be_spark_seat_step_t step{ slot_idx, pos, cur_token, std::min<uint32_t>(max_burst, 8u) };
+        int32_t  toks[8]{};
+        uint32_t n = 0u, drafted = 0u, accepted = 0u;
+        const int32_t rc = be_engine_decode_multi_slot_greedy(e, &step, 1u, 1u, toks, &n, &drafted, &accepted);
+        if (rc != BE_OK) return rc;
+        std::copy(toks, toks + n, out_tokens);
+        *out_count = n;
+        if (out_drafted)  *out_drafted  = drafted;
+        if (out_accepted) *out_accepted = accepted;
+        return BE_OK;
     }
 
     e->roce_fault = false;
@@ -17315,6 +17437,407 @@ extern "C" int32_t be_engine_decode_sampled_slot(
     return BE_OK;
 }
 
+/* seat-step */
+extern "C" int32_t be_engine_decode_multi_slot_greedy(
+    be_engine_t *e,
+    const be_spark_seat_step_t *steps,
+    uint32_t num_steps,
+    uint32_t enable_spec,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted)
+{
+    if (!e || e->is_bert || !steps || !out_tokens || !out_counts) return BE_ERR_INVALID_ARG;
+    if (num_steps == 0u || num_steps > bloodengine::spark::kSeatMaxRows) return BE_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        out_counts[i] = 0u;
+        if (out_drafted) out_drafted[i] = 0u;
+        if (out_accepted) out_accepted[i] = 0u;
+    }
+    if (e->frontier_kind != 4u || e->ds41_rt == nullptr) return BE_ERR_UNAVAILABLE;
+    Ds41Runtime* rt = e->ds41_rt;
+    if (!rt->seats_can_batch()) return BE_ERR_UNAVAILABLE;
+
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
+    if (num_steps > max_slots) return BE_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        const be_spark_seat_step_t& s = steps[i];
+        if (s.slot_idx >= max_slots || s.max_emit < 1u || s.max_emit > 8u ||
+            s.cur_token < 0 || static_cast<uint32_t>(s.cur_token) >= e->info.vocab_size ||
+            s.pos >= e->opts.max_seq_len) {
+            return BE_ERR_INVALID_ARG;
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (steps[j].slot_idx == s.slot_idx) return BE_ERR_INVALID_ARG;
+        }
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "decode_multi_slot_greedy_entry")) return BE_ERR_COMM_FAILED;
+
+    /* Rows of one pass: 8, overridden by BE_DS41_SEAT_ROWS (1..kSeatMaxRows). */
+    uint32_t row_budget = 8u;
+    bool     budget_set = false;
+    const char* rb = std::getenv("BE_DS41_SEAT_ROWS");
+    if (rb != nullptr && rb[0] != '\0') {
+        const long v = std::strtol(rb, nullptr, 10);
+        budget_set = true;
+        if (v < 1L) row_budget = 1u;
+        else if (v > static_cast<long>(bloodengine::spark::kSeatMaxRows)) row_budget = bloodengine::spark::kSeatMaxRows;
+        else row_budget = static_cast<uint32_t>(v);
+    }
+
+    int32_t  res_tok[16][8]{};
+    uint32_t res_cnt[16]{};
+    uint32_t res_drf[16]{};
+    uint32_t res_acc[16]{};
+
+    std::vector<bloodengine::spark::SeatWant> want;
+    std::vector<uint32_t> rows;
+    std::vector<std::vector<int32_t>> toks;
+    std::vector<std::vector<int32_t>> copies; /* text a chat repeats from itself */
+    uint32_t first = 0u;
+    while (first < num_steps) {
+        /* A group holds no more chats than the budget has rows. */
+        const uint32_t gn = std::min<uint32_t>(num_steps - first, row_budget);
+
+        /* Rows each seat asks for, from its guess hit rate; a seat whose first guess is rarely
+         * right, or that has no room, asks for none. */
+        want.assign(gn, bloodengine::spark::SeatWant{});
+        rows.assign(gn, 1u);
+        copies.assign(gn, std::vector<int32_t>());
+        uint32_t budget = row_budget;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[first + i];
+            bloodengine::spark::SeatStats& ss = e->seat_stats[s.slot_idx];
+            const uint32_t room = e->opts.max_seq_len - s.pos;
+            uint32_t k_max = std::min<uint32_t>(7u, s.max_emit - 1u);
+            k_max = (room <= 1u) ? 0u : std::min<uint32_t>(k_max, room - 1u);
+            want[i].seat = s.slot_idx;
+            want[i].max_emit = s.max_emit;
+            /* Text this chat already holds goes first and needs no drafter (BE_DS41_COPY_ROWS). */
+            if (enable_spec != 0u && rt->copy_rows > 0u && k_max > 0u &&
+                rt->seat_copy(s.slot_idx).propose(s.cur_token, s.pos, bloodengine::spark::kSeatExactRows, k_max, copies[i])) {
+                want[i].copied = true;
+                want[i].n_guess = static_cast<uint32_t>(copies[i].size());
+                for (uint32_t j = 0u; j < want[i].n_guess; ++j) want[i].p_accept[j] = rt->seat_copy(s.slot_idx).hit();
+                if (!budget_set) budget = std::max(budget, rt->copy_rows); /* whoever allows wide copies allows wide checks */
+                continue;
+            }
+            if (enable_spec == 0u || !rt->has_native_spec() || (k_max > 0u && !ss.try_guess())) k_max = 0u;
+            want[i].n_guess = k_max;
+            for (uint32_t j = 0u; j < k_max; ++j) want[i].p_accept[j] = ss.q[j + 1u];
+        }
+        uint32_t planned = bloodengine::spark::plan_seat_rows(
+            want.data(), gn, budget, bloodengine::spark::kSeatPassMs, bloodengine::spark::kSeatRowMs, rows.data());
+        planned = std::min(planned, bloodengine::spark::drop_costly_guesses(
+            want.data(), gn, bloodengine::spark::kSeatPassMs, bloodengine::spark::kSeatRowMs, rt->dsp_draft_ms_ema, rows.data()));
+        if (planned == 0u || planned > budget || planned > bloodengine::spark::kSeatMaxRows) {
+            if (rt->use_seat(e, 0u)) { /* seat 0 live again */ }
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        /* Guess only for seats given more than one row, and only that many guesses. */
+        toks.assign(gn, std::vector<int32_t>());
+        bloodengine::spark::SeatBatch batch;
+        batch.parts.reserve(gn);
+        uint32_t max_emit_p[16]{};
+        uint32_t row0 = 0u;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[first + i];
+            const uint32_t room = e->opts.max_seq_len - s.pos;
+            uint32_t nr = rows[i];
+            if (nr > s.max_emit) nr = s.max_emit;
+            if (nr > room) nr = room;
+            if (nr < 1u) nr = 1u;
+            if (nr > 1u && want[i].n_guess == 0u) nr = 1u;
+
+            toks[i].reserve(nr);
+            toks[i].push_back(s.cur_token);
+            if (want[i].copied) {
+                toks[i].insert(toks[i].end(), copies[i].begin(), copies[i].begin() + static_cast<std::ptrdiff_t>(nr - 1u));
+            } else if (nr > 1u && enable_spec != 0u && rt->has_native_spec()) {
+                if (!rt->use_seat(e, s.slot_idx)) {
+                    if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                const uint32_t K = (nr - 1u < 7u) ? (nr - 1u) : 7u;
+                std::vector<int32_t> draft;
+                if (rt->dspark_propose(e, s.cur_token, s.pos, K, draft) && !draft.empty()) {
+                    uint32_t add = static_cast<uint32_t>(draft.size());
+                    if (add > K) add = K;
+                    for (uint32_t j = 0u; j < add; ++j) toks[i].push_back(draft[j]);
+                }
+            }
+            bloodengine::spark::SeatPart p;
+            p.seat = s.slot_idx;
+            p.pos = s.pos;
+            p.rows = static_cast<uint32_t>(toks[i].size());
+            p.row0 = row0;
+            p.tokens = toks[i].data();
+            batch.parts.push_back(p);
+            row0 += p.rows;
+            max_emit_p[i] = s.max_emit;
+        }
+        batch.rows = row0;
+        if (batch.rows == 0u || batch.rows > bloodengine::spark::kSeatMaxRows) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_DISPATCH_FAILED;
+        }
+        if (!check_roce_synced(e, "decode_multi_slot_greedy_draft")) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+
+        bloodengine::spark::SeatOut sout[16]{};
+        if (!rt->check_seats(e, batch, -1, max_emit_p, sout)) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+        if (!check_roce_synced(e, "decode_multi_slot_greedy_sync")) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const uint32_t gi = first + i;
+            const uint32_t slot = steps[gi].slot_idx;
+            const uint32_t n_emit = sout[i].n_emit;
+            if (n_emit == 0u || n_emit > 8u) {
+                if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+                return BE_ERR_COMM_FAILED;
+            }
+            res_cnt[gi] = n_emit;
+            res_drf[gi] = sout[i].drafted;
+            res_acc[gi] = sout[i].accepted;
+            for (uint32_t k = 0u; k < n_emit; ++k) res_tok[gi][k] = sout[i].emitted[k];
+            /* The next newest token sits right after the accepted ones (the bonus row). */
+            uint32_t next_pos = steps[gi].pos + n_emit;
+            const uint32_t acc_pos = steps[gi].pos + sout[i].accepted + 1u;
+            if (acc_pos < next_pos) next_pos = acc_pos;
+            if (slot < be_engine::kMaxSparkBatchSlots) e->slot_recurrent_pos[slot] = next_pos;
+            if (want[i].copied) rt->seat_copy(slot).observe(sout[i].drafted, sout[i].accepted);
+            else e->seat_stats[slot].observe(sout[i].drafted, sout[i].accepted);
+            if (slot == 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) e->step_history.push_back(sout[i].emitted[k]);
+            }
+        }
+        first += gn;
+    }
+
+    if (!rt->use_seat(e, 0u)) return BE_ERR_DISPATCH_FAILED;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        for (uint32_t k = 0u; k < res_cnt[i]; ++k) out_tokens[i * 8u + k] = res_tok[i][k];
+        out_counts[i] = res_cnt[i];
+        if (out_drafted) out_drafted[i] = res_drf[i];
+        if (out_accepted) out_accepted[i] = res_acc[i];
+    }
+    return BE_OK;
+}
+/* END seat-step */
+
+#if defined(__CUDACC__)
+/* lm_head, sampler and result copies for n rows sitting at e->d_norm + r * H from row 0.
+ * Same statements as the dense batch path, which stays as it is for one chat. */
+static int32_t spark_output_layer_rows(
+    be_engine* e,
+    const be_spark_batch_slot_req_t** rq,
+    const be_sampling_desc_v2_t** eff_samps,
+    const bool* is_greedy,
+    uint32_t n,
+    int32_t* out_tokens_pinned,
+    float* out_logprobs_pinned)
+{
+    bool all_greedy = true;
+    for (uint32_t b = 0u; b < n; ++b) {
+        if (!is_greedy[b]) all_greedy = false;
+    }
+    const uint32_t H = e->info.hidden_size;
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const uint32_t v_loc = head.N;
+    if (all_greedy) {
+        const uint32_t lm_chunk = (e->cert_head_ready || n <= 16u || e->exact_prefill_parity) ? 16u : 32u;
+        for (uint32_t b0 = 0u; b0 < n; b0 += lm_chunk) {
+            const uint32_t wb = std::min<uint32_t>(lm_chunk, n - b0);
+            run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (cudaMemcpyAsync(&out_tokens_pinned[b0], e->d_argmax,
+                                static_cast<size_t>(wb) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        }
+        if (out_logprobs_pinned) {
+            for (uint32_t b = 0u; b < n; ++b) out_logprobs_pinned[b] = 0.0f;
+        }
+        return BE_OK;
+    }
+    const uint32_t lm_chunk = (n <= 16u || e->exact_prefill_parity) ? 16u : 32u;
+    for (uint32_t b0 = 0u; b0 < n; b0 += lm_chunk) {
+        const uint32_t wb = std::min<uint32_t>(lm_chunk, n - b0);
+        run_linear(e, head, e->d_norm + static_cast<size_t>(b0) * H, e->d_logits, wb, false);
+        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+            const size_t tot_v = static_cast<size_t>(wb) * v_loc;
+            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        }
+        for (uint32_t bi = 0u; bi < wb; ++bi) {
+            const uint32_t b = b0 + bi;
+            const be_spark_batch_slot_req_t& r = *rq[b];
+            const float* row_logits = e->d_logits + static_cast<size_t>(bi) * v_loc;
+            if (is_greedy[b]) {
+                if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+                    k_eng_argmax_sharded_b16_u64<<<1, 256, 0, e->stream>>>(
+                        row_logits, 1u, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs + bi);
+                    if (!check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs + bi, e->d_argmax + bi, 1u, e->stream), "batch_lm_argmax")) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                } else {
+                    k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(row_logits, v_loc, e->d_argmax + bi);
+                }
+                if (cudaMemcpyAsync(&out_tokens_pinned[b], e->d_argmax + bi, sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (out_logprobs_pinned) out_logprobs_pinned[b] = 0.0f;
+            } else {
+                const float* d_src_logits = row_logits;
+                if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+                    if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
+                        if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
+                        if (cudaMalloc(&e->d_logits_full_tp, static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
+                            return BE_ERR_ALLOC_FAILED;
+                        }
+                        e->logits_full_tp_cap = e->info.vocab_size;
+                    }
+                    const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
+                    bloodengine::spark::sampling::samp_launch_pdl(
+                        e->stream, dim3(ctas), dim3(256u), true,
+                        k_spark_unshuffle_b16_logits,
+                        row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
+                        e->opts.tp_rank, e->opts.tp_world_size);
+                    if (!e->roce || !check_roce_rc(e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream), "tp_batch_logits")) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    d_src_logits = e->d_logits_full_tp;
+                }
+                const uint64_t step_pos = static_cast<uint64_t>(r.start_pos);
+                const int32_t* d_tok_p = nullptr;
+                const float*   d_lp_p  = nullptr;
+                const be_token_logprob_v2_t* d_top_p = nullptr;
+                /* The draw of a lone chat, so a named seed gives the same words in company. */
+                if (spark_enqueue_gpu_sample(
+                        e, d_src_logits, e->info.vocab_size, eff_samps[b],
+                        r.gen_hist, r.gen_hist_len, step_pos,
+                        nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
+                        &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
+                                    sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (out_logprobs_pinned) {
+                    if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
+                                        sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                }
+                if (eff_samps[b] && eff_samps[b]->want_logprobs != 0u && eff_samps[b]->out_sampled_logprobs_ptr != 0ULL) {
+                    float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samps[b]->out_sampled_logprobs_ptr));
+                    (void)cudaMemcpyAsync(dst_lp, d_lp_p,
+                                          sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+                }
+                if (eff_samps[b] && eff_samps[b]->top_logprobs > 0u && eff_samps[b]->out_top_logprobs_ptr != 0ULL) {
+                    const uint32_t k = std::min<uint32_t>(eff_samps[b]->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
+                    auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samps[b]->out_top_logprobs_ptr));
+                    (void)cudaMemcpyAsync(dst_top, d_top_p,
+                                          static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
+                                          cudaMemcpyDeviceToHost, e->stream);
+                }
+            }
+        }
+    }
+    return BE_OK;
+}
+#endif
+
+extern "C" int32_t be_engine_logits_multi_slot(
+    be_engine_t *e, const be_spark_seat_step_t *steps, uint32_t num_steps,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    if (!e || e->is_bert || !steps || num_steps == 0u || num_steps > be_engine::kMaxSparkBatchSlots ||
+        !out_logits || vocab_cap == 0u || !out_vocab_len) {
+        return BE_ERR_INVALID_ARG;
+    }
+    *out_vocab_len = 0u;
+#if defined(__CUDACC__)
+    if (be_engine_slots_share_pass(e) == 0u) return BE_ERR_UNAVAILABLE;
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
+    uint64_t seen[2] = { 0ULL, 0ULL };
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        const be_spark_seat_step_t& s = steps[i];
+        if (s.slot_idx >= max_slots || ((seen[s.slot_idx >> 6u] >> (s.slot_idx & 63u)) & 1ULL) != 0ULL || s.cur_token < 0 ||
+            static_cast<uint32_t>(s.cur_token) >= e->info.vocab_size || s.pos >= e->opts.max_seq_len) {
+            return BE_ERR_INVALID_ARG;
+        }
+        seen[s.slot_idx >> 6u] |= 1ULL << (s.slot_idx & 63u);
+    }
+    Ds41Runtime* rt = e->ds41_rt;
+    /* Every seat must exist before any chat moves. */
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        if (!rt->use_seat(e, steps[i].slot_idx)) {
+            (void)rt->use_seat(e, 0u);
+            return BE_ERR_ALLOC_FAILED;
+        }
+    }
+    if (!rt->use_seat(e, 0u)) return BE_ERR_DISPATCH_FAILED;
+
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const uint32_t n_vocab = std::min<uint32_t>(e->info.vocab_size, vocab_cap);
+    for (uint32_t g0 = 0u; g0 < num_steps; g0 += bloodengine::spark::kSeatExactRows) {
+        const uint32_t gn = std::min<uint32_t>(bloodengine::spark::kSeatExactRows, num_steps - g0);
+        bloodengine::spark::SeatBatch batch;
+        batch.rows = gn;
+        batch.parts.resize(gn);
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[g0 + i];
+            batch.parts[i].seat = s.slot_idx;
+            batch.parts[i].pos = s.pos;
+            batch.parts[i].rows = 1u;
+            batch.parts[i].row0 = i;
+            batch.parts[i].tokens = &s.cur_token;
+        }
+        if (!rt->forward_seats(e, batch)) return BE_ERR_COMM_FAILED;
+        run_linear(e, head, e->d_norm, e->d_logits, gn, false);
+        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+            const size_t tot_v = static_cast<size_t>(gn) * head.N;
+            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        }
+        for (uint32_t i = 0u; i < gn; ++i) {
+            if (cudaMemcpyAsync(out_logits + static_cast<size_t>(g0 + i) * vocab_cap,
+                                e->d_logits + static_cast<size_t>(i) * head.N,
+                                static_cast<size_t>(n_vocab) * sizeof(float),
+                                cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        }
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[g0 + i];
+            e->slot_recurrent_pos[s.slot_idx] = s.pos + 1u;
+            if (s.slot_idx == 0u) e->step_history.push_back(s.cur_token);
+        }
+    }
+    *out_vocab_len = n_vocab;
+    return BE_OK;
+#else
+    return BE_ERR_UNAVAILABLE;
+#endif
+}
+
 static bool spark_ensure_batch_io_scratch(be_engine* e, size_t total_in_toks, bool need_full_tp) {
     if (total_in_toks > e->batch_tok_pin_cap) {
         if (e->h_batch_tok_pin) cudaFreeHost(e->h_batch_tok_pin);
@@ -17372,7 +17895,8 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         !out_tokens_pinned) {
         return BE_ERR_INVALID_ARG;
     }
-    if (num_reqs > 1u && spark_frontier_max_batch_slots(e) <= 1u) {
+    if (num_reqs > 1u && spark_frontier_max_batch_slots(e) <= 1u &&
+        !(e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch())) {
         return BE_ERR_UNAVAILABLE;
     }
 
@@ -17402,17 +17926,96 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         return BE_ERR_ALLOC_FAILED;
     }
 
-    size_t flat_off = 0u;
-    for (uint32_t b = 0u; b < num_reqs; ++b) {
-        std::memcpy(e->h_batch_tok_pin + flat_off, reqs[b].tokens, static_cast<size_t>(reqs[b].token_count) * sizeof(int32_t));
-        flat_off += reqs[b].token_count;
+#if defined(__CUDACC__)
+    /* DeepSeek V4.1 seats: up to kSeatExactRows one-token requests share one pass, one group after another.
+     * The pass reads reqs[b].tokens from host, so no flat token copy is made for it. */
+    bool ds41_seat_groups = (e->frontier_kind == 4u) && e->ds41_rt && e->ds41_rt->seats_can_batch() &&
+                            num_reqs >= 2u;
+    if (ds41_seat_groups) {
+        uint64_t slot_mask[2] = { 0ULL, 0ULL };
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            if (reqs[b].token_count != 1u) { ds41_seat_groups = false; break; }
+            const uint32_t sid = reqs[b].slot_idx;
+            const uint64_t bit = 1ULL << (sid & 63u);
+            if ((slot_mask[sid >> 6u] & bit) != 0ULL) { ds41_seat_groups = false; break; }
+            slot_mask[sid >> 6u] |= bit;
+        }
     }
-    if (cudaMemcpyAsync(e->d_batch_tok_in, e->h_batch_tok_pin, total_in_toks * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
-        return BE_ERR_DISPATCH_FAILED;
+#else
+    const bool ds41_seat_groups = false;
+#endif
+
+    size_t flat_off = 0u;
+    if (!ds41_seat_groups) {
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            std::memcpy(e->h_batch_tok_pin + flat_off, reqs[b].tokens, static_cast<size_t>(reqs[b].token_count) * sizeof(int32_t));
+            flat_off += reqs[b].token_count;
+        }
+        if (cudaMemcpyAsync(e->d_batch_tok_in, e->h_batch_tok_pin, total_in_toks * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return BE_ERR_DISPATCH_FAILED;
+        }
     }
 
 #if defined(__CUDACC__)
+    /* True Batched Continuous Decode Fast Path (`B = 1..64`, ragged arbitrary `slot_idx` & `start_pos`):
+     * Reads model weights ONCE across all `B` concurrent slots (~7-9x speedup over serial `M=1` loop!)
+     * with shared batched `lm_head`, strict `B=1..16` 0-ULP parity, and full GPU argmax / sampler support. */
+    if (ds41_seat_groups) {
+        /* Every seat must exist before any request runs, so a failed allocation is reported once. */
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            if (!e->ds41_rt->use_seat(e, reqs[b].slot_idx)) return BE_ERR_ALLOC_FAILED;
+        }
+        const uint32_t gcap = std::min<uint32_t>(bloodengine::spark::kSeatExactRows,
+            e->max_m > 0u ? e->max_m : 1u);
+        for (uint32_t g0 = 0u; g0 < num_reqs; g0 += gcap) {
+            const uint32_t gn = std::min<uint32_t>(gcap, num_reqs - g0);
+            bloodengine::spark::SeatBatch batch;
+            batch.rows = gn;
+            batch.parts.resize(gn);
+            const be_spark_batch_slot_req_t* rq[bloodengine::spark::kSeatExactRows]{};
+            const be_sampling_desc_v2_t* eff[bloodengine::spark::kSeatExactRows]{};
+            be_sampling_desc_v2_t local_samps[bloodengine::spark::kSeatExactRows]{};
+            bool is_greedy[bloodengine::spark::kSeatExactRows]{};
+            for (uint32_t i = 0u; i < gn; ++i) {
+                const auto& r = reqs[g0 + i];
+                batch.parts[i].seat = r.slot_idx;
+                batch.parts[i].pos = r.start_pos;
+                batch.parts[i].rows = 1u;
+                batch.parts[i].row0 = i;
+                batch.parts[i].tokens = r.tokens;
+                rq[i] = &reqs[g0 + i];
+                const be_sampling_desc_v2_t* es = r.sampling;
+                if (r.use_rng_override != 0u) {
+                    if (r.sampling) local_samps[i] = *r.sampling;
+                    else            local_samps[i].abi_version = BLOODENGINE_ABI_V2;
+                    local_samps[i].rng_seed = r.rng_seed_override;
+                    es = &local_samps[i];
+                }
+                eff[i] = es;
+                is_greedy[i] = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(es);
+            }
+            if (!e->ds41_rt->forward_seats(e, batch)) return BE_ERR_COMM_FAILED;
+            const int32_t orc = spark_output_layer_rows(e, rq, eff, is_greedy, gn,
+                out_tokens_pinned + g0, out_logprobs_pinned ? out_logprobs_pinned + g0 : nullptr);
+            if (orc != BE_OK) return orc;
+            /* The next group rewrites the pinned buffers this one still reads. */
+            if (g0 + gn < num_reqs && cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+            for (uint32_t i = 0u; i < gn; ++i) {
+                const uint32_t s = reqs[g0 + i].slot_idx;
+                if (s < be_engine::kMaxSparkBatchSlots) e->slot_recurrent_pos[s] = reqs[g0 + i].start_pos + 1u;
+            }
+        }
+        if (done_cuda_event != nullptr) {
+            if (cudaEventRecord(static_cast<cudaEvent_t>(done_cuda_event), e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        } else {
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+        }
+        return BE_OK;
+    }
+
     /* True Batched Continuous Decode Fast Path (`B = 1..128`, ragged arbitrary `slot_idx` & `start_pos`,
      * covering generic dense models AND Hy4.1-Flash `B = 1..16` ragged MLA+NVFP4!):
      * Reads model weights ONCE across all `B` concurrent slots with shared batched `lm_head`,
@@ -17596,6 +18199,8 @@ extern "C" int32_t be_engine_step_multi_slot_async(
 
     flat_off = 0u;
     for (uint32_t b = 0u; b < num_reqs; ++b) {
+        /* DeepSeek V4.1 rewrites its pinned step buffers with every pass. */
+        if (b > 0u && e->frontier_kind == 4u && cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
         const auto& r = reqs[b];
         const int32_t* d_slot_toks = e->d_batch_tok_in + flat_off;
         const int32_t* h_slot_toks = r.tokens;
@@ -17975,6 +18580,39 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
 extern "C" uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *e) {
     if (!e || !e->prefix_model) return 0u;
     return 1u;
+}
+
+extern "C" uint32_t be_engine_longest_saved_prefix(
+    be_engine_t *e, const int32_t *prompt_ids, uint32_t prompt_len)
+{
+    if (!e || !prompt_ids || prompt_len < 2u || !e->prefix_model || !e->has_ssd_cache || !e->ssd_cache.slots) return 0u;
+    e->ssd_flusher.drain();
+    std::vector<uint32_t> lens;
+    for (uint32_t si = 0u; si < e->ssd_cache.max_slots; ++si) {
+        const be_ssd_slot_meta_t& sm = e->ssd_cache.slots[si];
+        if (sm.active && sm.model_tag == e->prefix_model && sm.token_count > 0u && sm.token_count < prompt_len) {
+            lens.push_back(sm.token_count);
+        }
+    }
+    std::sort(lens.begin(), lens.end());
+    lens.erase(std::unique(lens.begin(), lens.end()), lens.end());
+    uint32_t best = 0u;
+    for (size_t i = lens.size(); i > 0u && best == 0u; --i) {
+        const uint32_t n = lens[i - 1u];
+        const uint32_t sidx = be_ssd_find_by_key(
+            &e->ssd_cache, spark_explicit_or_token_key(e->prefix_model, prompt_ids, n, nullptr));
+        if (sidx != BE_SSD_NONE && e->ssd_cache.slots[sidx].active &&
+            e->ssd_cache.slots[sidx].model_tag == e->prefix_model && e->ssd_cache.slots[sidx].token_count == n) {
+            best = n;
+        }
+    }
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        /* Both Sparks must take the same way. */
+        const uint64_t vote[8] = { best, prompt_len };
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK || !agree) return 0u;
+    }
+    return best;
 }
 
 extern "C" int32_t be_engine_peek_prefix_key_tokens(

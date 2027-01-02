@@ -7,9 +7,11 @@ test "discover roofline and model plan reports render cleanly" {
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
+        bloodengine.hexagon.HexagonSys,
     } {
         let disc = format_discover_report()
         assert disc.contains("[4] Vulkan")
+        assert disc.contains("[5] Hexagon NPU")
         assert disc.contains("Metal Engine")
         assert disc.contains("CUDA Spark (GB10)")
         assert disc.contains("CUDA Blackwell")

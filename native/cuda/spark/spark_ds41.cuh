@@ -5717,7 +5717,8 @@ __global__ __launch_bounds__(32, 16) void k_ds41_mxfp8_mma_w1(
     const float*   __restrict__ inv_freq,   /* nullable [32] (when APPLY_ROPE) */
     const Ds41GraphStepMeta* __restrict__ d_meta,
     int start_pos, int rope_head_dim,
-    int M, int N, int K)
+    int M, int N, int K,
+    const int32_t* __restrict__ d_row_pos = nullptr)
 {
     DS41_PDL_ENTRY();
     const int lane     = static_cast<int>(threadIdx.x);
@@ -5818,7 +5819,7 @@ __global__ __launch_bounds__(32, 16) void k_ds41_mxfp8_mma_w1(
                     const int eff_sp   = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
                     if (r0 < M) {
                         double sd = 0.0, cd = 0.0;
-                        ds41_sincos_exact_nostack(static_cast<double>(eff_sp + r0) * freq, &sd, &cd);
+                        ds41_sincos_exact_nostack(static_cast<double>((d_row_pos != nullptr) ? d_row_pos[r0] : (eff_sp + r0)) * freq, &sd, &cd);
                         const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                         const float x0 = __bfloat162float(__float2bfloat16(acc0));
                         const float x1 = __bfloat162float(__float2bfloat16(acc1));
@@ -5827,7 +5828,7 @@ __global__ __launch_bounds__(32, 16) void k_ds41_mxfp8_mma_w1(
                     }
                     if (r1 < M) {
                         double sd = 0.0, cd = 0.0;
-                        ds41_sincos_exact_nostack(static_cast<double>(eff_sp + r1) * freq, &sd, &cd);
+                        ds41_sincos_exact_nostack(static_cast<double>((d_row_pos != nullptr) ? d_row_pos[r1] : (eff_sp + r1)) * freq, &sd, &cd);
                         const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                         const float x0 = __bfloat162float(__float2bfloat16(acc2));
                         const float x1 = __bfloat162float(__float2bfloat16(acc3));
@@ -6001,7 +6002,8 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_post_norm_rope_quant(
     __nv_bfloat16*       __restrict__ out_kv_bf16,  /* [M, 512] */
     const float*         __restrict__ inv_freq,     /* [32] F32 */
     const Ds41GraphStepMeta* __restrict__ d_meta,
-    int start_pos, int M, int KS, float eps)
+    int start_pos, int M, int KS, float eps,
+    const int32_t* __restrict__ d_row_pos = nullptr)
 {
     DS41_PDL_ENTRY();
     const int m    = static_cast<int>(blockIdx.x);
@@ -6069,7 +6071,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_post_norm_rope_quant(
             __syncthreads();
             if (tid < kRopeHalfDim) {
                 const int sp  = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
-                const int pos = sp + m;
+                const int pos = (d_row_pos != nullptr) ? d_row_pos[m] : (sp + m);
                 double sd = 0.0, cd = 0.0;
                 ds41_sincos_exact_nostack(static_cast<double>(pos) * static_cast<double>(inv_freq[tid]), &sd, &cd);
                 const float c = static_cast<float>(cd), s = static_cast<float>(sd);
@@ -10759,7 +10761,8 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 6) void k_ds41_mxfp8_stream
     const float*         __restrict__ inv_freq,/* nullable [32] (when APPLY_ROPE) */
     const Ds41GraphStepMeta* __restrict__ d_meta,
     int start_pos, int rope_head_dim,
-    int M, int N, int K, int G)
+    int M, int N, int K, int G,
+    const int32_t* __restrict__ d_row_pos = nullptr)
 {
     DS41_PDL_ENTRY();
     const int tid      = static_cast<int>(threadIdx.x);
@@ -10841,7 +10844,7 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 6) void k_ds41_mxfp8_stream
                 const int pair_idx = (head_col + warp - (rope_head_dim - kQkRopeHeadDim)) >> 1;
                 const int eff_sp   = (d_meta != nullptr) ? (d_meta->start_pos + start_pos) : start_pos;
                 double sd = 0.0, cd = 0.0;
-                ds41_sincos_exact_nostack(static_cast<double>(eff_sp + lane) * static_cast<double>(inv_freq[pair_idx]), &sd, &cd);
+                ds41_sincos_exact_nostack(static_cast<double>((d_row_pos != nullptr) ? d_row_pos[lane] : (eff_sp + lane)) * static_cast<double>(inv_freq[pair_idx]), &sd, &cd);
                 const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                 const float x0 = s_rope[warp + 0][lane];
                 const float x1 = s_rope[warp + 1][lane];
@@ -10957,7 +10960,8 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_post_norm_rope_bf16(
     const float*   __restrict__ kv_norm_f32, /* [512] */
     const float*   __restrict__ inv_freq,    /* [32] */
     const Ds41GraphStepMeta* __restrict__ d_meta,
-    int start_pos, int M, float eps)
+    int start_pos, int M, float eps,
+    const int32_t* __restrict__ d_row_pos = nullptr)
 {
     DS41_PDL_ENTRY();
     const int m    = static_cast<int>(blockIdx.x);
@@ -11025,7 +11029,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_post_norm_rope_bf16(
             if (tid < kRopeHalfDim) {
                 const int eff_sp = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
                 double sd = 0.0, cd = 0.0;
-                ds41_sincos_exact_nostack(static_cast<double>(eff_sp + m) * static_cast<double>(inv_freq[tid]), &sd, &cd);
+                ds41_sincos_exact_nostack(static_cast<double>((d_row_pos != nullptr) ? d_row_pos[m] : (eff_sp + m)) * static_cast<double>(inv_freq[tid]), &sd, &cd);
                 const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                 const int d0 = (D - kQkRopeHeadDim) + tid * 2;
                 const float x0 = s_buf[d0 + 0], x1 = s_buf[d0 + 1];

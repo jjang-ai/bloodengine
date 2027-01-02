@@ -212,6 +212,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef int32_t  (*fn_be_v2_prefill_part)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, uint32_t, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
+typedef int32_t  (*fn_be_v2_step_batch)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const uint32_t *, int32_t *, uint32_t *, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
@@ -257,6 +258,7 @@ typedef struct BeStubApi {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_prefill_part v2_prefill_part;
+    fn_be_v2_step_batch v2_step_batch;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
@@ -295,6 +297,7 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_prefill_part v2_prefill_part;
+    fn_be_v2_step_batch v2_step_batch;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
@@ -795,6 +798,7 @@ static int32_t bind_one_lib_locked(const char *raw_path) {
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
         BE_LOAD_SYM(next_api.v2_context_tokens, h, "be_engine_v2_context_tokens");
         BE_LOAD_SYM(next_api.v2_prefill_part, h, "be_engine_v2_prefill_part");
+        BE_LOAD_SYM(next_api.v2_step_batch, h, "be_engine_v2_step_batch");
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         BE_LOAD_SYM(next_api.v2_set_prefix_controls, h, "be_engine_v2_set_prefix_controls");
         BE_LOAD_SYM(next_api.v2_unload, h, "be_engine_v2_unload");
@@ -1161,6 +1165,7 @@ uint64_t be_metal_v2_create(
         slot->v2_batch_slots = api.v2_batch_slots;
         slot->v2_context_tokens = api.v2_context_tokens;
         slot->v2_prefill_part = api.v2_prefill_part;
+        slot->v2_step_batch = api.v2_step_batch;
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
         slot->v2_set_prefix_controls = api.v2_set_prefix_controls;
         slot->v2_unload = api.v2_unload;
@@ -1963,6 +1968,32 @@ int32_t be_metal_v2_prefill_part(
     return rc;
 }
 
+int32_t be_metal_v2_step_batch(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    int32_t rc = slot ? BE_ERR_UNSUPPORTED : BE_ERR_INVALID_ARG;
+    if (slot && slot->mode == BE_STUB_MODE_V2 && slot->v2_step_batch) {
+        rc = slot->v2_step_batch(slot->v2_eng, slot_count, session_ids, last_tokens, max_out, out_tokens, out_counts,
+            out_logits_f32, vocab_cap, out_vocab_len, out_stats);
+    }
+    if (out_stats && rc != BE_OK) out_stats->status_code = rc;
+    if (slot) release_slot(slot);
+    return rc;
+}
+
 uint32_t be_metal_v2_context_tokens(uint64_t handle) {
     BeStubHandleSlot *slot = acquire_slot(handle);
     if (!slot) return 0u;
@@ -2373,6 +2404,27 @@ int32_t be_metal_v2_prefill_part(
 ) {
     (void)handle; (void)session_id; (void)ids; (void)n; (void)end_pos;
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_step_batch(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+) {
+    (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)max_out;
+    (void)out_tokens; (void)out_counts; (void)out_logits_f32; (void)vocab_cap;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
     return BE_ERR_UNSUPPORTED;
 }
 

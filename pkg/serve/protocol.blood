@@ -140,7 +140,7 @@ pub struct OpenAiStreamChunk {
     pub model: str
     pub choices: Vec<OpenAiChoiceDelta>
     @std.Json(omit_empty)
-    pub created: Option<i64> = .None
+    pub created: Option<i64> = .Some(1700000000i64)
     @std.Json(omit_empty)
     pub system_fingerprint: str = ""
     @std.Json(omit_empty)
@@ -180,7 +180,7 @@ pub struct OpenAiUsageStreamChunk {
     pub choices: Vec<OpenAiChoiceDelta>
     pub usage: OpenAiUsage
     @std.Json(omit_empty)
-    pub created: Option<i64> = .None
+    pub created: Option<i64> = .Some(1700000000i64)
     @std.Json(omit_empty)
     pub system_fingerprint: str = ""
     @std.Json(omit_empty)
@@ -233,7 +233,7 @@ pub struct OpenAiToolStreamChunk {
     pub model: str
     pub choices: Vec<OpenAiToolChoiceDelta>
     @std.Json(omit_empty)
-    pub created: Option<i64> = .None
+    pub created: Option<i64> = .Some(1700000000i64)
     @std.Json(omit_empty)
     pub system_fingerprint: str = ""
     @std.Json(omit_empty)
@@ -335,7 +335,10 @@ pub fn build_openai_usage_chunk_with_meta(
             prompt_tokens_details: p_det,
             completion_tokens_details: c_det,
         },
-        created: meta.created,
+        created: match meta.created {
+            .Some(v) => .Some(v),
+            .None => .Some(1700000000i64),
+        },
         system_fingerprint: meta.system_fingerprint.clone(),
         prefix_hash: meta.prefix_hash.clone(),
         tokens_per_second: meta.tokens_per_second,

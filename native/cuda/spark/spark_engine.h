@@ -289,6 +289,51 @@ int32_t be_engine_step_multi_slot_async(
     int32_t *out_tokens_pinned,
     float *out_logprobs_pinned);
 
+/* One greedy step for several chats at once, each with its own guesses, all checked in one pass.
+ * DeepSeek V4.1 on one Spark; BE_ERR_UNAVAILABLE elsewhere. Every slot must have been read with
+ * be_engine_prefill_sampled_slot or be_engine_step_multi_slot_async. Slot b's new tokens land in
+ * out_tokens[b * 8 ...], out_counts[b] of them (at least one). */
+typedef struct be_spark_seat_step_t {
+    uint32_t slot_idx;
+    uint32_t pos;        /* position of cur_token */
+    int32_t  cur_token;
+    uint32_t max_emit;   /* 1..8 */
+} be_spark_seat_step_t;
+
+int32_t be_engine_decode_multi_slot_greedy(
+    be_engine_t *eng,
+    const be_spark_seat_step_t *steps,
+    uint32_t num_steps,
+    uint32_t enable_spec,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted);
+
+/* Nonzero when several slots can go through the model in one pass with be_engine_decode_multi_slot_greedy
+ * and be_engine_logits_multi_slot. */
+uint32_t be_engine_slots_share_pass(const be_engine_t *eng);
+
+/* Read one token for each of several chats in one pass and give back every chat's scores: row i lands at
+ * out_logits[i * vocab_cap ...], *out_vocab_len of them. max_emit is not used. Same slots and same
+ * BE_ERR_UNAVAILABLE as be_engine_decode_multi_slot_greedy. */
+int32_t be_engine_logits_multi_slot(
+    be_engine_t *eng,
+    const be_spark_seat_step_t *steps,
+    uint32_t num_steps,
+    float *out_logits,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len);
+
+/* The scores the last be_engine_prefill_sampled_slot of this slot ended with, for the token at next_pos.
+ * Models whose state moves with every token keep them, on one Spark; BE_ERR_UNAVAILABLE when there are none. */
+int32_t be_engine_prefill_logits(
+    const be_engine_t *eng,
+    uint32_t slot_idx,
+    uint32_t next_pos,
+    float *out_logits,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len);
 /* Single-pass multi-slot batched sampled decode (`B = 1..64`) using `spark_certified_sampler.cuh`:
  * Executes ONE `forward_batched_decode_slots` pass to produce `[B, V]` logits on GPU (zero extra
  * weight sweeps), takes exact GPU argmax for greedy slots (`temperature <= 0.0f || top_k == 1u`),
@@ -337,6 +382,8 @@ int32_t be_engine_get_strata_telemetry(
 
 /* Pure-C helpers for `spark_engine_abi_v2.cpp` verified prefix pool & async ring pinned DMA events. */
 uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *eng);
+/* Length of the longest saved start of this prompt (< prompt_len), 0 if none. Looks only, loads nothing. */
+uint32_t be_engine_longest_saved_prefix(be_engine_t *eng, const int32_t *prompt_ids, uint32_t prompt_len);
 int32_t  be_engine_peek_prefix_key_tokens(be_engine_t *eng, const char *explicit_key_hex, uint32_t *out_saved_tokens);
 int32_t  be_spark_ring_io_alloc(uint32_t max_slots, void **out_start_ev, void **out_done_ev,
                                 int32_t **out_toks_pin, float **out_lps_pin);

@@ -4313,6 +4313,11 @@ test "wave14i2-p3: audio STT/TTS WAV/voices/voice turn, images gen/edit, video g
     let r_h_un = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
     let b_h_un = std.text.from_utf8_lossy(r_h_un.body)
     assert r_h_un.status == 200u16 && b_h_un.contains("\"state\":\"unloaded\"") && b_h_un.contains("\"capabilities\":{") && b_h_un.contains("\"video_generation\":true")
+    // Chat counts as a capability only while an engine is attached.
+    assert b_h_un.contains("\"live_engine\":false") && b_h_un.contains("\"capabilities\":{\"chat\":false,\"completions\":false,")
+    let with_engine = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16 })
+    with_engine.attach_live_engine(159u64)
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut with_engine, make_test_http_req(.Get, "/health", "", [], true)).body).contains("\"capabilities\":{\"chat\":true,\"completions\":true,")
     assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Get, "/api/ps", "", [], true)).body) == "{\"models\":[]}"
 
     let r_rescan = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/models/rescan", "{\"models\":[\"org/model-a\",\"org/model-b\"]}", [], true))

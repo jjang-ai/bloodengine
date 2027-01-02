@@ -5,6 +5,13 @@
           - "pkg/vulkan/**"
           - "docs/VULKAN.md"
 
+"area:hexagon":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/hexagon/**"
+          - "pkg/hexagon/**"
+          - "docs/HEXAGON.md"
+
 "area:metal":
   - changed-files:
       - any-glob-to-any-file:

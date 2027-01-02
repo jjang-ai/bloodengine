@@ -1,5 +1,6 @@
 """Exercise the Spark slot API with a CPU stand-in for a stateful model."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -63,8 +64,35 @@ def stateful(source):
     }""")
         rt = rt.replace("void reset_state(A&&...) {}", "void reset_state(A&&...) { state = 0; }")
         assert slots in rt and "state * 3" in rt and "state = 0; }" in rt and "loaded = true" in rt, struct
+        if struct == "Ds41Runtime":
+            # With SEATS set, every chat has its own memory and one pass steps several of them.
+            for name, text in SEATS.items():
+                line = next(x for x in rt.splitlines() if f" {name}(" in x)
+                rt = rt.replace(line, text)
         source = source[:h] + rt + source[end:]
     return source
+
+
+SEATS = {
+    "seats_can_batch": "    unsigned states[8] = {}, live = 0;\n    bool seats_can_batch() const { return getenv(\"SEATS\"); }",
+    "seat_bytes": "    uint64_t seat_bytes() const { return 1; }",
+    "use_seat": r"""
+    template<class E> bool use_seat(E*, unsigned s) {
+        if (s >= 8) return false;
+        states[live] = state; live = s; state = states[s];
+        return true;
+    }""",
+    "check_seats": r"""
+    template<class E, class B, class O> bool check_seats(E* e, const B& batch, int32_t, const uint32_t*, O* out) {
+        for (size_t i = 0; i < batch.parts.size(); ++i) {
+            const auto& p = batch.parts[i];
+            if (p.rows != 1 || !use_seat(e, p.seat) || !forward_rows(e, p.tokens, nullptr, 1, p.pos, nullptr, true)) return false;
+            out[i].emitted[0] = out[i].bonus = state;
+            out[i].n_emit = 1;
+        }
+        return true;
+    }""",
+}
 
 
 CHECK = r"""
@@ -106,6 +134,7 @@ CHECK = r"""
             const bool cancel = argc == 4;
             const unsigned users = cancel ? 4 : 3;
             assert(slots == 1 || slots == 3);
+            const bool together = getenv("SEATS");
             unsigned active[3] = {}, next = 0;
             for (unsigned b = 0; b < slots; ++b) {
                 active[b] = next++;
@@ -125,11 +154,30 @@ CHECK = r"""
                 assert(be_engine_step_multi_slot_async(e, &r, 1, nullptr, out, nullptr) == BE_ERR_INVALID_ARG);
             }
             unsigned finished = 0;
-            while (finished < users) {
-                for (unsigned b = 0; b < slots; ++b) {
-                    unsigned u = active[b];
+            for (unsigned turn = 0; finished < users; ++turn) {
+                // Every other turn one pass steps all chats, last one first.
+                int32_t shared[16 * 8];
+                uint32_t counts[16], row_of[3] = {}, n = 0;
+                const bool pass = together && turn % 2;
+                if (pass) {
+                    be_spark_seat_step_t st[3];
+                    for (unsigned b = slots; b-- > 0;) {
+                        if (active[b] == users) continue;
+                        const auto& w = words[active[b]];
+                        row_of[b] = n;
+                        st[n++] = {b, uint32_t(prompts[active[b]].size() + w.size() - 1), w.back(), 8};
+                    }
+                    assert(be_engine_decode_multi_slot_greedy(e, st, n, 1, shared, counts, nullptr, nullptr) == BE_OK);
+                }
+                for (unsigned i = 0; i < slots; ++i) {
+                    const unsigned b = (i + turn) % slots, u = active[b];
                     if (u == users) continue;
-                    step(b, u);
+                    if (pass) {
+                        assert(counts[row_of[b]] == 1);
+                        words[u].push_back(shared[row_of[b] * 8]);
+                    } else {
+                        step(b, u);
+                    }
                     if (words[u].size() == (cancel && u == 1 ? 4u : 64u)) {
                         ++finished;
                         active[b] = next;
@@ -156,10 +204,11 @@ with TemporaryDirectory() as directory:
     cfg, weights = dense()
     shard(tmp / "model.safetensors", weights)
 
-    def run(model, batch, *args):
+    def run(model, batch, *args, seats=False):
         cfg["model_type"] = model
         (tmp / "config.json").write_text(json.dumps(cfg))
-        r = subprocess.run([tmp / "loader", tmp, str(batch), *args], capture_output=True, text=True)
+        r = subprocess.run([tmp / "loader", tmp, str(batch), *args], capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if k != "SEATS"} | ({"SEATS": "1"} if seats else {}))
         assert r.returncode == 0, (model, r.returncode, r.stderr)
         return r.stdout.splitlines(), r.stderr
 
@@ -171,15 +220,19 @@ with TemporaryDirectory() as directory:
             solo.append(lines[1].split())
             assert len(solo[-1]) == 64
 
-        for args in ((), ("cancel",)):
-            group, warning = run(chats, 3, *args)
+        kinds = (False, True) if chats == "deepseek_v41" else (False,)
+        for args, seats in ((a, s) for a in ((), ("cancel",)) for s in kinds):
+            group, warning = run(chats, 3, *args, seats=seats)
             assert len(group) == (5 if args else 4)
             for u, row in enumerate(group[1:]):
                 want, got = solo[u][:4 if args and u == 1 else 64], row.split()
                 assert len(want) == len(got)
                 for j, pair in enumerate(zip(want, got)):
                     assert pair[0] == pair[1], (u + 1, j + 1, pair)
-            assert group[0] == "slots 1" and "active decode slot" in warning
+            if seats:
+                assert group[0] == "slots 3" and "at once instead of" not in warning
+            else:
+                assert group[0] == "slots 1" and ("1 chat(s) at once instead of 3" if chats == "deepseek_v41" else "active decode slot") in warning
 
     for model in ("bailing_moe_v3", "glm_loop", "kimi_k31", "mistral5"):
         assert run(model, 3)[0] == ["slots 1"], model

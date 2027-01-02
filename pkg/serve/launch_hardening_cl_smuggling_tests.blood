@@ -1,0 +1,24 @@
+namespace bloodengine.serve
+
+test "launch_hardening_http1_conflicting_content_length_and_cl_te_rejected" {
+    // 1. Conflicting duplicate Content-Length headers MUST be rejected (RFC 9112 §6.3)
+    let dup_raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"
+    let rx_dup = std.bytes.Bytes.with_capacity(256u64)
+    rx_dup.push_str(dup_raw)
+    assert try_extract_http1_frame_from_buf(mut rx_dup, MAX_HTTP_BODY_BYTES) is .Err(.BadEncoding { .. })
+    assert parse_http1_request(std.bytes.of_str(dup_raw), true).is_err()
+
+    // 2. Combined Content-Length + Transfer-Encoding: chunked MUST be rejected (RFC 9112 §6.3)
+    let cl_te_raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    let rx_clte = std.bytes.Bytes.with_capacity(256u64)
+    rx_clte.push_str(cl_te_raw)
+    assert try_extract_http1_frame_from_buf(mut rx_clte, MAX_HTTP_BODY_BYTES) is .Err(.BadEncoding { .. })
+    assert parse_http1_request(std.bytes.of_str(cl_te_raw), true).is_err()
+
+    // 3. Identical duplicate Content-Length (RFC 9112 §6.3 permits equal values) still parses cleanly.
+    let same_raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+    let rx_same = std.bytes.Bytes.with_capacity(256u64)
+    rx_same.push_str(same_raw)
+    assert try_extract_http1_frame_from_buf(mut rx_same, MAX_HTTP_BODY_BYTES) is .Ok(.Some(_))
+    assert parse_http1_request(std.bytes.of_str(same_raw), true).is_ok()
+}

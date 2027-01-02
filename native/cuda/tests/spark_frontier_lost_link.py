@@ -35,7 +35,8 @@ def slice_frontier_methods():
     l33 = (spark / "spark_frontier_ling33.cuh").read_text()
     l33_tail_start = l33.index("        /* 6. Single D2H readback of all n_slots draft tokens")
     l33_tail_end = l33.index("        return true;", l33_tail_start) + len("        return true;")
-    l33_tail = l33[l33_tail_start:l33_tail_end]
+    l33_tail = ("        double last_draft_ms = 0.0;\n        const auto t_dsp0 = std::chrono::steady_clock::now();\n"
+                + l33[l33_tail_start:l33_tail_end])
 
     ds_tail_start = ds.index("        /* 5. Single D2H readback of draft tokens")
     ds_tail_end = ds.index("        return !out_draft.empty();", ds_tail_start) + len("        return !out_draft.empty();")
@@ -312,7 +313,10 @@ struct Ds41Runtime {
     static constexpr uint32_t kVerifyMaxRows = 16u;
     uint32_t copy_rows = getenv("COPY") ? 16u : 0u;
     bloodengine::spark::CopyDraft copy_draft;
-    struct Ds41GraphKey { uint32_t a, b, c; bool operator<(const Ds41GraphKey&) const { return false; } };
+    uint32_t live_seat = 0u;
+    bloodengine::spark::SeatCopy seat_copies[64];
+    bloodengine::spark::SeatCopy& seat_copy(uint32_t s) { return seat_copies[s]; }
+    struct Ds41GraphKey { uint32_t a, b, c, seat; bool operator<(const Ds41GraphKey&) const { return false; } };
     std::map<Ds41GraphKey, int> graphs;
     bool dspark_loaded = true;
     bool dsp_has_conf = false;
@@ -346,6 +350,14 @@ struct Ds41Runtime {
     void ensure_ds41_cert_head(be_engine*) {}
     void save_verify_snapshot(be_engine*, uint32_t, uint32_t) {}
     void rollback_state(be_engine*, uint32_t, uint32_t, uint32_t, const int32_t*) {}
+    /* Several chats in one pass need the real runtime: spark_ds41_seats.py covers them. */
+    float dsp_ver_base_ms = 1.0f, dsp_ver_slope_ms = 1.0f, dsp_draft_ms_ema = 1.0f;
+    bool use_seat(be_engine*, uint32_t seat) { return seat == 0u; }
+    void reset_all_seats(be_engine* e) { reset_state(e); }
+    bool seats_can_batch() const { return false; }
+    uint64_t seat_bytes() const { return 0ULL; }
+    uint64_t engram_cache_to_fill = 0u;
+    bool check_seats(be_engine*, const bloodengine::spark::SeatBatch&, int32_t, const uint32_t*, bloodengine::spark::SeatOut*) { return false; }
     // The drafter's window must have no gap, also when the first step after the prompt is copied.
     void dspark_sync_win_from_taps(be_engine*, uint32_t pos) { dsp_win_last_pos = static_cast<int32_t>(pos) - 1; }
     void dspark_commit_taps(be_engine*, uint32_t pos, uint32_t n) {

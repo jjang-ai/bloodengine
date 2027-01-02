@@ -1401,8 +1401,8 @@ priv fn w21e_three_chats(temperature: str) -> (u32, u32) needs { std.sys.Net } f
                 if req.temperature > 0.0 { warm += 1u32 }
                 .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
             },
-            .DecodeBatch { last_tokens, slot_params, .. } => {
-                if !slot_params.is_empty() {
+            .DecodeBatch { last_tokens, slot_params, vocab_cap, .. } => {
+                if !slot_params.is_empty() || vocab_cap > 0u32 {
                     return .DecodeBatch { res: LiveDecodeBatchResult.unsupported() }
                 }
                 shared += 1u32
@@ -2922,5 +2922,199 @@ test "a running chat writes several words between two parts of a long prompt" {
             if in_a_row > most { most = in_a_row }
         }
         assert most == 5u32
+    }
+}
+
+@derive(Copy)
+priv struct TwoPlacesRun {
+    most_at_once: u32,
+    started_when_full: u32,
+    shared_token_steps: u32,
+    shared_score_steps: u32,
+    shared_draw_steps: u32,
+    lone_steps: u32,
+    guessed: u32,
+    good_replies: u32,
+}
+
+/// Chats of five tokens against an engine with `n_places` places. `sampling` is extra request JSON.
+priv fn run_chats_in_places(sampling: str, chats: u32, n_places: u32) -> TwoPlacesRun needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = TwoPlacesRun { most_at_once: 0u32, started_when_full: 0u32, shared_token_steps: 0u32, shared_score_steps: 0u32, shared_draw_steps: 0u32, lone_steps: 0u32, guessed: 0u32, good_replies: 0u32 }
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3,\"C\":4,\"D\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return out }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "two-places",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        max_batch_slots: 32u32,
+        engine_batch_slots: n_places,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2106u64)
+
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let port = srv.bound_port
+    let client_fds = Vec.new_linear<std.os.Fd>()
+    let client_rx: Vec<std.bytes.Bytes> = []
+    let n: u32 = 0u32
+    while n < chats {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let body = "{\"model\":\"two-places\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":5${sampling}}"
+        let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        std.Vec.push_linear(mut client_fds, move c)
+        client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+        n += 1u32
+    }
+
+    // Every chat reads A, then B, C, D, B, ...: a token given to the wrong chat or lost shows in the text.
+    let places: Vec<u64> = []
+    let spins: u32 = 0u32
+    while spins < 600u32 && out.good_replies < chats {
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .Prefill { session_id, .. } => {
+                if places.len() >= n_places.to_u64() { out.started_when_full += 1u32 }
+                places.push(session_id)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { req, .. } => {
+                out.lone_steps += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [two_places_next(req.last_token)], stats: LiveStepTelemetry.zero() } }
+            },
+            .DecodeBatch { last_tokens, slot_params, max_out, vocab_cap, .. } => {
+                if !slot_params.is_empty() {
+                    // Like an engine whose chats share passes: it draws for chats with a temperature and nothing else.
+                    for sp in slot_params {
+                        if sp.temperature <= 0.0 || sp.min_p > 0.0f32 { return .DecodeBatch { res: LiveDecodeBatchResult.unsupported() } }
+                    }
+                    out.shared_draw_steps += 1u32
+                    let drawn: Vec<i32> = []
+                    for t in last_tokens { drawn.push(two_places_next(t)) }
+                    return .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: drawn, stats: LiveStepTelemetry.zero(), sampled_supported: true } }
+                }
+                if last_tokens.len() > 16u64 { return .DecodeBatch { res: LiveDecodeBatchResult.unsupported() } }
+                let toks: Vec<i32> = []
+                let counts: Vec<u32> = []
+                let rows: Vec<f32> = []
+                let b: u64 = 0u64
+                while b < last_tokens.len() {
+                    let t = two_places_next(last_tokens[b])
+                    if vocab_cap > 0u32 {
+                        // Rows are as long as the caller asked for; only the first 100 values are scores.
+                        let v: u32 = 0u32
+                        while v < vocab_cap {
+                            rows.push(if v == t.to_u32() { 90.0f32 } else if v < 100u32 { 0.0f32 } else { 999.0f32 })
+                            v += 1u32
+                        }
+                    } else {
+                        toks.push(t)
+                        let two = b == 0u64 && max_out[b] >= 2u32
+                        if two { toks.push(two_places_next(t)); out.guessed += 1u32 }
+                        counts.push(if two { 2u32 } else { 1u32 })
+                    }
+                    b += 1u64
+                }
+                if vocab_cap > 0u32 { out.shared_score_steps += 1u32 } else { out.shared_token_steps += 1u32 }
+                .DecodeBatch {
+                    res: LiveDecodeBatchResult {
+                        supported: true,
+                        ok: true,
+                        tokens: toks,
+                        counts: counts,
+                        logits: rows,
+                        vocab_len: if vocab_cap > 0u32 { 100u32 } else { 0u32 },
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { session_id, .. } => {
+                let keep: Vec<u64> = []
+                for p in places { if p != session_id { keep.push(p) } }
+                places = keep
+                .Reset { code: 0i32 }
+            },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { token_id, .. } => {
+                let t = if token_id == 2i32 || token_id == 3i32 || token_id == 4i32 || token_id == 5i32 { two_places_next(token_id) } else { 2i32 }
+                if t != 2i32 { out.lone_steps += 1u32 }
+                let row: Vec<f32> = Vec.filled(100u64, 0.0f32)
+                row[t.to_u64()] = 90.0f32
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: row, stats: LiveStepTelemetry.zero() } }
+            },
+        }, |_| .Unavailable)
+        if srv.active_batch_slots() > out.most_at_once { out.most_at_once = srv.active_batch_slots() }
+        out.good_replies = 0u32
+        let ci: u64 = 0u64
+        while ci < client_fds.len() {
+            let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+            let txt = std.text.from_utf8_lossy(client_rx[ci].view_of())
+            let said = ""
+            for piece in txt.split("\"content\":\"") {
+                if !piece.starts_with("HTTP") {
+                    let end = piece.find("\"") ?? 0u64
+                    said.push(piece[0u64..end])
+                }
+            }
+            if said == "ABCDB" && txt.contains("data: [DONE]") { out.good_replies += 1u32 }
+            ci += 1u64
+        }
+        spins += 1u32
+    }
+    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    srv.close()
+    out
+}
+
+priv fn two_places_next(t: i32) -> i32 {
+    if t == 2i32 { 3i32 } else if t == 3i32 { 4i32 } else if t == 4i32 { 5i32 } else { 3i32 }
+}
+
+test "four chats on an engine with two places wait their turn and share every step" {
+    provide { std.sys.Net.Live } {
+        let greedy = run_chats_in_places(",\"temperature\":0", 4u32, 2u32)?
+        assert greedy.good_replies == 4u32
+        assert greedy.most_at_once == 2u32
+        assert greedy.started_when_full == 0u32
+        assert greedy.shared_token_steps >= 4u32
+        assert greedy.shared_score_steps == 0u32
+        assert greedy.guessed > 0u32
+
+        // A reply that asks for no guessing gets one token a step, also in company.
+        let plain = run_chats_in_places(",\"temperature\":0,\"speculative_decoding\":false", 4u32, 2u32)?
+        assert plain.good_replies == 4u32
+        assert plain.shared_token_steps >= 4u32
+        assert plain.guessed == 0u32
+
+        // A reply with temperature must never go through the greedy step. Together it keeps the sampler it has alone,
+        // so that a seed repeats: the engine's for a plain temperature, the server's for min_p.
+        for s in [",\"temperature\":0.7", ",\"temperature\":0.7,\"min_p\":0.1"] {
+            let warm = run_chats_in_places(s, 4u32, 2u32)?
+            assert warm.good_replies == 4u32
+            assert warm.most_at_once == 2u32
+            assert warm.started_when_full == 0u32
+            let (own, other) = if s.contains("min_p") { (warm.shared_score_steps, warm.shared_draw_steps) } else { (warm.shared_draw_steps, warm.shared_score_steps) }
+            assert own >= 4u32
+            assert other == 0u32
+            assert warm.shared_token_steps == 0u32
+        }
+
+        // More chats than one pass takes: a full pass is shared at every step, the rest go alone.
+        let many = run_chats_in_places(",\"temperature\":0.7,\"min_p\":0.1", 20u32, 20u32)?
+        assert many.good_replies == 20u32
+        assert many.most_at_once > 16u32
+        assert many.shared_score_steps >= 4u32
     }
 }

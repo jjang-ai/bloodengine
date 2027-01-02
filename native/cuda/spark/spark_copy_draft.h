@@ -126,6 +126,9 @@ public:
         sent_ = 0u;
     }
 
+    /* A shared check had room for fewer tokens than `propose` gave: only the first `n` were sent. */
+    void sent_only(uint32_t n) { sent_ = std::min(sent_, n); }
+
 private:
     static constexpr uint32_t kStartRows = 8u;
     static constexpr uint32_t kTail = 64u;
@@ -200,6 +203,40 @@ private:
     uint32_t rows_ = kStartRows;
     uint32_t sent_ = 0u;
     uint32_t misses_ = 0u;
+};
+
+/* One chat's text and copy draft, for checks shared by several chats. */
+class SeatCopy {
+public:
+    /* `n` tokens were run at `pos`. What was there before, such as guesses that failed, is replaced. */
+    void note(uint32_t pos, const int32_t* toks, uint32_t n) {
+        if (pos > chat_.size()) { chat_.clear(); return; } /* part of the text is missing: don't copy */
+        chat_.resize(pos);
+        chat_.insert(chat_.end(), toks, toks + n);
+    }
+
+    bool propose(int32_t newest, uint32_t pos, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
+        out.clear();
+        if (pos == 0u || pos > chat_.size()) return false;
+        note(pos, &newest, 1u);
+        return draft_.propose(chat_, max_rows, room, out);
+    }
+
+    void observe(uint32_t sent, uint32_t accepted) {
+        draft_.sent_only(sent);
+        draft_.observe(accepted);
+        if (sent == 0u) return;
+        const float tried = static_cast<float>(accepted < sent ? accepted + 1u : sent);
+        hit_ += 0.25f * (static_cast<float>(std::min(accepted, sent)) / tried - hit_);
+    }
+
+    /* Chance that a copied token is right; never so low that the chat stops trying. */
+    float hit() const { return std::max(hit_, 0.5f); }
+
+private:
+    std::vector<int32_t> chat_;
+    CopyDraft draft_;
+    float hit_ = 0.95f;
 };
 
 } // namespace bloodengine::spark

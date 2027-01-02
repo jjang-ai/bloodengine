@@ -447,6 +447,19 @@ pub extern service MetalV2Sys {
     ) -> i32 = "be_metal_v2_decode_batch_sampled_v2"
     fn v2_batch_slots(handle: u64) -> u32 = "be_metal_v2_batch_slots"
     fn v2_context_tokens(handle: u64) -> u32 = "be_metal_v2_context_tokens"
+    fn v2_step_batch(
+        handle: u64,
+        slot_count: u32,
+        @ptr session_ids: [u64],
+        @ptr last_tokens: [i32],
+        @ptr max_out: [u32],
+        @ptr mut out_tokens: [i32],
+        @ptr mut out_counts: [u32],
+        @ptr mut out_logits_f32: [f32],
+        vocab_cap: u32,
+        mut out_vocab_len: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_step_batch"
     fn v2_set_prefix_controls(handle: u64, cache_salt_hash: u64, bypass_cache_read: u32) -> i32 = "be_metal_v2_set_prefix_controls"
     fn v2_unload(handle: u64) -> i32 = "be_metal_v2_unload"
     fn v2_submit_decode_async(
@@ -964,6 +977,57 @@ pub fn MetalEngineV2Handle.decode_batch_sampled_v2(
         fail map_status(rc)
     }
     .Some(stats)
+}
+
+/// Most tokens one slot can get from `step_batch` in one call, and most slots per call.
+pub const STEP_BATCH_MAX_TOKENS: u64 = 8u64
+pub const STEP_BATCH_MAX_SLOTS: u64 = 16u64
+
+/// One step for several chats in one pass (`be_engine_v2_step_batch`). With an empty `out_logits` slot `b` gets
+/// `out_counts[b]` tokens at `out_tokens[b * STEP_BATCH_MAX_TOKENS ..]`; otherwise one row of scores per slot, and
+/// the returned `u32` is the number of scores in a row. `.None` when the engine can't do it and nothing moved.
+pub fn MetalEngineV2Handle.step_batch(
+    h: MetalEngineV2Handle,
+    session_ids: [u64],
+    last_tokens: [i32],
+    max_out: [u32],
+    mut out_tokens: [i32],
+    mut out_counts: [u32],
+    mut out_logits: [f32],
+) -> Option<(u32, BeSessionStepOutV2)> needs { MetalV2Sys } fails { MetalError } {
+    let n = session_ids.len()
+    if h.raw == 0u64 || n == 0u64 || last_tokens.len() != n {
+        fail .InvalidArg
+    }
+    if n > STEP_BATCH_MAX_SLOTS {
+        return .None
+    }
+    let vocab_cap = (out_logits.len() / n).to_u32()
+    if vocab_cap == 0u32 && (max_out.len() != n || out_counts.len() < n || out_tokens.len() < n * STEP_BATCH_MAX_TOKENS) {
+        fail .InvalidArg
+    }
+    let out_vocab_len: u32 = 0u32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_step_batch(
+        h.raw,
+        n.to_u32(),
+        session_ids,
+        last_tokens,
+        max_out,
+        mut out_tokens,
+        mut out_counts,
+        mut out_logits,
+        vocab_cap,
+        mut out_vocab_len,
+        mut stats,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    .Some((out_vocab_len, stats))
 }
 
 /// Configure native per-request prefix cache isolation salt and read bypass.
