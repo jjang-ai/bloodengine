@@ -29,6 +29,8 @@
  */
 #pragma once
 
+#include "spark_m5_strata_scratch.h"
+
 #include "spark_mistral5.cuh"
 #include "spark_frontier_common.cuh"
 #include "spark_weight_pool.cuh"
@@ -1216,6 +1218,13 @@ struct Mistral5Runtime {
     bloodengine::spark::hybrids::SparkGdnWy64Scratch  wy64_sc{};
     bloodengine::spark::mistral5::M5GdpWyScratch      gdp_wy_sc{};
     bloodengine::spark::mistral5::M5MoeScratch        m5_moe_sc{};
+    struct M5StrataScratchAllocator {
+        static bool allocate(void** ptr, size_t bytes) {
+            return cudaMalloc(ptr, bytes) == cudaSuccess;
+        }
+        static void release(void* ptr) { (void)cudaFree(ptr); }
+    };
+    bloodengine::spark::mistral5::M5StrataMoeScratch<M5StrataScratchAllocator> m5_strata_sc{};
     bloodengine::spark::moe3d::Moe3DScratch           moe3d_sc{};
     bloodengine::spark::exl3::Exl3TiledPrefillScratch exl3_pf_sc{};
     size_t cap_m3_rg = 0u, cap_m3_ru = 0u, cap_m3_act = 0u, cap_m3_ar = 0u, cap_m3_ut = 0u, cap_m3_ids = 0u;
@@ -1745,17 +1754,17 @@ struct Mistral5Runtime {
         const uint32_t exp_dim = N.strata_layout.L;
         const uint32_t I_dim   = N.strata_layout.I;
         const uint32_t ep_end  = ep_start + ep_count;
-        if (!m5_moe_sc.ensure(M, moe_top_k, I_dim, exp_dim, ep_count)) return false;
+        if (!m5_strata_sc.ensure(M, moe_top_k, I_dim, exp_dim)) return false;
 
         m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
             k_m5_moe_router_norm_sigmoid_pdl,
-            e->d_moe_grp_logits, N.d_lb_bias, m5_moe_sc.d_top_ids, m5_moe_sc.d_top_w,
+            e->d_moe_grp_logits, N.d_lb_bias, m5_strata_sc.d_top_ids, m5_strata_sc.d_top_w,
             M, moe_num_experts, moe_top_k, moe_routed_scale, moe_bias_on_logits ? 1u : 0u);
         e->cur_launches++;
 
         const size_t total_mk = static_cast<size_t>(M) * moe_top_k;
         if (!ensure_strata_host_top_ids(total_mk)) return false;
-        cudaMemcpyAsync(h_strata_top_ids, m5_moe_sc.d_top_ids, total_mk * sizeof(int32_t),
+        cudaMemcpyAsync(h_strata_top_ids, m5_strata_sc.d_top_ids, total_mk * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
 
@@ -1781,7 +1790,7 @@ struct Mistral5Runtime {
         const float inv_clamp = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
         uint32_t m0 = 0u;
         while (m0 < M) {
-            uint32_t mc = std::min<uint32_t>(M - m0, 16u);
+            uint32_t mc = std::min<uint32_t>(M - m0, kM5StrataWaveTokens);
             while (mc >= 1u) {
                 const size_t sub_mk = static_cast<size_t>(mc) * moe_top_k;
                 strata_eids_tmp.clear();
@@ -1835,24 +1844,24 @@ struct Mistral5Runtime {
 
                 const float*   x_sub   = exp_in  + static_cast<size_t>(m0) * exp_dim;
                 float*         y_sub   = exp_out + static_cast<size_t>(m0) * exp_dim;
-                const int32_t* ids_sub = m5_moe_sc.d_top_ids + static_cast<size_t>(m0) * moe_top_k;
-                const float*   wts_sub = m5_moe_sc.d_top_w   + static_cast<size_t>(m0) * moe_top_k;
+                const int32_t* ids_sub = m5_strata_sc.d_top_ids + static_cast<size_t>(m0) * moe_top_k;
+                const float*   wts_sub = m5_strata_sc.d_top_w   + static_cast<size_t>(m0) * moe_top_k;
 
                 if (N.strata_layout.is_relu2) {
                     m5_pdl_launch(e->stream, dim3((I_dim + 15u) >> 4u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                         k_m5_strata_mxfp4_w1_relu2_pdl,
-                        d_ptrs, N.strata_layout, x_sub, m5_moe_sc.d_act, mc, moe_top_k, relu2_clamp_scale, inv_clamp);
+                        d_ptrs, N.strata_layout, x_sub, m5_strata_sc.d_act, mc, moe_top_k, relu2_clamp_scale, inv_clamp);
                 } else {
                     m5_pdl_launch(e->stream, dim3((I_dim + 3u) >> 2u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                         k_m5_strata_mxfp4_gu_swiglu_pdl,
-                        d_ptrs, N.strata_layout, x_sub, m5_moe_sc.d_act, mc, moe_top_k);
+                        d_ptrs, N.strata_layout, x_sub, m5_strata_sc.d_act, mc, moe_top_k);
                 }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 3u) >> 2u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                     k_m5_strata_mxfp4_down_pdl,
-                    d_ptrs, N.strata_layout, m5_moe_sc.d_act, m5_moe_sc.d_down_slots, mc, moe_top_k);
+                    d_ptrs, N.strata_layout, m5_strata_sc.d_act, m5_strata_sc.d_down_slots, mc, moe_top_k);
                 m5_pdl_launch(e->stream, dim3((exp_dim + 255u) >> 8u, mc), dim3(256u), 0u, pdl,
                     k_m5_moe_weighted_reduce_pdl,
-                    m5_moe_sc.d_down_slots, ids_sub, wts_sub, y_sub, mc, moe_top_k, exp_dim, ep_start, ep_end);
+                    m5_strata_sc.d_down_slots, ids_sub, wts_sub, y_sub, mc, moe_top_k, exp_dim, ep_start, ep_end);
                 e->cur_launches += 3u;
                 break;
             }
@@ -3009,7 +3018,7 @@ struct Mistral5Runtime {
             scfg.num_layers            = static_cast<uint32_t>(pending_strata.size());
             scfg.experts_per_layer     = e_loc_s;
             scfg.top_k                 = moe_top_k;
-            scfg.max_batch_tokens      = 16u;
+            scfg.max_batch_tokens      = bloodengine::spark::mistral5::kM5StrataWaveTokens;
             scfg.max_expert_bytes      = max_exp_b;
             scfg.total_expert_bytes    = tot_exp_b;
             scfg.vram_budget_bytes     = vram_budget_b;
@@ -4848,6 +4857,7 @@ struct Mistral5Runtime {
         wy64_sc.free_all();
         gdp_wy_sc.free_all();
         m5_moe_sc.free_all();
+        m5_strata_sc.free_all();
         exl3_pf_sc.free_gpu();
         frontier_free_moe3d_scratch(moe3d_sc);
         strata_pool.close();
