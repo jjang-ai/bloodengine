@@ -49,6 +49,9 @@ class Handler(BaseHTTPRequestHandler):
         prompt = b['messages'][0]['content']
         finish = 'stop'
         if '4 machines' in prompt:
+            if mode == 'http_500':
+                self.send_json({'error': 'internal server error'}, 500)
+                return
             if mode == 'bad_math':
                 text = 'Step 1: 4 * 16 = 64. FINAL: 300'
             elif mode == 'doubled_word':
@@ -93,6 +96,11 @@ class QualityUnitTest(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("not valid JSON", err)
+
+    def test_math_answer_validates_complete_number(self):
+        self.assertTrue(quality_test.verify_math_answer("Steps... FINAL: **320**.")[0])
+        self.assertFalse(quality_test.verify_math_answer("FINAL: 320.5")[0])
+        self.assertFalse(quality_test.verify_math_answer("FINAL: 320,000")[0])
 
     def test_long_context_tiers_add_8k_and_16k_start_mid_end(self):
         ids_4k = [c["id"] for c in quality_test.build_cases(4096)]
@@ -198,6 +206,16 @@ class QualityCliTest(unittest.TestCase):
         self.assertFalse(r2["pass"])
         self.assertEqual(r2["regressions"], 1)
         self.assertEqual(r2["cases"][0]["status"], "regression")
+
+        # Reference failed math, candidate returned HTTP 500 -> candidate_error, exit 1 (never both_failed).
+        r3 = self.check_report(
+            self.run_cli("http_500", "--checks", "reasoning_math",
+                         "--reference-report", str(ref_path)),
+            1,
+        )
+        self.assertFalse(r3["pass"])
+        self.assertEqual(r3["cases"][0]["status"], "candidate_error")
+        self.assertTrue(r3["errors"])
 
     def test_reference_url_live_comparison(self):
         class RefHandler(BaseHTTPRequestHandler):

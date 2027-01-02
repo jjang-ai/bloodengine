@@ -83,11 +83,12 @@ def repetition_issue(text, ngram=4, threshold=6):
 
 
 def verify_math_answer(text, expected=320):
-    matches = re.findall(r"FINAL\s*:\s*[*`]*(-?\d+)[*`]*", text, re.IGNORECASE)
+    matches = re.findall(r"FINAL\s*:\s*[*`]*(-?\d+(?:[.,]\d+)*)[*`]*", text, re.IGNORECASE)
     if not matches:
         return False, "missing FINAL: <number> line"
-    if int(matches[-1]) != expected:
-        return False, f"expected FINAL: {expected}, got {matches[-1]}"
+    raw = matches[-1]
+    if raw != str(expected):
+        return False, f"expected FINAL: {expected}, got {raw}"
     return True, ""
 
 
@@ -279,7 +280,9 @@ def load_reference_report(path):
 
 
 def classify_with_reference(cand_row, ref_row):
-    """Compare candidate against reference: only regressions or reference transport errors fail."""
+    """Compare candidate against reference: regressions and transport errors always fail."""
+    if cand_row.get("transport_error"):
+        return "candidate_error", True
     if ref_row is None:
         return ("pass" if cand_row["pass"] else "fail"), (not cand_row["pass"])
     if ref_row.get("transport_error"):
@@ -409,6 +412,8 @@ def main(argv=None):
                 status, failed_gate = classify_with_reference(row, ref_row)
                 row["status"] = status
                 row["gate_failed"] = failed_gate
+                if row.get("transport_error"):
+                    report["errors"].append(f"candidate server request failed on {case['id']}")
                 if ref_row is not None:
                     row["reference_pass"] = ref_row["pass"]
                     row["reference_errors"] = ref_row.get("errors", [])
