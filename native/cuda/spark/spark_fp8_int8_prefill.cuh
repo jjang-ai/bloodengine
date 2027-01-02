@@ -2709,8 +2709,11 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
     constexpr int KP_CNT = 2;
     constexpr int KN_CNT = 4;
     constexpr int CTA_WARPS    = 8;
-    constexpr int TOK_PER_WARP = (GQA_PACK == 16) ? 1 : 2;
-    constexpr int TOK_PER_CTA  = CTA_WARPS * TOK_PER_WARP;
+    static_assert(GQA_PACK != 4 || OUT_MODE != 2, "one head per warp can't scale a whole row");
+    /* GQA_PACK 16 and 8: a warp holds 1 or 2 tokens of all heads. GQA_PACK 4: a warp holds 16 tokens of one head,
+     * so 32 tokens x 4 heads read each K/V tile once. */
+    constexpr int TOK_PER_WARP = (GQA_PACK == 16) ? 1 : (GQA_PACK == 8) ? 2 : 16;
+    constexpr int TOK_PER_CTA  = (GQA_PACK == 4) ? 32 : CTA_WARPS * TOK_PER_WARP;
     constexpr float kLog2E     = 1.4426950408889634f;
 
     /* 40 KiB SMEM (+1 KiB driver = 41 KiB x 2 = 82 KiB <= 99 KiB GB10 SMEM!) -> 2 CTAs/SM = 16/48 warps/SM
@@ -2730,8 +2733,9 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const uint32_t r0 = m_cta + static_cast<uint32_t>(warp * TOK_PER_WARP);
-    const uint32_t r1 = (GQA_PACK == 16) ? r0 : (r0 + 1u);
+    const uint32_t w_tok = m_cta + static_cast<uint32_t>((GQA_PACK == 4 ? (warp >> 2) : warp) * TOK_PER_WARP);
+    const uint32_t r0 = (GQA_PACK == 4) ? (w_tok + static_cast<uint32_t>(lane >> 2)) : w_tok;
+    const uint32_t r1 = (GQA_PACK == 16) ? r0 : (GQA_PACK == 8) ? (r0 + 1u) : (r0 + 8u);
     const bool vr0 = (r0 < M);
     const bool vr1 = (r1 < M);
 
@@ -2743,11 +2747,12 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
             const uint32_t qr   = static_cast<uint32_t>(idx >> 4);
             const uint32_t c8   = static_cast<uint32_t>(idx & 15);
             const bool     hi   = (qr >= 8u);
-            const bool     vrow = hi ? vr1 : vr0;
+            const bool     vrow = (GQA_PACK == 4) ? (w_tok + qr < M) : (hi ? vr1 : vr0);
             uint4 qv = make_uint4(0u, 0u, 0u, 0u);
             if (vrow) {
-                const uint32_t tok = hi ? r1 : r0;
-                const uint32_t qh  = kvh * gqa + h_sub + ((GQA_PACK == 16) ? qr : (qr & 7u));
+                const uint32_t tok = (GQA_PACK == 4) ? (w_tok + qr) : (hi ? r1 : r0);
+                const uint32_t qh  = kvh * gqa + h_sub +
+                    ((GQA_PACK == 16) ? qr : (GQA_PACK == 8) ? (qr & 7u) : static_cast<uint32_t>(warp & 3));
                 const uint4 raw = __ldg(&reinterpret_cast<const uint4*>(
                     q + (static_cast<size_t>(tok) * num_q_heads + qh) * HD_T)[c8]);
                 auto scale_pair = [&](uint32_t u) -> uint32_t {
@@ -2769,6 +2774,8 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
     const int k_hi1    = static_cast<int>(start_pos + r1) + 1;
     const int k_lo0    = (window > 0u) ? max(0, k_hi0 - static_cast<int>(window)) : 0;
     const int k_lo1    = (window > 0u) ? max(0, k_hi1 - static_cast<int>(window)) : 0;
+    const int w_hi     = static_cast<int>(start_pos + min(M - 1u, w_tok + 15u)) + 1; /* GQA_PACK 4 only */
+    const int w_lo     = (window > 0u) ? max(0, static_cast<int>(start_pos + w_tok) + 1 - static_cast<int>(window)) : 0;
     const int cta_k_lo = (window > 0u) ? max(0, static_cast<int>(start_pos + m_cta) + 1 - static_cast<int>(window)) : 0;
     const int cta_k_hi = static_cast<int>(start_pos + min(M - 1u, m_cta + static_cast<uint32_t>(TOK_PER_CTA - 1))) + 1;
 
@@ -2821,7 +2828,10 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
         load_kv_tile(k_cache, k_scale, kt0, t_cnt);
         __syncthreads();
 
-        const bool warp_active = (vr0 && kt0 < k_hi0 && kt0 + t_cnt > k_lo0) || (vr1 && kt0 < k_hi1 && kt0 + t_cnt > k_lo1);
+        /* The whole warp decides together: with GQA_PACK 4 its lanes hold different tokens. */
+        const bool warp_active = (GQA_PACK == 4)
+            ? (w_tok < M && kt0 < w_hi && kt0 + t_cnt > w_lo)
+            : ((vr0 && kt0 < k_hi0 && kt0 + t_cnt > k_lo0) || (vr1 && kt0 < k_hi1 && kt0 + t_cnt > k_lo1));
         uint32_t p_a[KP_CNT][4];
         if (warp_active) {
             const int t    = lane & 3;
@@ -2859,7 +2869,10 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
                 }
             }
 
-            const bool full_interior = vr0 && vr1 && (kt0 >= k_lo0) && (kt0 >= k_lo1) && (kt0 + BKV <= k_hi0) && (kt0 + BKV <= k_hi1);
+            const bool full_interior = (GQA_PACK == 4)
+                ? (w_tok + 15u < M && kt0 + BKV <= static_cast<int>(start_pos + w_tok) + 1 &&
+                   (window == 0u || kt0 >= static_cast<int>(start_pos + w_tok + 16u) - static_cast<int>(window)))
+                : vr0 && vr1 && (kt0 >= k_lo0) && (kt0 >= k_lo1) && (kt0 + BKV <= k_hi0) && (kt0 + BKV <= k_hi1);
             float tm0 = -1e30f, tm1 = -1e30f;
             if (full_interior) {
                 #pragma unroll
@@ -2970,7 +2983,7 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
 
     const int g        = lane >> 2;
     const int t        = lane & 3;
-    const uint32_t qh0 = kvh * gqa + h_sub + static_cast<uint32_t>(g);
+    const uint32_t qh0 = kvh * gqa + h_sub + static_cast<uint32_t>(GQA_PACK == 4 ? (warp & 3) : g);
     const uint32_t qh1 = (GQA_PACK == 16) ? (qh0 + 8u) : qh0;
     const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
