@@ -13,6 +13,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import getpass
 import json
 import os
@@ -49,6 +50,7 @@ def sanitize(text: str) -> str:
         user = getpass.getuser()
         if user and len(user) > 2:
             text = re.sub(rf"/(?:Users|home)/{re.escape(user)}\b", "~", text)
+            text = re.sub(rf"[A-Za-z]:\\Users\\{re.escape(user)}\b", "~", text, flags=re.I)
     except Exception:
         pass
     try:
@@ -58,6 +60,55 @@ def sanitize(text: str) -> str:
     except Exception:
         pass
     return text
+
+
+def probe_windows_ram_gb() -> int | None:
+    """Return total physical RAM in GiB on Windows via GlobalMemoryStatusEx."""
+    if not hasattr(ctypes, "windll"):
+        return None
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return max(1, round(int(stat.ullTotalPhys) / (1024**3)))
+    except Exception:
+        pass
+    return None
+
+
+def _probe_nvidia_and_vulkan(info: dict[str, Any]) -> None:
+    if info["tools"].get("nvidia-smi"):
+        rc, out = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"])
+        if rc == 0 and out:
+            for line in out.splitlines():
+                if line.strip():
+                    info["gpus"].append(line.strip())
+        rc, smi_hdr = run_cmd(["nvidia-smi"])
+        m = re.search(r"CUDA (?:UMD )?Version:\s*([0-9.]+)", smi_hdr)
+        if m:
+            info["cuda_version"] = m.group(1)
+
+    if info["tools"].get("vulkaninfo"):
+        rc, vout = run_cmd(["vulkaninfo", "--summary"])
+        if rc == 0 and vout:
+            for line in vout.splitlines():
+                if "deviceName" in line:
+                    name = line.split("=", 1)[-1].strip()
+                    if name and name not in info["vulkan_devices"]:
+                        info["vulkan_devices"].append(name)
 
 
 def discovered_vulkan_gpus(discover_out: str) -> list[str]:
@@ -148,26 +199,8 @@ def probe_machine(repo_root: Path, discover_out: str = "") -> dict[str, Any]:
         except OSError:
             pass
 
-        if info["tools"]["nvidia-smi"]:
-            rc, out = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"])
-            if rc == 0 and out:
-                for line in out.splitlines():
-                    if line.strip():
-                        info["gpus"].append(line.strip())
-            rc, smi_hdr = run_cmd(["nvidia-smi"])
-            m = re.search(r"CUDA Version:\s*([0-9.]+)", smi_hdr)
-            if m:
-                info["cuda_version"] = m.group(1)
-
-        if info["tools"]["vulkaninfo"]:
-            rc, vout = run_cmd(["vulkaninfo", "--summary"])
-            if rc == 0 and vout:
-                for line in vout.splitlines():
-                    if "deviceName" in line:
-                        name = line.split("=", 1)[-1].strip()
-                        if name and name not in info["vulkan_devices"]:
-                            info["vulkan_devices"].append(name)
-        elif not info["gpus"]:
+        _probe_nvidia_and_vulkan(info)
+        if not info["tools"].get("vulkaninfo") and not info["gpus"]:
             # vulkaninfo is often missing on AMD and Intel hosts; the engine can still see the GPU.
             info["vulkan_devices"] = discovered_vulkan_gpus(discover_out)
 
@@ -214,11 +247,48 @@ def probe_machine(repo_root: Path, discover_out: str = "") -> dict[str, Any]:
         else:
             info["recommended_jobs"] = ["T9 (inspect real GGUF/safetensors files)", "T1 (host tests)", "T4 (file parser fuzzing)"]
     else:
+        info["ram_gb"] = probe_windows_ram_gb()
+        _probe_nvidia_and_vulkan(info)
+        if not info["gpus"] and shutil.which("powershell"):
+            rc, ps_out = run_cmd([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
+            ])
+            if rc == 0 and ps_out:
+                for line in ps_out.splitlines():
+                    name = line.strip()
+                    if name and name not in info["gpus"]:
+                        info["gpus"].append(name)
+
+        gpu_blob = " ".join(info["gpus"] + info["vulkan_devices"])
         info["hardware_class"] = "windows"
         info["hw_label"] = "hw:windows"
-        info["recommended_backend"] = "vulkan"
-        info["starter_model"] = "Qwen3-0.6B-Q8_0.gguf (https://huggingface.co/Qwen/Qwen3-0.6B-GGUF)"
-        info["recommended_jobs"] = ["V9 (Windows Vulkan checks — see docs/VULKAN.md)", "X3 (native Windows build testing)"]
+        if re.search(r"RTX 50\d0|RTX PRO [56]000|Blackwell", gpu_blob, re.I):
+            info["hardware_class"] = "windows-blackwell"
+            info["hw_label"] = "hw:blackwell"
+            info["recommended_backend"] = "cuda-blackwell"
+            info["starter_model"] = "Qwen3-1.7B-Q8_0.gguf (https://huggingface.co/Qwen/Qwen3-1.7B-GGUF)"
+            info["recommended_jobs"] = [
+                "X3 (native Windows RTX 50 build & serve, see docs/ROADMAP.md#rtx-50-in-windows-itself)",
+                "A4 (app reports)",
+            ]
+        elif gpu_blob.strip():
+            info["hardware_class"] = "windows-vulkan"
+            info["recommended_backend"] = "vulkan"
+            info["starter_model"] = "Qwen3-0.6B-Q8_0.gguf (https://huggingface.co/Qwen/Qwen3-0.6B-GGUF)"
+            info["recommended_jobs"] = [
+                "V9 (Windows Vulkan checks, see docs/VULKAN.md)",
+                "X3 (native Windows build testing)",
+            ]
+        else:
+            info["recommended_backend"] = "cpu"
+            info["starter_model"] = "Qwen3-0.6B-Q8_0.gguf (https://huggingface.co/Qwen/Qwen3-0.6B-GGUF)"
+            info["recommended_jobs"] = [
+                "X3 (native Windows build testing)",
+                "T9 (inspect real GGUF/safetensors files)",
+            ]
 
     return info
 
@@ -228,10 +298,11 @@ def find_binary(repo_root: Path, explicit: str | None) -> Path | None:
     if explicit:
         p = Path(explicit)
         return p.resolve() if p.is_file() else None
+    exe = "bloodengine.exe" if platform.system() == "Windows" else "bloodengine"
     for cand in (
-        repo_root / "bloodengine",
-        Path.home() / ".bloodengine/bin/bloodengine",
-        Path(shutil.which("bloodengine") or ""),
+        repo_root / exe,
+        Path.home() / ".bloodengine/bin" / exe,
+        Path(shutil.which(exe) or ""),
     ):
         if str(cand) and cand.is_file():
             return cand.resolve()
