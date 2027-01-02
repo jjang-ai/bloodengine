@@ -2077,7 +2077,7 @@ struct BeFfRaptorGateP {
 kernel void be_ff_raptor_router_shared_gate(
     device const float *shared_out [[buffer(0)]], /* [M, H] */
     device const float *routed_out [[buffer(1)]], /* [M, H] */
-    device const float *gate_scale [[buffer(2)]], /* [M] (used when compute_gate == 0) */
+    device const float *gate_scale [[buffer(2)]], /* [M] logits (used when compute_gate == 0) */
     device const float *hidden [[buffer(3)]],     /* [M, H] (used when compute_gate != 0) */
     device const float *gate_w [[buffer(4)]],     /* [H] (used when compute_gate != 0) */
     device float *out [[buffer(5)]],              /* [M, H] */
@@ -2104,7 +2104,7 @@ kernel void be_ff_raptor_router_shared_gate(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         gs = sm[0];
     } else {
-        gs = gate_scale[m];
+        gs = be_ff_sigmoid(gate_scale[m]);
     }
 
     device const float *sh = shared_out + ulong(m) * p.H;
@@ -6038,10 +6038,12 @@ kernel void be_ff_glm53_hc_mix(
         device const float *comb = io_comb + ulong(m) * (h * h);
         for (uint j = tid; j < d; j += 256u) {
             float sv = sub[j];
+            float r[8]; /* out_main is x itself in the engine, so read every stream before writing one */
+            for (uint src_s = 0u; src_s < h; ++src_s) r[src_s] = xr[ulong(src_s) * d + j];
             for (uint dst_s = 0u; dst_s < h; ++dst_s) {
                 float acc = post[dst_s] * sv;
                 for (uint src_s = 0u; src_s < h; ++src_s) {
-                    acc = fma(comb[src_s * h + dst_s], xr[ulong(src_s) * d + j], acc);
+                    acc = fma(comb[src_s * h + dst_s], r[src_s], acc);
                 }
                 o_row[ulong(dst_s) * d + j] = acc;
             }
@@ -10367,7 +10369,8 @@ struct BeFrontierFamiliesCtx {
         id<MTLComputeCommandEncoder> enc,
         id<MTLBuffer> x_in, id<MTLBuffer> weight, id<MTLBuffer> bias,
         id<MTLBuffer> conv_state, id<MTLBuffer> y_out,
-        uint32_t M, uint32_t conv_dim, uint32_t d_conv = 4u, bool apply_silu = true, bool force_step = false)
+        uint32_t M, uint32_t conv_dim, uint32_t d_conv = 4u, bool apply_silu = true, bool force_step = false,
+        NSUInteger conv_state_off = 0)
     {
         if (M == 0u || conv_dim == 0u) return;
         struct { uint32_t M, cd, dc, hb, silu; } pr = {
@@ -10377,7 +10380,7 @@ struct BeFrontierFamiliesCtx {
         [enc setBuffer:x_in offset:0 atIndex:0];
         [enc setBuffer:weight offset:0 atIndex:1];
         [enc setBuffer:(bias ? bias : dummy) offset:0 atIndex:2];
-        [enc setBuffer:conv_state offset:0 atIndex:3];
+        [enc setBuffer:conv_state offset:conv_state_off atIndex:3];
         [enc setBuffer:y_out offset:0 atIndex:4];
         [enc setBytes:&pr length:sizeof(pr) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(conv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -10391,7 +10394,7 @@ struct BeFrontierFamiliesCtx {
         id<MTLBuffer> ssm_state, id<MTLBuffer> out,
         uint32_t M, uint32_t nheads, uint32_t headdim, uint32_t ngroups, uint32_t d_state,
         float dt_min = 0.0f, float dt_max = 0.0f, float eps = 1e-5f,
-        bool norm_before_gate = false, bool force_step = false)
+        bool norm_before_gate = false, bool force_step = false, NSUInteger ssm_state_off = 0)
     {
         if (M == 0u || nheads == 0u || headdim == 0u || ngroups == 0u) return;
         struct { uint32_t M, nh, hd, ng, ds; float dmin, dmax, eps; uint32_t hD, hz, hnw, nbg; } pr = {
@@ -10408,7 +10411,7 @@ struct BeFrontierFamiliesCtx {
         [enc setBuffer:(D ? D : dummy) offset:0 atIndex:6];
         [enc setBuffer:(z ? z : dummy) offset:0 atIndex:7];
         [enc setBuffer:(norm_w ? norm_w : dummy) offset:0 atIndex:8];
-        [enc setBuffer:ssm_state offset:0 atIndex:9];
+        [enc setBuffer:ssm_state offset:ssm_state_off atIndex:9];
         [enc setBuffer:out offset:0 atIndex:10];
         [enc setBytes:&pr length:sizeof(pr) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(nheads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
