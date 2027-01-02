@@ -133,7 +133,7 @@ test "numbers of 16 digits and more keep to a narrow range" {
     assert all_taken(top, "[922337203685477580]") == false && taken(top, "[922337203685477999") == 16u64
     assert all_taken(top, "[9223372036854775807]") && all_taken(top, "[9100000000000000000]") && all_taken(top, "[9199999999999999999]")
     assert taken(top, "[92") == 3u64 && taken(top, "[93") == 2u64 && taken(top, "[90") == 2u64
-    assert dead_ends(top, "[92233720368547", 6u32) == 0u64
+    assert dead_ends(top, "[922337203685477", 5u32) == 0u64
     for r in [("minimum", 9007199254740993000u64, 9007199254740999000u64), ("exclusiveMinimum", 9100000000000000000u64, 9100000000000004096u64), ("minimum", 12345678901234567u64, 12345678901234571u64)] {
         let s = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"${r.0}\":${r.1},\"maximum\":${r.2}}}"
         let low = "${r.1}"
@@ -141,7 +141,7 @@ test "numbers of 16 digits and more keep to a narrow range" {
         assert all_taken(s, "[${r.2}]")
     }
     let below = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":-9200000000000000000}}"
-    assert all_taken(below, "[-9223372036854775808]") && dead_ends(below, "[-92233720368547", 6u32) == 0u64
+    assert all_taken(below, "[-9223372036854775808]") && dead_ends(below, "[-922337203685477", 5u32) == 0u64
     let part = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0.95000000000000012,\"maximum\":0.95000000000000024}}"
     assert all_taken(part, "[0.9500000000000002]")
     for start in ["[0.95", "[0.95000000000000", "[0.950000000000000", "[0.9500000000000001", "[0.9500000000000002"] {
@@ -155,4 +155,22 @@ test "a range next to zero is written with an exponent" {
     assert taken(s, "[2") == 1u64 && taken(s, "[1.8") == 3u64 && taken(s, "[1e") == 2u64
     let wide = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":-1e-65,\"exclusiveMaximum\":0}}"
     assert all_taken(wide, "[-1e-70,-3.25E-66]") && taken(wide, "[1") == 1u64
+}
+
+test "a number close to its bound is judged by the value it is read as" {
+    let under = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"exclusiveMaximum\":5005}}"
+    // 0.5005e4 is 5005, so the 4 is where it stops.
+    assert taken(under, "[0.5005e4") == 8u64 && all_taken(under, "[0.5005e3]") && !checks(under, "[0.5005e4]")
+    let max = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":0.9007199254740992}}"
+    assert all_taken(max, "[0.9007199254740992]") && !all_taken(max, "[0.9007199254740993]")
+    assert checks(max, "[0.9007199254740992]") && !checks(max, "[0.9007199254740993]")
+}
+
+test "the smallest numbers are not taken for zero" {
+    let above = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0}}"
+    assert all_taken(above, "[1e-310]") && checks(above, "[1e-310]") && !checks(above, "[1e-400]")
+    let upto = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":0}}"
+    assert !all_taken(upto, "[1e-310]") && !checks(upto, "[1e-310]") && checks(upto, "[-1e-310]")
+    let tiny = "{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":1.5e-310,\"maximum\":1.7e-310}}"
+    assert all_taken(tiny, "[1.6e-310]") && all_taken(tiny, "[16e-311]") && taken(tiny, "[1.8") == 3u64
 }
