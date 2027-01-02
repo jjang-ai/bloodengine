@@ -69,5 +69,5 @@ test "other chatml models keep their form" {
     assert detect_chat_template_family_with_template("qwen3", "x", "<|im_start|>system\nReasoning effort is set to ") == .Qwen4
     assert detect_chat_template_family_with_template("qwen4_moe", "x", "<|im_start|>") == .ChatMlQwen
     assert rendered_chat("qwen3", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}")
-        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 }

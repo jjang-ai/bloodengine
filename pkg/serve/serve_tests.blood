@@ -2886,7 +2886,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool prop
     // 6. `applying_utility_thinking_off` disables thinking deterministically!
     let util_opts = (ChatRenderOptions {}).applying_utility_thinking_off()
     let ur_qwen = memo.render_incremental(.ChatMlQwen, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
-    assert ur_qwen.prompt.ends_with("<think>\n\n</think>\n")
+    assert ur_qwen.prompt.ends_with("<think>\n\n</think>\n\n")
     let ur_muse = memo.render_incremental(.MuseGlimmer, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
     assert ur_muse.prompt.ends_with("to=user<|message|>")
     let ur_harm = memo.render_incremental(.Harmony, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
@@ -4386,9 +4386,9 @@ test "muse visible terminal suffix regression" {
 
 test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant streaming & ReasoningSyntax.Disabled" {
     // 1. Exact no-think assistant prefill across XML think (`Qwen3`, `DeepSeek`, `MiniCPM5`), `KimiThink`, `Gemma4Thought`, `Disabled`!
-    assert render_no_think_assistant_prefill(.Qwen3Think) == "<think>\n\n</think>\n"
+    assert render_no_think_assistant_prefill(.Qwen3Think) == "<think>\n\n</think>\n\n"
     assert render_no_think_assistant_prefill(.DeepSeekThink) == "<think>\n\n</think>\n"
-    assert render_no_think_assistant_prefill(.MiniCPM5) == "<think>\n\n</think>\n"
+    assert render_no_think_assistant_prefill(.MiniCPM5) == "<think>\n\n</think>\n\n"
     assert render_no_think_assistant_prefill(.KimiThink) == "◁think▷\n\n◁/think▷\n"
     assert render_no_think_assistant_prefill(.Gemma4Thought) == ""
     assert render_no_think_assistant_prefill(.Disabled) == ""
@@ -4396,7 +4396,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     // `apply_no_think_assistant_prefill` never double-appends when already present!
     let base_q = "<|im_start|>assistant\n"
     let once_q = apply_no_think_assistant_prefill(base_q, .Qwen3Think)
-    assert once_q == "<|im_start|>assistant\n<think>\n\n</think>\n"
+    assert once_q == "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     assert apply_no_think_assistant_prefill(once_q, .Qwen3Think) == once_q
     assert !prompt_has_implicit_think_open(.Qwen3Think, once_q)
     let once_k = apply_no_think_assistant_prefill(base_q, .KimiThink)
@@ -4462,7 +4462,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     }
 
     // Live mock-engine proof: with `enable_thinking: false` + small `max_tokens: 20` on MiniCPM-o-5.5,
-    // prompt ends with `<think>\n\n</think>\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
+    // prompt ends with `<think>\n\n</think>\n\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
     let saw_prefill_no_think = false
     let st_live_nt = HttpServerState.new(HttpServerConfig {
         model_id: "openbmb/MiniCPM-o-5.5",
@@ -4485,10 +4485,10 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1601u64 },
             .Prefill { prompt_ids, .. } => {
                 let decoded_prompt = decode_bytes_fallback_all(prompt_ids)
-                if decoded_prompt.ends_with("<think>\n\n</think>\n") {
+                if decoded_prompt.ends_with("<think>\n\n</think>\n\n") {
                     saw_prefill_no_think = true
                 }
-                // Model sees closed `<think>\n\n</think>\n` and immediately emits visible `'O'` on token 1!
+                // Model sees closed `<think>\n\n</think>\n\n` and immediately emits visible `'O'` on token 1!
                 .Prefill {
                     res: LivePrefillResult {
                         ok: true,
@@ -7030,7 +7030,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         }
     }
     assert r_keep.status == 200u16
-    assert kept_prompt.contains("<think>\nsecret1\n</think>\na1") && kept_prompt.contains("<think>\nsecret2\n</think>\na2")
+    assert kept_prompt.contains("<think>\nsecret1\n</think>\n\na1") && kept_prompt.contains("<think>\nsecret2\n</think>\n\na2")
 
     // 4. Alternating multimodal VL agent turns (`Image #1` on Turn 1 -> `Image #2` added on Turn 2 hits Turn 1's checkpoint)!
     let vl_tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":15},\"merges\":[]},\"added_tokens\":[{\"id\":100,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":101,\"content\":\"<|start_header_id|>\",\"special\":true},{\"id\":102,\"content\":\"<|end_header_id|>\",\"special\":true},{\"id\":103,\"content\":\"<|eot_id|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"

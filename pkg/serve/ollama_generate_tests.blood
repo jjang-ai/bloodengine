@@ -12,10 +12,10 @@ priv fn generate_prompt(arch: str, body: str) -> str {
 test "ollama generate puts prompt and system into the chat form" {
     // `system` alone used to go to the model, without the question.
     assert generate_prompt("qwen3", "{\"system\":\"Answer in one word.\",\"prompt\":\"What colour is the sky?\",\"think\":false}")
-        == "<|im_start|>system\nAnswer in one word.<|im_end|>\n<|im_start|>user\nWhat colour is the sky?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+        == "<|im_start|>system\nAnswer in one word.<|im_end|>\n<|im_start|>user\nWhat colour is the sky?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     // Without `system` the bare words went to the model, which then carried on the sentence.
     assert generate_prompt("qwen3", "{\"prompt\":\"Hi\",\"think\":false}")
-        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     // A picture's own user turn isn't doubled.
     assert generate_prompt("qwen3", "{\"system\":\"S\",\"prompt\":\"Look\",\"images\":[\"iVBORw0KGgo=\"]}").split("<|im_start|>user").len() <= 2u64
 }

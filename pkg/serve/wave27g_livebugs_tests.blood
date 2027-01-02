@@ -155,7 +155,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
     assert load_hits == 1u32 && replay_prefill_len == 1u64
     assert std.text.from_utf8_lossy(r1_replay.body).contains("\"cached_tokens\":${staged_kv.len()}")
 
-    // Flipping `enable_thinking: false` (suffix `<think>\n\n</think>\n` vs `<think>\n`) misses `full_prompt_key_hex`
+    // Flipping `enable_thinking: false` (suffix `<think>\n\n</think>\n\n` vs `<think>\n`) misses `full_prompt_key_hex`
     // and probes `strip_prefix_key_hex`, resolving the alias to Turn 1's snapshot whose tokens `[0..P-1]` match!
     let body_think_off = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":\"U1\"}],\"enable_thinking\":false,\"temperature\":0,\"max_tokens\":8}"
     let off_prefill_len: u64 = 0u64
