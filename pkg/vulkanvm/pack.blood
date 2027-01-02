@@ -20,6 +20,13 @@
 //     native layers behind FFI anyway).
 //   - Hardening: shard_count is bounded before the table-size multiplication
 //     (the C++ casts to size_t unguarded).
+//   - Header flags bits 8-9 record the checksum id (Fnv1a32 and Crc32 are
+//     both W32, so width alone could not distinguish them).
+//   - serialize returns FieldOverflow when an id/offset/size would not fit
+//     its field instead of silently writing the low bytes.
+//   - parse validates table entries against the file length (BadRange).
+//   - Pack hashes use the standard FNV-1a 64-bit basis (the C++ basis was
+//     truncated by a digit); the Blood format is not shared with Vulkan-VM.
 
 namespace vulkanvm
 
@@ -55,7 +62,8 @@ fn fw_bits(w: FieldWidth) -> u32 {
 }
 
 /// Pack the four field widths into the flags word (2 bits each, low->high:
-/// offset, size, id, hash).
+/// offset, size, id, hash width). Bits 8-9 carry the checksum id (`HashId`);
+/// width alone cannot tell FNV-1a32 from CRC-32 (both W32).
 pub fn pack_flags(off: FieldWidth, sz: FieldWidth, id: FieldWidth, h: FieldWidth) -> u32 {
     fw_bits(off) | (fw_bits(sz) << 2) | (fw_bits(id) << 4) | (fw_bits(h) << 6)
 }
@@ -64,6 +72,27 @@ pub fn offset_width(flags: u32) -> FieldWidth { width_from_u32(flags & 0x3) }
 pub fn size_width(flags: u32) -> FieldWidth { width_from_u32((flags >> 2) & 0x3) }
 pub fn id_width(flags: u32) -> FieldWidth { width_from_u32((flags >> 4) & 0x3) }
 pub fn hash_width(flags: u32) -> FieldWidth { width_from_u32((flags >> 6) & 0x3) }
+
+fn hash_id_bits(h: HashId) -> u32 {
+    match h {
+        .None => 0
+        .Fnv1a32 => 1
+        .Crc32 => 2
+        .Fnv1a64 => 3
+    }
+}
+
+fn hash_id_from_bits(v: u32) -> HashId {
+    match v {
+        1 => HashId.Fnv1a32
+        2 => HashId.Crc32
+        3 => HashId.Fnv1a64
+        _ => HashId.None
+    }
+}
+
+/// Checksum algorithm recorded in flags bits 8-9.
+pub fn hash_id_of(flags: u32) -> HashId { hash_id_from_bits((flags >> 8) & 0x3) }
 
 fn width_from_u32(v: u32) -> FieldWidth {
     match v {
@@ -180,6 +209,7 @@ pub fn spec_small() -> PackSpec {
 
 pub fn PackSpec.flags(s: PackSpec) -> u32 {
     pack_flags(s.offset_w, s.size_w, s.id_w, width_of_hash_id(s.hash_id))
+        | (hash_id_bits(s.hash_id) << 8)
 }
 
 /// Serialized bytes of one shard-table row under this spec.
@@ -187,13 +217,29 @@ pub fn PackSpec.row_bytes(s: PackSpec) -> u64 {
     bytes_for(s.id_w) + bytes_for(s.offset_w) + bytes_for(s.size_w) + bytes_for(width_of_hash_id(s.hash_id))
 }
 
+/// Standard FNV-1a 64-bit offset basis. (The C++ Vulkan-VM seed
+/// 1469598103934665603 dropped the final digit; the Blood pack format is not
+/// read by Vulkan-VM tooling, so the standard value is used.)
+pub const FNV1A64_BASIS: u64 = 14695981039346656037
+pub const FNV1A32_BASIS: u32 = 2166136261
+
 /// The hash function this spec selects, over `p`.
 pub fn PackSpec.hash(s: PackSpec, p: [u8]) -> u64 {
     match s.hash_id {
         .None => 0
-        .Fnv1a32 => fnv1a32(p, 2166136261).to_u64()
+        .Fnv1a32 => fnv1a32(p, FNV1A32_BASIS).to_u64()
         .Crc32 => crc32(p).to_u64()
-        .Fnv1a64 => fnv1a64(p, 1469598103934665603)
+        .Fnv1a64 => fnv1a64(p, FNV1A64_BASIS)
+    }
+}
+
+/// Largest value representable in a field of this width (W0 holds only 0).
+fn field_max(w: FieldWidth) -> u64 {
+    match w {
+        .W0 => 0
+        .W16 => 0xFFFF
+        .W32 => 0xFFFF_FFFF
+        .W64 => std.u64.MAX
     }
 }
 
@@ -208,7 +254,7 @@ pub struct ShardEntry {
     pub hash: u64     // checksum over the blob bytes
 }
 
-/// Why a parse failed.
+/// Why a serialize/parse failed.
 @derive(Copy, Eq, Show)
 pub enum PackErr {
     Truncated
@@ -216,6 +262,8 @@ pub enum PackErr {
     BadVersion
     BadFlags
     BadRange
+    /// A shard id, offset or size does not fit the spec's field width.
+    FieldOverflow
 }
 
 // --- little-endian field (de)serialization ------------------------------------
@@ -248,8 +296,10 @@ pub struct ShardInput {
     pub data: Vec<u8>
 }
 
-/// Serialize header + table + aligned blobs. Mirrors C++ PackWriter::write.
-pub fn serialize(spec: PackSpec, shard_log2: u32, shards: Vec<ShardInput>) -> Vec<u8> {
+/// Serialize header + table + aligned blobs. Mirrors C++ PackWriter::write,
+/// plus refusal of shard ids, sizes or offsets that would be truncated by
+/// the spec's field widths (C++ wrote the low bytes silently).
+pub fn serialize(spec: PackSpec, shard_log2: u32, shards: Vec<ShardInput>) -> Result<Vec<u8>, PackErr> {
     let row = spec.row_bytes()
     let table_bytes = shards.len() * row
     let data_offset = align_up(32 + table_bytes, BLOB_ALIGN)
@@ -260,11 +310,14 @@ pub fn serialize(spec: PackSpec, shard_log2: u32, shards: Vec<ShardInput>) -> Ve
     h.shard_count = shards.len()
     h.data_offset = data_offset
 
-    // Layout blob offsets.
+    // Layout blob offsets, refusing anything the table fields cannot hold.
     let offsets: Vec<u64> = Vec.new()
     let cursor = data_offset
     let i: u64 = 0
     while i < shards.len() {
+        if shards[i].id > field_max(spec.id_w) { return .Err(PackErr.FieldOverflow) }
+        if shards[i].data.len() > field_max(spec.size_w) { return .Err(PackErr.FieldOverflow) }
+        if cursor > field_max(spec.offset_w) { return .Err(PackErr.FieldOverflow) }
         offsets.push(cursor)
         cursor = align_up(cursor + shards[i].data.len(), BLOB_ALIGN)
         i += 1
@@ -318,7 +371,7 @@ pub fn serialize(spec: PackSpec, shard_log2: u32, shards: Vec<ShardInput>) -> Ve
         }
         i += 1
     }
-    out
+    .Ok(out)
 }
 
 // --- reader ---------------------------------------------------------------------
@@ -341,6 +394,10 @@ pub fn parse(spec: PackSpec, bytes: [u8]) -> Result<(PackHeader, Vec<ShardEntry>
     if size_width(flags32) != spec.size_w { return .Err(PackErr.BadFlags) }
     if id_width(flags32) != spec.id_w { return .Err(PackErr.BadFlags) }
     if hash_width(flags32) != width_of_hash_id(spec.hash_id) { return .Err(PackErr.BadFlags) }
+    // The checksum algorithm itself must match, not just its width:
+    // FNV-1a32 and CRC-32 both occupy 4 bytes.
+    if hash_id_of(flags32) != spec.hash_id { return .Err(PackErr.BadFlags) }
+    if data_offset > bytes.len() { return .Err(PackErr.BadRange) }
     // Hardening: bound the multiplication (C++ casts to size_t unguarded).
     if shard_count > 1 << 32 { return .Err(PackErr.Truncated) }
     let table_bytes = shard_count * spec.row_bytes()
@@ -355,6 +412,10 @@ pub fn parse(spec: PackSpec, bytes: [u8]) -> Result<(PackHeader, Vec<ShardEntry>
             HashId.None => 0
             _ => get_u64_le(bytes, mut pos, bytes_for(width_of_hash_id(spec.hash_id))) ?? (return .Err(PackErr.Truncated))
         }
+        // Refuse table entries pointing outside the file up front (BadRange)
+        // instead of leaving it to read_shard later.
+        if offset > bytes.len() { return .Err(PackErr.BadRange) }
+        if size > bytes.len() - offset { return .Err(PackErr.BadRange) }
         table.push(ShardEntry { id, offset, size, hash })
         i += 1
     }

@@ -52,7 +52,7 @@ test "pack round trip preserves blobs and layout" {
     shards.push(shard(9, 4096, 2))
     shards.push(shard(11, 5000, 3))
     shards.push(shard(13, 0, 4))
-    let bytes = serialize(spec, 20, shards)
+    let bytes = serialize(spec, 20, shards)?
     let (hdr, table) = must_parse(parse(spec, bytes))
     assert hdr.magic == PACK_MAGIC
     assert hdr.version == PACK_VERSION
@@ -81,7 +81,7 @@ test "corrupted blob byte fails verification" {
     let spec = spec_default()
     let shards: Vec<ShardInput> = Vec.new()
     shards.push(shard(1, 1024, 42))
-    let bytes = serialize(spec, 20, shards)
+    let bytes = serialize(spec, 20, shards)?
     let (_, table) = parse(spec, bytes)?
     assert verify_shard(spec, bytes, table[0])
     // Flip one byte inside the blob region.
@@ -103,7 +103,7 @@ test "corrupted blob byte fails verification" {
 test "width mismatch between spec and file is rejected" {
     let one: Vec<ShardInput> = Vec.new()
     one.push(shard(1, 512, 5))
-    let bytes = serialize(spec_small(), 20, one)
+    let bytes = serialize(spec_small(), 20, one)?
     // The default spec (64-bit offsets) must refuse a 32-bit-offset file.
     assert parse(spec_default(), bytes) is .Err(PackErr.BadFlags)
 }
@@ -113,17 +113,16 @@ test "checksums match standard test vectors" {
     let a: [u8] = "a"
     // FNV-1a 32/64 of "a".
     assert fnv1a32(a, 2166136261) == 0xE40C292C
-    // NOTE: the C++ fnv1a64 seed is 1469598103934665603 - the standard FNV-1a
-    // 64-bit basis (14695981039346656037) with a truncated last digit. The
-    // port preserves it bit-for-bit for on-disk pack parity; flagged here so
-    // nobody "fixes" one side without the other.
-    assert fnv1a64(a, 1469598103934665603) == 0x44BD8AD473CD9906
+    // Standard FNV-1a 64-bit basis (the C++ Vulkan-VM seed dropped the last
+    // digit; the Blood pack format uses the standard value, and no Blood
+    // format is shared with Vulkan-VM tooling yet).
+    assert fnv1a64(a, FNV1A64_BASIS) == 0xAF63DC4C8601EC8C
     // CRC-32 of "123456789".
     let digits: [u8] = "123456789"
     assert crc32(digits) == 0xCBF43926
     // Stability: identical input, identical output.
     let data = fill_bytes(4096, 7)
-    assert fnv1a64(data, 1469598103934665603) == fnv1a64(data, 1469598103934665603)
+    assert fnv1a64(data, FNV1A64_BASIS) == fnv1a64(data, FNV1A64_BASIS)
     assert fnv1a32(data, 2166136261) == fnv1a32(data, 2166136261)
     assert crc32(data) == crc32(data)
 }
@@ -133,7 +132,7 @@ test "hashless pack omits the hash column and still round trips" {
     let spec = PackSpec { offset_w: .W64, size_w: .W32, id_w: .W32, hash_id: HashId.None }
     let shards: Vec<ShardInput> = Vec.new()
     shards.push(shard(3, 256, 9))
-    let bytes = serialize(spec, 20, shards)
+    let bytes = serialize(spec, 20, shards)?
     let (hdr, table) = must_parse(parse(spec, bytes))
     assert hash_width(hdr.flags) == FieldWidth.W0
     assert table[0].hash == 0
@@ -148,7 +147,7 @@ test "truncated and bad magic inputs are rejected" {
     let spec = spec_default()
     let one: Vec<ShardInput> = Vec.new()
     one.push(shard(1, 512, 5))
-    let bytes = serialize(spec, 20, one)
+    let bytes = serialize(spec, 20, one)?
     assert parse(spec, []) is .Err(PackErr.Truncated)
     let short: Vec<u8> = Vec.new()
     let i: u64 = 0
@@ -178,7 +177,7 @@ test "property: random pack rosters round trip" (seed: u64, mut t: std.Tape) {
     for _ in 0..t.pick(12) {
         shards.push(shard(t.pick(65536), t.pick(3000), t.pick(4096)))
     }
-    let bytes = serialize(spec, 20, shards)
+    let bytes = serialize(spec, 20, shards)?
     let (hdr, table) = must_parse(parse(spec, bytes))
     assert hdr.shard_count == shards.len()
     assert table.len() == shards.len()
@@ -191,4 +190,54 @@ test "property: random pack rosters round trip" (seed: u64, mut t: std.Tape) {
         assert blob == shards[i].data
         i += 1
     }
+}
+
+// --- 8. Review regressions (PR #326 feedback).
+test "probe: an id wider than its field isn't written cut off" {
+    let spec = PackSpec { offset_w: .W64, size_w: .W32, id_w: .W16, hash_id: .Fnv1a64 }
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(ShardInput { id: 65537, data: to_vec([1u8, 2, 3]) })
+    assert serialize(spec, 20, shards) is .Err(PackErr.FieldOverflow)
+    // Boundary value 65535 still fits and round-trips.
+    let ok: Vec<ShardInput> = Vec.new()
+    ok.push(ShardInput { id: 65535, data: to_vec([1u8, 2, 3]) })
+    let bytes = serialize(spec, 20, ok)?
+    let (_, table) = must_parse(parse(spec, bytes))
+    assert table[0].id == 65535
+}
+
+test "probe: a blob size or offset wider than its field is refused" {
+    // 64 KiB blob cannot fit a 16-bit size field.
+    let sz16 = PackSpec { offset_w: .W64, size_w: .W16, id_w: .W32, hash_id: .None }
+    let big: Vec<ShardInput> = Vec.new()
+    big.push(ShardInput { id: 1, data: fill_bytes(65536, 3) })
+    assert serialize(sz16, 20, big) is .Err(PackErr.FieldOverflow)
+    // Second blob's offset cannot fit a 16-bit offset field.
+    let off16 = PackSpec { offset_w: .W16, size_w: .W32, id_w: .W32, hash_id: .None }
+    let two: Vec<ShardInput> = Vec.new()
+    two.push(ShardInput { id: 1, data: fill_bytes(65536, 4) })
+    two.push(ShardInput { id: 2, data: fill_bytes(3, 5) })
+    assert serialize(off16, 20, two) is .Err(PackErr.FieldOverflow)
+}
+
+test "probe: a CRC-32 pack isn't accepted as an FNV-1a32 pack" {
+    let w = PackSpec { offset_w: .W64, size_w: .W32, id_w: .W32, hash_id: .Crc32 }
+    let r = PackSpec { offset_w: .W64, size_w: .W32, id_w: .W32, hash_id: .Fnv1a32 }
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(ShardInput { id: 1, data: to_vec([1u8, 2, 3]) })
+    let bytes = serialize(w, 20, shards)?
+    assert parse(r, bytes) is .Err(PackErr.BadFlags)
+    // The same algorithm under a matching spec still opens.
+    let (hdr, _) = must_parse(parse(w, bytes))
+    assert hash_id_of(hdr.flags) == HashId.Crc32
+    assert hash_id_of(w.flags()) == HashId.Crc32
+}
+
+test "probe: a table entry that points outside the file is refused" {
+    let s = spec_default()
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(ShardInput { id: 1, data: to_vec([1u8, 2, 3]) })
+    let bytes = serialize(s, 20, shards)?
+    bytes[36 + 5] = 255
+    assert parse(s, bytes) is .Err(PackErr.BadRange)
 }
