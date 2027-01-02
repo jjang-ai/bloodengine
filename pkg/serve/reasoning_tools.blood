@@ -3894,7 +3894,7 @@ priv fn find_qwen_param_boundary(inner: str, val_start: u64, fn_close_preceded_b
     let i = val_start
     while i < n {
         // 1. Check structural `</parameter>` at `i`
-        if i + close_b.len() <= n && raw[i] == close_b[0] && inner[i..(i + close_b.len())] == "</parameter>" {
+        if i + close_b.len() <= n && raw[i] == close_b[0] && inner[i..n].starts_with("</parameter>") {
             let after = i + close_b.len()
             while after < n && is_ascii_ws(raw[after]) {
                 after += 1u64
