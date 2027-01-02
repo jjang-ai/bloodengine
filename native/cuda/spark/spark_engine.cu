@@ -11341,11 +11341,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                  [](const auto& L) { return L.kind == LAYER_ATTN || L.kind == LAYER_MLA; }) &&
                      !ts.dio.fds.empty();
 #endif
-    // Older Qwen4 snapshots counted 64-token blocks. Reject them even
-    // when a short prompt happens to give both layouts the same size.
+    // Older Qwen4 snapshots counted 64-token blocks (layout 3) or serialized all
+    // raw indexer keys instead of only the trailing unpooled partial block (layout 4).
     // Older Hy4.1 and DeepSeek V4.1 snapshots can hold another chat's rows: two
-    // chats at once shared one memory. Reject those too.
-    const uint64_t layout = e->frontier_kind == 1u ? 4ULL : (e->frontier_kind == 2u || e->frontier_kind == 4u) ? 5ULL : 3ULL;
+    // chats at once shared one memory. Reject older layouts even when a short
+    // prompt happens to give the same payload size.
+    const uint64_t layout = (e->frontier_kind == 1u || e->frontier_kind == 2u || e->frontier_kind == 4u) ? 5ULL : 3ULL;
     const uint64_t identity[] = { layout, config_hash, e->opts.weight_mode, e->opts.kv_mode,
         e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
         e->info.num_layers, e->num_loops, e->frontier_kind };
@@ -12112,7 +12113,7 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
 /* Exact Hybrid (`ShortConv` / `GDN`) & Frontier (`Qwen4`..`Kimi31`) State Tail Serializer + Restorer
  * with fail-closed `attn_offset == recurrent_offset` verification, SWA circular-ring overwrite guard,
  * and pre-save / post-load NaN/Inf quarantine. */
-static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
+static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len, bool upper_bound = false) {
     if (!e || seq_len == 0u || seq_len > e->opts.max_seq_len) return 0u;
     if (e->frontier_kind == 0u) {
         size_t total = 0u;
@@ -12138,8 +12139,13 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
         const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
         const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-        // The indexer pools complete blocks only. Raw keys cover the remainder.
+        // Complete blocks are already pooled in d_idx_k_pool; serialize only
+        // the trailing partial-block raw keys (`seq_len % idx_block_size`).
+        if (rt->idx_block_size == 0u) return 0u;
         const uint32_t idx_blks = seq_len / rt->idx_block_size;
+        const uint32_t idx_tail_rows = upper_bound
+            ? (rt->idx_block_size - 1u)
+            : (seq_len - idx_blks * rt->idx_block_size);
         for (const auto& L : rt->layers) {
             if (!L.is_qsa) {
                 if (L.d_gdn_conv_st) total += gdn_cb;
@@ -12149,7 +12155,7 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
                 if (L.d_v_cache) total += static_cast<size_t>(seq_len) * kv_d;
                 if (L.d_k_scale) total += static_cast<size_t>(seq_len) * kv_s;
                 if (L.d_v_scale) total += static_cast<size_t>(seq_len) * kv_s;
-                if (L.d_idx_k_cache_f32) total += static_cast<size_t>(seq_len) * rt->idx_hd * sizeof(float);
+                if (L.d_idx_k_cache_f32) total += static_cast<size_t>(idx_tail_rows) * rt->idx_hd * sizeof(float);
                 total += sizeof(uint32_t);
                 if (L.d_idx_k_pool) total += static_cast<size_t>(idx_blks) * rt->idx_hd * sizeof(float);
             }
@@ -12327,6 +12333,14 @@ static bool spark_copy_state_tail(
     std::vector<Bf16Span> bf16_spans;
     size_t cur_off = 0u;
 
+    struct TailStreamSyncGuard {
+        cudaStream_t st;
+        bool need_sync = false;
+        ~TailStreamSyncGuard() {
+            if (need_sync) (void)cudaStreamSynchronize(st);
+        }
+    } sync_guard{ e->stream, false };
+
     auto xfer_dev = [&](void* dev, size_t bytes, bool is_f32, bool is_bf16) -> bool {
         if (bytes == 0u) return true;
         if (!dev || cur_off + bytes > cap) return false;
@@ -12339,6 +12353,7 @@ static bool spark_copy_state_tail(
         } else {
             if (cudaMemcpyAsync(host + cur_off, dev, bytes, cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
         }
+        sync_guard.need_sync = true;
         cur_off += bytes;
         return true;
     };
@@ -12383,7 +12398,17 @@ static bool spark_copy_state_tail(
             const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
             const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
             const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-            const uint32_t idx_blks = seq_len / rt->idx_block_size;
+            if (rt->idx_block_size == 0u) return false;
+            const uint32_t idx_blks       = seq_len / rt->idx_block_size;
+            const uint32_t idx_tail_start = idx_blks * rt->idx_block_size;
+            const uint32_t idx_tail_rows  = seq_len - idx_tail_start;
+            if (!restore) {
+                for (const auto& L : rt->layers) {
+                    if (L.is_qsa && L.d_idx_k_cache_f32 && L.idx_pooled_done != idx_blks) {
+                        return false;
+                    }
+                }
+            }
             const bool kv_bf16 = (e->opts.kv_mode == BE_KV_BF16);
             for (auto& L : rt->layers) {
                 if (!L.is_qsa) {
@@ -12394,9 +12419,15 @@ static bool spark_copy_state_tail(
                     if (L.d_v_cache && !xfer_dev(L.d_v_cache, static_cast<size_t>(seq_len) * kv_d, false, kv_bf16)) return false;
                     if (L.d_k_scale && !xfer_dev(L.d_k_scale, static_cast<size_t>(seq_len) * kv_s, true, false)) return false;
                     if (L.d_v_scale && !xfer_dev(L.d_v_scale, static_cast<size_t>(seq_len) * kv_s, true, false)) return false;
-                    if (L.d_idx_k_cache_f32 && !xfer_dev(L.d_idx_k_cache_f32, static_cast<size_t>(seq_len) * rt->idx_hd * sizeof(float), true, false)) return false;
+                    if (L.d_idx_k_cache_f32) {
+                        if (idx_tail_rows > 0u) {
+                            float* tail_ptr = L.d_idx_k_cache_f32 + static_cast<size_t>(idx_tail_start) * rt->idx_hd;
+                            if (!xfer_dev(tail_ptr, static_cast<size_t>(idx_tail_rows) * rt->idx_hd * sizeof(float), true, false)) return false;
+                        }
+                        if (restore) L.idx_raw_valid_from = idx_tail_start;
+                    }
                     if (!xfer_pod(&L.idx_pooled_done, sizeof(uint32_t))) return false;
-                    if (restore && L.idx_pooled_done > idx_blks) return false;
+                    if (restore && (L.d_idx_k_cache_f32 ? (L.idx_pooled_done != idx_blks) : (L.idx_pooled_done > idx_blks))) return false;
                     if (L.d_idx_k_pool && !xfer_dev(L.d_idx_k_pool, static_cast<size_t>(idx_blks) * rt->idx_hd * sizeof(float), true, false)) return false;
                 }
             }
@@ -12604,7 +12635,9 @@ static bool spark_copy_state_tail(
 #endif
     }
 
-    if (cur_off != need || cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+    if (cur_off != need) return false;
+    sync_guard.need_sync = false;
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
     if (!restore) {
         /* Pre-save NaN/Inf quarantine across all serialized FP32 & BF16 recurrent/frontier state buffers! */
         for (const auto& sp : f32_spans) {
@@ -12731,7 +12764,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     struct stat st{};
     if (stat(path, &st) != 0 || st.st_size < 4096) return BE_ERR_IO_FAILED;
     size_t sz = static_cast<size_t>(st.st_size);
-    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len);
+    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len, true);
     if (sz % 4096 || sz > 4096 + be_ssd_align_up(max_pay))
         return BE_ERR_IO_FAILED;
     void* buf = nullptr;
