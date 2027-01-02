@@ -67,6 +67,7 @@ struct Buf {
 enum PipeId : uint32_t {
     PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16, PIPE_SDPA_PARTS, PIPE_SDPA_PARTS_F16, PIPE_SDPA_JOIN,
+    PIPE_SDPA_TILED, PIPE_SDPA_TILED_PARTS,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
     PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_LINEAR_SPLITK, PIPE_EXPERT_ADD,
     PIPE_QWEN4_CONV1D_SILU, PIPE_QWEN4_GDN_RECURRENCE, PIPE_QWEN4_GATED_RMSNORM,
@@ -656,6 +657,7 @@ private:
             const VkSpecializationInfo spec{2, entries, sizeof(vals), vals};
             make_pipe(split ? PIPE_SDPA_PARTS : PIPE_SDPA, spv::k_sdpa_causal, sizeof(spv::k_sdpa_causal), 5, 28, &spec);
             make_pipe(split ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_F16, spv::k_sdpa_causal_f16, sizeof(spv::k_sdpa_causal_f16), 5, 28, &spec);
+            make_pipe(split ? PIPE_SDPA_TILED_PARTS : PIPE_SDPA_TILED, spv::k_sdpa_causal_tiled, sizeof(spv::k_sdpa_causal_tiled), 5, 28, &spec);
             if (split) {
                 const VkSpecializationInfo join{1, entries, 4, vals};
                 make_pipe(PIPE_SDPA_JOIN, spv::k_sdpa_join, sizeof(spv::k_sdpa_join), 2, 12, &join);
