@@ -33,15 +33,26 @@ std::string cfg_str(const Json* c, const char* key, const char* def) {
     return (j && j->kind == Json::String) ? j->str : def;
 }
 
+namespace {
+
+/* linear_wide.comp reads weights and inputs 16 bytes at a time, so its rows and groups have to fill them. */
+bool wide_reads(const Matrix& m) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0;
+    return on && ((m.fmt == FMT_BF16 && m.K % 8 == 0) || (m.fmt == FMT_AFFINE && m.bits == 4 && m.gs % 32 == 0));
+}
+
+} // namespace
+
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
+    const PipeId pipe = wide_reads(m) ? PIPE_LINEAR_WIDE : PIPE_LINEAR;
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
         /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
         const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
         const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-        ctx.dispatch(cb, pool, PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
     }
     if (m.bias.buf) {
         ctx.compute_barrier(cb);
