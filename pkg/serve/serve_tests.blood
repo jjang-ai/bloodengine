@@ -4007,6 +4007,61 @@ test "wave14i2-p1b: live UTF-8 CJK+emoji TCP SSE streaming, stream_options.inclu
     }
 }
 
+test "responses rich side records follow bounded FIFO retention" {
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "retention-test",
+        allow_stub_placeholders: true,
+    })
+    state.response_store = ResponseRingStore.new(3u64)
+    let ids: Vec<str> = []
+    for i in [0u64, 1u64, 2u64] {
+        let body = "{\"input\":\"synthetic ${i}\",\"store\":true}"
+        let response = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", body, [], true))
+        assert response.status == 200u16
+        let id = json_str_or_empty(std.json.Cursor.new(response.body), "id")
+        assert !id.is_empty()
+        assert state.response_extras.lookup(id).is_some()
+        ids.push(id)
+    }
+    assert state.response_store.entries.len() == 3u64
+    assert state.response_extras.len() == 3u64
+
+    // An unstored response must not evict any existing record.
+    let unstored = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"unstored\",\"store\":false}", [], true))
+    assert unstored.status == 200u16
+    let unstored_id = json_str_or_empty(std.json.Cursor.new(unstored.body), "id")
+    assert state.response_store.get(unstored_id).is_none()
+    assert state.response_extras.lookup(unstored_id).is_none()
+    assert state.response_extras.len() == 3u64
+
+    // Updating an existing ID at capacity is not a FIFO eviction.
+    let .Some(replacement) = state.response_store.get(ids[1]) else { assert false; return }
+    store_rich_response_record(mut state, move replacement, "updated reasoning", [], [], "")
+    assert state.response_store.get(ids[0]).is_some()
+    assert state.response_extras.lookup(ids[0]).is_some()
+    assert state.response_extras.len() == 3u64
+    let .Some(updated) = state.response_extras.lookup(ids[1]) else { assert false; return }
+    assert updated.reasoning_text == "updated reasoning"
+
+    // A new stored ID evicts both the oldest base record and its rich side record.
+    let next = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"next\",\"store\":true}", [], true))
+    assert next.status == 200u16
+    let next_id = json_str_or_empty(std.json.Cursor.new(next.body), "id")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${ids[0]}", "", [], true)).status == 404u16
+    assert state.response_extras.lookup(ids[0]).is_none()
+    assert state.response_store.entries.len() == 3u64
+    assert state.response_extras.len() == 3u64
+    for id in [ids[1].clone(), ids[2].clone(), next_id] {
+        assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${id}", "", [], true)).status == 200u16
+        assert state.response_extras.lookup(id).is_some()
+        assert dispatch_http_request(mut state, make_test_http_req(.Delete, "/v1/responses/${id}", "", [], true)).status == 200u16
+        assert state.response_store.get(id).is_none()
+        assert state.response_extras.lookup(id).is_none()
+    }
+    assert state.response_store.entries.len() == 0u64
+    assert state.response_extras.len() == 0u64
+}
+
 test "wave14i2-p2: exhaustive params, /v1/completions, /v1/responses CRUD+chaining+compact, Anthropic thinking+count_tokens, Ollama full parity & tokenizer" {
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\" \":4,\"w\":5,\"o\":6,\"r\":7,\"l\":8,\"d\":9},\"merges\":[\"h i\"]},\"added_tokens\":[{\"id\":100,\"content\":\"<|bos|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }

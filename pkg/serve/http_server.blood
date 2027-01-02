@@ -7819,6 +7819,12 @@ priv fn store_rich_response_record(
     incomplete_reason: str,
 ) {
     let rid = rec.id.clone()
+    // Keep rich side records bounded by the same FIFO eviction as the response ring.
+    if state.response_store.entries.len() >= state.response_store.max_entries
+        && state.response_store.get(rid).is_none() {
+        let oldest_id = state.response_store.entries[0u64].id.clone()
+        let _ = state.response_extras.remove(oldest_id)
+    }
     state.response_store.put(move rec)
     let cloned_tcs: Vec<ParsedToolCall> = Vec.with_capacity(tool_calls.len())
     for tc in tool_calls {
