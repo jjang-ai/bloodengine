@@ -1525,6 +1525,10 @@ struct Mistral5Runtime {
     const uint8_t** d_strata_ptrs_ep = nullptr;
     size_t   strata_ep_ptrs_cap   = 0u;
     std::vector<uint32_t> strata_eids_tmp;
+    /* Discrete TP1 opt-in only; stock/default and decode keep the previous cap. */
+    uint32_t strata_experiment_wave = 0u;
+    bool strata_profile = false;
+    std::vector<uint8_t> strata_wave_seen;
 
     /* Wave 24C: Wave 23 4x Relay-Free RoCE & 3x Triangle Ring staging buffers */
     float*         d_roce_shard_f32  = nullptr;
@@ -2244,7 +2248,26 @@ struct Mistral5Runtime {
         const uint32_t exp_dim = N.strata_layout.L;
         const uint32_t I_dim   = N.strata_layout.I;
         const uint32_t ep_end  = ep_start + ep_count;
-        if (!m5_strata_sc.ensure(M, moe_top_k, I_dim, exp_dim)) return false;
+        const bool grouped = strata_experiment_wave != 0u && M > 1u;
+        const uint32_t wave_cap = grouped ? strata_experiment_wave : kM5StrataWaveTokens;
+        const bool profile = strata_profile && (M > 1u || strata_prefill_dirty);
+        using Clock = std::chrono::steady_clock;
+        auto us = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        };
+        double scratch_us = 0.0, route_us = 0.0, warm_us = 0.0, plan_us = 0.0, resolve_us = 0.0;
+        double dma_wait_us = 0.0, gate_us = 0.0, down_us = 0.0, reduce_us = 0.0, reuse_wait_us = 0.0;
+        uint64_t waves = 0u, retries = 0u, refs = 0u, unique = 0u;
+        uint32_t max_wave = 0u;
+        SparkStrataGpuTelemetry t0{};
+        Clock::time_point t{};
+        if (profile) {
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+            t0 = strata_pool.telemetry();
+            t = Clock::now();
+        }
+        if (!m5_strata_sc.ensure(M, moe_top_k, I_dim, exp_dim, wave_cap)) return false;
+        if (profile) { scratch_us = us(t); t = Clock::now(); }
 
         m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
             k_m5_moe_router_norm_sigmoid_pdl,
@@ -2254,9 +2277,10 @@ struct Mistral5Runtime {
 
         const size_t total_mk = static_cast<size_t>(M) * moe_top_k;
         if (!ensure_strata_host_top_ids(total_mk)) return false;
-        cudaMemcpyAsync(h_strata_top_ids, m5_strata_sc.d_top_ids, total_mk * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (cudaMemcpyAsync(h_strata_top_ids, m5_strata_sc.d_top_ids, total_mk * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+        if (profile) route_us = us(t);
 
         if (M > 1u) {
             const size_t hist_base = static_cast<size_t>(N.strata_layer_idx) * strata_e_loc;
@@ -2271,7 +2295,12 @@ struct Mistral5Runtime {
                 }
             }
         } else if (strata_prefill_dirty) {
+            if (profile) t = Clock::now();
             (void)strata_pool.warm_from_prefill(strata_prefill_hist, e->stream);
+            if (profile) {
+                if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                warm_us = us(t);
+            }
             std::fill(strata_prefill_hist.begin(), strata_prefill_hist.end(), 0u);
             strata_prefill_dirty = false;
         }
@@ -2280,7 +2309,24 @@ struct Mistral5Runtime {
         const float inv_clamp = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
         uint32_t m0 = 0u;
         while (m0 < M) {
-            uint32_t mc = std::min<uint32_t>(M - m0, kM5StrataWaveTokens);
+            uint32_t mc = std::min<uint32_t>(M - m0, wave_cap);
+            if (grouped) {
+                /* The previous compute wave holds shared device and host-pinned pager
+                 * pointer arrays. Consume its DMA event + kernels before reusing
+                 * either array or admitting/evicting another expert. */
+                if (m0 != 0u) {
+                    if (profile) t = Clock::now();
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    if (profile) reuse_wait_us += us(t);
+                }
+                if (profile) t = Clock::now();
+                const uint32_t fit = m5_strata_fit_wave(
+                    h_strata_top_ids + static_cast<size_t>(m0) * moe_top_k, mc, moe_top_k,
+                    moe_num_experts, strata_pool.total_gpu_slots(), strata_wave_seen);
+                if (fit == 0u) return false;
+                mc = fit;
+                if (profile) plan_us += us(t);
+            }
             while (mc >= 1u) {
                 const size_t sub_mk = static_cast<size_t>(mc) * moe_top_k;
                 strata_eids_tmp.clear();
@@ -2299,18 +2345,30 @@ struct Mistral5Runtime {
                                     static_cast<size_t>(mc) * exp_dim * sizeof(float), e->stream);
                     break;
                 }
+                if (profile) t = Clock::now();
                 const SparkStrataResolveResult rr = strata_pool.resolve_layer_batch(
                     N.strata_layer_idx,
                     strata_eids_tmp.data(),
                     full_local ? mc : 1u,
                     full_local ? moe_top_k : static_cast<uint32_t>(strata_eids_tmp.size()),
                     e->stream);
+                if (profile) resolve_us += us(t);
                 if (rr.status == -10 && mc > 1u) {
+                    if (profile) ++retries;
                     mc = std::max<uint32_t>(1u, mc >> 1u);
                     continue;
                 }
                 if (rr.status != 0 || rr.d_active_ptrs == nullptr) return false;
 
+                if (profile) {
+                    t = Clock::now();
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    dma_wait_us += us(t);
+                    ++waves;
+                    refs += sub_mk;
+                    unique += rr.unique_experts;
+                    max_wave = std::max(max_wave, mc);
+                }
                 const uint8_t* const* d_ptrs = rr.d_active_ptrs;
                 if (any_remote) {
                     if (!ensure_strata_ep_ptrs(sub_mk)) return false;
@@ -2337,6 +2395,7 @@ struct Mistral5Runtime {
                 const int32_t* ids_sub = m5_strata_sc.d_top_ids + static_cast<size_t>(m0) * moe_top_k;
                 const float*   wts_sub = m5_strata_sc.d_top_w   + static_cast<size_t>(m0) * moe_top_k;
 
+                if (profile) t = Clock::now();
                 if (N.strata_layout.is_relu2) {
                     m5_pdl_launch(e->stream, dim3((I_dim + 15u) >> 4u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                         k_m5_strata_mxfp4_w1_relu2_pdl,
@@ -2346,16 +2405,46 @@ struct Mistral5Runtime {
                         k_m5_strata_mxfp4_gu_swiglu_pdl,
                         d_ptrs, N.strata_layout, x_sub, m5_strata_sc.d_act, mc, moe_top_k);
                 }
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    gate_us += us(t);
+                    t = Clock::now();
+                }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 3u) >> 2u, static_cast<unsigned>(sub_mk)), dim3(128u), 0u, pdl,
                     k_m5_strata_mxfp4_down_pdl,
                     d_ptrs, N.strata_layout, m5_strata_sc.d_act, m5_strata_sc.d_down_slots, mc, moe_top_k);
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    down_us += us(t);
+                    t = Clock::now();
+                }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 255u) >> 8u, mc), dim3(256u), 0u, pdl,
                     k_m5_moe_weighted_reduce_pdl,
                     m5_strata_sc.d_down_slots, ids_sub, wts_sub, y_sub, mc, moe_top_k, exp_dim, ep_start, ep_end);
                 e->cur_launches += 3u;
+                if (profile) {
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+                    reduce_us += us(t);
+                }
                 break;
             }
             m0 += mc;
+        }
+        if (profile) {
+            const auto t1 = strata_pool.telemetry();
+            fprintf(stderr, "[mistral5-grouped-profile] layer=%u M=%u cap=%u max_wave=%u waves=%llu retries=%llu "
+                    "refs=%llu unique=%llu hits=%llu misses=%llu prefetch_hits=%llu h2d_bytes=%llu pager_read_bytes=%llu "
+                    "scratch_us=%.1f route_us=%.1f warm_us=%.1f plan_us=%.1f reuse_wait_us=%.1f resolve_host_us=%.1f dma_wait_us=%.1f "
+                    "gate_us=%.1f down_us=%.1f reduce_us=%.1f\n",
+                    N.strata_layer_idx, M, wave_cap, max_wave,
+                    static_cast<unsigned long long>(waves), static_cast<unsigned long long>(retries),
+                    static_cast<unsigned long long>(refs), static_cast<unsigned long long>(unique),
+                    static_cast<unsigned long long>(t1.vram_hits - t0.vram_hits),
+                    static_cast<unsigned long long>(t1.nvme_misses - t0.nvme_misses),
+                    static_cast<unsigned long long>(t1.prefetch_hits - t0.prefetch_hits),
+                    static_cast<unsigned long long>(t1.h2d_bytes - t0.h2d_bytes),
+                    static_cast<unsigned long long>(t1.nvme_read_bytes - t0.nvme_read_bytes),
+                    scratch_us, route_us, warm_us, plan_us, reuse_wait_us, resolve_us, dma_wait_us, gate_us, down_us, reduce_us);
         }
         return true;
     }
@@ -3960,7 +4049,20 @@ struct Mistral5Runtime {
             scfg.num_layers            = static_cast<uint32_t>(pending_strata.size());
             scfg.experts_per_layer     = e_loc_s;
             scfg.top_k                 = moe_top_k;
-            scfg.max_batch_tokens      = bloodengine::spark::mistral5::kM5StrataWaveTokens;
+            strata_experiment_wave = 0u;
+            strata_profile = false;
+            const uint32_t requested_wave = m5_strata_experiment_wave(std::getenv("BE_M5_STRATA_PREFILL_WAVE"));
+            if (requested_wave && tp_ws == 1u && ep_start == 0u && ep_count == moe_num_experts &&
+                moe_top_k <= 65535u / requested_wave) {
+                int dev = -1, integrated = 1;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                    integrated == 0) {
+                    strata_experiment_wave = requested_wave;
+                    strata_profile = be_strata_env_truthy("BE_M5_STRATA_PREFILL_PROFILE");
+                }
+            }
+            scfg.max_batch_tokens      = strata_experiment_wave ? strata_experiment_wave : kM5StrataWaveTokens;
             scfg.max_expert_bytes      = max_exp_b;
             scfg.total_expert_bytes    = tot_exp_b;
             scfg.vram_budget_bytes     = vram_budget_b;
@@ -4013,6 +4115,10 @@ struct Mistral5Runtime {
             strata_prefill_hist.assign(static_cast<size_t>(strata_num_layers) * strata_e_loc, 0u);
             strata_prefill_dirty = false;
             const SparkStrataGpuTelemetry st = strata_pool.telemetry();
+            if (strata_experiment_wave && tp_rank == 0u) {
+                fprintf(stderr, "[mistral5-grouped] wave=%u lifetime=sync profile=%u pool_slots=%u\n",
+                        strata_experiment_wave, strata_profile ? 1u : 0u, st.num_vram_slots);
+            }
             tot_bytes += st.vram_pool_bytes;
             if (tp_rank == 0u) {
                 fprintf(stderr,
@@ -6172,6 +6278,9 @@ struct Mistral5Runtime {
         weight_pool.free_all();
         strata_prefill_hist.clear();
         strata_eids_tmp.clear();
+        strata_wave_seen.clear();
+        strata_experiment_wave = 0u;
+        strata_profile = false;
         strata_enabled = strata_prefill_dirty = false;
         strata_num_layers = strata_e_loc = 0u;
         h_strata_top_cap = strata_ep_ptrs_cap = roce_buf_cap = exl3_grp_x_cap = exl3_grp_i_cap = 0u;
