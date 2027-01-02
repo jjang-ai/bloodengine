@@ -3901,6 +3901,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  bloodengine run --model <path> [flags]    Run native end-to-end GPU inference (standardized docs/CLI-FLAGS.md)")?
     write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
     write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
+    write_line("  bloodengine --version                     Print the release this program was built as")?
     write_line("")?
     write_line("Standardized Runtime Flags (Shared Across Metal, CUDA Spark, and CUDA Blackwell):")?
     write_line("  --model <path>                  Model directory or .gguf file")?
@@ -3983,6 +3984,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             },
             "-h" | "--help" | "help" => {
                 print_help()?
+                0u8
+            },
+            "-V" | "--version" | "version" => {
+                write_line(format_version_line(BLOODENGINE_VERSION))?
                 0u8
             },
             _ => {
