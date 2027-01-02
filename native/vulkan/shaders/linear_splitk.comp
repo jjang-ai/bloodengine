@@ -1,5 +1,5 @@
 #version 450
-// K-parallel + M-tiled (TM=4) GEMV/GEMM for BF16 (K % 8 == 0) and 4-bit affine (gs % 32 == 0).
+// K-parallel + M-tiled (TM=4) GEMV/GEMM for BF16 (K % 8 == 0), 4-bit affine (gs % 32 == 0) and 8-bit affine (gs % 16 == 0).
 // 32 threads cooperate across K per output row (coalesced 16-byte weight loads),
 // 4 rows share a workgroup, and up to 4 tokens reuse each loaded weight in registers.
 // Every (m, n) uses the exact same 32-lane reduction order regardless of M or BE_PREFILL_CHUNK.
@@ -70,6 +70,35 @@ void main() {
             if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
             if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
             if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+        } else if (p.bits == 8u) {
+            uint v = p.gs >> 4u;
+            uint total_v = p.gpr * v;
+            uint row = n * (p.wpr >> 2u);
+            for (uint i = tid; i < total_v; i += 32u) {
+                uvec4 q = w[row + i];
+                vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
+                vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
+                vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
+                vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 qv = vec4((uvec4(q[j]) >> uvec4(0u, 8u, 16u, 24u)) & 255u);
+                    uint o = 4u * i + j;
+                    vec4 a0 = x[xb0 + o];
+                    xq0 = fma(a0, qv, xq0); xs0 += a0;
+                    if (tm_count > 1u) { vec4 a1 = x[xb1 + o]; xq1 = fma(a1, qv, xq1); xs1 += a1; }
+                    if (tm_count > 2u) { vec4 a2 = x[xb2 + o]; xq2 = fma(a2, qv, xq2); xs2 += a2; }
+                    if (tm_count > 3u) { vec4 a3 = x[xb3 + o]; xq3 = fma(a3, qv, xq3); xs3 += a3; }
+                }
+                uint g = i / v;
+                uint gi = n * p.gpr + g;
+                uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                float sc = half_word(s_raw[wi], gi);
+                float bi = half_word(b_raw[wi], gi);
+                acc0 = fma(sc, dot(xq0, vec4(1.0)), acc0); acc0 = fma(bi, dot(xs0, vec4(1.0)), acc0);
+                if (tm_count > 1u) { acc1 = fma(sc, dot(xq1, vec4(1.0)), acc1); acc1 = fma(bi, dot(xs1, vec4(1.0)), acc1); }
+                if (tm_count > 2u) { acc2 = fma(sc, dot(xq2, vec4(1.0)), acc2); acc2 = fma(bi, dot(xs2, vec4(1.0)), acc2); }
+                if (tm_count > 3u) { acc3 = fma(sc, dot(xq3, vec4(1.0)), acc3); acc3 = fma(bi, dot(xs3, vec4(1.0)), acc3); }
+            }
         } else {
             uint v = p.gs >> 5u;
             uint total_v = p.gpr * v;

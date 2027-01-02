@@ -479,6 +479,9 @@ int main() {
         linear(t, FMT_AFFINE, 4, 1, 67, 192, 64);
         linear(t, FMT_BF16, 0, 1, 67, 520, 0);
         linear(t, FMT_AFFINE, 4, 1, 67, 1088, 64);
+        linear(t, FMT_AFFINE, 8, 1, 67, 192, 32);    /* the layout Q8_0 files are loaded into */
+        linear(t, FMT_AFFINE, 8, 7, 67, 320, 32);
+        linear(t, FMT_AFFINE, 8, 5, 67, 192, 16);
         linear(t, FMT_BF16, 0, 5, 67, 136, 0);       /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */
