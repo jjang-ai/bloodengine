@@ -8038,6 +8038,19 @@ struct MetalMatrix {
     uint32_t fp8_bits_param() const { return bits | (is_fp8_e5m2 ? 0x80000000u : 0u); }
 };
 
+/* With mapped weights (the default on Macs up to 24 GiB) `w` is the whole read-only file and the matrix starts at
+ * `w_off`. Code that moves rows or joins matrices needs the matrix alone, in memory it may write to. */
+static bool mtl_own_matrix(id<MTLDevice> dev, MetalMatrix& m) {
+    if (!m.w) return false;
+    if (!m.is_mmap && m.w_off == 0u) return true;
+    const size_t n = m.w_byte_len();
+    id<MTLBuffer> own = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (!own) return false;
+    memcpy([own contents], (const uint8_t*)[m.w contents] + m.w_off, n);
+    m.w = own; m.w_off = 0u; m.w_len = n; m.is_mmap = false;
+    return true;
+}
+
 static inline uint64_t be_mtl_fnv1a_bytes(const void* ptr, size_t n) {
     if (!ptr || n == 0u) return 0ULL;
     const uint8_t* b = (const uint8_t*)ptr;
@@ -9288,6 +9301,59 @@ struct MetalLayer {
     uint32_t kv_ring_mask = be_swa::kLinearRingMask;
     inline uint32_t kv_seq_cap(uint32_t max_seq) const { return be_swa::effective_seq_cap(kv_ring_len, max_seq); }
 };
+
+/* GGUF MXFP4 experts (blocks of 17 bytes: one scale, then weight j in the low and weight j + 16 in the high half of
+ * byte j) -> the separate scales and weights in order that the FP4 expert kernels read (kind 17). Changes nothing and
+ * returns false when the experts are in another format. */
+static bool mtl_split_gguf_mxfp4_experts(id<MTLDevice> dev, MetalLayer& ly, uint32_t n_exp, uint32_t k_dim, uint64_t& tot_bytes)
+{
+    const uint32_t inter = ly.moe_inter;
+    if (ly.moe_kind != 19u || ly.moe_bits != 39u || ly.moe_dn_kind != 19u || ly.moe_dn_bits != 39u ||
+        !ly.moe_gq || !ly.moe_uq || !ly.moe_dq || (k_dim & 31u) != 0u || (inter & 31u) != 0u) return false;
+    auto split = [&](id<MTLBuffer> src, NSUInteger off, uint32_t rows, uint32_t cols,
+                     __strong id<MTLBuffer>& w_o, __strong id<MTLBuffer>& s_o) -> bool {
+        const size_t blocks = (size_t)n_exp * rows * (cols >> 5u);
+        if ([src length] < off + blocks * 17u) return false;
+        w_o = [dev newBufferWithLength:blocks * 16u options:MTLResourceStorageModeShared];
+        s_o = [dev newBufferWithLength:blocks options:MTLResourceStorageModeShared];
+        if (!w_o || !s_o) return false;
+        const uint8_t* b = (const uint8_t*)[src contents] + off;
+        uint8_t* w = (uint8_t*)[w_o contents];
+        uint8_t* sc = (uint8_t*)[s_o contents];
+        for (size_t q = 0u; q < blocks; ++q, b += 17u, w += 16u) {
+            sc[q] = b[0];
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint8_t a0 = b[1u + 2u * j], a1 = b[2u + 2u * j];
+                w[j]      = (uint8_t)((a0 & 15u) | ((a1 & 15u) << 4u));
+                w[8u + j] = (uint8_t)((a0 >> 4u) | (a1 & 0xF0u));
+            }
+        }
+        return true;
+    };
+    id<MTLBuffer> gw = nil, gs = nil, uw = nil, us = nil, dw = nil, ds = nil;
+    if (!split(ly.moe_gq, ly.moe_gq_off, inter, k_dim, gw, gs) ||
+        !split(ly.moe_uq, ly.moe_uq_off, inter, k_dim, uw, us) ||
+        !split(ly.moe_dq, ly.moe_dq_off, k_dim, inter, dw, ds)) return false;
+    auto ones = [&]() -> id<MTLBuffer> {
+        id<MTLBuffer> o = [dev newBufferWithLength:(size_t)n_exp * 4u options:MTLResourceStorageModeShared];
+        if (!o) return nil;
+        for (uint32_t e = 0u; e < n_exp; ++e) ((float*)[o contents])[e] = 1.0f;
+        return o;
+    };
+    id<MTLBuffer> gg = ones(), ug = ones(), dg = ones();
+    if (!gg || !ug || !dg) return false;
+    ly.moe_gq = gw; ly.moe_gq_off = 0u; ly.moe_gq_len = [gw length]; ly.moe_gq_mmap = false; ly.moe_gs_b = gs;
+    ly.moe_uq = uw; ly.moe_uq_off = 0u; ly.moe_uq_len = [uw length]; ly.moe_uq_mmap = false; ly.moe_us_b = us;
+    ly.moe_dq = dw; ly.moe_dq_off = 0u; ly.moe_dq_len = [dw length]; ly.moe_dq_mmap = false; ly.moe_ds_b = ds;
+    ly.moe_g_gm = gg; ly.moe_u_gm = ug; ly.moe_d_gm = dg;
+    ly.moe_kind = 17; ly.moe_dn_kind = 17;
+    ly.moe_bits = 0u; ly.moe_dn_bits = 0u;
+    ly.moe_gs = 32u; ly.moe_dn_gs = 32u;
+    ly.moe_gu_wpr = k_dim >> 3u; ly.moe_dn_wpr = inter >> 3u;
+    ly.moe_gu_bsz_row = 0u; ly.moe_dn_bsz_row = 0u;
+    tot_bytes += (uint64_t)n_exp * 12u;
+    return true;
+}
 
 #include "metal_exl3.h"
 #include "metal_gguf_fp4.h"
@@ -15515,6 +15581,7 @@ static int be_metal_run_nemochonk(
                 /* Permute GGUF [R, H, dim] -> [H, R, dim] rows ONCE at load time to eliminate 96 runtime reorders/tok! */
                 auto reorder_mat_rh_hr = [&](MetalMatrix& mat, uint32_t H_n, uint32_t R_n, uint32_t d_n) -> bool {
                     if (!mat.w || mat.s || mat.b || mat.bias || mat.N != H_n * R_n * d_n) return false;
+                    if (!mtl_own_matrix(dev, mat)) return false;
                     const size_t total_b = [mat.w length];
                     if (total_b == 0u || (total_b % mat.N) != 0u) return false;
                     const size_t rb = total_b / mat.N;
@@ -15543,6 +15610,9 @@ static int be_metal_run_nemochonk(
                             ms[i]->s != nil || ms[i]->b != nil || ms[i]->bias != nil) {
                             can_cat = false; break;
                         }
+                    }
+                    for (int i = 0; i < 6 && can_cat; ++i) {
+                        can_cat = mtl_own_matrix(dev, *ms[i]);
                         sum_b += [ms[i]->w length]; sum_n += ms[i]->N;
                     }
                     if (can_cat && sum_b > 0u) {
@@ -15557,7 +15627,7 @@ static int be_metal_run_nemochonk(
                             }
                             bk.gdp_qkvgbd = *ms[0];
                             bk.gdp_qkvgbd.N = sum_n;
-                            bk.gdp_qkvgbd.w = cat_b;
+                            bk.gdp_qkvgbd.w = cat_b; bk.gdp_qkvgbd.w_len = sum_b;
                             for (int i = 0; i < 6; ++i) ms[i]->w = nil; /* release individual buffers (0 extra RAM!) */
                         }
                     }
@@ -15705,6 +15775,9 @@ static int be_metal_run_nemochonk(
                             ds[i]->s != nil || ds[i]->b != nil || ds[i]->bias != nil) {
                             ok4 = false; break;
                         }
+                    }
+                    for (int i = 0; i < 4 && ok4; ++i) {
+                        ok4 = mtl_own_matrix(dev, *ds[i]);
                         sb4 += [ds[i]->w length]; sn4 += ds[i]->N;
                     }
                     if (ok4 && sb4 > 0u) {
@@ -15716,7 +15789,7 @@ static int be_metal_run_nemochonk(
                                 memcpy(dst + ob, [ds[i]->w contents], lb);
                                 ob += lb;
                             }
-                            bk.dsa_qkvi = *ds[0]; bk.dsa_qkvi.N = sn4; bk.dsa_qkvi.w = cb4;
+                            bk.dsa_qkvi = *ds[0]; bk.dsa_qkvi.N = sn4; bk.dsa_qkvi.w = cb4; bk.dsa_qkvi.w_len = sb4;
                             for (int i = 0; i < 4; ++i) ds[i]->w = nil;
                         }
                     }
@@ -15951,6 +16024,9 @@ static int be_metal_run_nemochonk(
                         ds[i]->s != nil || ds[i]->b != nil || ds[i]->bias != nil) {
                         ok4 = false; break;
                     }
+                }
+                for (int i = 0; i < 4 && ok4; ++i) {
+                    ok4 = mtl_own_matrix(dev, *ds[i]);
                     sb4 += [ds[i]->w length]; sn4 += ds[i]->N;
                 }
                 if (ok4 && sb4 > 0u) {
@@ -15958,7 +16034,7 @@ static int be_metal_run_nemochonk(
                     if (cb4) {
                         uint8_t* dst = (uint8_t*)[cb4 contents]; size_t ob = 0u;
                         for (int i = 0; i < 4; ++i) { size_t lb = [ds[i]->w length]; memcpy(dst + ob, [ds[i]->w contents], lb); ob += lb; }
-                        bk.dsa_qkvi = *ds[0]; bk.dsa_qkvi.N = sn4; bk.dsa_qkvi.w = cb4;
+                        bk.dsa_qkvi = *ds[0]; bk.dsa_qkvi.N = sn4; bk.dsa_qkvi.w = cb4; bk.dsa_qkvi.w_len = sb4;
                         for (int i = 0; i < 4; ++i) ds[i]->w = nil;
                     }
                 }
@@ -17761,7 +17837,8 @@ static int be_metal_run_nemochonk(
             id<MTLCommandBuffer> dcb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> denc = [dcb computeCommandEncoder];
             if (pos >= 2u && mtp_kv_pos + 1u < pos && mtp_hist_len >= pos) {
-                const uint32_t sync_chunk = std::min<uint32_t>(max_m, 256u);
+                /* Only steps of up to 8 rows know GGUF experts; longer ones read MXFP4 buffers such a file doesn't have. */
+                const uint32_t sync_chunk = std::min<uint32_t>(max_m, mtp.blk.moe_fmt == 4u ? 8u : 256u);
                 while (mtp_kv_pos + 1u < pos) {
                     uint32_t ch = std::min<uint32_t>((pos - 1u) - mtp_kv_pos, sync_chunk);
                     memcpy([b_mtp_tok contents], mtp_hist_ids.data() + mtp_kv_pos + 1u, (size_t)ch * 4u);
@@ -21097,8 +21174,11 @@ kernel void be_m5_nax_bf16_coop(
             {
                 const bool want_hf_gguf =
                     (arch == "hy_v4_flash" || arch == "hy41" || arch == "ernie5_5_moe" ||
-                     arch == "glm5-next" || arch == "glm5_next" || arch == "qwen4exp" ||
-                     arch == "gemma4" || arch == "stego" ||
+                     arch == "glm5-next" || arch == "glm5_next" || arch == "stego" ||
+                     /* With llama.cpp's tensor names these two stay with the GGUF loader, also when a config.json lies
+                      * beside the file: the aliases below leave out most of their tensors. */
+                     ((arch == "qwen4exp" || arch == "gemma4") &&
+                      !ts.count("blk.0.attn_norm.weight") && !ts.count("blk.0.hc_attn_norm.weight")) ||
                      ts.count("model.layers.0.input_layernorm.weight") > 0u);
                 if (want_hf_gguf) {
                     if (gstr.count("general.config_json") && !gstr["general.config_json"].empty()) {
@@ -21530,6 +21610,10 @@ kernel void be_m5_nax_bf16_coop(
                 if (gf64.count(arch + ".attn_logit_softcapping")) attn_softcap = (float)gf64[arch + ".attn_logit_softcapping"];
                 if (gf64.count(arch + ".final_logit_softcapping")) final_softcap = (float)gf64[arch + ".final_logit_softcapping"];
                 if (is_gguf_gemma4) {
+                    if (ts.count("per_layer_token_embd.weight")) {
+                        fprintf(stderr, "FATAL: Gemma 4 E2B and E4B GGUF files can't be read yet (their embeddings for each layer would be left out); use the MLX or safetensors files\n");
+                        return 1;
+                    }
                     direct_attn_scale = 1.0f;
                     uint32_t hr = g4_global_hd >> 1u;
                     if (hr > 0u) {
@@ -21596,6 +21680,33 @@ kernel void be_m5_nax_bf16_coop(
                     gguf_rope_inv = [dev newBufferWithLength:(size_t)half_r * 4u options:MTLResourceStorageModeShared];
                     float* rip = (float*)[gguf_rope_inv contents];
                     for (uint32_t p = 0u; p < half_r; ++p) rip[p] = (float)(pow((double)theta, -(double)(2u * p) / (double)rope_dim) / g_rfac);
+                }
+                /* Llama 3.1 and later: the converter writes the model's rope scaling as one divisor for each rotary pair.
+                 * Phi 3 and 4 keep two such tables, for chats up to the original context and beyond it.
+                 * An unusable table is left out as a whole. */
+                const uint64_t g_orig_ctx = gu64.count(arch + ".rope.scaling.original_context_length") ? gu64[arch + ".rope.scaling.original_context_length"] : 0ULL;
+                const std::string rf_name = !ts.count("rope_factors_long.weight") ? "rope_freqs.weight"
+                    : (g_orig_ctx > 0ULL && max_seq > g_orig_ctx) ? "rope_factors_long.weight" : "rope_factors_short.weight";
+                if (!is_gguf_gemma && g_rtype != "yarn" && rope_dim >= 2u && ts.count(rf_name)) {
+                    const auto& rft = ts.at(rf_name);
+                    const uint32_t half_r = rope_dim >> 1u;
+                    const size_t el = rft.dtype == "F32" ? 4u : (rft.dtype == "F16" || rft.dtype == "BF16") ? 2u : 0u;
+                    std::vector<uint8_t> rfb(rft.len);
+                    if (el != 0u && rft.len == (uint64_t)half_r * el && g_mtl_fds.read_at(rft.file, rft.off, rfb.data(), rft.len)) {
+                        const double scale = (g_rtype == "linear" && g_rfac > 1.0001) ? g_rfac : 1.0;
+                        std::vector<float> inv(half_r);
+                        bool good = true;
+                        for (uint32_t p = 0u; p < half_r; ++p) {
+                            const double div = (double)mtl_elem_to_f32(rfb.data(), rft.dtype, p);
+                            inv[p] = (float)(pow((double)theta, -(double)(2u * p) / (double)rope_dim) / (div * scale));
+                            good = good && div > 0.0 && std::isfinite(inv[p]) && inv[p] > 0.0f;
+                        }
+                        if (good) {
+                            gguf_rope_inv = [dev newBufferWithBytes:inv.data() length:(size_t)half_r * 4u options:MTLResourceStorageModeShared];
+                            const double af = gf64.count(arch + ".rope.scaling.attn_factor") ? gf64[arch + ".rope.scaling.attn_factor"] : 0.0;
+                            if (rf_name != "rope_freqs.weight" && af > 0.0) gguf_rope_mscale = (float)af;
+                        }
+                    }
                 }
             }
             /* PR #50: GGUF converters for these families store Q and K rows with paired rotary halves interleaved;
@@ -21717,6 +21828,8 @@ kernel void be_m5_nax_bf16_coop(
                     ly.rope_inv = gguf_rope_inv;
                     ly.rope_mscale = gguf_rope_mscale;
                 }
+                /* gpt-oss: every other layer sees the whole chat, starting with the second. The file doesn't say so. */
+                if (!is_mtp_ly && is_arch({ "gpt-oss", "gptoss", "gpt_oss" }) && (li & 1u) != 0u) ly.window = 0u;
                 if (is_gguf_qwen4 && hc_count > 0u) {
                     load_gguf_hc_block(lp + ".hc_attn_norm.weight", lp + ".hc_attn_down_inject",
                                        lp + ".hc_attn_down", lp + ".hc_attn_up", lp + ".hc_attn_inject", true, ly.hc_attn);
@@ -22148,10 +22261,12 @@ kernel void be_m5_nax_bf16_coop(
                         ly.moe_router.w_off = 0u; ly.moe_router.w_len = (size_t)num_experts * H * 2u; ly.moe_router.is_mmap = false;
                     }
                     ly.expert_bias = load_vec_f32_mtl(dev, ts, lp + ".exp_probs_b.bias", tot_bytes);
-                    if (!ly.expert_bias) ly.expert_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_gate_inp.bias", tot_bytes);
-                    ly.moe_use_sigmoid = (g_gate_fn == 2u) || (ly.expert_bias != nil) || (arch == "lfm2moe");
-                    const auto& de_t = ts.at(lp + ".ffn_down_exps.weight");
                     const bool is_gg_gptoss = (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss");
+                    /* gpt-oss: ffn_gate_inp.bias belongs to the router's own sum, which moe_router.bias adds already; the
+                     * shares are a softmax. Taking it for a balancing bias added it twice and turned on the sigmoid. */
+                    if (!ly.expert_bias && !is_gg_gptoss) ly.expert_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_gate_inp.bias", tot_bytes);
+                    ly.moe_use_sigmoid = !is_gg_gptoss && ((g_gate_fn == 2u) || (ly.expert_bias != nil) || (arch == "lfm2moe"));
+                    const auto& de_t = ts.at(lp + ".ffn_down_exps.weight");
                     auto load_gguf_moe_blob = [&](const TensorInfo& t, NSUInteger& out_off, size_t& out_len, bool& out_mmap) -> id<MTLBuffer> {
                         out_len = (size_t)t.len;
                         if (id<MTLBuffer> mb = load_mtl_buf_mmap(dev, t.file, t.off, t.len, tot_bytes, out_off, out_mmap)) {
@@ -22299,6 +22414,14 @@ kernel void be_m5_nax_bf16_coop(
                         }
                     }
                     if (ts.count(lp + ".ffn_down_exps.bias")) ly.moe_d_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_down_exps.bias", tot_bytes);
+                    /* The kernels for GGUF experts in memory add no biases. MXFP4 (every gpt-oss file) is taken apart into
+                     * scales and weights, as the safetensors loader has them; those kernels do. */
+                    if (!ly.moe_offloaded && (ly.moe_g_bias || ly.moe_u_bias || ly.moe_d_bias)) {
+                        if (!mtl_split_gguf_mxfp4_experts(dev, ly, num_experts, H, tot_bytes)) {
+                            fprintf(stderr, "FATAL: %s: experts with biases can only be read in MXFP4 from a GGUF file\n", lp.c_str());
+                            return false;
+                        }
+                    }
                     if (ts.count(lp + ".ffn_gate_shexp.weight")) {
                         uint32_t sh_i = g_sh_inter ? g_sh_inter : (uint32_t)ts.at(lp + ".ffn_gate_shexp.weight").shape[0];
                         ly.has_shared_expert = true;
