@@ -55,6 +55,21 @@ def bundled_bin_dir() -> Path:
     return Path(__file__).resolve().parent / "_bin"
 
 
+# The pip launchers that ran so far, for the program this one starts on Windows.
+LAUNCHERS = "BLOODENGINE_PIP_LAUNCHERS"
+
+
+def _launchers() -> list[str]:
+    """On Windows pip's launcher is a real .exe that starts this file. Running one again, this one or that of
+    another Python environment on PATH, would go on without end."""
+    earlier = os.environ.get(LAUNCHERS, "").split(os.pathsep)
+    return [x for x in earlier if x] + [_without_exe(Path(sys.argv[0]).resolve())]
+
+
+def _without_exe(path: Path) -> str:
+    return os.path.normcase(str(path.with_suffix("") if path.suffix.lower() == ".exe" else path))
+
+
 def find_binary() -> Path | None:
     exe = "bloodengine.exe" if platform.system() == "Windows" else "bloodengine"
     candidates = [
@@ -65,11 +80,14 @@ def find_binary() -> Path | None:
         if c.is_file() and _is_native_executable(c):
             _ensure_executable(c)
             return c
-    on_path = shutil.which(exe)
-    if on_path:
-        resolved = Path(on_path).resolve()
-        if _is_native_executable(resolved):
-            return resolved
+    search = os.environ.get("PATH", os.defpath)
+    for folder in search.split(os.pathsep) if search else []:
+        # An empty entry means the current directory, as in a shell.
+        on_path = shutil.which(exe, path=folder or os.curdir)
+        if on_path:
+            resolved = Path(on_path).resolve()
+            if _is_native_executable(resolved) and _without_exe(resolved) not in _launchers():
+                return resolved
     return None
 
 
@@ -122,6 +140,22 @@ def resolve_tag(version: str | None) -> str:
     return RELEASE_TAG_DEFAULT
 
 
+USAGE = """Usage: bloodengine install-backend [BACKEND] [VERSION]
+
+Downloads a prebuilt engine into ~/.bloodengine and checks it.
+
+BACKEND: auto (default), metal, vulkan, cuda-spark or cuda-blackwell
+VERSION: a release such as v0.1.0-beta.5; the newest one if left out"""
+
+
+def _no_download_message(tarball: str) -> str:
+    how = ("irm https://bloodengine.ai/install.ps1 | iex" if platform.system() == "Windows"
+           else "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --from-source")
+    return (f"There is no download named {tarball}.\n"
+            f"  Build from source : {how}\n"
+            "  Guide             : https://bloodengine.ai/install.md")
+
+
 def install_backend(backend: str = "auto", version: str | None = None) -> Path:
     """Download and verify the matching GitHub Release tarball into ~/.bloodengine."""
     chosen = detect_backend() if backend == "auto" else backend
@@ -146,12 +180,9 @@ def install_backend(backend: str = "auto", version: str | None = None) -> Path:
         try:
             urllib.request.urlretrieve(url, archive_path)
         except urllib.error.URLError as exc:
-            raise RuntimeError(
-                f"Could not download {url}: {exc}\n"
-                f"If prebuilt binaries for {slug} are not published yet for {tag}, "
-                "follow https://bloodengine.ai/install.md or run: "
-                "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --from-source"
-            ) from exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                raise RuntimeError(_no_download_message(tarball)) from exc
+            raise RuntimeError(f"Could not download {url}: {exc}\n  Guide: https://bloodengine.ai/install.md") from exc
 
         # Verify SHA256SUMS.txt if present on release
         try:
@@ -207,6 +238,7 @@ def run_doctor() -> int:
         bundled = bundled_bin_dir()
         if (bundled / "metallib").is_dir():
             env.setdefault("BLOODENGINE_AOT_DIR", str(bundled / "metallib"))
+        env[LAUNCHERS] = os.pathsep.join(_launchers())
         return subprocess.call([str(binary), "discover"], env=env)
     return 0
 
@@ -214,6 +246,9 @@ def run_doctor() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "install-backend":
+        if any(a in ("-h", "--help") for a in args[1:]):
+            print(USAGE)
+            return 0
         backend = args[1] if len(args) > 1 else "auto"
         ver = args[2] if len(args) > 2 else None
         try:
@@ -243,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         for sig in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these, and the engine would inherit that
             signal.signal(sig, signal.SIG_DFL)
         os.execve(str(binary), [str(binary), *args], env)  # become the engine: a stop signal to this process reaches it
+    env[LAUNCHERS] = os.pathsep.join(_launchers())
     return subprocess.call([str(binary), *args], env=env)
 
 
