@@ -18,15 +18,15 @@ static void kv_int(Bytes& out, const std::string& k, uint32_t v) {
 static void kv_real(Bytes& out, const std::string& k, float v) {
     str(out, k); put(out, 6, 4); uint32_t raw; std::memcpy(&raw, &v, 4); put(out, raw, 4);
 }
-static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false, uint32_t ty = 8) {
+static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false, uint32_t ty = 8, const std::string& arch = "qwen3") {
     Bytes out;
     put(out, 0x46554747u, 4); put(out, 3, 4); put(out, overlap ? 2 : 1, 8); put(out, 12, 8);
-    str(out, "general.architecture"); put(out, 8, 4); str(out, "qwen3");
+    str(out, "general.architecture"); put(out, 8, 4); str(out, arch);
     kv_int(out, "general.file_type", file_type); kv_int(out, "general.alignment", alignment);
-    kv_int(out, "qwen3.embedding_length", 32); kv_int(out, "qwen3.block_count", 1);
-    kv_int(out, "qwen3.attention.head_count", 1); kv_int(out, "qwen3.attention.head_count_kv", 1);
-    kv_int(out, "qwen3.feed_forward_length", 64); kv_int(out, "qwen3.context_length", 128);
-    kv_real(out, "qwen3.attention.layer_norm_rms_epsilon", 0.000001f); kv_real(out, "qwen3.rope.freq_base", 10000.0f);
+    kv_int(out, arch + ".embedding_length", 32); kv_int(out, arch + ".block_count", 1);
+    kv_int(out, arch + ".attention.head_count", 1); kv_int(out, arch + ".attention.head_count_kv", 1);
+    kv_int(out, arch + ".feed_forward_length", 64); kv_int(out, arch + ".context_length", 128);
+    kv_real(out, arch + ".attention.layer_norm_rms_epsilon", 0.000001f); kv_real(out, arch + ".rope.freq_base", 10000.0f);
     // Skip a real-shaped tokenizer string array without allocating its values.
     str(out, "tokenizer.ggml.tokens"); put(out, 9, 4); put(out, 8, 4); put(out, 2, 8); str(out, "a"); str(out, "b");
     str(out, "token_embd.weight"); put(out, 2, 4); put(out, width, 8); put(out, 1, 8);
@@ -159,6 +159,16 @@ int main(int argc, char** argv) {
     require(rejects(fixture(32, 15, 256, false, 6)), "Q5_0 accepted in Q4_K_M file");
     require(rejects(fixture(32, 8, 32, true, 6)), "overlapping Q5_0 blocks accepted");
     Bytes q50cut=q50; q50cut.pop_back(); require(rejects(q50cut), "truncated Q5_0 block");
+    write(fixture(32,7,32,false,8,"qwen2"));
+    {
+        GgufDenseModel file(path);
+        const Tensor* t=file.find("model.embed_tokens.weight");
+        require(t && t->dtype=="Q8_0","Qwen2 Q8_0 accepted");
+        const Json* model=file.config().get("model_type");
+        require(model && model->str=="qwen2","Qwen2 architecture mapping");
+    }
+    require(rejects(fixture(32,15,256,false,12,"qwen2")), "unvalidated Qwen2 Q4_K_M accepted");
+    require(rejects(fixture(32,7,32,false,8,"qwen2moe")), "unknown Qwen2 MoE accepted");
     uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
     float ks[16], kb[16];
     q4[1] = 0x7c; q6[209] = 0x7c;

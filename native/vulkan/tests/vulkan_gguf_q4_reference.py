@@ -6,9 +6,9 @@ from vulkan_gguf_q4_live import SHA256, DECODE_IDS, DECODE_PROMPT
 args=argparse.ArgumentParser(description=__doc__)
 args.add_argument("--model",type=pathlib.Path,required=True)
 args.add_argument("--output",type=pathlib.Path,required=True)
-args.add_argument("--q50",action="store_true",help="use official Qwen3-4B Q5_0 with the same forced prefixes")
-args.add_argument("--q6-only",action="store_true",help="use the official Qwen3-4B Q6_K file on the same forced prefixes")
+args.add_argument("--q6-only",action="store_true",help="use official Q6_K")
 args.add_argument("--q5",action="store_true",help="use the official Qwen3-4B Q5_K_M file on the same forced prefixes")
+args.add_argument("--q50",action="store_true",help="use official Q5_0")
 args.add_argument("--single-token",action="store_true",help="reference for the first standard one-token prompt")
 cfg=args.parse_args()
 model=cfg.model

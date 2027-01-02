@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synthetic mixed Q4_K/Q6_K or Q5_K/Q6_K or Q5_0/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
+"""Synthetic mixed Q4_K/Q6_K, Q5_K/Q6_K, Q5_0/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q5 | --q6-only | --q50]
+python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q5|--q6-only|--q50]
 """
 import ctypes as C
 import os
@@ -134,7 +134,7 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
 
 
 def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("--q5", "--q6-only", "--q50")):
+    if len(sys.argv) not in (2,3) or (len(sys.argv)==3 and sys.argv[2] not in ("--q5","--q6-only","--q50")):
         raise SystemExit(__doc__)
     q5 = "--q5" in sys.argv[2:]
     q6_only = "--q6-only" in sys.argv[2:]

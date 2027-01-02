@@ -243,7 +243,7 @@ Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K
         const uint64_t block = q8 || q50 ? 32 : 256;
         if (ws[1] != K || K % block != 0u) refuse(base + ": GGUF quantization needs complete blocks");
         m.fmt = FMT_AFFINE;
-        m.bits = q8 ? 8 : q50 ? 5 : q4 ? 4 : q5 ? 5 : 6;
+        m.bits = q8 ? 8 : (q50 || q5) ? 5 : q4 ? 4 : 6;
         src.gguf_type = q8 ? 8 : q50 ? 6 : q4 ? 12 : q5 ? 13 : 14;
         m.gs = q8 || q50 || q4 || q5 ? 32 : 16;
         m.wpr = static_cast<uint32_t>(K * m.bits / 32);
