@@ -3272,6 +3272,11 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
     } else {
         state.config.chat_template.clone()
     }
+    let nt_syn = resolve_reasoning_syntax_with_stamp(
+        state.config.reasoning_parser_stamp,
+        state.config.model_arch,
+        model,
+    )
     let r = state.render_memo.render_incremental(fam, messages, [], ChatRenderOptions {
         add_generation_prompt: add_gen,
         enable_thinking: enable_think,
@@ -3279,15 +3284,11 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
         utility_task: false,
         drop_thinking_with_context_count: 1u32,
         gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tpl),
+        one_break_after_thought: one_break_after_thought_for(nt_syn),
     })
     let rendered = r.prompt.clone()
     let prefix_hex = r.prefix_sha256_hex.clone()
     if add_gen && (!enable_think || effort == .None) {
-        let nt_syn = resolve_reasoning_syntax_with_stamp(
-            state.config.reasoning_parser_stamp,
-            state.config.model_arch,
-            model,
-        )
         let with_pf = apply_no_think_assistant_prefill(rendered, nt_syn)
         if with_pf.len() != rendered.len() {
             rendered = with_pf

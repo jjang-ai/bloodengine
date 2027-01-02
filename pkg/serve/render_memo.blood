@@ -280,6 +280,14 @@ pub struct ChatRenderOptions {
     /// Gemma 4 without thinking: the larger models open their reply with an empty thought channel, E2B and E4B with
     /// nothing (they think in plain words behind one). `gemma4_template_closes_thought` reads it from the template.
     pub gemma4_closed_thought: bool = false,
+    /// One line end behind `</think>` in the ChatML and MiniCPM forms, as StepFun and SmolLM3 have it, in place of
+    /// the blank line of Qwen3, Qwen3.5 and MiniCPM5. `one_break_after_thought_for` reads it from the syntax.
+    pub one_break_after_thought: bool = false,
+}
+
+/// Whether a model with this reasoning syntax writes one line end behind `</think>`, not a blank line.
+pub fn one_break_after_thought_for(syntax: ReasoningSyntax) -> bool {
+    syntax != .Qwen3Think && syntax != .MiniCPM5 && syntax != .Disabled
 }
 
 /// Whether the chat template of a Gemma 4 model writes the empty thought channel when thinking is off.
@@ -301,6 +309,7 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         tool_choice_directive: opts.tool_choice_directive.clone(),
         schema_reply: opts.schema_reply,
         gemma4_closed_thought: opts.gemma4_closed_thought,
+        one_break_after_thought: opts.one_break_after_thought,
     }
 }
 
@@ -1804,6 +1813,7 @@ priv fn render_single_turn(
     family: ChatTemplateFamily,
     msg: ChatMessage,
     keep_thinking: bool,
+    one_break: bool,
 ) -> str {
     let body = render_message_body(msg, family)
     let think_text = if keep_thinking && !msg.reasoning_content.is_empty() {
@@ -1898,7 +1908,7 @@ priv fn render_single_turn(
                 if !think_text.is_empty() && msg.role == "assistant" {
                     out.push("<think>\n")
                     out.push(think_text)
-                    out.push("\n</think>\n")
+                    out.push(if one_break { "\n</think>\n" } else { "\n</think>\n\n" })
                 }
                 out.push(body)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
@@ -1968,7 +1978,7 @@ priv fn render_single_turn(
                 if !think_text.is_empty() && msg.role == "assistant" {
                     out.push("<think>\n")
                     out.push(think_text)
-                    out.push("\n</think>\n")
+                    out.push(if one_break { "\n</think>\n" } else { "\n</think>\n\n" })
                 }
                 out.push(body)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
@@ -2000,7 +2010,7 @@ priv fn render_single_turn(
                 if !think_text.is_empty() && msg.role == "assistant" {
                     out.push("<think>\n")
                     out.push(think_text)
-                    out.push("\n</think>\n")
+                    out.push(if one_break { "\n</think>\n" } else { "\n</think>\n\n" })
                 }
                 out.push(body)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
@@ -2757,7 +2767,9 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             if eff_think {
                 base.push("<think>\n")
             } else if opts.utility_task {
-                base.push("<think>\n\n</think>\n")
+                // MiMo isn't one of the forms with a blank line.
+                let one_break = family == .MiMo || opts.one_break_after_thought
+                base.push(if one_break { "<think>\n\n</think>\n" } else { "<think>\n\n</think>\n\n" })
             }
             (base, strip_off)
         },
@@ -3113,7 +3125,7 @@ pub fn render_completed_conversation_prefix(
     let keep_flags = compute_keep_thinking_flags(family, folded, eff_opts)
     let i: u64 = 0u64
     while i < folded.len() {
-        out.push(render_single_turn(family, folded[i], keep_flags[i]))
+        out.push(render_single_turn(family, folded[i], keep_flags[i], eff_opts.one_break_after_thought))
         i += 1u64
     }
     out
@@ -3154,6 +3166,7 @@ pub fn RenderMemoCache.render_incremental(
     } else {
         "${family}|${eff_opts.enable_thinking}|${eff_opts.reasoning_effort}|${eff_opts.utility_task}|tc=${eff_opts.tool_choice_directive}|"
     }
+    if eff_opts.one_break_after_thought { fam_tag.push("one-break|") }
     sha.update(std.bytes.of_str(fam_tag))
     sha.update(std.bytes.of_str(preamble))
     fnv = fnv1a_extend(fnv, std.bytes.of_str(fam_tag))
@@ -3226,7 +3239,7 @@ pub fn RenderMemoCache.render_incremental(
     // Render ONLY the new trailing turns (`O(new_turn)`)!
     let k = matched_turns
     while k < total_turns {
-        rendered.push(render_single_turn(family, folded[k], keep_flags[k]))
+        rendered.push(render_single_turn(family, folded[k], keep_flags[k], eff_opts.one_break_after_thought))
         let end_off = rendered.len().to_u32()
         turn_ends.push(end_off)
         if k == 0u64 && folded[0].role == "system" {

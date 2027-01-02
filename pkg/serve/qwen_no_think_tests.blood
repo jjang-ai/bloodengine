@@ -1,0 +1,61 @@
+namespace bloodengine.serve
+
+// Expected texts: each maker's own chat template (Qwen3-0.6B, Qwen3.5-4B, MiniCPM5-1B, SmolLM3-3B, StepFun 3.5) run in
+// Python's Jinja.
+test "the empty thinking block ends the way each maker's template ends it" {
+    let hi = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}"
+    let head = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    for arch in ["qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe", "minicpm5"] {
+        assert rendered_chat(arch, hi) == "${head}<think>\n\n</think>\n\n"
+    }
+    assert rendered_chat("smollm3", hi) == "${head}<think>\n\n</think>\n"
+    // Shares Qwen's reasoning syntax, not its form.
+    assert rendered_chat("bailing_moe", hi).ends_with("<role>ASSISTANT</role><think>\n\n</think>\n")
+    assert rendered_chat("nemotron_h", hi).ends_with("<|im_start|>assistant\n<think></think>")
+    // With thinking on nothing changes.
+    assert rendered_chat("qwen3", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}") == "${head}<think>\n"
+}
+
+test "earlier thinking is followed by a blank line for Qwen3 and by one line end for StepFun" {
+    let loop_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Paris?\"},{\"role\":\"assistant\",\"reasoning_content\":\"Need it.\",\"content\":\"Let me look.\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\": 1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"21\"}],\"preserve_thinking\":true,\"enable_thinking\":false}"
+    for arch in ["qwen3", "qwen3_5", "minicpm5"] {
+        let got = rendered_chat(arch, loop_body)
+        assert got.contains("<think>\nNeed it.\n</think>\n\nLet me look.") && got.ends_with("assistant\n<think>\n\n</think>\n\n")
+    }
+    for arch in ["step3p5", "smollm3"] {
+        assert rendered_chat(arch, loop_body).contains("<think>\nNeed it.\n</think>\nLet me look.")
+    }
+}
+
+test "the beginning in front of the empty block is found with one line end and with a blank line" {
+    let head = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    for tail in ["<think>\n\n</think>\n\n", "<think>\n\n</think>\n", "<think>\n"] {
+        assert detect_trailing_thinking_strip_offset("${head}${tail}") == head.len()
+    }
+}
+
+test "one memo keeps the two forms of a turn apart" {
+    let memo = RenderMemoCache.new(8u32)
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "Hi" },
+        ChatMessage { role: "assistant", content: "Hello.", reasoning_content: "Greet." },
+    ]
+    let blank = memo.render_incremental(.ChatMlQwen, msgs, [], ChatRenderOptions { preserve_thinking: true }).prompt
+    let one = memo.render_incremental(.ChatMlQwen, msgs, [], ChatRenderOptions { preserve_thinking: true, one_break_after_thought: true }).prompt
+    assert blank.contains("</think>\n\nHello.") && one.contains("</think>\nHello.")
+}
+
+test "the empty block is written once, whatever its form" {
+    for start in ["<role>ASSISTANT</role>", "<|im_start|>assistant\n"] {
+        let once = apply_no_think_assistant_prefill(start, .Qwen3Think)
+        assert once.len() > start.len() && apply_no_think_assistant_prefill(once, .Qwen3Think) == once
+    }
+    let opts = (ChatRenderOptions {}).applying_utility_thinking_off()
+    let p = render_completed_then_open(.Bailing, opts)
+    assert apply_no_think_assistant_prefill(p, .Qwen3Think) == p
+}
+
+priv fn render_completed_then_open(family: ChatTemplateFamily, opts: ChatRenderOptions) -> str {
+    let memo = RenderMemoCache.new(4u32)
+    memo.render_incremental(family, [ChatMessage { role: "user", content: "Hi" }], [], opts).prompt
+}
