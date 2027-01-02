@@ -17,6 +17,25 @@
  * A. Auto-Detection & Shared Timestep / Math Utilities
  * ============================================================================ */
 static std::string detect_diffusion_pipeline(const std::string& dit_path) {
+    JVal midx;
+    const bool has_midx = read_json_file(dit_path + "/../model_index.json", midx);
+    const bool has_wan22_dual =
+        dir_has_safetensors(dit_path + "/../transformer_2") ||
+        dir_has_safetensors(dit_path + "/../low_noise_model");
+    bool midx_has_wan22 = false;
+    if (has_midx) {
+        std::string mcls = midx.get_str("_class_name");
+        if (mcls.find("MiniMaxH3") != std::string::npos || mcls.find("MinimaxH3") != std::string::npos) return "minimax_h3";
+        if (mcls.find("Wan22") != std::string::npos || mcls.find("Wan2.2") != std::string::npos) midx_has_wan22 = true;
+        if (const JVal* br = midx.get("boundary_ratio")) {
+            if (br->kind == JVal::Num && br->num > 0.0) midx_has_wan22 = true;
+        }
+        if (const JVal* t2 = midx.get("transformer_2")) {
+            if (t2->kind == JVal::Arr && !t2->arr.empty() && t2->arr[0].kind == JVal::Str && !t2->arr[0].str.empty()) {
+                midx_has_wan22 = true;
+            }
+        }
+    }
     JVal cfg;
     if (read_json_file(dit_path + "/config.json", cfg)) {
         std::string cls = cfg.get_str("_class_name");
@@ -28,14 +47,19 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
         if (cls.find("Ernie") != std::string::npos) return "ernie_image";
         if (cls.find("Flux2") != std::string::npos) return "flux2";
         if (cls.find("FluxTransformer") != std::string::npos) return "flux1";
-        if (cls.find("Wan") != std::string::npos) return "wan";
+        if (cls.find("Wan") != std::string::npos) {
+            const JVal* inc = cfg.get("in_channels");
+            const JVal* outc = cfg.get("out_channels");
+            const bool is_48ch = (inc && inc->kind == JVal::Num && static_cast<uint32_t>(inc->num) == 48u) ||
+                                 (outc && outc->kind == JVal::Num && static_cast<uint32_t>(outc->num) == 48u);
+            if (is_48ch || has_wan22_dual || midx_has_wan22 ||
+                cls.find("Wan22") != std::string::npos || cls.find("Wan2.2") != std::string::npos) {
+                return "wan22";
+            }
+            return "wan";
+        }
         if (cls.find("MiniMaxH3") != std::string::npos || cls.find("MinimaxH3") != std::string::npos ||
             cls.find("MiniMax-H3") != std::string::npos) return "minimax_h3";
-    }
-    JVal midx;
-    if (read_json_file(dit_path + "/../model_index.json", midx)) {
-        std::string mcls = midx.get_str("_class_name");
-        if (mcls.find("MiniMaxH3") != std::string::npos || mcls.find("MinimaxH3") != std::string::npos) return "minimax_h3";
     }
     SafetensorStore st;
     if (!st.index_path(dit_path)) return "flux2";
@@ -48,7 +72,14 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
     if (st.has("single_transformer_blocks.0.proj_mlp.weight")) return "flux1";
     if (st.has("double_stream_modulation_img.linear.weight") || st.has("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight")) return "flux2";
     if (st.has("blocks.0.self_attn.q.weight") || st.has("blocks.0.attn1.to_q.weight") ||
-        st.has("model.diffusion_model.blocks.0.self_attn.q.weight") || st.has("model.diffusion_model.blocks.0.attn1.to_q.weight")) return "wan";
+        st.has("model.diffusion_model.blocks.0.self_attn.q.weight") || st.has("model.diffusion_model.blocks.0.attn1.to_q.weight")) {
+        const TensorEntry* tpe = st.get("patch_embedding.weight");
+        if (!tpe) tpe = st.get("model.diffusion_model.patch_embedding.weight");
+        bool is_48ch = false;
+        if (tpe && tpe->shape.size() == 5u && (tpe->shape[1] == 48u || tpe->shape[4] == 48u)) is_48ch = true;
+        if (is_48ch || has_wan22_dual || midx_has_wan22) return "wan22";
+        return "wan";
+    }
     return "flux2";
 }
 
