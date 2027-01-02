@@ -38,6 +38,8 @@
 #include <csignal>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <TargetConditionals.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -49232,6 +49234,91 @@ struct be_engine_v2_s {
     uint64_t next_async_ticket = 1ULL;
 };
 
+/* Runs the engine entry on the worker thread. Split out so the iOS path can
+ * run it on a pthread with an explicit stack size (see below). */
+static int be_v2_worker_run(be_engine_v2_t *eng) {
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(eng->arg_storage.size());
+    for (auto& s : eng->arg_storage) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
+    int rc = be_metal_engine_entry((int)argv_ptrs.size(), argv_ptrs.data(), &eng->bridge);
+    std::lock_guard<std::mutex> lk(eng->bridge.mu);
+    if (!eng->bridge.ready) {
+        eng->bridge.init_rc = (rc != 0) ? rc : -1;
+        eng->bridge.ready = true;
+        eng->bridge.cv_ready.notify_all();
+    }
+    return rc;
+}
+
+#ifndef BE_V2_IOS_WORKER_STACK_BYTES
+#define BE_V2_IOS_WORKER_STACK_BYTES (4u * 1024u * 1024u)
+#endif
+
+/* iOS device/simulator only: Catalyst, tvOS, watchOS and visionOS are not
+ * covered. iOS secondary threads default to a 512 KB stack. At -O0 the engine
+ * entry path overflows it (clang -fstack-usage: ~405 KB in be_metal_engine_entry
+ * plus ~249 KB in its step lambda, before deeper frames) and creation fails
+ * with SIGBUS "Thread stack size exceeded". 4 MiB leaves plenty of headroom;
+ * stack pages are committed lazily by the OS. */
+#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+#define BE_V2_IOS_WORKER_STACK 1
+#else
+#define BE_V2_IOS_WORKER_STACK 0
+#endif
+
+#if BE_V2_IOS_WORKER_STACK
+struct BeV2IosWorkerLatch {
+    be_engine_v2_t *eng = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+};
+
+static void *be_v2_ios_worker_trampoline(void *arg) {
+    BeV2IosWorkerLatch *latch = static_cast<BeV2IosWorkerLatch *>(arg);
+    (void)be_v2_worker_run(latch->eng);
+    /* Set the latch only after the worker ran and no longer touches eng. */
+    std::lock_guard<std::mutex> lk(latch->mu);
+    latch->done = true;
+    latch->cv.notify_all();
+    return nullptr;
+}
+
+/* Runs the engine entry on a thread with an explicit stack. Returns BE_OK once
+ * the worker ran and was joined, or a negative status if the thread could not
+ * be set up or joined. Never runs the engine on the default (undersized) stack;
+ * the caller turns a negative return into bridge.init_rc so the normal
+ * create-failure path (join std::thread, delete engine) handles it. */
+static int be_v2_ios_worker_start(be_engine_v2_t *eng) {
+    BeV2IosWorkerLatch latch;
+    latch.eng = eng;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return BE_ERR_ALLOC_FAILED;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)BE_V2_IOS_WORKER_STACK_BYTES);
+    if (rc != 0) {
+        (void)pthread_attr_destroy(&attr);
+        return BE_ERR_ALLOC_FAILED;
+    }
+    pthread_t th;
+    rc = pthread_create(&th, &attr, be_v2_ios_worker_trampoline, &latch);
+    (void)pthread_attr_destroy(&attr);
+    if (rc != 0) return BE_ERR_ALLOC_FAILED;
+    /* A failed pthread_join does not prove the child exited, so wait for the
+     * trampoline's completion latch first. It is set only after the worker no
+     * longer touches eng or the latch; returning (and later deleting the
+     * engine) is therefore safe even if the join below fails. */
+    {
+        std::unique_lock<std::mutex> lk(latch.mu);
+        latch.cv.wait(lk, [&latch]() { return latch.done; });
+    }
+    /* Best-effort join; the worker has already finished. */
+    do {
+        rc = pthread_join(th, nullptr);
+    } while (rc == EINTR);
+    return rc == 0 ? BE_OK : BE_ERR_UNAVAILABLE;
+}
+#endif
+
 static inline void be_v2_drain_inflight_async_locked(be_engine_v2_t* engine) {
     if (engine && engine->async_decode.has_inflight()) {
         (void)engine->bridge.spsc.await_seq(engine->async_decode.active_seq);
@@ -49374,16 +49461,19 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     if ((cfg->flags & BE_CFG_FLAG_SPEC_PARITY) != 0u) eng->arg_storage.push_back("--spec-parity");
 
     eng->worker = std::thread([eng]() {
-        std::vector<char*> argv_ptrs;
-        argv_ptrs.reserve(eng->arg_storage.size());
-        for (auto& s : eng->arg_storage) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
-        int rc = be_metal_engine_entry((int)argv_ptrs.size(), argv_ptrs.data(), &eng->bridge);
-        std::lock_guard<std::mutex> lk(eng->bridge.mu);
-        if (!eng->bridge.ready) {
-            eng->bridge.init_rc = (rc != 0) ? rc : -1;
-            eng->bridge.ready = true;
-            eng->bridge.cv_ready.notify_all();
+#if BE_V2_IOS_WORKER_STACK
+        const int wrc = be_v2_ios_worker_start(eng);
+        if (wrc != BE_OK) {
+            std::lock_guard<std::mutex> lk(eng->bridge.mu);
+            if (!eng->bridge.ready) {
+                eng->bridge.init_rc = wrc;
+                eng->bridge.ready = true;
+                eng->bridge.cv_ready.notify_all();
+            }
         }
+#else
+        (void)be_v2_worker_run(eng);
+#endif
     });
 
     {
