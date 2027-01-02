@@ -23,6 +23,11 @@
 //   - The C++ unordered_map id index is a linear scan here (test-scale n;
 //     the hot-path map lands with the pool layer).
 //   - No mutex: single-threaded v1, like the buddy port.
+//   - Hardening beyond the C++: queue-assigned ids skip ids in use and a
+//     duplicate caller-supplied id is refused; finished requests are dropped
+//     from the active list (bounded recent ring keeps state() readable);
+//     little_law_depth uses a true ceiling; the batch picker is shared by
+//     submit and submit_backend.
 
 namespace vulkanvm
 
@@ -73,9 +78,10 @@ pub fn QueueConfig.validate(c: QueueConfig) -> bool {
         && c.batch_threshold != 0 && c.max_batch_bytes != 0
 }
 
-/// Why an enqueue was refused.
+/// Why an enqueue was refused. DuplicateId: a caller-supplied id is already
+/// used by a pending or in-flight request.
 @derive(Copy, Eq, Show)
-pub enum Enqueue { Ok, Full, Invalid }
+pub enum Enqueue { Ok, Full, Invalid, DuplicateId }
 
 /// Queue counters, mirroring C++ Stats.
 @derive(Copy, Eq, Show)
@@ -101,9 +107,24 @@ pub struct Queue {
     priv depth: u64
     priv outstanding_cap: u64
     priv next_id: u64
-    /// (request, state) in insertion order; id lookups scan (test-scale n).
+    /// Active (Pending/InFlight) requests in insertion order; id lookups scan
+    /// (test-scale n). Finished requests are dropped from here so streaming
+    /// workloads do not grow or slow down with history.
     priv records: Vec<(IORequest, RequestState)>
+    /// Bounded ring of recently settled (id, Done/Failed) states, so a
+    /// just-completed id still reads as Done/Failed and a duplicate complete
+    /// reports false instead of "unknown".
+    priv recent: Vec<(u64, RequestState)>
     priv stats: QueueStats
+}
+
+pub const KRECENT: u64 = 64
+
+/// True ceiling of a non-negative float: truncation plus one when any
+/// fractional part remains. (`(d + 0.999).to_u64()` rounded 1.0005 down.)
+fn ceil_nonneg(d: f64) -> u64 {
+    let whole = d.to_u64()
+    if d > whole.to_f64() { whole + 1 } else { whole }
 }
 
 /// Little's Law: depth = ceil(throughput x latency / ioSize), capped.
@@ -112,7 +133,7 @@ pub fn little_law_depth(cfg: QueueConfig) -> u64 {
     let bytes_in_flight = cfg.target_bytes_per_sec.to_f64() * cfg.device_latency_us * 1e-6
     let d = bytes_in_flight / cfg.io_size.to_f64()
     if d < 1.0 { d = 1.0 }
-    let depth = (d + 0.999).to_u64()  // ceil
+    let depth = ceil_nonneg(d)
     if cfg.max_depth != 0 && depth > cfg.max_depth { depth = cfg.max_depth }
     depth
 }
@@ -130,6 +151,7 @@ pub fn Queue.new(cfg: QueueConfig) -> Queue {
         outstanding_cap: cap,
         next_id: 1,
         records: Vec.new(),
+        recent: Vec.new(),
         stats: QueueStats { enqueued: 0, submitted: 0, completed: 0, failed: 0, bytes_submitted: 0 },
     }
 }
@@ -150,31 +172,62 @@ fn Queue.count_state(q: Queue, want: RequestState) -> u64 {
 pub fn Queue.pending_count(q: Queue) -> u64 { q.count_state(RequestState.Pending) }
 pub fn Queue.in_flight_count(q: Queue) -> u64 { q.count_state(RequestState.InFlight) }
 
+/// Is this id held by a pending or in-flight request?
+fn Queue.id_active(q: Queue, id: u64) -> bool {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].0.id == id { return true }
+        i += 1
+    }
+    false
+}
+
+/// Append to the bounded recent-completions ring, evicting the oldest.
+fn Queue.remember_settled(mut q: Queue, id: u64, st: RequestState) {
+    if q.recent.len() < KRECENT {
+        q.recent.push((id, st))
+    } else {
+        let i: u64 = 1
+        while i < q.recent.len() {
+            q.recent[i - 1] = q.recent[i]
+            i += 1
+        }
+        let last = q.recent.len() - 1
+        q.recent[last] = (id, st)
+    }
+}
+
 /// Add a request. Fails Full when outstanding (pending + in-flight) has
 /// reached the backpressure cap; Invalid for zero-size requests. A caller-
-/// supplied id (id != 0) is preserved for CQE correlation.
+/// supplied id (id != 0) is preserved for CQE correlation and refused with
+/// DuplicateId when a live request already uses it; queue-assigned ids skip
+/// any ids that are in use.
 pub fn Queue.enqueue(mut q: Queue, req: IORequest) -> Enqueue {
     if req.size == 0 { return Enqueue.Invalid }
     let outstanding = q.pending_count() + q.in_flight_count()
     if outstanding >= q.outstanding_cap { return Enqueue.Full }
     let stored = req
     if stored.id == 0 {
+        while q.id_active(q.next_id) { q.next_id += 1 }
         stored.id = q.next_id
         q.next_id += 1
+    } else if q.id_active(stored.id) {
+        return Enqueue.DuplicateId
     }
     q.records.push((stored, RequestState.Pending))
     q.stats.enqueued += 1
     Enqueue.Ok
 }
 
-/// Flush: pending -> InFlight, highest priority first, FIFO within a
-/// priority, up to the free in-flight window. Pure queue transition (no
-/// backend): the accepted count is the batch size.
-pub fn Queue.submit(mut q: Queue) -> u64 {
+fn Queue.free_window(q: Queue) -> u64 {
     let in_flight = q.in_flight_count()
-    let free_window = if q.depth >= in_flight { q.depth - in_flight } else { 0 }
-    if free_window == 0 { return 0 }
-    // Gather pending in insertion order, stable-sort by priority.
+    if q.depth >= in_flight { q.depth - in_flight } else { 0 }
+}
+
+/// Shared batch picker: pending record indices in priority order (stable
+/// by insertion within a priority), bounded by the in-flight window and the
+/// byte budget. Both submit paths use this so they cannot drift apart.
+fn Queue.pick_batch(q: Queue, free_window: u64) -> Vec<u64> {
     let order: Vec<u64> = Vec.new()
     let i: u64 = 0
     while i < q.records.len() {
@@ -189,92 +242,90 @@ pub fn Queue.submit(mut q: Queue) -> u64 {
         k += 1
     }
     keyed.sort_by { a, b => a.0.cmp(b.0) }
-    // Take up to the window / byte budget.
+    let chosen: Vec<u64> = Vec.new()
     let batch_bytes: u64 = 0
-    let taken: u64 = 0
     let k = 0
     while k < keyed.len() {
-        if taken >= free_window { break }
-        let r = q.records[keyed[k].1].0
-        if batch_bytes + r.size > q.cfg.max_batch_bytes && taken > 0 { break }
+        if chosen.len() >= free_window { break }
+        let idx = keyed[k].1
+        let r = q.records[idx].0
+        if batch_bytes + r.size > q.cfg.max_batch_bytes && chosen.len() > 0 { break }
         batch_bytes += r.size
-        taken += 1
+        chosen.push(idx)
         k += 1
     }
-    if taken == 0 { return 0 }
-    // Mark the accepted prefix InFlight (keyed is priority-ordered).
+    chosen
+}
+
+/// Mark the accepted prefix InFlight. `chosen` is consumed by pick_batch's
+/// owner and must still be in record-index form (no removals since pick).
+fn Queue.mark_in_flight(mut q: Queue, chosen: Vec<u64>, accepted: u64) -> u64 {
     let done: u64 = 0
-    k = 0
-    while k < keyed.len() && done < taken {
-        q.records[keyed[k].1].1 = RequestState.InFlight
+    while done < chosen.len() && done < accepted {
+        let idx = chosen[done]
+        q.records[idx].1 = RequestState.InFlight
         q.stats.submitted += 1
-        q.stats.bytes_submitted += q.records[keyed[k].1].0.size
+        q.stats.bytes_submitted += q.records[idx].0.size
         done += 1
-        k += 1
     }
-    taken
+    done
+}
+
+/// Flush: pending -> InFlight, highest priority first, FIFO within a
+/// priority, up to the free in-flight window. Pure queue transition (no
+/// backend): the accepted count is the batch size.
+pub fn Queue.submit(mut q: Queue) -> u64 {
+    let free_window = q.free_window()
+    if free_window == 0 { return 0 }
+    let chosen = q.pick_batch(free_window)
+    if chosen.len() == 0 { return 0 }
+    let taken = chosen.len()
+    q.mark_in_flight(chosen, taken)
 }
 
 /// Flush through the backend seam: submit_batch caps the acceptance, and only
 /// the accepted prefix goes InFlight.
 pub fn Queue.submit_backend(mut q: Queue) -> u64 needs { StreamBackend } {
-    let in_flight = q.in_flight_count()
-    let free_window = if q.depth >= in_flight { q.depth - in_flight } else { 0 }
+    let free_window = q.free_window()
     if free_window == 0 { return 0 }
-    let order: Vec<u64> = Vec.new()
-    let i: u64 = 0
-    while i < q.records.len() {
-        if q.records[i].1 == RequestState.Pending { order.push(i) }
-        i += 1
-    }
-    let keyed: Vec<(u64, u64)> = Vec.new()
-    let k: u64 = 0
-    while k < order.len() {
-        keyed.push((q.records[order[k]].0.priority, order[k]))
-        k += 1
-    }
-    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    let chosen = q.pick_batch(free_window)
+    if chosen.len() == 0 { return 0 }
     let batch: Vec<IORequest> = Vec.new()
-    let batch_bytes: u64 = 0
-    let taken: u64 = 0
-    k = 0
-    while k < keyed.len() {
-        if taken >= free_window { break }
-        let r = q.records[keyed[k].1].0
-        if batch_bytes + r.size > q.cfg.max_batch_bytes && taken > 0 { break }
-        batch.push(r)
-        batch_bytes += r.size
-        taken += 1
+    let k: u64 = 0
+    while k < chosen.len() {
+        batch.push(q.records[chosen[k]].0)
         k += 1
     }
-    if taken == 0 { return 0 }
     if !StreamBackend.can_submit() {
         // Fail loud instead of spinning a silent 0-accept retry loop;
         // requests stay queued (backpressure).
         return 0
     }
+    let taken = chosen.len()
     let accepted0 = StreamBackend.submit_batch(batch)
     let accepted = if accepted0 > taken { taken } else { accepted0 }
-    let done: u64 = 0
-    k = 0
-    while k < keyed.len() && done < accepted {
-        q.records[keyed[k].1].1 = RequestState.InFlight
-        q.stats.submitted += 1
-        q.stats.bytes_submitted += q.records[keyed[k].1].0.size
-        done += 1
-        k += 1
-    }
-    accepted
+    q.mark_in_flight(chosen, accepted)
 }
 
-/// Mark an in-flight request finished. Returns false for unknown ids and
-/// non-in-flight records.
+/// Mark an in-flight request finished and drop its record (its outcome moves
+/// to the bounded recent ring). Returns false for unknown ids and records
+/// that are not in flight.
 pub fn Queue.complete(mut q: Queue, id: u64, failed: bool) -> bool {
     let i: u64 = 0
     while i < q.records.len() {
         if q.records[i].0.id == id {
             if q.records[i].1 != RequestState.InFlight { return false }
-            q.records[i].1 = if failed { RequestState.Failed } else { RequestState.Done }
+            let st = if failed { RequestState.Failed } else { RequestState.Done }
+            // Preserve insertion order for the remaining active records.
+            let j = i
+            while j + 1 < q.records.len() {
+                q.records[j] = q.records[j + 1]
+                j += 1
+            }
+            let _ = q.records.pop() catch {
+                std.NotFound { .. } => { return false }
+            }
+            q.remember_settled(id, st)
             if failed { q.stats.failed += 1 } else { q.stats.completed += 1 }
             return true
         }
@@ -307,12 +358,18 @@ pub fn Queue.poll(mut q: Queue) -> Vec<u64> needs { StreamBackend } {
     done
 }
 
-/// The state of one request (unknown ids read as Pending - not ours).
+/// The state of one request: live records first, then the recent-settled
+/// ring; unknown (or long-settled and forgotten) ids read as Pending.
 pub fn Queue.state(q: Queue, id: u64) -> RequestState {
     let i: u64 = 0
     while i < q.records.len() {
         if q.records[i].0.id == id { return q.records[i].1 }
         i += 1
+    }
+    let r = q.recent.len()
+    while r > 0 {
+        r -= 1
+        if q.recent[r].0 == id { return q.recent[r].1 }
     }
     RequestState.Pending
 }
