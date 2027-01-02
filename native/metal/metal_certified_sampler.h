@@ -2572,7 +2572,8 @@ public:
         uint32_t top_k       = 0u;
         float    min_p       = 0.0f;
         uint64_t seed        = 0ULL;
-        uint64_t req_id      = 1ULL;
+        /* Not the chat's own number: a named seed gives the same words in company and with token scores asked for. */
+        const uint64_t req_id = 1ULL;
         uint32_t fsm_words   = 0u;
         bool     has_fsm     = false;
         id<MTLBuffer> fsm_buf = nil;
@@ -2583,7 +2584,6 @@ public:
             top_k       = params->top_k;
             min_p       = params->min_p;
             seed        = params->rng_seed;
-            req_id      = (params->session_id == 0ULL) ? 1ULL : params->session_id;
             if (params->fsm_bitmask_words > 0u && params->fsm_bitmask_ptr != 0ULL) {
                 if (params->fsm_bitmask_words > BE_M_CERT_MAX_FSM_WORDS) return false;
                 const auto *host_mask = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(params->fsm_bitmask_ptr));

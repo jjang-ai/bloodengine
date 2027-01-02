@@ -9929,6 +9929,7 @@ struct BeV2ServiceBridge {
     bool has_logprobs_params = false;
     uint32_t top_logprobs_k = 0u;
     BeTopLogprob* out_top_logprobs = nullptr;
+    std::vector<float> draw_logits; /* scores of the last word when it is drawn on the CPU */
 
     /* Response outputs */
     int32_t out_first_token = -1;
@@ -45403,6 +45404,34 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (v2_cert_sampler.ready) return true;
                 return v2_cert_sampler.init(dev, &aot_cache);
             };
+            /* DECODE's word, drawn from the scores of the step that has just run. The step's own sampler sees only
+             * the 128 best of a few words per part of the vocabulary, and no top_k. */
+            auto v2_draw_next = [&](uint32_t pos, int32_t& tok, uint32_t row = 0u) -> bool {
+                if (!v2_ensure_cert_sampler()) return false;
+                BeSampleParams sp{};
+                sp.session_id  = 1ULL;
+                sp.rng_seed    = v2_bridge->rng_seed;
+                sp.temperature = v2_bridge->temperature;
+                sp.top_p       = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
+                sp.top_k       = v2_bridge->top_k;
+                return v2_cert_sampler.sample_with_logprobs(queue, b_log, (NSUInteger)row * V * 4u, &sp, V, 0u, pos, &tok, nullptr, nullptr, nullptr);
+            };
+            /* Checks k guesses. With a temperature every place draws its own word, with the numbers a plain step uses there,
+             * and a guess is kept when it is that word: the same seed gives the same reply, whatever was guessed. */
+            auto v2_verify = [&](const int32_t* btoks, uint32_t k, uint32_t pos, int32_t* picks, uint32_t& acc, int32_t& bonus,
+                                 bool cap_df2, bool save_rep, bool cap_mtp) -> bool {
+                const float temp = sample_temp;
+                sample_temp = 0.0f;
+                verify_spec_batch_exact(btoks, k, pos, picks, acc, bonus, cap_df2, save_rep, cap_mtp, v2_has_rec ? &v2_save_blits : nullptr);
+                sample_temp = temp;
+                if (temp <= 1e-6f) return true;
+                for (acc = 0u; ; ++acc) {
+                    if (!v2_draw_next(pos + acc, picks[acc], acc)) return false;
+                    if (acc == k || picks[acc] != btoks[1u + acc]) break;
+                }
+                bonus = picks[acc];
+                return true;
+            };
             v2_bridge->reported_batch_slots.store(v2_eff_batch_slots, std::memory_order_release);
             v2_bridge->supports_cert_sampler_ops.store(true, std::memory_order_release);
             v2_bridge->spsc_enabled.store(true, std::memory_order_release);
@@ -46172,14 +46201,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
-                                sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
-                                sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
-                                sample_seed = v2_bridge->rng_seed;
                                 int32_t cur_tok = v2_bridge->last_token;
-                                const bool v2_fuse_lm = (sample_temp <= 1e-6f);
+                                sample_temp = 0.0f; /* the step takes the best word, the draw comes after it */
+                                const bool v2_fuse_lm = (v2_bridge->temperature <= 1e-6f || v2_bridge->top_k == 1u); /* a draw needs all scores */
                                 int32_t nt = step_multi(&cur_tok, 1u, st.pos, false, nullptr, true,
                                                         nullptr, nil, 0, nil, 0, false, false, false, false,
                                                         nullptr, nullptr, nullptr, st.slot_id, nullptr, false, v2_fuse_lm);
+                                if (!v2_fuse_lm && !v2_draw_next(st.pos, nt)) rc = BE_ERR_DISPATCH_FAILED;
                                 st.tokens.push_back(cur_tok);
                                 st.pos += 1u;
                                 st.just_prefilled = false;
@@ -46201,13 +46229,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
                             sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
                             sample_seed = v2_bridge->rng_seed;
-                            const uint32_t v2_top_k = v2_bridge->top_k;
                             /* Wave 22C: Enable exact KL=0 GPU SpecDec even when temperature > 0! */
-                            const bool spec_temp_ok = (sample_temp <= 1e-6f) || exact_spec_sampler.ready;
-                            const bool use_df2_s = spec_on && df2.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s && spec_temp_ok;
-                            const bool use_dfly2_s = spec_on && dfly2.loaded && v2_dfly_ready && !use_df2_s && !use_dsp_s && !use_mtp_s && spec_temp_ok;
+                            const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
+                            const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
+                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s;
+                            const bool use_dfly2_s = spec_on && dfly2.loaded && v2_dfly_ready && !use_df2_s && !use_dsp_s && !use_mtp_s;
                             uint32_t emitted = 0u, acc_cnt = 0u;
                             const uint32_t cap_out = std::min<uint32_t>(v2_bridge->max_out_tokens, (max_seq > v2_sess_pos + 2u) ? (max_seq - v2_sess_pos - 2u) : 1u);
                             int32_t cur_tok = v2_bridge->last_token;
@@ -46241,8 +46267,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     uint32_t acc = 0u; int32_t bonus_tok = 0;
                                     auto tv0 = std::chrono::steady_clock::now();
                                     if (v2_has_rec) v2_save_rec_host_meta();
-                                    verify_spec_batch_exact(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
-                                                            v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                    if (!v2_verify(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                     if (acc < k_prop && v2_has_rec) {
                                         if (v2_can_fast_rec_replay) {
                                             replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46286,8 +46311,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                         if (acc < kd && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
                                                 replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46338,8 +46362,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, true,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, true)) rc = BE_ERR_DISPATCH_FAILED;
                                         if (acc < kd && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
                                                 replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46395,8 +46418,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, eff_k, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, false,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, eff_k, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                         dfly2.last_h_row = std::min<uint32_t>(acc, 15u);
                                         if (acc < eff_k && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
@@ -46428,10 +46450,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 const bool skip_mtp_commit = mtp.loaded && use_mtp_s && draft_k_arg == 0u && mtp_depth_ctrl.is_parked_skip_commit();
                                 const bool capture_mtp_ar = mtp.loaded && !skip_mtp_commit;
                                 auto ta0 = std::chrono::steady_clock::now();
-                                const bool v2_fuse_lm = (sample_temp <= 1e-6f);
+                                const bool v2_fuse_lm = (sample_temp <= 1e-6f); /* a draw needs all scores */
+                                sample_temp = 0.0f; /* the step takes the best word, the draw comes after it */
                                 v2_used_fused_dec = v2_fuse_lm;
                                 int32_t nt = step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, capture_mtp_ar,
                                                         nullptr, nullptr, nullptr, 0u, nullptr, false, v2_fuse_lm);
+                                if (!v2_fuse_lm && !v2_draw_next(v2_sess_pos, nt)) rc = BE_ERR_DISPATCH_FAILED;
                                 const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                                 if (use_df2_s) { df2_commit_taps(1u); df2.note_token(nt); }
                                 if (use_dsp_s) { dspark_commit_taps(1u); dspark.note_token(nt); }
@@ -49340,6 +49364,34 @@ BE_V2_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
     return engine ? engine->bridge.context_tokens : 0u;
 }
 
+/* Reads `token_id` (or, right after a prompt, only its scores) and draws the next word from the scores.
+ * For the prompt pass, which takes the best word, and for the loops without a sampler of their own.
+ * The caller holds `call_mu`. */
+static int32_t be_v2_eval_and_draw(
+    be_engine_v2_t *engine, uint64_t session_id, int32_t token_id,
+    float temperature, float top_p, uint32_t top_k, float min_p, uint64_t seed, int32_t *out_token)
+{
+    auto& b = engine->bridge;
+    if (b.draw_logits.empty()) b.draw_logits.resize(size_t(1) << 20u);
+    b.session_id = session_id;
+    b.last_token = token_id;
+    b.out_logits_f32 = b.draw_logits.data();
+    b.vocab_cap = (uint32_t)b.draw_logits.size();
+    const int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_EVAL_LOGITS);
+    b.out_logits_f32 = nullptr;
+    b.vocab_cap = 0u;
+    if (rc != BE_OK) return rc;
+    if (b.out_vocab_len == 0u || b.out_vocab_len > b.draw_logits.size()) return BE_ERR_UNAVAILABLE;
+    BeMetalCertSampleResult res{};
+    be_m_cert_sample_host_ref(
+        b.draw_logits.data(), nullptr,
+        be_m_cert_make_config(b.out_vocab_len, 0u, false, temperature, top_p, top_k, min_p, 0u,
+                              seed, 1ULL, b.out_stats.total_tokens_in_ctx - 1u), /* the place of the word just read, as in the other steps */
+        &res);
+    *out_token = res.sampled_token_id;
+    return BE_OK;
+}
+
 BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -49382,6 +49434,40 @@ BE_V2_EXPORT int32_t be_engine_v2_prefill_part(
     return rc;
 }
 
+/* A prompt whose first word is drawn with these settings. Masks, biases and logprobs are not done here:
+ * BE_ERR_UNSUPPORTED then, before the prompt is read. Penalties look at generated words; there are none yet. */
+BE_V2_EXPORT int32_t be_engine_v2_prefill_sampled(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const be_sampling_desc_v2_t *sampling,
+    int32_t *out_first_token,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (!engine || !prompt_ids || prompt_len == 0u || !out_first_token) return BE_ERR_INVALID_ARG;
+    if (sampling) {
+        if (sampling->abi_version != BLOODENGINE_ABI_V2) return BE_ERR_ABI_MISMATCH;
+        if (sampling->logit_bias_len || sampling->fsm_bitmask_words || sampling->want_logprobs ||
+            sampling->top_logprobs || sampling->top_a > 0.0f || sampling->cancel_cb_ptr) return BE_ERR_UNSUPPORTED;
+    }
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    engine->bridge.session_id = session_id;
+    engine->bridge.prompt_ids = prompt_ids;
+    engine->bridge.prompt_len = prompt_len;
+    engine->bridge.part_end = 0u;
+    int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
+    if (rc != BE_OK) return rc;
+    *out_first_token = engine->bridge.out_first_token;
+    const be_session_step_out_v2_t st = engine->bridge.out_stats;
+    if (sampling && sampling->temperature > 1e-6f && sampling->top_k != 1u) {
+        rc = be_v2_eval_and_draw(engine, session_id, prompt_ids[prompt_len - 1u], sampling->temperature, sampling->top_p,
+                                 sampling->top_k, sampling->min_p, sampling->rng_seed, out_first_token);
+    }
+    if (rc == BE_OK && out_stats) *out_stats = st;
+    return rc;
+}
+
 BE_V2_EXPORT int32_t be_engine_v2_decode_next(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -49396,6 +49482,15 @@ BE_V2_EXPORT int32_t be_engine_v2_decode_next(
 {
     if (!engine || !out_tokens || max_out_tokens == 0u) return BE_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> clk(engine->call_mu);
+    if (temperature > 1e-6f && top_k != 1u && !engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire)) {
+        /* DeepSeek V4.1 and Mistral 5: their own DECODE always takes the best word. */
+        const int32_t rc = be_v2_eval_and_draw(engine, session_id, last_token, temperature, top_p, top_k, 0.0f, rng_seed, out_tokens);
+        if (rc == BE_OK && out_stats) {
+            *out_stats = engine->bridge.out_stats;
+            out_stats->emitted_count = 1u;
+        }
+        return rc;
+    }
     engine->bridge.session_id = session_id;
     engine->bridge.last_token = last_token;
     engine->bridge.temperature = temperature;
