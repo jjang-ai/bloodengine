@@ -6023,6 +6023,7 @@ priv fn resolve_live_turn_stops(
     syntax: ReasoningSyntax,
     user_stops: [str],
     model: str,
+    prompt: str,
 ) -> ResolvedStopConfig {
     if !state.tokenizers.is_empty() {
         let tok = state.tokenizers[0]
@@ -6045,9 +6046,12 @@ priv fn resolve_live_turn_stops(
         let harmony_call_id: Option<i32> = if syntax == .HarmonyChannels { tok.exact_token_id("<|call|>") } else { .None }
         let muse_eom_id: Option<i32> = if syntax == .MuseGlimmer { tok.exact_token_id("<|eom|>") } else { .None }
         let muse_eot_id: Option<i32> = tok.exact_token_id("<|eot|>")
+        // Muse ends its thinking and each call with <|eom|>. Where the prompt has opened the answer already,
+        // the first <|eom|> ends the answer, and what follows would be thoughts and a second answer.
+        let answer_open = prompt.ends_with(" to=user<|message|>")
         let filtered_eos: Vec<i32> = []
         for eid in cfg.eos_token_ids {
-            if harmony_end_id == .Some(eid) || harmony_call_id == .Some(eid) || muse_eom_id == .Some(eid) {
+            if harmony_end_id == .Some(eid) || harmony_call_id == .Some(eid) || (muse_eom_id == .Some(eid) && !answer_open) {
                 continue
             }
             if !filtered_eos.contains(eid) {
@@ -6057,6 +6061,11 @@ priv fn resolve_live_turn_stops(
         if muse_eot_id is .Some(eot) {
             if !filtered_eos.contains(eot) {
                 filtered_eos.push(eot)
+            }
+        }
+        if answer_open && muse_eom_id is .Some(eom) {
+            if !filtered_eos.contains(eom) {
+                filtered_eos.push(eom)
             }
         }
         return ResolvedStopConfig {
@@ -7379,7 +7388,7 @@ priv fn execute_live_turn_seeded_with(
 
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -12214,7 +12223,7 @@ priv fn try_stream_live_tcp_request(
     }
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -14825,7 +14834,7 @@ priv fn try_admit_streaming_request_into_batch(
     }
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
+    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
     let eff_max_tokens = match compute_effective_output_budget(eff_ctx, prompt_tokens, parsed, eff_think) {
