@@ -504,22 +504,7 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
  * serves every token. Row m's choice s is row m * chosen_ + s of gate_, up_, act_ and o_. */
 void DenseModel::record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M) {
     auto through = [&](const Matrix& m, const Buf& x, const Buf& y, uint32_t rows, bool x_per_choice) {
-        static const bool fast_exp = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_EXPERT_SPLITK", 1) != 0;
-        const bool ok_fmt = ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) ||
-                            (m.fmt == FMT_AFFINE && ((m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) ||
-                                                     (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0)));
-        const uint32_t gx_sk = (rows + 3u) / 4u;
-        const bool use_sk = fast_exp && ok_fmt && gx_sk <= ctx_.max_groups_x();
-        for (const auto& p : m.parts) {
-            const uint32_t pc[13] = {M * chosen_, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen_, x_per_choice ? 1u : 0u};
-            const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-            const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-            if (use_sk) {
-                ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), gx_sk, M * chosen_);
-            } else {
-                ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), (rows + 63) / 64, M * chosen_);
-            }
-        }
+        record_expert_linear(ctx_, cb, pool, m, x, y, expert_ids_, M, chosen_, rows, x_per_choice);
     };
     record_linear(ctx_, cb, pool, l.router, norm_, router_, M, 0);
     ctx_.compute_barrier(cb);

@@ -313,6 +313,124 @@ static void fp8_codes(Bench& t) {
     t.clear();
 }
 
+/* Stacked MoE expert weights cut across mid-expert row parts, testing odd output widths, both x_per_choice modes, and all splitk/fallback formats against FP64. */
+static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt,
+                          uint32_t M, uint32_t E, uint32_t chosen, uint32_t rows, uint32_t K, uint32_t gs, bool x_per_choice) {
+    const uint32_t total_N = E * rows;
+    const uint32_t x_rows = x_per_choice ? M * chosen : M;
+    const auto x = noise(size_t(x_rows) * K);
+    std::vector<uint32_t> ids(M * chosen);
+    for (uint32_t c = 0; c < M * chosen; ++c) ids[c] = (c + 1u) % E;
+
+    std::vector<double> w(size_t(total_N) * K);
+    std::vector<uint32_t> packed;
+    std::vector<uint16_t> half, s16, b16;
+    std::vector<float> full, s32, b32;
+    std::vector<uint8_t> fp8;
+    Matrix m;
+    m.N = total_N; m.K = K; m.fmt = fmt; m.bits = bits; m.sb_fmt = sb_fmt;
+    size_t row_bytes = 0;
+    if (fmt == FMT_AFFINE) {
+        m.gs = gs; m.gpr = K / gs; m.wpr = K * bits / 32;
+        packed.assign(size_t(total_N) * m.wpr, 0);
+        for (uint32_t i = 0; i < total_N * m.gpr; ++i) {
+            if (sb_fmt == FMT_F32) {
+                s32.push_back(float(rnd() * 0.1));
+                b32.push_back(float(rnd()));
+            } else if (sb_fmt == FMT_F16) {
+                const auto mk16 = [&](double scale) {
+                    const uint32_t f = uint32_t((rnd() + 1.0) * 511.0), sign = (i + uint32_t(scale > 0.5)) & 1u;
+                    const uint32_t exp = scale < 0.5 ? 11u : 14u;
+                    return uint16_t(sign << 15 | exp << 10 | f);
+                };
+                s16.push_back(mk16(0.1));
+                b16.push_back(mk16(1.0));
+            } else {
+                s16.push_back(to_bf16(float(rnd() * 0.1)));
+                b16.push_back(to_bf16(float(rnd())));
+            }
+        }
+        for (uint32_t n = 0; n < total_N; ++n) for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t q = uint32_t((rnd() + 1.0) * (1u << (bits - 1))) & ((1u << bits) - 1u), bit = k * bits, at = n * m.wpr + bit / 32;
+            packed[at] |= q << (bit % 32);
+            if (bit % 32 + bits > 32) packed[at + 1] |= q >> (32 - bit % 32);
+            const uint32_t g = n * m.gpr + k / gs;
+            const double sv = sb_fmt == FMT_F32 ? double(s32[g]) : sb_fmt == FMT_F16 ? from_fp16(s16[g]) : double(from_bf16(s16[g]));
+            const double bv = sb_fmt == FMT_F32 ? double(b32[g]) : sb_fmt == FMT_F16 ? from_fp16(b16[g]) : double(from_bf16(b16[g]));
+            w[size_t(n) * K + k] = double(q) * sv + bv;
+        }
+        row_bytes = m.wpr * 4;
+    } else if (fmt == FMT_FP8) {
+        m.gs = K; m.gpr = 1; m.sb_fmt = FMT_F32;
+        for (uint32_t n = 0; n < total_N; ++n) {
+            s32.push_back(float(rnd() * 0.01));
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t q = uint32_t((rnd() + 1.0) * 128.0) & 0xFFu;
+                if (q == 0x7Fu || q == 0xFFu) q = 0x7Eu;
+                fp8.push_back(uint8_t(q));
+                w[size_t(n) * K + k] = from_e4m3(uint8_t(q)) * s32[n];
+            }
+        }
+        row_bytes = K;
+    } else {
+        full = noise(w.size());
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (fmt == FMT_F32) w[i] = full[i];
+            else if (fmt == FMT_BF16) { half.push_back(to_bf16(full[i])); w[i] = from_bf16(half[i]); }
+            else {
+                const uint32_t f = uint32_t((full[i] + 1.0f) * 511.0f), sign = i & 1, sub = i % 7 == 0;
+                half.push_back(uint16_t(sign << 15 | (sub ? 0u : 14u << 10) | f));
+                w[i] = (sign ? -1.0 : 1.0) * (sub ? std::ldexp(double(f), -24) : std::ldexp(1024.0 + f, -11));
+            }
+        }
+        row_bytes = K * (fmt == FMT_F32 ? 4 : 2);
+    }
+
+    const uint8_t* src = fmt == FMT_AFFINE ? reinterpret_cast<const uint8_t*>(packed.data())
+                       : fmt == FMT_FP8    ? fp8.data()
+                       : fmt == FMT_F32    ? reinterpret_cast<const uint8_t*>(full.data())
+                                           : reinterpret_cast<const uint8_t*>(half.data());
+    /* Cut across mid-expert row boundaries so active experts straddle Matrix::Part edges. */
+    const uint32_t stride = std::max<uint32_t>(1u, rows + rows / 2u + 1u);
+    for (uint32_t r = 0; r < total_N; r += stride) {
+        const uint32_t n = std::min(stride, total_N - r);
+        Matrix::Part p;
+        p.row0 = r; p.rows = n;
+        p.w = t.in(std::vector<uint8_t>(src + r * row_bytes, src + (r + n) * row_bytes));
+        if (fmt == FMT_AFFINE) {
+            if (sb_fmt == FMT_F32) {
+                p.s = t.in(std::vector<float>(s32.begin() + r * m.gpr, s32.begin() + (r + n) * m.gpr));
+                p.b = t.in(std::vector<float>(b32.begin() + r * m.gpr, b32.begin() + (r + n) * m.gpr));
+            } else {
+                p.s = t.in(std::vector<uint16_t>(s16.begin() + r * m.gpr, s16.begin() + (r + n) * m.gpr));
+                p.b = t.in(std::vector<uint16_t>(b16.begin() + r * m.gpr, b16.begin() + (r + n) * m.gpr));
+            }
+        } else if (fmt == FMT_FP8) {
+            p.s = t.in(std::vector<float>(s32.begin() + r, s32.begin() + r + n));
+        }
+        m.parts.push_back(p);
+    }
+    const Buf bx = t.in(x), bids = t.in(ids), by = t.out(size_t(M) * chosen * rows * 4);
+    t.run([&](auto cb, auto pool) { record_expert_linear(t.ctx, cb, pool, m, bx, by, bids, M, chosen, rows, x_per_choice); });
+
+    std::vector<double> want;
+    want.reserve(size_t(M) * chosen * rows);
+    for (uint32_t c = 0; c < M * chosen; ++c) {
+        const uint32_t xr = x_per_choice ? c : c / chosen;
+        const uint32_t wbase = ids[c] * rows;
+        for (uint32_t n = 0; n < rows; ++n) {
+            double a = 0.0;
+            for (uint32_t k = 0; k < K; ++k) a += w[size_t(wbase + n) * K + k] * x[size_t(xr) * K + k];
+            want.push_back(a);
+        }
+    }
+    const char* names[] = {"bf16", "fp16", "fp32", "affine", "fp8"};
+    const std::string tag = std::string("expert ") + names[fmt] + (bits ? std::to_string(bits) : "")
+                          + (x_per_choice ? " per-c " : " shared ") + std::to_string(rows) + "x" + std::to_string(K);
+    check(tag, t.read(by, want.size()), want, 2e-4);
+    t.clear();
+}
+
 static void small_ones(Bench& t) {
     const uint32_t n = 777;
     const auto g = noise(n, 9.0), u = noise(n);
@@ -360,6 +478,20 @@ int main() {
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */
         for (const uint32_t bits : {2u, 3u, 4u, 5u, 6u, 8u}) linear(t, FMT_AFFINE, bits, 2, 67, 192, bits == 5 ? 32 : 64);
+        /* Direct expert_linear checks: odd output widths (rem 1/2/3), both x_per_choice modes, mid-expert parts, all splitk & fallback formats. */
+        expert_linear(t, FMT_BF16,   0, FMT_BF16, 3, 5, 2, 67, 136,  0, false);
+        expert_linear(t, FMT_BF16,   0, FMT_BF16, 3, 5, 2, 13, 136,  0, true);
+        expert_linear(t, FMT_BF16,   0, FMT_BF16, 2, 4, 2, 18,  75,  0, false); /* K % 8 != 0 fallback */
+        expert_linear(t, FMT_F16,    0, FMT_BF16, 3, 5, 2, 67, 136,  0, false);
+        expert_linear(t, FMT_F16,    0, FMT_BF16, 3, 5, 2, 18, 136,  0, true);
+        expert_linear(t, FMT_F16,    0, FMT_BF16, 2, 4, 2,  1, 136,  0, true);  /* 1-row tail */
+        expert_linear(t, FMT_AFFINE, 4, FMT_BF16, 3, 5, 2, 67, 192, 32, false);
+        expert_linear(t, FMT_AFFINE, 4, FMT_F16,  3, 5, 2, 13, 192, 64, true);
+        expert_linear(t, FMT_AFFINE, 4, FMT_BF16, 2, 4, 2, 18, 192, 16, false); /* gs < 32 fallback */
+        expert_linear(t, FMT_AFFINE, 8, FMT_BF16, 3, 5, 2, 67, 192, 64, false);
+        expert_linear(t, FMT_AFFINE, 8, FMT_F16,  3, 5, 2, 13, 192, 16, true);
+        expert_linear(t, FMT_AFFINE, 8, FMT_F32,  2, 5, 2, 18, 192, 32, false);
+        expert_linear(t, FMT_FP8,    0, FMT_F32,  2, 4, 2, 13, 136,  0, true);  /* FP8 fallback */
         attention(t, 4, 2, 16, 0, 0);
         attention(t, 3, 1, 62, 1023, 0);
         attention(t, 2, 2, 128, 2100, 0);
