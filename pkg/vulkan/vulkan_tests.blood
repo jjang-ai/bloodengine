@@ -1,0 +1,30 @@
+namespace bloodengine.vulkan
+
+priv fn device(kind: VulkanDeviceKind) -> VulkanDeviceInfo {
+    VulkanDeviceInfo {
+        device_index: 0u32,
+        name: "test",
+        kind: kind,
+        api_major: 1u32,
+        api_minor: 3u32,
+        memory_bytes: 0u64,
+        unified_memory: false,
+    }
+}
+
+test "a driver that runs on the CPU never counts as a graphics card" {
+    let none: Vec<VulkanDeviceInfo> = []
+    assert !has_hardware_device(none)
+    assert !has_hardware_device([device(device_kind(4u32))])
+    assert has_hardware_device([device(device_kind(4u32)), device(device_kind(2u32))])
+    assert has_hardware_device([device(device_kind(1u32))])
+}
+
+test "probing devices works with and without a Vulkan driver" {
+    provide { VulkanSys } {
+        for d in probe_all_devices() {
+            assert d.api_major >= 1u32
+            assert !d.name.is_empty()
+        }
+    }
+}

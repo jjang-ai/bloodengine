@@ -26,6 +26,7 @@ typedef enum be_backend_kind_t {
     BE_BACKEND_METAL          = 1,
     BE_BACKEND_CUDA_SPARK     = 2,
     BE_BACKEND_CUDA_BLACKWELL = 3,
+    BE_BACKEND_VULKAN         = 4,
 } be_backend_kind_t;
 
 /* Uniform return codes across all FFI entry points */

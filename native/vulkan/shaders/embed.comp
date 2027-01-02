@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Copy the token's embedding row to y[m]. Tokens outside [row0, row0 + N) belong to another buffer.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InRows { uvec4 rows[]; }; // x = token, y = position
+#define B_W 1
+#define B_S 2
+#define B_B 3
+#include "weight_load.glsl"
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint row0;
+    float emb_scale;
+} p;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || k >= p.K) return;
+    uint tok = rows[m].x;
+    if (tok < p.row0 || tok - p.row0 >= p.N) return;
+    uint n = tok - p.row0;
+    float v;
+    if (p.fmt == FMT_AFFINE) {
+        uint gi = n * p.gpr + k / p.gs;
+        v = fma(load_q(n * p.wpr, k, p.bits), load_scale(p.sb_fmt, gi), load_bias(p.sb_fmt, gi));
+    } else {
+        v = load_w(p.fmt, n * p.K + k);
+        if (p.fmt == FMT_FP8) v *= load_scale(p.sb_fmt, n);
+    }
+    y[m * p.K + k] = v * p.emb_scale;
+}

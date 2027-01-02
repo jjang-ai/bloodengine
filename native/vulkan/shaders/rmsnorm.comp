@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint D;
+    uint unit_offset;
+    float eps;
+    uint x_row0;
+} p;
+
+shared float s_sum[256];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M) return;
+
+    uint xb = (p.x_row0 + m) * p.D;
+    uint base = m * p.D;
+    float acc = 0.0;
+    for (uint d = tid; d < p.D; d += 256u) {
+        float v = x[xb + d];
+        acc += v * v;
+    }
+    s_sum[tid] = acc;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+        }
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_sum[0] / float(p.D) + p.eps);
+    float uo = (p.unit_offset != 0u) ? 1.0 : 0.0;
+    for (uint d = tid; d < p.D; d += 256u) {
+        y[base + d] = x[xb + d] * inv_rms * (w[d] + uo);
+    }
+}

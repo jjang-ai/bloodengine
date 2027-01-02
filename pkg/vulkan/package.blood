@@ -1,0 +1,25 @@
+/// Engine 4: portable Vulkan 1.1 compute for AMD, Intel, NVIDIA and software drivers.
+Package {
+    name: "bloodengine.vulkan"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["be_vulkan_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        linux: Link {
+            c_sources: ["native/vulkan_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
+        macos: Link {
+            c_sources: ["native/vulkan_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["native/vulkan_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

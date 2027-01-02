@@ -2,6 +2,7 @@
 ///   1. Apple Silicon Metal (M1–M5 Max/Ultra, Metal 3 + Metal 4 NAX/MPP)
 ///   2. NVIDIA DGX Spark (GB10 sm_121a/sm_121f UMA + ConnectX-7 RoCEv2 + io_uring)
 ///   3. NVIDIA Blackwell Datacenter & Workstation (DGX Station GB300 / B300 sm_103a/sm_100a + RTX PRO 6000 sm_120a)
+///   4. Vulkan 1.1 compute (AMD, Intel, NVIDIA; dense models so far, see native/vulkan)
 Workspace {
     toolchain: "0.0.30"
     members: [
@@ -12,6 +13,7 @@ Workspace {
         "pkg/metal",
         "pkg/cuda_spark",
         "pkg/cuda_blackwell",
+        "pkg/vulkan",
         "pkg/cli",
     ]
 }

@@ -1,0 +1,62 @@
+#version 450
+// Rotate Q in place, and write rotated K plus V into one slot's cache as packed FP16 pairs.
+// One invocation owns a whole 32-bit word of the cache, so the two halves never race on a word.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer InK { float k[]; };
+layout(set = 0, binding = 2) readonly buffer InV { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer OutKC { uint kc[]; };
+layout(set = 0, binding = 4) writeonly buffer OutVC { uint vc[]; };
+layout(set = 0, binding = 5) readonly buffer InRows { uvec4 rows[]; };
+layout(set = 0, binding = 6) readonly buffer InRope { vec2 rope[]; }; // [row][d] = (cos, sin)
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint row0;
+    uint Hq;
+    uint Hkv;
+    uint Hd;
+} p;
+
+float rotated_k(uint kb, uint e, uint row, uint half_d) {
+    bool lo = e < half_d;
+    uint i = lo ? e : e - half_d;
+    vec2 r = rope[row * half_d + i];
+    float a = k[kb + i];
+    float b = k[kb + i + half_d];
+    return lo ? a * r.x - b * r.y : b * r.x + a * r.y;
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || head >= p.Hq + p.Hkv) return;
+    uint row = p.row0 + m;
+    uint half_d = p.Hd >> 1u;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (head < p.Hq) {
+        uint qb = (row * p.Hq + head) * p.Hd;
+        for (uint d = tid; d < half_d; d += 64u) {
+            vec2 r = rope[row * half_d + d];
+            float a = q[qb + d];
+            float b = q[qb + d + half_d];
+            q[qb + d] = a * r.x - b * r.y;
+            q[qb + d + half_d] = b * r.x + a * r.y;
+        }
+    } else {
+        uint h = head - p.Hq;
+        uint kb = (row * p.Hkv + h) * p.Hd;
+        uint cb = (rows[row].y * p.Hkv + h) * p.Hd;
+        uint words = half_d; // Hd / 2 packed half pairs
+        uint cw = cb >> 1u;
+        for (uint wi = tid; wi < words; wi += 64u) {
+            uint d0 = wi * 2u;
+            float a0 = rotated_k(kb, d0, row, half_d);
+            float a1 = rotated_k(kb, d0 + 1u, row, half_d);
+            kc[cw + wi] = packHalf2x16(vec2(a0, a1));
+            vc[cw + wi] = packHalf2x16(vec2(v[kb + d0], v[kb + d0 + 1u]));
+        }
+    }
+}

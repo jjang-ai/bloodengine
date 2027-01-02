@@ -20,6 +20,7 @@ bloodengine
 
 # CMake / CUDA build directories
 native/cuda/build/
+native/vulkan/build/
 CMakeCache.txt
 CMakeFiles/
 

@@ -1,0 +1,304 @@
+/*
+ * vulkan_ops_test.cpp — every compute shader against the same sum in FP64, at even and odd sizes.
+ *
+ * Licensed under the MIT License.
+ */
+#include "dense_model.h"
+
+#include <cmath>
+#include <functional>
+
+using namespace bloodengine::vulkan;
+
+static int g_failed = 0;
+static uint32_t g_seed = 1;
+
+static double rnd() { /* in [-1, 1) */
+    g_seed = g_seed * 1664525u + 1013904223u;
+    return static_cast<double>(g_seed) / 2147483648.0 - 1.0;
+}
+static std::vector<float> noise(size_t n, double scale = 1.0) {
+    std::vector<float> v(n);
+    for (float& f : v) f = static_cast<float>(rnd() * scale);
+    return v;
+}
+static uint16_t to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return static_cast<uint16_t>(u >> 16); }
+static float from_bf16(uint16_t h) { const uint32_t u = static_cast<uint32_t>(h) << 16; float f; std::memcpy(&f, &u, 4); return f; }
+
+static void check(const std::string& name, const std::vector<float>& got, const std::vector<double>& want, double tol) {
+    double err = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) { const double d = std::fabs(got[i] - want[i]); if (!(d <= err)) err = d; }
+    const bool ok = err <= tol;
+    if (!ok) ++g_failed;
+    std::printf("%s %-34s largest error %.2e\n", ok ? "ok  " : "FAIL", name.c_str(), err);
+}
+
+struct Bench {
+    Context ctx;
+    std::vector<Buf> bufs;
+    ~Bench() { clear(); }
+    void clear() { for (Buf& b : bufs) ctx.free(b); bufs.clear(); }
+    template <typename T> Buf in(const std::vector<T>& v) { Buf b = out(v.size() * sizeof(T)); ctx.upload(b, 0, v.data(), v.size() * sizeof(T)); return b; }
+    Buf out(size_t bytes) { bufs.push_back(ctx.alloc(bytes, Mem::Device)); return bufs.back(); }
+    void run(const std::function<void(VkCommandBuffer, VkDescriptorPool)>& f) {
+        VkDescriptorPool pool = ctx.new_pool(64);
+        VkCommandBuffer cb = ctx.new_cmd();
+        ctx.begin(cb, true);
+        f(cb, pool);
+        ctx.end_submit_wait(cb);
+        ctx.free_cmd(cb);
+        ctx.free_pool(pool);
+    }
+    std::vector<float> read(const Buf& b, size_t n) {
+        Buf r = ctx.alloc(n * 4, Mem::Readback);
+        VkCommandBuffer cb = ctx.new_cmd();
+        ctx.begin(cb, true);
+        ctx.barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        ctx.copy(cb, b, r, n * 4);
+        ctx.barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        ctx.end_submit_wait(cb);
+        std::vector<float> v(n);
+        std::memcpy(v.data(), r.mapped, n * 4);
+        ctx.free_cmd(cb);
+        ctx.free(r);
+        return v;
+    }
+};
+
+static void rmsnorm(Bench& t, uint32_t M, uint32_t D, uint32_t x_row0) {
+    const auto x = noise(size_t(M + x_row0) * D, 2.0), w = noise(D);
+    const Buf bx = t.in(x), bw = t.in(w), by = t.out(size_t(M) * D * 4);
+    const struct { uint32_t M, D, unit; float eps; uint32_t row0; } pc{M, D, 0, 1e-6f, x_row0};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_RMSNORM, {&bx, &bw, &by}, &pc, sizeof(pc), M); });
+    std::vector<double> want;
+    for (uint32_t m = x_row0; m < x_row0 + M; ++m) {
+        double ss = 0.0;
+        for (uint32_t d = 0; d < D; ++d) ss += double(x[m * D + d]) * x[m * D + d];
+        for (uint32_t d = 0; d < D; ++d) want.push_back(x[m * D + d] * double(w[d]) / std::sqrt(ss / D + 1e-6));
+    }
+    check("rmsnorm " + std::to_string(M) + "x" + std::to_string(D), t.read(by, want.size()), want, 2e-6);
+    t.clear();
+}
+
+static double from_e4m3(uint8_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    if (e == 15u && m == 7u) return NAN;
+    const double v = e == 0u ? std::ldexp(double(m), -9) : std::ldexp(8.0 + m, int(e) - 10);
+    return (b & 128u) ? -v : v;
+}
+
+/* Weights in every format, plain and packed, cut into two row ranges, with a bias. */
+static void linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t M, uint32_t N, uint32_t K, uint32_t gs) {
+    const auto x = noise(size_t(M + 1) * K), bias = noise(N);
+    std::vector<double> w(size_t(N) * K);
+    std::vector<uint32_t> packed;
+    std::vector<uint16_t> half, s, b;
+    std::vector<float> full, sc;
+    std::vector<uint8_t> fp8;
+    Matrix m;
+    m.N = N; m.K = K; m.fmt = fmt; m.bits = bits;
+    size_t row_bytes = 0;
+    if (fmt == FMT_AFFINE) {
+        m.gs = gs; m.gpr = K / gs; m.wpr = K * bits / 32; m.sb_fmt = FMT_BF16;
+        packed.assign(size_t(N) * m.wpr, 0);
+        for (uint32_t i = 0; i < N * m.gpr; ++i) { s.push_back(to_bf16(float(rnd() * 0.1))); b.push_back(to_bf16(float(rnd()))); }
+        for (uint32_t n = 0; n < N; ++n) for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t q = uint32_t((rnd() + 1.0) * (1u << (bits - 1))) & ((1u << bits) - 1u), bit = k * bits, at = n * m.wpr + bit / 32;
+            packed[at] |= q << (bit % 32);
+            if (bit % 32 + bits > 32) packed[at + 1] |= q >> (32 - bit % 32);
+            const uint32_t g = n * m.gpr + k / gs;
+            w[size_t(n) * K + k] = double(q) * from_bf16(s[g]) + from_bf16(b[g]);
+        }
+        row_bytes = m.wpr * 4;
+    } else if (fmt == FMT_FP8) {
+        m.gs = K; m.gpr = 1; m.sb_fmt = FMT_F32;
+        for (uint32_t n = 0; n < N; ++n) {
+            sc.push_back(float(rnd() * 0.01));
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t q = uint32_t((rnd() + 1.0) * 128.0) & 0xFFu;
+                if (q == 0x7Fu || q == 0xFFu) q = 0x7Eu; /* no NaN in a sum */
+                fp8.push_back(uint8_t(q));
+                w[size_t(n) * K + k] = from_e4m3(uint8_t(q)) * sc[n];
+            }
+        }
+        row_bytes = K;
+    } else {
+        full = noise(w.size());
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (fmt == FMT_F32) w[i] = full[i];
+            else if (fmt == FMT_BF16) { half.push_back(to_bf16(full[i])); w[i] = from_bf16(half[i]); }
+            else { /* FP16 1.mantissa x 2^-1, or a subnormal now and then */
+                const uint32_t f = uint32_t((full[i] + 1.0f) * 511.0f), sign = i & 1, sub = i % 7 == 0;
+                half.push_back(uint16_t(sign << 15 | (sub ? 0u : 14u << 10) | f));
+                w[i] = (sign ? -1.0 : 1.0) * (sub ? std::ldexp(double(f), -24) : std::ldexp(1024.0 + f, -11));
+            }
+        }
+        row_bytes = K * (fmt == FMT_F32 ? 4 : 2);
+    }
+    const uint8_t* src = fmt == FMT_AFFINE ? reinterpret_cast<uint8_t*>(packed.data()) : fmt == FMT_FP8 ? fp8.data() : fmt == FMT_F32 ? reinterpret_cast<uint8_t*>(full.data()) : reinterpret_cast<uint8_t*>(half.data());
+    for (uint32_t r = 0; r < N; r += N / 2 + 1) {
+        const uint32_t n = std::min(N / 2 + 1, N - r);
+        Matrix::Part p;
+        p.row0 = r; p.rows = n;
+        p.w = t.in(std::vector<uint8_t>(src + r * row_bytes, src + (r + n) * row_bytes));
+        if (fmt == FMT_AFFINE) {
+            p.s = t.in(std::vector<uint16_t>(s.begin() + r * m.gpr, s.begin() + (r + n) * m.gpr));
+            p.b = t.in(std::vector<uint16_t>(b.begin() + r * m.gpr, b.begin() + (r + n) * m.gpr));
+        } else if (fmt == FMT_FP8) {
+            p.s = t.in(std::vector<float>(sc.begin() + r, sc.begin() + r + n));
+        }
+        m.parts.push_back(p);
+    }
+    m.bias = t.in(bias);
+    const Buf bx = t.in(x), by = t.out(size_t(M) * N * 4);
+    t.run([&](auto cb, auto pool) { record_linear(t.ctx, cb, pool, m, bx, by, M, 1); });
+    std::vector<double> want;
+    for (uint32_t i = 1; i <= M; ++i) for (uint32_t n = 0; n < N; ++n) {
+        double a = bias[n];
+        for (uint32_t k = 0; k < K; ++k) a += w[size_t(n) * K + k] * x[i * K + k];
+        want.push_back(a);
+    }
+    const char* names[] = {"bf16", "fp16", "fp32", "affine", "fp8"};
+    check(std::string("linear ") + names[fmt] + (bits ? std::to_string(bits) : "") + " " + std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K), t.read(by, want.size()), want, 1e-4);
+    t.clear();
+}
+
+/* Two chats in one step: rotate, write both caches, then attend with and without a window. */
+static void attention(Bench& t, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t start, uint32_t window) {
+    const uint32_t M = 3, seq = start + M, half = Hd / 2;
+    std::vector<double> inv(half);
+    for (uint32_t d = 0; d < half; ++d) inv[d] = std::pow(10000.0, -2.0 * d / Hd);
+    const auto q = noise(2 * M * Hq * Hd, 2.0), k = noise(2 * M * Hkv * Hd, 2.0), v = noise(2 * M * Hkv * Hd);
+    std::vector<uint32_t> rows;
+    std::vector<float> rope(2 * M * Hd);
+    for (uint32_t r = 0; r < 2 * M; ++r) { rows.insert(rows.end(), {0u, start + r % M, 0u, 0u}); fill_rope_row(inv, start + r % M, rope.data() + r * Hd); }
+    const Buf bq = t.in(q), bk = t.in(k), bv = t.in(v), br = t.in(rows), bt = t.in(rope), by = t.out(q.size() * 4);
+    std::vector<std::vector<float>> kc, vc;
+    std::vector<Buf> bkc, bvc;
+    for (int s = 0; s < 2; ++s) {
+        kc.push_back(noise(size_t(seq) * Hkv * Hd, 2.0)); vc.push_back(noise(size_t(seq) * Hkv * Hd));
+        bkc.push_back(t.in(kc[s])); bvc.push_back(t.in(vc[s]));
+    }
+    t.run([&](auto cb, auto pool) {
+        for (uint32_t s = 0; s < 2; ++s) {
+            const uint32_t pc[5] = {M, s * M, Hq, Hkv, Hd};
+            t.ctx.dispatch(cb, pool, PIPE_ROPE_KV, {&bq, &bk, &bv, &bkc[s], &bvc[s], &br, &bt}, pc, sizeof(pc), Hq + Hkv, M);
+        }
+        t.ctx.compute_barrier(cb);
+        for (uint32_t s = 0; s < 2; ++s) {
+            const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{M, s * M, Hq, Hkv, Hd, window, float(1.0 / std::sqrt(double(Hd)))};
+            t.ctx.dispatch(cb, pool, PIPE_SDPA, {&bq, &bkc[s], &bvc[s], &by, &br}, &pc, sizeof(pc), Hq, M);
+        }
+    });
+    auto turned = [&](const float* a, uint32_t pos, uint32_t d) {
+        const uint32_t i = d % half;
+        const double c = std::cos(pos * inv[i]), s = std::sin(pos * inv[i]);
+        return d < half ? a[i] * c - a[i + half] * s : a[i + half] * c + a[i] * s;
+    };
+    std::vector<double> want;
+    for (uint32_t r = 0; r < 2 * M; ++r) {
+        const uint32_t s = r / M, pos = start + r % M, from = window && pos + 1 > window ? pos + 1 - window : 0;
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const uint32_t g = h / (Hq / Hkv);
+            std::vector<double> w, y(Hd, 0.0);
+            double mx = -1e300, sum = 0.0;
+            for (uint32_t p = from; p <= pos; ++p) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < Hd; ++d) {
+                    const double key = p >= start ? turned(&k[((s * M + p - start) * Hkv + g) * Hd], p, d) : kc[s][(size_t(p) * Hkv + g) * Hd + d];
+                    dot += turned(&q[(r * Hq + h) * Hd], pos, d) * key;
+                }
+                w.push_back(dot / std::sqrt(double(Hd)));
+                mx = std::max(mx, w.back());
+            }
+            for (double& a : w) sum += a = std::exp(a - mx);
+            for (uint32_t p = from; p <= pos; ++p) for (uint32_t d = 0; d < Hd; ++d) {
+                y[d] += w[p - from] / sum * (p >= start ? v[((s * M + p - start) * Hkv + g) * Hd + d] : vc[s][(size_t(p) * Hkv + g) * Hd + d]);
+            }
+            want.insert(want.end(), y.begin(), y.end());
+        }
+    }
+    check("attention pos " + std::to_string(start) + " heads " + std::to_string(Hq) + "/" + std::to_string(Hkv) + "x" + std::to_string(Hd) + " window " + std::to_string(window), t.read(by, want.size()), want, 1e-5);
+    t.clear();
+}
+
+/* All 256 codes of F8_E4M3, one per output row: N=256, K=1, x=1. Each code stands alone, so the two NaN codes can't poison the others. */
+static void fp8_codes(Bench& t) {
+    std::vector<uint8_t> w(256);
+    for (uint32_t i = 0; i < 256; ++i) w[i] = uint8_t(i);
+    const std::vector<float> x(1, 1.0f), one(256, 1.0f);
+    Matrix m;
+    m.N = 256; m.K = 1; m.fmt = FMT_FP8; m.gs = 1; m.gpr = 1; m.sb_fmt = FMT_F32;
+    Matrix::Part p;
+    p.rows = 256; p.w = t.in(w); p.s = t.in(one);
+    m.parts.push_back(p);
+    const Buf bx = t.in(x), by = t.out(256 * 4);
+    t.run([&](auto cb, auto pool) { record_linear(t.ctx, cb, pool, m, bx, by, 1, 0); });
+    const std::vector<float> got = t.read(by, 256);
+    int bad = 0;
+    for (uint32_t i = 0; i < 256; ++i) {
+        const double want = from_e4m3(uint8_t(i));
+        const bool ok = std::isnan(want) ? std::isnan(got[i]) : (!std::isnan(got[i]) && got[i] == float(want));
+        if (!ok) { if (bad < 4) std::printf("  code 0x%02X: got %.9g, want %.9g\n", i, got[i], want); ++bad; }
+    }
+    if (bad) ++g_failed;
+    std::printf("%s %-34s %d of 256 codes wrong\n", bad ? "FAIL" : "ok  ", "fp8 e4m3 codes (256)", bad);
+    t.clear();
+}
+
+static void small_ones(Bench& t) {
+    const uint32_t n = 777;
+    const auto g = noise(n, 9.0), u = noise(n);
+    const Buf bg = t.in(g), bu = t.in(u), by = t.out(n * 4);
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_SWIGLU, {&bg, &bu, &by}, &n, 4, (n + 255) / 256); });
+    std::vector<double> want(n), sum(n);
+    for (uint32_t i = 0; i < n; ++i) { want[i] = double(g[i]) / (1.0 + std::exp(-double(g[i]))) * u[i]; sum[i] = double(g[i]) + u[i]; }
+    check("swiglu", t.read(by, n), want, 3e-6);
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_GEGLU, {&bg, &bu, &by}, &n, 4, (n + 255) / 256); });
+    for (uint32_t i = 0; i < n; ++i) {
+        const double x = g[i];
+        want[i] = 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / std::acos(-1.0)) * (x + 0.044715 * x * x * x))) * u[i];
+    }
+    check("geglu", t.read(by, n), want, 3e-6);
+    const struct { uint32_t count; float mult; } res{n, 1.0f};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_RESIDUAL_ADD, {&bg, &bu}, &res, sizeof(res), (n + 255) / 256); });
+    check("residual add", t.read(bg, n), sum, 1e-6);
+    /* Ties go to the lowest token, and a row without a number gives -1. */
+    std::vector<float> l(3 * n, -5.0f);
+    l[700] = l[300] = 2.0f;
+    l[n + 776] = -4.0f;
+    for (uint32_t i = 2 * n; i < 3 * n; ++i) l[i] = NAN;
+    const Buf bl = t.in(l), bt = t.out(12);
+    const uint32_t pc[2] = {n, 3};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_ARGMAX, {&bl, &bt}, pc, sizeof(pc), 3); });
+    const auto raw = t.read(bt, 3);
+    int32_t tok[3];
+    std::memcpy(tok, raw.data(), 12);
+    check("argmax", {float(tok[0]), float(tok[1]), float(tok[2])}, {300, 776, -1}, 0.0);
+    t.clear();
+}
+
+int main() {
+    try {
+        Bench t;
+        std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
+        rmsnorm(t, 2, 64, 0);
+        rmsnorm(t, 3, 1027, 2);
+        linear(t, FMT_BF16, 0, 3, 17, 75, 0);
+        linear(t, FMT_F16, 0, 3, 65, 75, 0);
+        linear(t, FMT_F32, 0, 1, 64, 130, 0);
+        linear(t, FMT_FP8, 0, 2, 17, 75, 0);
+        fp8_codes(t);
+        for (const uint32_t bits : {2u, 3u, 4u, 5u, 6u, 8u}) linear(t, FMT_AFFINE, bits, 2, 67, 192, bits == 5 ? 32 : 64);
+        attention(t, 4, 2, 16, 0, 0);
+        attention(t, 3, 1, 62, 1023, 0);
+        attention(t, 2, 2, 128, 2100, 0);
+        attention(t, 2, 1, 32, 2100, 1025);
+        small_ones(t);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+    std::printf(g_failed ? "%d shader checks FAILED\n" : "all shader checks passed\n", g_failed);
+    return g_failed ? 1 : 0;
+}

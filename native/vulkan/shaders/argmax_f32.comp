@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InLogits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer OutTok { int out_tok[]; };
+
+layout(push_constant) uniform Params {
+    uint V;
+    uint M;
+} p;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= p.M) return;
+    uint row_off = m * p.V;
+    float best_v = -3.402823466e38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = tid; i < p.V; i += 256u) {
+        float v = logits[row_off + i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out_tok[m] = int(s_idx[0]);
+    }
+}

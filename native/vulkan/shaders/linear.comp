@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[m, row0 + n] = dot(x[x_row0 + m], W[n]). Row ranges let one matrix span several buffers.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+#define B_W 1
+#define B_S 2
+#define B_B 3
+#include "weight_load.glsl"
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint y_stride;
+    uint row0;
+    uint x_row0;
+    float y_scale;
+} p;
+
+#include "row_dot.glsl"
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || n >= p.N) return;
+    y[m * p.y_stride + p.row0 + n] = row_dot(n, (p.x_row0 + m) * p.K) * p.y_scale;
+}

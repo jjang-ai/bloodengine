@@ -1,0 +1,46 @@
+#version 450
+// The router: softmax over all experts, then each row's highest ones. Ties go to the lower expert.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InLogits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer OutIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer OutW { float wts[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint E; // up to 4,096
+    uint chosen;
+    uint norm; // 1: the chosen weights add up to 1
+} p;
+
+void main() {
+    uint m = gl_GlobalInvocationID.x;
+    if (m >= p.M) return;
+    uint row = m * p.E;
+    float mx = logits[row];
+    for (uint e = 1u; e < p.E; ++e) mx = max(mx, logits[row + e]);
+    uint taken[128];
+
+    float total = 0.0;
+    if (p.norm == 0u) for (uint e = 0u; e < p.E; ++e) total += exp(logits[row + e] - mx);
+    /* Pass 0 adds up the chosen weights, pass 1 writes them divided by the total. */
+    for (uint pass = p.norm != 0u ? 0u : 1u; pass < 2u; ++pass) {
+        for (uint i = 0u; i < 128u; ++i) taken[i] = 0u;
+        float sum = 0.0;
+        for (uint t = 0u; t < p.chosen; ++t) {
+            uint best = 0xFFFFFFFFu;
+            for (uint e = 0u; e < p.E; ++e) {
+                if ((taken[e >> 5u] & (1u << (e & 31u))) != 0u) continue;
+                if (best == 0xFFFFFFFFu || logits[row + e] > logits[row + best]) best = e;
+            }
+            taken[best >> 5u] |= 1u << (best & 31u);
+            float w = exp(logits[row + best] - mx);
+            sum += w;
+            if (pass == 1u) {
+                ids[m * p.chosen + t] = best;
+                wts[m * p.chosen + t] = w / total;
+            }
+        }
+        if (pass == 0u) total = sum;
+    }
+}

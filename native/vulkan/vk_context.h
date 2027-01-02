@@ -1,0 +1,610 @@
+/*
+ * vk_context.h — run-time loaded Vulkan 1.1 compute context: device choice, buffers, uploads, pipelines.
+ *
+ * Needs no Vulkan SDK and no optional device feature. Every failure throws std::runtime_error; the C entry
+ * points turn that into a be_status_t.
+ *
+ * Licensed under the MIT License.
+ */
+#ifndef BLOODENGINE_VULKAN_CONTEXT_H
+#define BLOODENGINE_VULKAN_CONTEXT_H
+
+#include "bloodengine_abi.h"
+#include "embedded_shaders.h"
+#include "vk_min_abi.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX /* windows.h's min/max macros break std::min/std::max below */
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace bloodengine::vulkan {
+
+inline uint64_t env_u64(const char* name, uint64_t def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    return (*end == '\0' && v[0] != '-') ? n : def;
+}
+
+struct Unavailable : std::runtime_error { using std::runtime_error::runtime_error; };
+struct OutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+
+inline void vk_check(VkResult r, const char* what) {
+    if (r == VK_SUCCESS) return;
+    const std::string m = std::string(what) + " failed (VkResult " + std::to_string(r) + ")";
+    if (r == -1 || r == -2) throw OutOfMemory(m);
+    throw std::runtime_error(m);
+}
+
+/* Where a buffer lives. Device = weights, caches, scratch. Upload = written by the CPU each step.
+ * Readback = read by the CPU, so cached memory is preferred. */
+enum class Mem { Device, Upload, Readback };
+
+struct Buf {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE; /* 0 when the memory belongs to a weight block */
+    VkDeviceSize size = 0;
+    uint8_t* mapped = nullptr;
+};
+
+enum PipeId : uint32_t {
+    PIPE_LINEAR, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_ROPE_KV_F16, PIPE_SDPA_F16,
+    PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
+    PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_ADD, PIPE_COUNT
+};
+
+#define BE_VK_INSTANCE_FUNCS(X) \
+    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
+    X(vkCreateDevice) X(vkGetDeviceProcAddr)
+
+#define BE_VK_DEVICE_FUNCS(X) \
+    X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateShaderModule) \
+    X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
+    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCreateFence) \
+    X(vkDestroyFence) X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkQueueWaitIdle)
+
+class Context {
+public:
+    /* Limits the shaders and the splitting of big matrices depend on. */
+    uint64_t max_buffer = 0;
+    uint64_t device_bytes = 0, host_bytes = 0; /* memory in use, by kind of heap */
+    be_device_info_t info{};
+
+    explicit Context(bool with_device = true) {
+        try { init(with_device); } catch (...) { destroy(); throw; }
+    }
+    ~Context() { destroy(); }
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+
+    Buf alloc(VkDeviceSize bytes, Mem kind, bool weight = false) {
+        Buf b;
+        b.size = std::max<VkDeviceSize>((bytes + 3u) & ~VkDeviceSize{3}, 4u);
+        if (b.size > max_buffer) throw std::runtime_error("a buffer of " + std::to_string(b.size) + " bytes is over this device's limit");
+        VkBufferCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        ci.size = b.size;
+        ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        vk_check(vkCreateBuffer(dev_, &ci, nullptr, &b.buf), "vkCreateBuffer");
+        try {
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev_, b.buf, &mr);
+            if (weight) place_in_block(b, mr);
+            else {
+                const Block m = alloc_memory(mr.size, mr.memoryTypeBits, kind);
+                b.mem = m.mem;
+                b.mapped = m.mapped;
+                vk_check(vkBindBufferMemory(dev_, b.buf, b.mem, 0), "vkBindBufferMemory");
+            }
+        } catch (...) { free(b); throw; }
+        return b;
+    }
+
+    void free(Buf& b) {
+        if (b.buf) vkDestroyBuffer(dev_, b.buf, nullptr);
+        if (b.mem) vkFreeMemory(dev_, b.mem, nullptr);
+        b = Buf{};
+    }
+
+    /* Copy into a buffer, through a staging buffer when the CPU can't write it directly. */
+    void upload(const Buf& dst, VkDeviceSize off, const void* src, VkDeviceSize bytes) {
+        if (off > dst.size || bytes > dst.size - off) throw std::runtime_error("upload past the end of a buffer");
+        if (dst.mapped) { std::memcpy(dst.mapped + off, src, bytes); return; }
+        if (!staging_.buf) staging_ = alloc(std::min<uint64_t>(16u << 20, max_buffer), Mem::Upload);
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        /* vkCmdCopyBuffer has no alignment rule for plain buffers, so odd tails need no special case. */
+        while (bytes > 0) {
+            const VkDeviceSize n = std::min(bytes, staging_.size);
+            std::memcpy(staging_.mapped, s, n);
+            begin(cmd_upload_, true);
+            const VkBufferCopy c{0, off, n};
+            vkCmdCopyBuffer(cmd_upload_, staging_.buf, dst.buf, 1, &c);
+            barrier(cmd_upload_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            end_submit_wait(cmd_upload_);
+            s += n; off += n; bytes -= n;
+        }
+    }
+
+    VkCommandBuffer new_cmd() {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = cmd_pool_;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cb = nullptr;
+        vk_check(vkAllocateCommandBuffers(dev_, &ai, &cb), "vkAllocateCommandBuffers");
+        return cb;
+    }
+    void free_cmd(VkCommandBuffer& cb) { if (cb) vkFreeCommandBuffers(dev_, cmd_pool_, 1, &cb); cb = nullptr; }
+
+    VkDescriptorPool new_pool(uint32_t sets) {
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        ps.descriptorCount = sets * 7u;
+        VkDescriptorPoolCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        ci.maxSets = sets;
+        ci.poolSizeCount = 1;
+        ci.pPoolSizes = &ps;
+        VkDescriptorPool p = VK_NULL_HANDLE;
+        vk_check(vkCreateDescriptorPool(dev_, &ci, nullptr, &p), "vkCreateDescriptorPool");
+        return p;
+    }
+    void reset_pool(VkDescriptorPool p) { vk_check(vkResetDescriptorPool(dev_, p, 0), "vkResetDescriptorPool"); }
+    void free_pool(VkDescriptorPool& p) { if (p) vkDestroyDescriptorPool(dev_, p, nullptr); p = VK_NULL_HANDLE; }
+
+    void begin(VkCommandBuffer cb, bool once) { /* the pool's RESET flag makes this an implicit reset */
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = once ? static_cast<VkFlags>(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) : 0u;
+        vk_check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer");
+    }
+    void end(VkCommandBuffer cb) { vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer"); }
+    void submit_wait(VkCommandBuffer cb) {
+        vk_check(vkResetFences(dev_, 1, &fence_), "vkResetFences");
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        vk_check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+        vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    }
+    void end_submit_wait(VkCommandBuffer cb) { end(cb); submit_wait(cb); }
+
+    void barrier(VkCommandBuffer cb, VkFlags src_stage, VkFlags src_access, VkFlags dst_stage, VkFlags dst_access) {
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = src_access;
+        mb.dstAccessMask = dst_access;
+        vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    void compute_barrier(VkCommandBuffer cb) {
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    void copy(VkCommandBuffer cb, const Buf& src, const Buf& dst, VkDeviceSize bytes) {
+        const VkBufferCopy c{0, 0, bytes};
+        vkCmdCopyBuffer(cb, src.buf, dst.buf, 1, &c);
+    }
+
+    void dispatch(VkCommandBuffer cb, VkDescriptorPool pool, PipeId id, std::initializer_list<const Buf*> bufs,
+                  const void* push, uint32_t push_bytes, uint32_t gx, uint32_t gy = 1) {
+        const Pipe& p = pipes_[id];
+        if (bufs.size() != p.n_bind || push_bytes != p.push_bytes) throw std::logic_error("shader arguments don't match");
+        if (gx > max_groups_[0] || gy > max_groups_[1]) throw std::runtime_error("a shader needs more workgroups than this device allows");
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &p.dsl;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        vk_check(vkAllocateDescriptorSets(dev_, &ai, &ds), "vkAllocateDescriptorSets");
+        VkDescriptorBufferInfo bi[8]{};
+        VkWriteDescriptorSet w[8]{};
+        uint32_t i = 0;
+        for (const Buf* b : bufs) {
+            bi[i].buffer = b->buf;
+            bi[i].range = VK_WHOLE_SIZE;
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = ds;
+            w[i].dstBinding = i;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi[i];
+            ++i;
+        }
+        vkUpdateDescriptorSets(dev_, i, w, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &ds, 0, nullptr);
+        vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push);
+        vkCmdDispatch(cb, gx, gy, 1);
+    }
+
+private:
+    struct Pipe {
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        uint32_t n_bind = 0, push_bytes = 0;
+    };
+    struct Block {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize size = 0, used = 0;
+        uint32_t type = 0;
+        uint8_t* mapped = nullptr;
+    };
+
+    bool shared_instance_ = false, software_ = false;
+    void* lib_ = nullptr;
+    PFN_vkGetInstanceProcAddr gipa_ = nullptr;
+    VkInstance instance_ = nullptr;
+    VkPhysicalDevice phys_ = nullptr;
+    VkDevice dev_ = nullptr;
+    VkQueue queue_ = nullptr;
+    uint32_t queue_family_ = 0;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_upload_ = nullptr;
+    VkFence fence_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_{};
+    uint32_t max_groups_[2] = {0, 0};
+    bool uma_ = false, force_staging_ = false;
+    Pipe pipes_[PIPE_COUNT]{};
+    std::vector<Block> blocks_;
+    Buf staging_;
+
+#define X(f) PFN_##f f = nullptr;
+    BE_VK_INSTANCE_FUNCS(X)
+    BE_VK_DEVICE_FUNCS(X)
+#undef X
+
+    /* Memory types to try, best first. Device memory falls back to system memory, so a model that is too
+     * big for the card still loads, only slower. */
+    std::vector<uint32_t> memory_types(uint32_t bits, Mem kind) const {
+        constexpr VkFlags L = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, V = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                          C = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, H = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        std::vector<std::pair<int, uint32_t>> found;
+        for (uint32_t i = 0; i < mem_.memoryTypeCount; ++i) {
+            if (!(bits & (1u << i))) continue;
+            const VkFlags f = mem_.memoryTypes[i].propertyFlags;
+            if (f & ~(L | V | C | H)) continue; /* lazily allocated, protected, or AMD device-coherent */
+            const bool host = (f & (V | C)) == (V | C);
+            int rank;
+            if (kind == Mem::Device) {
+                if (!(f & L) && !host) continue;
+                rank = (f & L) ? ((host == uma_) ? 0 : 1) : 2;
+            } else {
+                if (!host) continue;
+                if (kind == Mem::Readback) rank = (f & H) ? 0 : (f & L) ? 2 : 1;
+                else rank = (f & L) ? 1 : (f & H) ? 2 : 0;
+            }
+            found.emplace_back(rank, i);
+        }
+        std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        std::vector<uint32_t> out;
+        for (auto& p : found) out.push_back(p.second);
+        return out;
+    }
+
+    Block alloc_memory(VkDeviceSize bytes, uint32_t bits, Mem kind) {
+        for (const uint32_t t : memory_types(bits, kind)) {
+            const auto& type = mem_.memoryTypes[t];
+            if (bytes > mem_.memoryHeaps[type.heapIndex].size) continue;
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = bytes;
+            ai.memoryTypeIndex = t;
+            Block b;
+            b.size = bytes;
+            b.type = t;
+            if (vkAllocateMemory(dev_, &ai, nullptr, &b.mem) != VK_SUCCESS) continue;
+            const bool host = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (host && !(kind == Mem::Device && force_staging_)) {
+                void* p = nullptr;
+                if (vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) { vkFreeMemory(dev_, b.mem, nullptr); continue; }
+                b.mapped = static_cast<uint8_t*>(p);
+            }
+            ((type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? device_bytes : host_bytes) += bytes;
+            return b;
+        }
+        throw OutOfMemory("no memory left for " + std::to_string(bytes) + " bytes");
+    }
+
+    /* Weights share big blocks: some drivers allow only 4,096 allocations. */
+    void place_in_block(Buf& b, const VkMemoryRequirements& mr) {
+        auto at = [&](const Block& k) { return (k.used + mr.alignment - 1) / mr.alignment * mr.alignment; };
+        Block* k = nullptr;
+        for (Block& c : blocks_) {
+            if ((mr.memoryTypeBits & (1u << c.type)) && at(c) + mr.size <= c.size) { k = &c; break; }
+        }
+        if (!k) {
+            constexpr VkDeviceSize want = 256u << 20;
+            Block n;
+            try { n = alloc_memory(std::max<VkDeviceSize>(mr.size, want), mr.memoryTypeBits, Mem::Device); }
+            catch (const OutOfMemory&) { n = alloc_memory(mr.size, mr.memoryTypeBits, Mem::Device); }
+            blocks_.push_back(n);
+            k = &blocks_.back();
+        }
+        const VkDeviceSize off = at(*k);
+        vk_check(vkBindBufferMemory(dev_, b.buf, k->mem, off), "vkBindBufferMemory");
+        b.mapped = k->mapped ? k->mapped + off : nullptr;
+        k->used = off + mr.size;
+    }
+
+    /* One loader and one instance for the whole process, never closed. Closing the last instance unloads the
+     * driver, and NVIDIA's can't be loaded again and again: each time uses up some of the process's static TLS
+     * space, after which the loader quietly offers only what is left, such as a software driver. */
+    struct Shared {
+        void* lib = nullptr;
+        PFN_vkGetInstanceProcAddr gipa = nullptr;
+        VkInstance instance = nullptr;
+    };
+    void open_instance() {
+        static std::mutex lock;
+        static Shared shared;
+        const std::lock_guard<std::mutex> hold(lock);
+        if (!shared.instance) {
+            create_instance(); /* throws, and then the next engine tries again */
+            shared = {lib_, gipa_, instance_};
+        }
+        lib_ = nullptr; /* not ours to close */
+        gipa_ = shared.gipa;
+        instance_ = shared.instance;
+        shared_instance_ = true;
+    }
+
+    void open_library() {
+#if defined(_WIN32)
+        lib_ = reinterpret_cast<void*>(LoadLibraryA("vulkan-1.dll"));
+        if (lib_) gipa_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib_), "vkGetInstanceProcAddr")));
+#else
+#if defined(__APPLE__)
+        const char* names[] = {"libvulkan.1.dylib", "libMoltenVK.dylib"};
+#else
+        const char* names[] = {"libvulkan.so.1", "libvulkan.so"};
+#endif
+        for (const char* n : names) if (!lib_) lib_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
+        if (lib_) gipa_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib_, "vkGetInstanceProcAddr"));
+#endif
+        if (!gipa_) throw Unavailable("no Vulkan driver loader on this machine (libvulkan)");
+    }
+
+    void create_instance() {
+        open_library();
+        const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa_(nullptr, "vkCreateInstance"));
+        if (!create) throw Unavailable("the Vulkan loader is broken");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.pApplicationName = app.pEngineName = "BloodEngine";
+        app.apiVersion = VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        if (create(&ici, nullptr, &instance_) != VK_SUCCESS) { instance_ = nullptr; throw Unavailable("no Vulkan driver could be started"); }
+    }
+
+    void init(bool with_device) {
+        open_instance();
+#define X(f) f = reinterpret_cast<PFN_##f>(gipa_(instance_, #f)); if (!f) throw Unavailable("the Vulkan loader has no " #f);
+        BE_VK_INSTANCE_FUNCS(X)
+#undef X
+        pick_device();
+        if (!with_device) return;
+
+        const float prio = 1.0f;
+        VkDeviceQueueCreateInfo qi{};
+        qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qi.queueFamilyIndex = queue_family_;
+        qi.queueCount = 1;
+        qi.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qi;
+        if (vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) { dev_ = nullptr; throw Unavailable("the Vulkan device could not be opened"); }
+#define X(f) f = reinterpret_cast<PFN_##f>(vkGetDeviceProcAddr(dev_, #f)); if (!f) throw Unavailable("the Vulkan driver has no " #f);
+        BE_VK_DEVICE_FUNCS(X)
+#undef X
+        vkGetDeviceQueue(dev_, queue_family_, 0, &queue_);
+        if (software_ && env_u64("BE_VULKAN_CPU_ONLY", 0) != 1) {
+            std::fprintf(stderr, "BloodEngine Vulkan: warning: no graphics card found, so this runs on the processor (%.*s) and is very slow\n",
+                         static_cast<int>(info.name_len), reinterpret_cast<const char*>(info.name));
+        }
+
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = queue_family_;
+        vk_check(vkCreateCommandPool(dev_, &pci, nullptr, &cmd_pool_), "vkCreateCommandPool");
+        cmd_upload_ = new_cmd();
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vk_check(vkCreateFence(dev_, &fci, nullptr, &fence_), "vkCreateFence");
+
+#define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
+        PIPE(PIPE_LINEAR, linear, 5, 52);
+        PIPE(PIPE_EMBED, embed, 5, 44);
+        PIPE(PIPE_ADD_BIAS, add_bias, 2, 8);
+        PIPE(PIPE_RMSNORM, rmsnorm, 3, 20);
+        PIPE(PIPE_ROPE_KV, rope_kv, 7, 20);
+        PIPE(PIPE_SDPA, sdpa_causal, 5, 28);
+        PIPE(PIPE_ROPE_KV_F16, rope_kv_f16, 7, 20);
+        PIPE(PIPE_SDPA_F16, sdpa_causal_f16, 5, 28);
+        PIPE(PIPE_SWIGLU, swiglu, 3, 4);
+        PIPE(PIPE_GEGLU, geglu, 3, 4);
+        PIPE(PIPE_RESIDUAL_ADD, residual_add, 2, 8);
+        PIPE(PIPE_ARGMAX, argmax_f32, 2, 8);
+        PIPE(PIPE_EXPERT_CHOOSE, expert_choose, 3, 16);
+        PIPE(PIPE_EXPERT_LINEAR, expert_linear, 6, 52);
+        PIPE(PIPE_EXPERT_ADD, expert_add, 3, 12);
+#undef PIPE
+    }
+
+    static uint32_t limit_u32(const VkPhysicalDeviceProperties& p, size_t byte_off) {
+        uint32_t v = 0; /* offsets in VkPhysicalDeviceLimits, fixed by the Vulkan ABI */
+        std::memcpy(&v, reinterpret_cast<const uint8_t*>(p.limits_and_sparse) + byte_off, sizeof(v));
+        return v;
+    }
+
+    void pick_device() {
+        uint32_t n = 0;
+        if (vkEnumeratePhysicalDevices(instance_, &n, nullptr) != VK_SUCCESS || n == 0) throw Unavailable("no Vulkan device found");
+        std::vector<VkPhysicalDevice> devs(n);
+        vkEnumeratePhysicalDevices(instance_, &n, devs.data());
+        const bool cpu_only = env_u64("BE_VULKAN_CPU_ONLY", 0) == 1;
+        const uint64_t want = env_u64("BE_VULKAN_DEVICE", UINT64_MAX);
+        int best = -1;
+        VkPhysicalDeviceProperties props{};
+        for (uint32_t i = 0; i < n; ++i) {
+            if (want != UINT64_MAX && want != i) continue;
+            VkPhysicalDeviceProperties p{};
+            vkGetPhysicalDeviceProperties(devs[i], &p);
+            if (cpu_only && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+            if (p.apiVersion < VK_API_VERSION_1_1) continue;
+            /* Needs: 256 x 1 workgroups, 4,352 bytes of shared memory, 7 storage buffers, 52 bytes of push constants. */
+            if (limit_u32(p, 232) < 256 || limit_u32(p, 236) < 256 || limit_u32(p, 216) < 4352 || limit_u32(p, 76) < 7) continue;
+            uint32_t qn = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qn, nullptr);
+            std::vector<VkQueueFamilyProperties> qf(qn);
+            vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qn, qf.data());
+            uint32_t q = 0;
+            while (q < qn && !(qf[q].queueCount > 0 && (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT))) ++q;
+            if (q == qn) continue;
+            const int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : 1;
+            if (score > best) { best = score; phys_ = devs[i]; queue_family_ = q; props = p; }
+        }
+        if (best < 0) throw Unavailable("no usable Vulkan 1.1 compute device (check BE_VULKAN_DEVICE and BE_VULKAN_CPU_ONLY)");
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mem_);
+        max_groups_[0] = limit_u32(props, 220);
+        max_groups_[1] = limit_u32(props, 224);
+        /* Stay below 1 GiB per buffer: shaders index with 32 bits, and drivers may refuse bigger allocations. */
+        max_buffer = std::min<uint64_t>(limit_u32(props, 28), 1u << 30);
+        max_buffer = std::min<uint64_t>(max_buffer, std::max<uint64_t>(env_u64("BE_VULKAN_MAX_BUFFER", max_buffer), 4096)) & ~uint64_t{3};
+        force_staging_ = env_u64("BE_VULKAN_FORCE_STAGING", 0) == 1;
+
+        uint64_t local = 0, other = 0;
+        for (uint32_t i = 0; i < mem_.memoryHeapCount; ++i) {
+            ((mem_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? local : other) += mem_.memoryHeaps[i].size;
+        }
+        software_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+        uma_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+        info.abi_version = BLOODENGINE_ABI_VERSION;
+        info.backend_kind = BE_BACKEND_VULKAN;
+        info.available = 1;
+        info.device_count = n;
+        info.compute_major = VK_API_VERSION_MAJOR(props.apiVersion);
+        info.compute_minor = VK_API_VERSION_MINOR(props.apiVersion);
+        info.unified_memory = uma_ ? 1u : 0u;
+        info.vram_bytes = local;
+        info.host_ram_bytes = other ? other : local;
+        info.feature_flags = uma_ ? BE_FEAT_UNIFIED_MEMORY : 0u;
+        info.name_len = static_cast<uint32_t>(strnlen(props.deviceName, sizeof(info.name) - 1));
+        std::memcpy(info.name, props.deviceName, info.name_len);
+        char arch[64];
+        std::snprintf(arch, sizeof(arch), "vulkan_%u.%u_%04x", info.compute_major, info.compute_minor, props.vendorID & 0xFFFFFFu);
+        info.arch_len = static_cast<uint32_t>(std::strlen(arch));
+        std::memcpy(info.arch, arch, info.arch_len);
+    }
+
+    void make_pipe(PipeId id, const uint32_t* code, size_t bytes, uint32_t n_bind, uint32_t push) {
+        Pipe& p = pipes_[id];
+        p.n_bind = n_bind;
+        p.push_bytes = push;
+        VkShaderModuleCreateInfo mi{};
+        mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        mi.codeSize = bytes;
+        mi.pCode = code;
+        vk_check(vkCreateShaderModule(dev_, &mi, nullptr, &p.mod), "vkCreateShaderModule");
+        VkDescriptorSetLayoutBinding b[8]{};
+        for (uint32_t i = 0; i < n_bind; ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            b[i].descriptorCount = 1;
+            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo di{};
+        di.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        di.bindingCount = n_bind;
+        di.pBindings = b;
+        vk_check(vkCreateDescriptorSetLayout(dev_, &di, nullptr, &p.dsl), "vkCreateDescriptorSetLayout");
+        VkPushConstantRange r{};
+        r.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        r.size = push;
+        VkPipelineLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &p.dsl;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &r;
+        vk_check(vkCreatePipelineLayout(dev_, &li, nullptr, &p.layout), "vkCreatePipelineLayout");
+        VkComputePipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = p.mod;
+        ci.stage.pName = "main";
+        ci.layout = p.layout;
+        vk_check(vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe), "vkCreateComputePipelines");
+    }
+
+    void destroy() {
+        if (dev_ && vkDestroyDevice) {
+            if (vkQueueWaitIdle && queue_) vkQueueWaitIdle(queue_);
+            if (vkDestroyBuffer && vkFreeMemory) free(staging_);
+            if (vkFreeMemory) for (Block& b : blocks_) vkFreeMemory(dev_, b.mem, nullptr);
+            blocks_.clear();
+            for (Pipe& p : pipes_) {
+                if (p.pipe) vkDestroyPipeline(dev_, p.pipe, nullptr);
+                if (p.layout) vkDestroyPipelineLayout(dev_, p.layout, nullptr);
+                if (p.dsl) vkDestroyDescriptorSetLayout(dev_, p.dsl, nullptr);
+                if (p.mod) vkDestroyShaderModule(dev_, p.mod, nullptr);
+                p = Pipe{};
+            }
+            if (fence_) vkDestroyFence(dev_, fence_, nullptr);
+            if (cmd_pool_) vkDestroyCommandPool(dev_, cmd_pool_, nullptr);
+            vkDestroyDevice(dev_, nullptr);
+        }
+        dev_ = nullptr;
+        if (instance_ && !shared_instance_ && vkDestroyInstance) vkDestroyInstance(instance_, nullptr);
+        instance_ = nullptr;
+#if defined(_WIN32)
+        if (lib_) FreeLibrary(static_cast<HMODULE>(lib_));
+#else
+        if (lib_) dlclose(lib_);
+#endif
+        lib_ = nullptr;
+    }
+};
+
+} // namespace bloodengine::vulkan
+
+#endif

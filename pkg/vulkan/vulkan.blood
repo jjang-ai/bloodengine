@@ -1,0 +1,127 @@
+namespace bloodengine.vulkan
+
+/// C ABI layout matching `be_device_info_t` in `native/include/bloodengine_abi.h`.
+@repr(C)
+pub struct RawDeviceInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+/// Foreign C device discovery (`native/vulkan_bridge.c`). It only needs the system's Vulkan loader.
+pub extern service VulkanSys {
+    fn probe_index(index: u32, mut info: RawDeviceInfo) -> i32 = "be_vulkan_probe_index"
+}
+
+/// What a Vulkan device is, from `VkPhysicalDeviceType`.
+@derive(Copy, Eq, Show)
+pub enum VulkanDeviceKind {
+    Discrete,
+    Integrated,
+    Virtual,
+    Software,
+    Other,
+}
+
+/// One Vulkan 1.1+ device that can run the engine.
+pub struct VulkanDeviceInfo {
+    pub device_index: u32,
+    pub name: str,
+    pub kind: VulkanDeviceKind,
+    pub api_major: u32,
+    pub api_minor: u32,
+    pub memory_bytes: u64,
+    pub unified_memory: bool,
+}
+
+/// Map the C API's `VkPhysicalDeviceType` number.
+pub fn device_kind(vk_type: u32) -> VulkanDeviceKind {
+    match vk_type {
+        1u32 => .Integrated,
+        2u32 => .Discrete,
+        3u32 => .Virtual,
+        4u32 => .Software,
+        _ => .Other,
+    }
+}
+
+priv fn zero_raw() -> RawDeviceInfo {
+    RawDeviceInfo {
+        abi_version: 0u32,
+        backend_kind: 0u32,
+        available: 0u32,
+        device_count: 0u32,
+        compute_major: 0u32,
+        compute_minor: 0u32,
+        sm_or_core_count: 0u32,
+        unified_memory: 0u32,
+        has_nax: 0u32,
+        current_clock_mhz: 0u32,
+        vram_bytes: 0u64,
+        host_ram_bytes: 0u64,
+        feature_flags: 0u64,
+        name_len: 0u32,
+        arch_len: 0u32,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+}
+
+/// Every usable Vulkan device, in the order `BE_VULKAN_DEVICE` counts them. Empty without a Vulkan driver.
+pub fn probe_all_devices() -> Vec<VulkanDeviceInfo> needs { VulkanSys } {
+    let out: Vec<VulkanDeviceInfo> = []
+    let count: u32 = 1u32
+    let index: u32 = 0u32
+    while index < count && index < 16u32 {
+        let raw = zero_raw()
+        let rc = VulkanSys.probe_index(index, mut raw)
+        count = raw.device_count
+        if rc == 0i32 && raw.available == 1u32 && raw.name_len <= 128u32 {
+            let n: u64 = raw.name_len.to_u64()
+            out.push(VulkanDeviceInfo {
+                device_index: index,
+                name: std.text.from_utf8_lossy(raw.name[0u64..n]),
+                kind: device_kind(raw.sm_or_core_count),
+                api_major: raw.compute_major,
+                api_minor: raw.compute_minor,
+                memory_bytes: raw.vram_bytes,
+                unified_memory: raw.unified_memory == 1u32,
+            })
+        }
+        index += 1u32
+    }
+    out
+}
+
+/// True when a real graphics processor is there, not only a driver that runs on the CPU.
+pub fn has_hardware_device(devices: [VulkanDeviceInfo]) -> bool {
+    for d in devices {
+        if d.kind != VulkanDeviceKind.Software { return true }
+    }
+    false
+}
+
+/// Where `libbloodengine_vulkan` may be when the user names no path, best first.
+pub fn engine_lib_candidates() -> Vec<str> {
+    [
+        "$$ORIGIN/libbloodengine_vulkan.so",
+        "./native/vulkan/build/libbloodengine_vulkan.so",
+        "./build/libbloodengine_vulkan.so",
+        "/usr/local/lib/libbloodengine_vulkan.so",
+        "libbloodengine_vulkan.so",
+    ]
+}

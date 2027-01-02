@@ -652,6 +652,9 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
     int is_blackwell = contains_icase(path, "blackwell");
     int is_spark = contains_icase(path, "spark");
     int is_metal = contains_icase(path, "metal");
+    /* The file's own name decides, so a folder called "spark" or "blackwell" can't. */
+    const char *base = strrchr(path, '/');
+    int is_vulkan = contains_icase(base ? base + 1 : path, "vulkan");
 
     /* Mode 1: Direct C ABI v2 */
     fn_be_v2_abi_version p_abi = NULL;
@@ -672,11 +675,15 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         memset(&next_api, 0, sizeof(next_api));
         next_api.lib_handle = h;
         next_api.mode = BE_STUB_MODE_V2;
-        next_api.backend_kind = is_blackwell
+        next_api.backend_kind = is_vulkan
+            ? BE_BACKEND_VULKAN
+            : is_blackwell
             ? BE_BACKEND_CUDA_BLACKWELL
             : ((is_metal && !is_spark) ? BE_BACKEND_METAL : BE_BACKEND_CUDA_SPARK);
         snprintf(next_api.loaded_path, sizeof(next_api.loaded_path), "%s", path);
-        if (is_blackwell) {
+        if (is_vulkan) {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "Vulkan V2");
+        } else if (is_blackwell) {
             snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Blackwell V2");
         } else if (is_spark) {
             snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Spark V2");

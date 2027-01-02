@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One matrix product per chosen expert: y[c, n] = dot(x, W[ids[c] * rows + n]), c = row * chosen + choice.
+// W holds the experts one below the other. A part of W skips the experts' rows that other parts hold.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+#define B_W 1
+#define B_S 2
+#define B_B 3
+#include "weight_load.glsl"
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+layout(set = 0, binding = 5) readonly buffer InIds { uint ids[]; };
+
+layout(push_constant) uniform Params {
+    uint M;    // rows times chosen experts
+    uint N;    // rows of W in this part
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint rows; // rows of one expert
+    uint row0;
+    uint chosen;
+    uint x_per_choice; // 1: x has a row for every choice, 0: a row's choices share one
+} p;
+
+#include "row_dot.glsl"
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint c = gl_WorkGroupID.y;
+    if (c >= p.M || n >= p.rows) return;
+    uint w = ids[c] * p.rows + n;
+    if (w < p.row0 || w - p.row0 >= p.N) return;
+    uint m = p.x_per_choice != 0u ? c : c / p.chosen;
+    y[c * p.rows + n] = row_dot(w - p.row0, m * p.K);
+}
