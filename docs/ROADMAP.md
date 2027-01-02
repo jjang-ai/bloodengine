@@ -367,4 +367,4 @@ Good places to make a mark. Open an issue with a short plan first.
 - [x] Pictures, video, speech in and out, embeddings and reranking
 - [x] Clear start-up errors: `serve` names what is missing and the next step when the engine library or the model can't be loaded
 
-Measured figures are in the [README](../README.md#live-benchmarks) and [`CAMPAIGN-MATRIX.md`](CAMPAIGN-MATRIX.md).
+Measured figures are in the [results tables](RESULTS.md) and [`CAMPAIGN-MATRIX.md`](CAMPAIGN-MATRIX.md).
