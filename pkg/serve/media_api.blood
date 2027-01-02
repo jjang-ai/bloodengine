@@ -3269,6 +3269,7 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
         reasoning_effort: effort,
         utility_task: false,
         drop_thinking_with_context_count: 1u32,
+        trim_answers: fam == .ChatMlQwen && template_trims_answers(tpl),
         gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tpl),
     })
     let rendered = r.prompt.clone()
