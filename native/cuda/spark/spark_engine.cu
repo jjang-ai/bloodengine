@@ -10427,7 +10427,6 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
             }
-            if (is_muse) muse_last_norm_plain(e->d_final_norm, e->info.hidden_size, e->rmsnorm_unit_offset);
             ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
             ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
             ts.require(e->d_final_norm != nullptr, mpref + "embedding_norm.weight");
@@ -10455,9 +10454,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             } else {
                 e->tie_embeddings = true;
             }
-            /* MLX-converted Qwen3.5 / Bonsai exports pre-shift RMSNorm weights to 1.0-centered (mean > 0.85),
+            /* MLX-converted Qwen3.5 / Bonsai and some Muse exports pre-shift RMSNorm weights to 1.0-centered (mean > 0.85),
              * whereas raw HuggingFace Qwen3.5 exports store 0.0-centered weights (mean <= 0.85). */
-            if (is_q35 && ts.has(mpref + "layers.0.input_layernorm.weight")) {
+            if ((is_q35 || (is_muse && e->rmsnorm_unit_offset)) && ts.has(mpref + "layers.0.input_layernorm.weight")) {
                 std::vector<uint8_t> rn;
                 const TensorEntry* ne = ts.get(mpref + "layers.0.input_layernorm.weight");
                 if (ne && ts.read_tensor_host(mpref + "layers.0.input_layernorm.weight", rn) && !ne->shape.empty()) {
@@ -10467,6 +10466,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     e->rmsnorm_unit_offset = ((s / static_cast<double>(cnt)) <= 0.85);
                 }
             }
+            if (is_muse) muse_last_norm_plain(e->d_final_norm, e->info.hidden_size, e->rmsnorm_unit_offset);
 
             // SmolLM3 stores one enable bit per layer. Zero means no rotation.
             const JVal* rope_mask = mt == "smollm3" ? cfg->get("no_rope_layers") : nullptr;
