@@ -9422,6 +9422,48 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     throw OutOfMemory{"model.conv_state"};
                 }
                 cudaMemset(L.d_sc_state, 0, sc_bytes);
+            } else if (ts.has(lp + ".ssm_alpha.weight") || ts.has(lp + ".ssm_conv1d.weight")) {
+                /* GDN / Gated DeltaNet hybrid block (e.g. Qwen3.5/3.6-MoE):
+                 * dims from <arch>.ssm.* metadata; fused attn_qkv/attn_gate plus ssm_* tensors. */
+                L.kind = LAYER_GDN;
+                L.o_needs_allreduce = false;
+                const uint32_t H = e->info.hidden_size;
+                const uint32_t gdn_slots = std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u),
+                                                              be_engine::kMaxSparkBatchSlots);
+                L.gdn_state_slots = gdn_slots;
+                auto gdn_dim = [&](const char* suffix, uint32_t dflt) -> uint32_t {
+                    const auto it = ts.gguf_u64_kv.find(arch + ".ssm." + suffix);
+                    return (it != ts.gguf_u64_kv.end() && it->second > 0ULL)
+                        ? static_cast<uint32_t>(it->second) : dflt;
+                };
+                L.gdn_hk     = gdn_dim("group_count", 16u);
+                L.gdn_hv     = gdn_dim("time_step_rank", 16u);
+                L.gdn_dk     = gdn_dim("state_size", 128u);
+                L.gdn_dv     = gdn_dim("state_size", 128u);
+                L.gdn_conv_k = gdn_dim("conv_kernel", 4u);
+                const uint32_t conv_dim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+                const uint32_t v_dim    = L.gdn_hv * L.gdn_dv;
+                if (L.gdn_hk == 0u || L.gdn_hv == 0u || (L.gdn_hv % L.gdn_hk) != 0u) {
+                    fprintf(stderr, "Spark: GDN head config hk=%u hv=%u (hv %% hk must be 0) for %s\n",
+                            L.gdn_hk, L.gdn_hv, lp.c_str());
+                }
+                load_shard(lp + ".attn_qkv", conv_dim, H, Rows, L.gdn_qkv);
+                load_shard(lp + ".attn_gate", v_dim,  H, Rows, L.gdn_z);
+                load_shard(lp + ".ssm_alpha", L.gdn_hv, H, Rows, L.gdn_a);
+                load_shard(lp + ".ssm_beta",  L.gdn_hv, H, Rows, L.gdn_b);
+                load_shard(lp + ".ssm_out",   H, v_dim, Rows, L.gdn_out);
+                load_vec_f32(ts, lp + ".ssm_conv1d.weight", &L.d_gdn_conv_w, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_a",             &L.d_gdn_a_log,  nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_dt.bias",       &L.d_gdn_dt_bias, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_norm.weight",   &L.d_gdn_norm_w,  nullptr, &tot_bytes);
+                const size_t gc_bytes = static_cast<size_t>(gdn_slots) * conv_dim * (L.gdn_conv_k - 1u) * 4;
+                const size_t gs_bytes = static_cast<size_t>(gdn_slots) * L.gdn_hv * L.gdn_dk * L.gdn_dv * 4;
+                if ((gc_bytes && (cudaMalloc(&L.d_gdn_conv_st, gc_bytes) != cudaSuccess || !L.d_gdn_conv_st)) ||
+                    (gs_bytes && (cudaMalloc(&L.d_gdn_ssm_st, gs_bytes) != cudaSuccess || !L.d_gdn_ssm_st))) {
+                    throw OutOfMemory{"model.gdn_state"};
+                }
+                cudaMemset(L.d_gdn_conv_st, 0, gc_bytes);
+                cudaMemset(L.d_gdn_ssm_st, 0, gs_bytes);
             } else {
                 const bool l_paired_qk = paired_qk && (!is_gguf_muse || L.rope_theta > 0.0f);
                 load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
@@ -10738,6 +10780,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         ? std::max(e->mla_kv_lora + e->mla_pe_dim, e->q_heads_loc * (e->mla_nope_dim + e->mla_v_dim)) : 0u;
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), std::max(e->vis_hidden, max_mla));
+    /* GDN layers emit conv_dim-wide QKV activations; keep scratch wide enough
+     * for any GDN geometry (also feeds max_i via the max_q term below). */
+    for (const auto& L : e->layers) {
+        if (L.kind == LAYER_GDN) {
+            max_q = std::max(max_q, L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv);
+        }
+    }
     uint32_t max_i = (e->frontier_kind >= 4u)
         ? std::max(std::max(e->inter_loc, std::max(max_h, e->vis_inter)), max_moe_act)
         : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
