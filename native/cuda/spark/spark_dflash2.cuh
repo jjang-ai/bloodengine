@@ -1037,7 +1037,8 @@ __global__ __launch_bounds__(256, 2) void k_df2_markov_select_greedy(
     int32_t anchor_id, uint32_t depth, uint32_t rank, uint32_t top_k,
     float softcap, uint32_t softcap_after,
     int32_t* __restrict__ out_ids,
-    const int32_t* d_anchor_id = nullptr)
+    const int32_t* d_anchor_id = nullptr,
+    float* __restrict__ out_conf = nullptr) /* [depth]: the pick's share of the softmax over the candidates */
 {
     BE_PDL_ENTRY();
     __shared__ float   s_scores[16];
@@ -1096,6 +1097,11 @@ __global__ __launch_bounds__(256, 2) void k_df2_markov_select_greedy(
             }
             out_ids[row] = id0;
             s_prev = id0;
+            if (out_conf) {
+                float sum = 0.0f;
+                for (uint32_t k = 0; k < top_k; ++k) if (s_cids[k] >= 0) sum += expf(s_scores[k] - b0);
+                out_conf[row] = sum > 0.0f ? 1.0f / sum : 0.0f;
+            }
         }
         __syncthreads();
     }
@@ -1287,7 +1293,55 @@ public:
         }
     }
 
+    /* How many words of a finished draft are worth checking. `conf` is how sure the drafter is of each one.
+     * One more row pays when the chance that the draft is right up to there, in words, is more than the
+     * words written in the time that row takes. */
+    uint32_t sure_depth(const float* conf, uint32_t n) const {
+        if (n <= 1u || step_ms_ <= 0.0) return n;
+        const double least = step_words_ / step_ms_ * row_ms();
+        double reach = 1.0;
+        uint32_t k = 0u;
+        while (k < n && (reach *= right_rate(conf[k])) >= least) ++k;
+        return std::max(1u, k);
+    }
+
+    /* After a step that checked `depth` drafted words in `ms`, drafting included. */
+    void observe_sure(const float* conf, uint32_t depth, uint32_t accepted, double ms) {
+        if (depth == 0u || ms <= 0.0) return;
+        constexpr double kKeep = 0.99;
+        const double w = static_cast<double>(depth + 1u);
+        step_words_ = step_words_ * kKeep + static_cast<double>(accepted + 1u);
+        step_ms_    = step_ms_ * kKeep + ms;
+        fit_n_  = fit_n_ * kKeep + 1.0;
+        fit_w_  = fit_w_ * kKeep + w;
+        fit_ww_ = fit_ww_ * kKeep + w * w;
+        fit_wt_ = fit_wt_ * kKeep + w * ms;
+        for (uint32_t j = 0u; j < depth && j <= accepted; ++j) {
+            const int b = sure_bin(conf[j]);
+            sure_right_[b] = sure_right_[b] * kKeep + (j < accepted ? 1.0 : 0.0);
+            sure_seen_[b]  = sure_seen_[b] * kKeep + 1.0;
+        }
+    }
+
 private:
+    static int sure_bin(float conf) { return std::max(0, std::min(9, static_cast<int>(conf * 10.0f))); }
+
+    /* How often words of this confidence were right. Starts out believing the drafter. */
+    double right_rate(float conf) const {
+        constexpr double kLean = 4.0;
+        const int b = sure_bin(conf);
+        return (sure_right_[b] + kLean * static_cast<double>(conf)) / (sure_seen_[b] + kLean);
+    }
+
+    /* Time for one more row: the slope through the timed steps, leaning on width_cost until their widths differ. */
+    double row_ms() const {
+        constexpr double kLean = 8.0;
+        const double mean_w = fit_w_ / fit_n_, mean_t = step_ms_ / fit_n_;
+        const double spread = fit_ww_ - fit_w_ * mean_w, with_time = fit_wt_ - fit_w_ * mean_t;
+        const double guess = mean_t * (width_cost(2u) - width_cost(1u)) / width_cost(static_cast<uint32_t>(mean_w + 0.5));
+        return std::max(0.0, (with_time + kLean * guess) / (spread + kLean));
+    }
+
     /* Chance that draft token j is right when those before it were. Late positions are rarely reached,
      * so they lean on what this reply shows overall, not on a fixed guess. */
     double accept_rate(uint32_t j) const {
@@ -1319,6 +1373,10 @@ private:
     int      indexed_len_ = 0;
     double   any_draft_ms_ = 0.0;
     uint32_t last_w_ = 0u;
+    /* For sure_depth. About the card and the drafter, so reset() leaves them alone. */
+    double   step_words_ = 0.0, step_ms_ = 0.0;
+    double   fit_n_ = 0.0, fit_w_ = 0.0, fit_ww_ = 0.0, fit_wt_ = 0.0;
+    double   sure_right_[10]{}, sure_seen_[10]{};
 };
 
 /* ============================================================================
@@ -1430,7 +1488,8 @@ struct SparkDFlash2Drafter {
     Df2TopKCand*   d_top16 = nullptr;    /* [max_rows, 16] */
     Df2TopKCand*   d_top16_all = nullptr;/* [4 * max_rows, 16] for TP>1 RoCE gather */
     Df2TopKCand*   d_top16_mrg = nullptr;/* [max_rows, 16] merged global top-16 */
-    int32_t*       d_out_ids = nullptr;  /* [max_rows] */
+    int32_t*       d_out_ids = nullptr;  /* [2 * max_rows]: the drafted tokens, then how sure each one is (float) */
+    float          conf[16]{};           /* of the last draft */
     int32_t*       h_ids_pin = nullptr;
     int32_t*       h_out_pin = nullptr;
 
@@ -1548,14 +1607,14 @@ struct SparkDFlash2Drafter {
             !ck(cudaMalloc(&d_top16,     static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
             !ck(cudaMalloc(&d_top16_all, 4ULL * static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
             !ck(cudaMalloc(&d_top16_mrg, static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
-            !ck(cudaMalloc(&d_out_ids,   max_rows * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_out_ids,   2u * max_rows * sizeof(int32_t))) ||
             !ck(cudaMalloc(&d_active_rows, vocab_loc * sizeof(int32_t))) ||
             !ck(cudaMalloc(&d_kv_len_dev, sizeof(uint32_t))) ||
             !ck(cudaMalloc(&d_anchor_dev, sizeof(int32_t))) ||
             !ck(cudaMalloc(&d_active_count_dev, sizeof(uint32_t))) ||
             !ck(cudaHostAlloc(&h_meta_pin, 4u * sizeof(uint32_t), cudaHostAllocDefault)) ||
             !ck(cudaHostAlloc(&h_ids_pin, max_rows * sizeof(int32_t), cudaHostAllocDefault)) ||
-            !ck(cudaHostAlloc(&h_out_pin, max_rows * sizeof(int32_t), cudaHostAllocDefault))) return false;
+            !ck(cudaHostAlloc(&h_out_pin, 2u * max_rows * sizeof(int32_t), cudaHostAllocDefault))) return false;
 
         std::vector<float> inv(head_dim / 2u);
         for (uint32_t i = 0; i < head_dim / 2u; ++i) {

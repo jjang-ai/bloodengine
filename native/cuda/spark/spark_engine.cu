@@ -6292,7 +6292,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
             df2.has_selector ? df2.d_succ_cb : nullptr,
             anchor_tok, K, df2.selector_rank, df2.selector_top_k,
             df2.final_softcap, df2.softcap_after_corr ? 1u : 0u,
-            df2.d_out_ids, d_anc_ptr);
+            df2.d_out_ids, d_anc_ptr, reinterpret_cast<float*>(df2.d_out_ids + K));
         e->cur_launches++;
     };
 
@@ -6335,13 +6335,14 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
         emit_df2_body(false);
     }
 
-    cudaMemcpyAsync(df2.h_out_pin, df2.d_out_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+    cudaMemcpyAsync(df2.h_out_pin, df2.d_out_ids, 2u * K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
     cudaStreamSynchronize(e->stream);
     if (!check_roce_synced(e, "df2_propose_sync")) {
         out_draft.clear();
         return;
     }
     out_draft.assign(df2.h_out_pin, df2.h_out_pin + K);
+    std::memcpy(df2.conf, df2.h_out_pin + K, std::min(K, 16u) * sizeof(float));
 #endif
 }
 

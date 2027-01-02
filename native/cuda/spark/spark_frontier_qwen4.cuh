@@ -10355,9 +10355,12 @@ struct Qwen4Runtime {
         if (budget == 0u) return false;
 
         uint32_t K = 0u;
+        /* Several cards time their steps apart and would cut the same draft at different words. */
+        const bool by_sureness = e->opts.draft_k == 0u && e->opts.tp_world_size <= 1u;
         if (budget >= 2u && pos + 2u <= max_seq && ensure_gdn_presnap_replay_scratch()) {
             const uint32_t df_max_k = std::min<uint32_t>(15u, (e->df2.block_size > 1u) ? (e->df2.block_size - 1u) : 15u);
             K = e->df2.ctrl.choose_depth(std::min<uint32_t>(budget, df_max_k + 1u), e->opts.draft_k);
+            if (K > 0u && by_sureness) K = df_max_k; /* draft all it can, then check only as many as look worth it */
             if (K >= budget) K = budget - 1u;
             if (K > df_max_k) K = df_max_k;
             if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
@@ -10390,6 +10393,7 @@ struct Qwen4Runtime {
             draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
             draft_ms -= e->graph_record_ms;
             K = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+            if (by_sureness) K = e->df2.ctrl.sure_depth(e->df2.conf, K);
         }
 
         if (K == 0u) {
@@ -10515,6 +10519,7 @@ struct Qwen4Runtime {
             if (e->roce_fault) return false;
         }
         e->df2.ctrl.observe_spec(K, n_acc, draft_ms, ver_ms, used_lookup);
+        if (by_sureness && !used_lookup) e->df2.ctrl.observe_sure(e->df2.conf, K, n_acc, draft_ms + ver_ms);
         out_count    = n_emit;
         out_drafted  = K;
         out_accepted = n_acc;
