@@ -23,8 +23,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(BE_HAS_CUBLASLT)
 #include <cublasLt.h>
+#endif
 #include "be_quant_math.cuh"
+#include "spark_magi2.cuh"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -4182,6 +4185,7 @@ static __global__ __launch_bounds__(256, 4) void k_upsample_nearest2x(
 }
 
 /* Typed Blackwell PDL launch helpers (100% single-exit PDL, gridDim.y <= 65535 guarded). */
+#if defined(BE_HAS_CUBLASLT)
 static inline void run_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n) {
     if (n == 0u) return;
     const bool vec4 = ((n & 3u) == 0u) &&
@@ -4191,6 +4195,7 @@ static inline void run_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t 
     be_launch_pdl(nullptr, dim3(static_cast<uint32_t>((work + 255ULL) / 256ULL)), dim3(256u), 0,
                   diffusion_pdl_enabled(), k_f32_to_bf16, src, dst, n);
 }
+#endif
 
 static inline void run_dequant_to_bf16(
     uint32_t kind, const void* w, const void* s, const void* b, __nv_bfloat16* dst,
@@ -4228,12 +4233,14 @@ static inline void run_diff_qgemm_direct(
     }
 }
 
+#if defined(BE_HAS_CUBLASLT)
 static inline void run_add_bias_rows(float* y, const float* bias, uint32_t M, uint32_t N) {
     const size_t yn = static_cast<size_t>(M) * N;
     if (yn == 0u) return;
     be_launch_pdl(nullptr, dim3(static_cast<uint32_t>((yn + 255ULL) / 256ULL)), dim3(256u), 0,
                   diffusion_pdl_enabled(), k_add_bias_rows, y, bias, M, N);
 }
+#endif
 
 static inline void run_embed_lookup(
     uint32_t kind, const void* w, const void* s, const void* b, const int32_t* ids, float* out,
@@ -4440,6 +4447,7 @@ static inline void run_fp8_rescale_bf16_to_f32(
                   diffusion_pdl_enabled(), k_fp8_rescale_bf16_to_f32, c_bf16, s_x, s_w, bias, y, M, N);
 }
 
+#if defined(BE_HAS_CUBLASLT)
 static inline void run_dequant_affine4_to_fp8_tile(
     const uint32_t* w, const uint16_t* s, const uint16_t* b, const float* sw,
     __nv_fp8_e4m3* dst, uint32_t nc, uint32_t K, uint32_t gs, uint32_t wpr)
@@ -4449,6 +4457,7 @@ static inline void run_dequant_affine4_to_fp8_tile(
     be_launch_pdl(nullptr, dim3(static_cast<uint32_t>((work + 255ULL) / 256ULL)), dim3(256u), 0,
                   diffusion_pdl_enabled(), k_dequant_affine4_to_fp8_tile, w, s, b, sw, dst, nc, K, gs, wpr);
 }
+#endif
 
 static inline void run_flux2_sng_split_swiglu_f32(
     const float* sng_proj, float* q, float* k, float* v, float* ff1, uint32_t S_tot, uint32_t D, uint32_t MLP)
@@ -4738,6 +4747,7 @@ struct DiffLinear {
     }
 };
 
+#if defined(BE_HAS_CUBLASLT)
 struct DiffLtPlanKey {
     uint32_t tag; /* 0 = BF16xBF16->F32, 1 = FP8xFP8->BF16 */
     uint32_t M;
@@ -4785,7 +4795,9 @@ static inline uint32_t diff_lt_m_bucket(uint32_t M) {
     if (M <= 2048u) return 2048u;
     return (M + 255u) & ~255u;
 }
+#endif
 
+#if defined(BE_HAS_CUBLASLT)
 struct DiffLtPlan {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t lA = nullptr;
@@ -4794,6 +4806,11 @@ struct DiffLtPlan {
     cublasLtMatmulAlgo_t algo{};
     bool valid = false;
 };
+#else
+struct DiffLtPlan {
+    bool valid = false;
+};
+#endif
 
 } // anonymous namespace
 
@@ -4900,7 +4917,9 @@ struct DiffStepGraphCache {
 };
 
 struct DiffGpuCtx {
+#if defined(BE_HAS_CUBLASLT)
     cublasLtHandle_t lt = nullptr;
+#endif
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 32ULL << 20;
     __nv_bfloat16* d_w_bf16 = nullptr;
@@ -4923,8 +4942,10 @@ struct DiffGpuCtx {
     size_t im2col_cap = 0;
     float* d_conv_tile = nullptr;
     size_t conv_tile_cap = 0;
+#if defined(BE_HAS_CUBLASLT)
     std::unordered_map<DiffLtPlanKey, DiffLtPlan, DiffLtPlanKeyHash> plans;
     std::unordered_map<DiffLtAlgoBucketKey, cublasLtMatmulAlgo_t, DiffLtAlgoBucketKeyHash> lt_algo_cache;
+#endif
     DiffStepGraphCache step_graph;
     DiffUlyssesRoceHooks ulysses_roce;
     uint32_t cfg_batch = 1u; /* Batched DiT / CFG batching B in 1..4 */
@@ -4935,6 +4956,7 @@ struct DiffGpuCtx {
     const float* last_x_mxfp4_ptr = nullptr;
     uint32_t last_x_mxfp4_M = 0u, last_x_mxfp4_K = 0u;
 
+#if defined(BE_HAS_CUBLASLT)
     bool lookup_algo(uint32_t tag, uint32_t M, uint32_t N, uint32_t K, cublasLtMatmulAlgo_t& out_algo) const {
         const DiffLtAlgoBucketKey bk{ tag, diff_lt_m_bucket(M), N, K };
         auto it = lt_algo_cache.find(bk);
@@ -4947,20 +4969,25 @@ struct DiffGpuCtx {
         const DiffLtAlgoBucketKey bk{ tag, diff_lt_m_bucket(M), N, K };
         lt_algo_cache[bk] = algo;
     }
+#endif
 
     void init() {
+#if defined(BE_HAS_CUBLASLT)
         cublasLtCreate(&lt);
         cudaMalloc(&lt_ws, lt_ws_bytes);
+#endif
     }
     void clear_plans() {
+#if defined(BE_HAS_CUBLASLT)
         for (auto& kv : plans) {
             if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
             if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
             if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
             if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
         }
-        plans.clear();
         lt_algo_cache.clear();
+        plans.clear();
+#endif
     }
     void invalidate_x_cache() {
         last_x_fp8_ptr = nullptr;
@@ -4981,7 +5008,9 @@ struct DiffGpuCtx {
         if (d_im2col) cudaFree(d_im2col);
         if (d_conv_tile) cudaFree(d_conv_tile);
         if (lt_ws) cudaFree(lt_ws);
+#if defined(BE_HAS_CUBLASLT)
         if (lt) cublasLtDestroy(lt);
+#endif
     }
     void release_dit_scratch() {
         invalidate_x_cache();
@@ -5080,6 +5109,7 @@ struct DiffGpuCtx {
         uint32_t tag, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc,
         const void* tune_a = nullptr, const void* tune_b = nullptr, void* tune_c = nullptr)
     {
+#if defined(BE_HAS_CUBLASLT)
         const DiffLtPlanKey key{ tag, M, N, K, ldc };
         auto it = plans.find(key);
         if (it != plans.end()) return it->second.valid ? &it->second : nullptr;
@@ -5161,9 +5191,17 @@ struct DiffGpuCtx {
         }
         auto ins = plans.emplace(key, p);
         return ins.first->second.valid ? &ins.first->second : nullptr;
+#else
+        (void)tag; (void)M; (void)N; (void)K; (void)ldc; (void)tune_a; (void)tune_b; (void)tune_c;
+        return nullptr;
+#endif
     }
 
     static inline bool can_fp8_tc(const DiffLinear& w, uint32_t M) {
+#if !defined(BE_HAS_CUBLASLT)
+        (void)w; (void)M;
+        return false;
+#else
         if (M < 4u || (w.N & 15u) != 0u || (w.K & 15u) != 0u) return false;
         if (w.kind == WK_FP8) return true;
         if (w.kind == WK_AFFINE && w.bits == 4u && w.d_fp8_sw != nullptr &&
@@ -5171,6 +5209,7 @@ struct DiffGpuCtx {
             return true;
         }
         return false;
+#endif
     }
 
     bool prepare_x_fp8(const float* d_x, uint32_t M, uint32_t M_pad, uint32_t K, bool reuse_x) {
@@ -5184,6 +5223,10 @@ struct DiffGpuCtx {
     }
 
     bool run_fp8_matmul_prequant(const DiffLinear& w, uint32_t M_pad) {
+#if !defined(BE_HAS_CUBLASLT)
+        (void)w; (void)M_pad;
+        return false;
+#else
         ensure_c_bf16(static_cast<size_t>(M_pad) * w.N);
         const float alpha = 1.0f, beta = 0.0f;
         if (w.kind == WK_FP8) {
@@ -5209,6 +5252,7 @@ struct DiffGpuCtx {
             }
         }
         return true;
+#endif
     }
 
     bool run_fp8_raw_into_c(const DiffLinear& w, const float* d_x, uint32_t M, uint32_t M_pad, bool reuse_x) {
@@ -5277,6 +5321,7 @@ struct DiffGpuCtx {
     /* Direct BF16-input GEMM for zero-bounce Conv2d (im2col -> BF16 -> cuBLASLt, no FP32 im2col copy!) */
     void linear_bf16_input(const DiffLinear& w, const __nv_bfloat16* x_bf16, float* d_y, uint32_t M) {
         if (w.kind == WK_NONE || !w.d_w || !x_bf16 || !d_y || M == 0u || w.N == 0u || w.K == 0u) return;
+#if defined(BE_HAS_CUBLASLT)
         const float alpha = 1.0f, beta = 0.0f;
         if (w.kind == WK_BF16) {
             const DiffLtPlan* plan = get_plan(0u, M, w.N, w.K, w.N);
@@ -5299,8 +5344,15 @@ struct DiffGpuCtx {
             }
         }
         if (w.d_bias) run_add_bias_rows(d_y, w.d_bias, M, w.N);
+#else
+        ensure_conv_tile(static_cast<size_t>(M) * w.K);
+        run_dequant_to_bf16(WK_BF16, x_bf16, nullptr, nullptr, d_x_bf16, 0u, 0u, 16u, 0u, 0u);
+        (void)x_bf16;
+        run_diff_qgemm_direct(w.kind, w.d_w, w.d_s, w.d_b, w.d_bias, d_conv_tile, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
+#endif
     }
 
+#if defined(BE_HAS_CUBLASLT)
     static inline void dequant_row_slice_to_bf16(const DiffLinear& w, uint32_t n0, uint32_t nc, __nv_bfloat16* dst) {
         const void* wp = nullptr;
         const void* sp = nullptr;
@@ -5323,6 +5375,7 @@ struct DiffGpuCtx {
         }
         run_dequant_to_bf16(w.kind, wp, sp, bp, dst, nc, w.K, w.bits, w.gs, w.wpr);
     }
+#endif
 
     /* Fused FLUX.2 single-stream qkv_mlp + split(Q,K,V) + SwiGLU(gate, up -> ff1) */
     void linear_flux2_sng_split_swiglu(
@@ -5372,6 +5425,7 @@ struct DiffGpuCtx {
                 return;
             }
         }
+#if defined(BE_HAS_CUBLASLT)
         if (M >= 4u && ((w.K & 7u) == 0u) && ((w.N & 3u) == 0u)) {
             const size_t xn = static_cast<size_t>(M) * w.K;
             ensure_x_bf16(xn);
@@ -5411,6 +5465,7 @@ struct DiffGpuCtx {
                 }
             }
         }
+#endif
         run_diff_qgemm_direct(w.kind, w.d_w, w.d_s, w.d_b, w.d_bias, d_x, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
     }
 };
@@ -8666,6 +8721,11 @@ static int run_diffusion_cli_self_test() {
     (void)&run_wan_rmsnorm_cs;
     (void)&run_im2col_causal3d_chunk;
     (void)&run_causal_conv3d;
+#if !defined(BE_HAS_CUBLASLT)
+    (void)&k_f32_to_bf16;
+    (void)&k_dequant_affine4_to_fp8_tile;
+    (void)&k_add_bias_rows;
+#endif
     DiffGpuCtx ctx;
     ctx.init();
     const uint32_t M = 64u, N = 128u, K = 256u;
@@ -8718,6 +8778,7 @@ static int run_diffusion_cli_self_test() {
     for (float v : hy) ok &= std::isfinite(v);
     for (float v : ho) ok &= std::isfinite(v);
 
+#if defined(BE_HAS_CUBLASLT)
     /* Live FLUX.2 & Wan 2.2 DiT Step Proof: LtAlgoCache + CUDA Graph Capture + 0-ULP Parity (3-probe median) */
     auto ulp_diff = [](float a, float b) noexcept -> uint32_t {
         if (a == b) return 0u;
@@ -8820,6 +8881,7 @@ static int run_diffusion_cli_self_test() {
     };
     ok &= run_dit_step_proof("FLUX.2", 0xF1020001ULL, 256u, 3072u, 9216u, 8u);
     ok &= run_dit_step_proof("Wan2.2", 0xBA220002ULL, 256u, 1536u, 8960u, 12u);
+#endif
 
     const WanVae3dMemAudit a480 = audit_wan_tiled_3d_vae_mem(21u, 60u, 104u);
     const WanVae3dMemAudit a720 = audit_wan_tiled_3d_vae_mem(21u, 90u, 160u);
@@ -8871,22 +8933,27 @@ static bool fit_image_size(uint32_t& height, uint32_t& width) {
 #ifndef BE_DIFFUSION_NO_MAIN
 static void print_diffusion_cli_usage(FILE* f) {
     std::fprintf(f,
-        "Usage: be_diffusion_cli --pipeline <flux2|wan> --mode <txt2img|edit|txt2vid>\n"
+        "Usage: be_diffusion_cli --pipeline <flux2|wan|magi2> --mode <txt2img|edit|txt2vid>\n"
         "       --transformer <path> [--text-encoder <path>] --vae <path>\n"
-        "       [--tokens <csv>] [--txt-len <n>] [--height <px>] [--width <px>] [--frames <n>]\n"
-        "       [--steps <n>] [--shift <f>] [--seed <u64>] [--ref-in <path>] [--out <path>]\n"
+        "       [--tokens <csv>] [--txt-len <n>] [--aud-len <n>] [--height <px>] [--width <px>] [--frames <n>]\n"
+        "       [--steps <n>] [--shift <f>] [--seed <u64>] [--ref-in <path>] [--out <path>] [--audio-out <path>]\n"
         "       [--requant <none|int8|fp8|mxfp4|mflux8|mflux4>]\n"
         "       [--tiled-vae | --no-tiled-vae] [--vae-tile-size <latent>] [--vae-tile-overlap <latent>] [--vae-t-chunk <latent>]\n"
+        "       [--magi2] [--magi2-self-test] [--tp-world-size <1..4>] [--tp-rank <r>] [--peer <host>] [--roce-port <p>]\n"
+        "       [--strata-budget-gb <f>] [--bench-probes <n>]\n"
         "       [--self-test] [--help]\n");
 }
 
 int main(int argc, char** argv) {
     std::string pipeline = "flux2", mode = "txt2img", dit_path, te_path, vae_path;
-    std::string ids_str, requant = "none", ref_in, out_path;
-    uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4;
+    std::string ids_str, requant = "none", ref_in, out_path, audio_out_path, peer_host;
+    std::string magi2_vop, magi2_vin, magi2_vout;
+    uint32_t txt_len = 0, aud_len = 16, height = 0, width = 0, frames = 5, steps = 4;
+    uint32_t tp_world_size = 1, tp_rank = 0, roce_port = 29500, bench_probes = 0;
     float shift = 3.0f;
+    double strata_budget_gb = 0.0;
     uint64_t seed = 42ULL;
-    bool self_test = false;
+    bool self_test = false, magi2_self_test = false, explicit_magi2 = false, explicit_steps = false;
     Flux2VaeTileCfg vae_tcfg;
     WanVae3dTileCfg vae3d_cfg;
 
@@ -8895,6 +8962,9 @@ int main(int argc, char** argv) {
         auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--help" || a == "-h") { print_diffusion_cli_usage(stdout); return 0; }
         else if (a == "--self-test") self_test = true;
+        else if (a == "--magi2-self-test") magi2_self_test = true;
+        else if (a == "--magi2") { explicit_magi2 = true; pipeline = "magi2"; }
+        else if (a == "--magi2-verify-op") { magi2_vop = nxt(); magi2_vin = nxt(); magi2_vout = nxt(); }
         else if (a == "--pipeline") pipeline = nxt();
         else if (a == "--mode") mode = nxt();
         else if (a == "--transformer") dit_path = nxt();
@@ -8902,15 +8972,23 @@ int main(int argc, char** argv) {
         else if (a == "--vae") vae_path = nxt();
         else if (a == "--tokens") ids_str = nxt();
         else if (a == "--txt-len") txt_len = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--aud-len") aud_len = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--height") height = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--width") width = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--frames") frames = static_cast<uint32_t>(std::atoi(nxt()));
-        else if (a == "--steps") steps = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--steps") { steps = static_cast<uint32_t>(std::atoi(nxt())); explicit_steps = true; }
         else if (a == "--shift") shift = static_cast<float>(std::atof(nxt()));
         else if (a == "--seed") seed = static_cast<uint64_t>(std::strtoull(nxt(), nullptr, 10));
         else if (a == "--requant") requant = nxt();
         else if (a == "--ref-in") ref_in = nxt();
         else if (a == "--out") out_path = nxt();
+        else if (a == "--audio-out") audio_out_path = nxt();
+        else if (a == "--tp-world-size") tp_world_size = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--tp-rank") tp_rank = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--peer") peer_host = nxt();
+        else if (a == "--roce-port") roce_port = static_cast<uint32_t>(std::atoi(nxt()));
+        else if (a == "--strata-budget-gb") strata_budget_gb = std::atof(nxt());
+        else if (a == "--bench-probes") bench_probes = static_cast<uint32_t>(std::atoi(nxt()));
         else if (a == "--tiled-vae") { vae_tcfg.tiled_mode = 1; vae3d_cfg.tiled_mode = 1; }
         else if (a == "--no-tiled-vae") { vae_tcfg.tiled_mode = -1; vae3d_cfg.tiled_mode = -1; }
         else if (a == "--vae-tile-size") {
@@ -8924,7 +9002,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!magi2_vop.empty()) return bloodengine::spark::magi2::run_magi2_verify_op(magi2_vop, magi2_vin, magi2_vout);
+    if (magi2_self_test) return bloodengine::spark::magi2::run_magi2_self_test();
     if (self_test) return run_diffusion_cli_self_test();
+
+    if (!dit_path.empty() && (explicit_magi2 || pipeline == "magi2" || bloodengine::spark::magi2::magi2_is_checkpoint(dit_path))) {
+        bloodengine::spark::magi2::Magi2RunOpts mopts{};
+        mopts.dit_path         = dit_path;
+        mopts.vae_path         = vae_path;
+        mopts.out_path         = out_path;
+        mopts.audio_out_path   = audio_out_path;
+        mopts.peer_host        = peer_host;
+        mopts.tp_world_size    = tp_world_size;
+        mopts.tp_rank          = tp_rank;
+        mopts.roce_port        = roce_port;
+        mopts.steps            = explicit_steps ? steps : 16u;
+        mopts.frames           = frames;
+        mopts.height           = (height > 0u) ? height : 128u;
+        mopts.width            = (width  > 0u) ? width  : 128u;
+        mopts.txt_len          = (txt_len > 0u) ? txt_len : 32u;
+        mopts.aud_len          = aud_len;
+        mopts.shift            = shift;
+        mopts.seed             = seed;
+        mopts.strata_budget_gb = strata_budget_gb;
+        mopts.bench_probes     = bench_probes;
+        return bloodengine::spark::magi2::run_magi2_pipeline(mopts);
+    }
 
     if (dit_path.empty() || vae_path.empty()) {
         print_diffusion_cli_usage(stderr);

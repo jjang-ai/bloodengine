@@ -179,21 +179,37 @@ if(BE_BUILD_SPARK)
         return()
     endif()
 
+    add_executable(be_diffusion_cli
+        spark/spark_diffusion.cu
+        spark/spark_io_uring.c
+        spark/spark_roce.cpp
+        spark/spark_roce_kernels.cu
+    )
+    target_include_directories(be_diffusion_cli PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/spark
+        ${CUDAToolkit_INCLUDE_DIRS}
+    )
+    set_target_properties(be_diffusion_cli PROPERTIES
+        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_diffusion_cli PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+        "$<$<COMPILE_LANGUAGE:C,CXX>:${BE_HOST_WARNING_FLAGS}>"
+    )
+    target_link_libraries(be_diffusion_cli PRIVATE ${CMAKE_DL_LIBS})
+    if(LIBURING_LIBRARY)
+        target_link_libraries(be_diffusion_cli PRIVATE ${LIBURING_LIBRARY})
+        target_compile_definitions(be_diffusion_cli PRIVATE BE_HAS_LIBURING=1)
+    endif()
+    if(IBVERBS_LIBRARY)
+        target_link_libraries(be_diffusion_cli PRIVATE ${IBVERBS_LIBRARY})
+        target_compile_definitions(be_diffusion_cli PRIVATE BE_HAS_IBVERBS=1)
+    endif()
     if(BE_CUBLASLT_LINK)
-        add_executable(be_diffusion_cli spark/spark_diffusion.cu)
-        target_include_directories(be_diffusion_cli PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../include
-            ${CMAKE_CURRENT_SOURCE_DIR}/common
-            ${CMAKE_CURRENT_SOURCE_DIR}/spark
-            ${CUDAToolkit_INCLUDE_DIRS}
-        )
-        set_target_properties(be_diffusion_cli PROPERTIES
-            CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
-        )
-        target_compile_options(be_diffusion_cli PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
-        )
         target_link_libraries(be_diffusion_cli PRIVATE ${BE_CUBLASLT_LINK})
+        target_compile_definitions(be_diffusion_cli PRIVATE BE_HAS_CUBLASLT=1)
     endif()
 
     add_executable(be_audio_cli spark/spark_audio.cu)

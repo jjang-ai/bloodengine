@@ -191,6 +191,10 @@ struct BeEditCopyDrafter {
     BeEditCopyJsonConfig   json_cfg;
     BeEditCopyStats        stats;
 
+    int32_t  image_token_id = -1;
+    int32_t  video_token_id = -1;
+    uint32_t non_media_run  = 0u;
+
     uint32_t total_len;          /* monotonic absolute count of ingested tokens */
     uint32_t source_end_pos;     /* end of prompt/source region (updated on ingest_prompt) */
     uint16_t epoch;              /* lazy reset generation counter (never 0) */
@@ -221,6 +225,7 @@ struct BeEditCopyDrafter {
         total_len            = 0u;
         source_end_pos       = 0u;
         rename_count         = 0u;
+        non_media_run        = 0u;
         cursor_locked        = false;
         cursor_pos           = kEditCopyInvalidPos;
         parked_pos           = kEditCopyInvalidPos;
@@ -235,6 +240,15 @@ struct BeEditCopyDrafter {
 
     void configure_gutter(const BeEditCopyGutterConfig& cfg) noexcept { gutter_cfg = cfg; }
     void configure_json_escape(const BeEditCopyJsonConfig& cfg) noexcept { json_cfg = cfg; }
+    void configure_media_tokens(int32_t img_tok, int32_t vid_tok = -1) noexcept {
+        image_token_id = img_tok;
+        video_token_id = vid_tok;
+    }
+
+    bool is_media_tok(int32_t tok) const noexcept {
+        return (image_token_id >= 0 && tok == image_token_id) ||
+               (video_token_id >= 0 && tok == video_token_id);
+    }
 
     void register_rename(int32_t src_tok, int32_t dst_tok) noexcept {
         if (src_tok == dst_tok) return;
@@ -359,15 +373,21 @@ struct BeEditCopyDrafter {
                                 (tok == gutter_cfg.newline_tok ||
                                  (json_cfg.enabled && tok == json_cfg.esc_newline)));
 
-        /* Index into 4-gram and 8-gram tables (only index prompt/early context cleanly;
-         * also index generated stream so repeated blocks within output can self-copy!) */
-        if (total_len >= 4u) {
+        /* Index into 4-gram and 8-gram tables (skip media placeholder spans so 1024-token image
+         * placeholders never flood hash chains or emit 0%-acceptance drafts!) */
+        if (is_media_tok(tok) || is_media_tok(canon)) {
+            non_media_run = 0u;
+            cursor_locked = false;
+            return;
+        }
+        ++non_media_run;
+        if (total_len >= 4u && non_media_run >= 4u) {
             const uint32_t b4 = hash_ngram_bucket(pos, 4u);
             next4[slot] = (gen4[b4] == epoch) ? head4[b4] : kEditCopyInvalidPos;
             head4[b4]   = pos;
             gen4[b4]    = epoch;
         }
-        if (total_len >= 8u) {
+        if (total_len >= 8u && non_media_run >= 8u) {
             const uint32_t b8 = hash_ngram_bucket(pos, 8u);
             next8[slot] = (gen8[b8] == epoch) ? head8[b8] : kEditCopyInvalidPos;
             head8[b8]   = pos;
@@ -390,11 +410,12 @@ struct BeEditCopyDrafter {
 
     /* Search hash table of order `n` (4 or 8) for prior occurrence of the trailing `n` tokens */
     uint32_t find_anchor(uint32_t n) const noexcept {
-        if (total_len < n + 1u) return kEditCopyInvalidPos;
+        if (total_len < n + 1u || non_media_run < n) return kEditCopyInvalidPos;
         const uint32_t cur_end = total_len - 1u;
         int32_t query[8];
         for (uint32_t i = 0u; i < n; ++i) {
             query[i] = token_at(cur_end + 1u - n + i);
+            if (is_media_tok(query[i])) return kEditCopyInvalidPos;
         }
         const uint32_t bucket = hash_query_bucket(query, n);
         const uint16_t g = (n == 8u) ? gen8[bucket] : gen4[bucket];
@@ -530,6 +551,7 @@ struct BeEditCopyDrafter {
                 }
             }
             int32_t tok = token_at(p);
+            if (is_media_tok(tok)) break;
             bool did_ren = false;
             tok = apply_rename(tok, &did_ren);
             if (did_ren) ++stats.rename_substs;

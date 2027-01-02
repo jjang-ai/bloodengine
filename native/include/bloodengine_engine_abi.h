@@ -734,6 +734,11 @@ int32_t be_metal_v2_set_prefix_save_cutoff(
     uint32_t save_token_count
 );
 
+/* Multi-node serve worker entry (Ranks 1..W-1 driven by Rank 0 over RoCEv2).
+ * Also reachable via `be_engine_v2_await_step(eng, BE_SERVE_WORKER_TICKET, ...)` for unified v2 bridges. */
+#define BE_SERVE_WORKER_TICKET 0x574F524B45525632ULL
+int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine);
+
 #ifdef __cplusplus
 }
 #endif
