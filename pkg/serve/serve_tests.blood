@@ -4723,7 +4723,10 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         ("/api/chat", "{\"model\":\"qwen3-5d\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think\":false,\"format\":{\"type\":\"object\"},\"options\":{\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repeat_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop\":[\"STOP\"],\"num_predict\":32},\"stream\":false}"),
     ]
 
-    let .Ok(tok5) = parse_tokenizer_json(tok_json) else { assert false; return }
+    // A schema propagation fixture must itself emit valid JSON. The separate
+    // unconstrained burst tests above still exercise STOP truncation.
+    let tok5_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"D\":13,\"E\":14,\"STOP\":15,\"LEAK\":16,\"X\":17,\"Y\":18,\"{\":10,\"\\\"x\\\":\\\"AB\\\"\":11,\"}\":12},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok5) = parse_tokenizer_json(tok5_json) else { assert false; return }
     let st5 = HttpServerState.new(HttpServerConfig { model_id: "qwen3-5d", model_arch: "qwen3", prefix_cache_mode: "off" })
     st5.attach_live_engine(1655u64)
     st5.attach_tokenizer(move tok5)
@@ -4753,7 +4756,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
                     .Decode {
                         res: LiveDecodeResult {
                             ok: true,
-                            tokens: [11i32, 15i32, 16i32], // B, STOP, LEAK -> stop must truncate!
+                            tokens: [11i32, 12i32, 15i32, 16i32], // Complete JSON, then STOP/LEAK must not be emitted.
                             stats: LiveStepTelemetry.zero(),
                         },
                     }
@@ -4771,7 +4774,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         let body_s = std.text.from_utf8_lossy(resp.body)
         assert body_s.contains("AB") && !body_s.contains("ABSTOP") && !body_s.contains("LEAK")
         if path == "/v1/messages" {
-            assert body_s.contains("\"stop_reason\":\"stop_sequence\"") && body_s.contains("\"stop_sequence\":\"STOP\"")
+            assert body_s.contains("\"stop_reason\":\"end_turn\"")
         } else {
             assert !body_s.contains("STOP")
         }
@@ -9972,4 +9975,242 @@ test "wave 29c qwen3 pre-think cutoff turn-2 short-prompt ssd hit and linear ove
     assert st.ssd_prefix_loads == turn2_hit_loads_before + 1u64
     let r2_s = std.text.from_utf8_lossy(r2.body)
     assert r2_s.contains("\"cached_tokens\":${seen_cutoff_turn1}")
+}
+
+test "strict output range validator rejects incomplete and out-of-range values" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":9}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    let good: [u8] = "{\"v\":6}"
+    let bad: [u8] = "{\"v\":1}"
+    let incomplete: [u8] = "{\"v\":1000000000000"
+    assert zero_alloc_compiled_schema_validate(schema, good)
+    assert !zero_alloc_compiled_schema_validate(schema, bad)
+    assert !zero_alloc_compiled_schema_validate(schema, incomplete)
+}
+
+test "strict output empty mask must not restore forbidden candidates" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"{\":0,\"}\":1,\"bad\":2,\"<eos>\":3},\"merges\":[]},\"added_tokens\":[{\"id\":3,\"content\":\"<eos>\",\"special\":true}]}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig { model_id: "empty-mask", max_context: 1024u32 })
+    st.attach_tokenizer(move tok)
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    let fsm_ref = CompiledJsonSchemaFsm.new(schema, false)
+    let eos: Vec<i32> = [3i32]
+    let logits: Vec<f32> = [std.f32.NEG_INFINITY, 1.0f32, 2.0f32, 3.0f32]
+    apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm_ref, st, eos)
+    assert !std.f32.is_finite(logits[1]) && !std.f32.is_finite(logits[2]) && !std.f32.is_finite(logits[3])
+}
+
+test "strict output greedy empty mask must not select forbidden EOS" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"{\":0,\"}\":1,\"bad\":2,\"<eos>\":3},\"merges\":[]},\"added_tokens\":[{\"id\":3,\"content\":\"<eos>\",\"special\":true}]}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig { model_id: "empty-mask", max_context: 1024u32 })
+    st.attach_tokenizer(move tok)
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    let fsm_fast = CompiledJsonSchemaFsm.new(schema, false)
+    let eos: Vec<i32> = [3i32]
+    let logits: Vec<f32> = [std.f32.NEG_INFINITY, 1.0f32, 2.0f32, 3.0f32]
+    let chosen = greedy_argmax_with_compiled_fsm(logits, schema, mut fsm_fast, st, eos)
+    assert chosen == -1i32
+}
+
+priv fn strict_output_test_state() -> HttpServerState {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"vocab\":{\"<unk>\":0,\"hi\":1,\"BAD\":2,\"{\":3,\"\\\"ok\\\":true\":4,\"}\":5},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let st = HttpServerState.new(HttpServerConfig { model_id: "strict-test", model_arch: "qwen3", prefix_cache_mode: "off", max_context: 2048u32 })
+    if parse_tokenizer_json(tok_json) is .Ok(tok) { st.attach_tokenizer(move tok) }
+    st.attach_live_engine(24u64)
+    st
+}
+
+priv fn strict_output_test_request(stream: bool, temperature: f32, cap: u32, extra: str) -> str {
+    "{\"model\":\"strict-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":${stream},\"temperature\":${temperature},\"max_tokens\":${cap},\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}${extra}}"
+}
+
+priv fn strict_output_test_logits(step: u32, mode: u32) -> Vec<f32> {
+    let logits = Vec.filled(7u64, std.f32.NEG_INFINITY)
+    logits[2u64] = 100.0f32 // forbidden even when it is the unconstrained maximum
+    if mode != 0u32 && !(mode == 1u32 && step > 0u32) {
+        let tid = if step == 0u32 { 3u64 } else if step == 1u32 { 4u64 } else { 5u64 }
+        logits[tid] = 1.0f32
+    }
+    logits
+}
+
+test "strict output HTTP errors never report incomplete JSON as success" {
+    for stream in [false, true] {
+        for temperature in [0.0f32, 0.7f32] {
+            // Empty mask on first/later step; invalid unsupported-backend tokens;
+            // early native EOS/empty burst; valid constrained/native output; honest cap;
+            // and a user stop string that removes the closing brace.
+            for mode in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32] {
+                let st = strict_output_test_state()
+                let evals: u32 = 0u32
+                let decodes: u32 = 0u32
+                let resets: u32 = 0u32
+                let unsupported = mode == 2u32 || mode == 3u32 || mode == 6u32 || mode == 7u32 || mode == 8u32
+                let extra = if mode == 9u32 { ",\"stop\":[\"}\"]" } else { "" }
+                let body = strict_output_test_request(stream, temperature, if mode == 5u32 { 1u32 } else { 16u32 }, extra)
+                let response = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body, [], true)) { cmd =>
+                    match cmd {
+                        .IsAvailable { .. } => .Avail { ok: true },
+                        .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: if mode == 2u32 { 2i32 } else { 3i32 }, stats: LiveStepTelemetry.zero() } },
+                        .EvalLogits { token_id, .. } => {
+                            assert token_id >= 0i32
+                            let lg = strict_output_test_logits(evals, mode)
+                            evals += 1u32
+                            if unsupported { .Logits { res: LiveLogitsResult.unsupported() } }
+                            else { .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } } }
+                        },
+                        .Decode { req, .. } => {
+                            assert req.last_token >= 0i32
+                            decodes += 1u32
+                            let ids: Vec<i32> = if mode == 3u32 { [6i32] } else if mode == 7u32 { [2i32] } else if mode == 8u32 { [] } else { [4i32, 5i32] }
+                            .Decode { res: LiveDecodeResult { ok: true, tokens: ids, stats: LiveStepTelemetry.zero() } }
+                        },
+                        .ResetSession { .. } => { resets += 1u32; .Reset { code: 0i32 } },
+                        _ => .Avail { ok: false },
+                    }
+                }
+                let wire = std.text.from_utf8_lossy(response.body)
+                if mode == 4u32 || mode == 6u32 {
+                    assert response.status == 200u16
+                    assert wire.contains("\"finish_reason\":\"stop\"")
+                    assert !wire.contains("BAD")
+                } else if mode == 5u32 {
+                    assert response.status == 200u16
+                    assert wire.contains("\"finish_reason\":\"length\"")
+                } else {
+                    assert response.status == 500u16
+                    assert wire.contains("structured_output_failed")
+                    assert !wire.contains("\"finish_reason\":\"stop\"")
+                }
+                if !unsupported || mode == 2u32 { assert decodes == 0u32 }
+                assert resets > 0u32
+            }
+        }
+    }
+}
+
+test "strict output completed schema with no EOS keeps an empty mask" {
+    let st = strict_output_test_state()
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\"}") else { assert false; return }
+    let fsm = CompiledJsonSchemaFsm.new(schema, false)
+    assert advance_compiled_fsm_str(mut fsm, schema, "{}")
+    let logits: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, std.f32.NEG_INFINITY]
+    assert greedy_argmax_with_compiled_fsm(logits, schema, mut fsm, st, [6i32]) == -1i32
+    let _ = apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm, st, [6i32])
+    for value in logits { assert !std.f32.is_finite(value) }
+}
+
+test "strict output sampling rejects post-filter exhaustion and missing FSM" {
+    let st = strict_output_test_state()
+    for temperature in [0.0f32, 0.7f32] {
+        let body = strict_output_test_request(false, temperature, 16u32, "")
+        let .Ok(parsed) = extract_inference_request(st, std.bytes.of_str(body), false) else { assert false; return }
+        let .Some(schema) = parsed.compiled_schema else { assert false; return }
+        parsed.validated_sampling.suppress_tokens = [3i32]
+        let fsm: Vec<CompiledJsonSchemaFsm> = [CompiledJsonSchemaFsm.new(schema, false)]
+        let rng = SplitMix64.new(42u64)
+        let (chosen, _, entry) = sample_from_live_logits_step(st, strict_output_test_logits(0u32, 4u32), parsed, [], [], [], [6i32], mut fsm, mut rng, 1u32)
+        assert chosen == -1i32 && entry.is_none()
+        fsm.clear()
+        let (missing, _, _) = sample_from_live_logits_step(st, strict_output_test_logits(0u32, 4u32), parsed, [], [], [], [6i32], mut fsm, mut rng, 0u32)
+        assert missing == -1i32
+    }
+}
+
+// Actual HTTP entry points: strict requests currently fall back to the shared
+// buffered executor, including when received by the concurrent batch loop.
+test "strict output single TCP and batch loop retain failure and length status" {
+    provide { std.sys.Net.Live } {
+        for batch in [false, true] {
+            for temperature in [0.0f32, 0.7f32] {
+                for mode in [0u32, 1u32, 3u32, 4u32, 5u32, 6u32] {
+                    let st = strict_output_test_state()
+                    st.config.host = "127.0.0.1"
+                    st.config.port = 0u16
+                    let evals: u32 = 0u32
+                    let decodes: u32 = 0u32
+                    let body = strict_output_test_request(true, temperature, if mode == 5u32 { 1u32 } else { 16u32 }, "")
+                    let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+                    let result = ""
+                    if batch {
+                        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+                        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+                        let _ = try std.sys.Net.set_nonblocking(client, true)
+                        let _ = try std.sys.Net.send(client, std.bytes.of_str(wire))
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let deadline = std.perf.now_ns() + 5_000_000_000u64
+                        while std.perf.now_ns() < deadline {
+                            let _ = srv.poll_and_step(mut st, |cmd| {
+                        match cmd {
+                            .IsAvailable { .. } => .Avail { ok: true },
+                            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } },
+                            .EvalLogits { token_id, .. } => {
+                                assert token_id >= 0i32
+                                let lg = strict_output_test_logits(evals, mode)
+                                evals += 1u32
+                                if mode == 3u32 || mode == 6u32 { .Logits { res: LiveLogitsResult.unsupported() } }
+                                else { .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } } }
+                            },
+                            .Decode { req, .. } => {
+                                assert req.last_token >= 0i32
+                                decodes += 1u32
+                                .Decode { res: LiveDecodeResult { ok: true, tokens: if mode == 3u32 { [6i32] } else { [4i32, 5i32] }, stats: LiveStepTelemetry.zero() } }
+                            },
+                            .ResetSession { .. } => .Reset { code: 0i32 },
+                            _ => .Avail { ok: false },
+                        }
+                    }, |_| .Unavailable)
+                            let _ = recv_nb_into_buf(client, mut rx)
+                            let text = std.text.from_utf8_lossy(rx.view_of())
+                            if text.contains("structured_output_failed") || text.contains("data: [DONE]") { break }
+                        }
+                        std.sys.Net.close_quiet(move client)
+                        result = std.text.from_utf8_lossy(rx.view_of())
+                        srv.close()
+                    } else {
+                        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+                        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+                        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+                        let _ = try std.sys.Net.send(client, std.bytes.of_str(wire))
+                        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+                        serve_single_tcp_connection_with(move peer, mut st, true, |cmd| {
+                        match cmd {
+                            .IsAvailable { .. } => .Avail { ok: true },
+                            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } },
+                            .EvalLogits { token_id, .. } => {
+                                assert token_id >= 0i32
+                                let lg = strict_output_test_logits(evals, mode)
+                                evals += 1u32
+                                if mode == 3u32 || mode == 6u32 { .Logits { res: LiveLogitsResult.unsupported() } }
+                                else { .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } } }
+                            },
+                            .Decode { req, .. } => {
+                                assert req.last_token >= 0i32
+                                decodes += 1u32
+                                .Decode { res: LiveDecodeResult { ok: true, tokens: if mode == 3u32 { [6i32] } else { [4i32, 5i32] }, stats: LiveStepTelemetry.zero() } }
+                            },
+                            .ResetSession { .. } => .Reset { code: 0i32 },
+                            _ => .Avail { ok: false },
+                        }
+                    }) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+                        result = std.text.from_utf8_lossy(recv_all_loopback(client) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } })
+                        std.sys.Net.close_quiet(move client)
+                        std.sys.Net.close_quiet(move listener)
+                    }
+                    if mode == 4u32 || mode == 6u32 {
+                        assert result.contains("\"finish_reason\":\"stop\"")
+                        assert !result.contains("structured_output_failed")
+                    } else if mode == 5u32 {
+                        assert result.contains("\"finish_reason\":\"length\"")
+                        assert !result.contains("structured_output_failed")
+                    } else {
+                        assert result.contains("structured_output_failed")
+                        assert !result.contains("\"finish_reason\":\"stop\"")
+                    }
+                    if mode != 3u32 && mode != 6u32 { assert decodes == 0u32 }
+                }
+            }
+        }
+    }
 }

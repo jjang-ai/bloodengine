@@ -4583,11 +4583,10 @@ priv fn apply_compiled_fsm_mask_to_logits(
     mut fsm: CompiledJsonSchemaFsm,
     state: HttpServerState,
     eos_ids: [i32],
-) {
+) -> bool {
     if logits.is_empty() {
-        return
+        return false
     }
-    let backup: Vec<f32> = logits.to_vec()
     let complete = fsm.is_complete_for_schema(schema)
     let kept_any = false
 
@@ -4602,20 +4601,14 @@ priv fn apply_compiled_fsm_mask_to_logits(
             }
             i += 1u64
         }
-        if !kept_any {
-            let r: u64 = 0u64
-            while r < backup.len() {
-                logits[r] = backup[r]
-                r += 1u64
-            }
-        }
-        return
+        return kept_any
     }
 
     let fb_mask = fsm.query_first_byte_mask(schema)
     let i: u64 = 0u64
     while i < logits.len() {
         if !std.f32.is_finite(logits[i]) {
+            logits[i] = std.f32.NEG_INFINITY
             i += 1u64
             continue
         }
@@ -4651,13 +4644,7 @@ priv fn apply_compiled_fsm_mask_to_logits(
         i += 1u64
     }
 
-    if !kept_any {
-        let r: u64 = 0u64
-        while r < backup.len() {
-            logits[r] = backup[r]
-            r += 1u64
-        }
-    }
+    kept_any
 }
 
 priv fn should_prefer_eval_logits(parsed: ParsedInferenceRequest) -> bool {
@@ -4877,7 +4864,7 @@ priv fn greedy_argmax_with_compiled_fsm(
             }
             ei += 1u64
         }
-        return if best_eos_tid >= 0i32 { best_eos_tid } else { g_best_tid }
+        return best_eos_tid
     }
 
     let fb_mask = fsm.query_first_byte_mask(schema)
@@ -4903,7 +4890,7 @@ priv fn greedy_argmax_with_compiled_fsm(
         }
         i += 1u64
     }
-    if best_tid >= 0i32 { best_tid } else { g_best_tid }
+    best_tid
 }
 
 priv fn sample_from_live_logits_step(
@@ -4920,6 +4907,10 @@ priv fn sample_from_live_logits_step(
 ) -> (i32, f64, Option<LiveEmittedTokenLogprob>) {
     let vlen = raw_logits.len()
     if vlen == 0u64 {
+        return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+    }
+    // A strict request must never silently lose its constraint state.
+    if parsed.compiled_schema.is_some() && fsm_opt.is_empty() {
         return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
     }
     let vs = parsed.validated_sampling
@@ -4959,7 +4950,9 @@ priv fn sample_from_live_logits_step(
     let logits: Vec<f32> = raw_logits.to_vec()
     if parsed.compiled_schema is .Some(schema) {
         if !fsm_opt.is_empty() {
-            apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm_opt[0], state, eos_ids)
+            if !apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm_opt[0], state, eos_ids) {
+                return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+            }
         }
     }
 
@@ -4985,6 +4978,23 @@ priv fn sample_from_live_logits_step(
         mut cand_ids,
         mut cand_probs,
     )
+
+    // Filters (including suppress_tokens) can exhaust the remaining candidates.
+    // The general sampler's fallback must not escape a strict schema mask.
+    if parsed.compiled_schema is .Some(schema) {
+        if chosen < 0i32 || chosen.to_u64() >= vlen || !std.f32.is_finite(logits[chosen.to_u64()]) {
+            return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+        }
+        let accepted = if fsm_opt[0].is_complete_for_schema(schema) {
+            slice_contains_i32(eos_ids, chosen)
+        } else {
+            let fb = fsm_opt[0].query_first_byte_mask(schema)
+            fsm_token_accepted_non_complete(schema, mut fsm_opt[0], fb, state, eos_ids, chosen)
+        }
+        if !accepted {
+            return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+        }
+    }
 
     let sampled_lp = if has_lps && chosen >= 0i32 && chosen.to_u64() < vlen {
         lps[chosen.to_u64()]
@@ -7313,6 +7323,14 @@ priv fn execute_live_turn_seeded_with(
         }
     }
 
+    if last_tok < 0i32 && eff_max_tokens > 0u32 {
+        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+        if parsed.compiled_schema.is_some() {
+            return .Err(.StructuredOutputFailed { message: "no admissible token for structured output" })
+        }
+        return .Err(.InternalError { message: "live inference engine returned an invalid token id" })
+    }
+
     let is_first_eos = !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(last_tok)
     if !is_first_eos && eff_max_tokens > 0u32 {
         let rep0 = rep_det.observe_token(last_tok, current_repetition_context(pipe))
@@ -7332,11 +7350,9 @@ priv fn execute_live_turn_seeded_with(
                             if fsm_opt[0].is_complete_for_schema(schema) {
                                 stopped_early = true
                             }
-                        } else if used_logits_first {
-                            emit_piece = false
-                            stopped_early = true
                         } else {
-                            fsm_opt.clear()
+                            let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                            return .Err(.StructuredOutputFailed { message: "token violates structured output schema" })
                         }
                     }
                 }
@@ -7550,6 +7566,10 @@ priv fn execute_live_turn_seeded_with(
                         mut rng,
                         want_top_k,
                     )
+                    if chosen < 0i32 && parsed.compiled_schema.is_some() {
+                        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                        return .Err(.StructuredOutputFailed { message: "no admissible token for structured output" })
+                    }
                     if chosen >= 0i32 {
                         step_tokens.push(chosen)
                         let lp_rec: Option<LiveEmittedTokenLogprob> = .None
@@ -7639,6 +7659,10 @@ priv fn execute_live_turn_seeded_with(
         let sti: u64 = 0u64
         while sti < step_tokens.len() {
             let tok_id = step_tokens[sti]
+            if tok_id < 0i32 {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                return .Err(.InternalError { message: "live inference engine returned an invalid token id" })
+            }
             let tok_lp_opt: Option<LiveEmittedTokenLogprob> = if sti < step_lps.len() {
                 match step_lps[sti] {
                     .Some(e) => .Some(clone_emitted_logprob(e)),
@@ -7672,11 +7696,9 @@ priv fn execute_live_turn_seeded_with(
                             if fsm_opt[0].is_complete_for_schema(schema) {
                                 stopped_early = true
                             }
-                        } else if used_logits_step {
-                            emit_piece = false
-                            stopped_early = true
                         } else {
-                            fsm_opt.clear()
+                            let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                            return .Err(.StructuredOutputFailed { message: "token violates structured output schema" })
                         }
                     }
                 }
@@ -7859,6 +7881,15 @@ priv fn execute_live_turn_seeded_with(
         })
         event_reason_lps.push([])
         event_vis_lps.push([])
+    }
+
+    if !hit_max {
+        if parsed.compiled_schema is .Some(schema) {
+            if !validate_json_against_compiled_schema(schema, std.bytes.of_str(vis_text)) {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                return .Err(.StructuredOutputFailed { message: "generation stopped before producing a complete schema-valid JSON value" })
+            }
+        }
     }
 
     let saved_key_hex = plan.full_prompt_key_hex.clone()
@@ -13276,6 +13307,7 @@ priv struct BatchStreamRuntime {
     stopped_early: bool,
     stopped_by_native_eos: bool,
     prefill_or_decode_failed: bool,
+    schema_error: str = "",
     matched_stop: bool,
     matched_stop_str: str,
     generated_ids: Vec<i32>,
@@ -13825,6 +13857,15 @@ priv fn feed_batch_slot_token(
     lp_opt: Option<LiveEmittedTokenLogprob>,
     mut tx: std.bytes.Bytes,
 ) -> bool {
+    if tok_id < 0i32 {
+        rt.stopped_early = true
+        if rt.parsed.compiled_schema.is_some() {
+            rt.schema_error = "no admissible token for structured output"
+        } else {
+            rt.prefill_or_decode_failed = true
+        }
+        return false
+    }
     if !rt.parsed.ignore_eos && rt.resolved_stops.eos_token_ids.contains(tok_id) {
         rt.stopped_early = true
         rt.stopped_by_native_eos = true
@@ -13849,11 +13890,10 @@ priv fn feed_batch_slot_token(
                     if rt.fsm_opt[0].is_complete_for_schema(schema) {
                         rt.stopped_early = true
                     }
-                } else if rt.try_logits_hook {
-                    emit_piece = false
-                    rt.stopped_early = true
                 } else {
-                    rt.fsm_opt.clear()
+                    rt.stopped_early = true
+                    rt.schema_error = "token violates structured output schema"
+                    return false
                 }
             }
         }
@@ -13971,7 +14011,7 @@ priv fn finalize_batch_stream_slot(
     if idx >= srv.peers.len() || srv.peers[idx].stream_opt.is_empty() {
         return
     }
-    let failed_stream = srv.peers[idx].stream_opt[0].prefill_or_decode_failed
+    let failed_stream = srv.peers[idx].stream_opt[0].prefill_or_decode_failed || !srv.peers[idx].stream_opt[0].schema_error.is_empty()
     if !failed_stream {
         if !state.tokenizers.is_empty() && !srv.peers[idx].stream_opt[0].sdec_opt.is_empty() {
             let tail = srv.peers[idx].stream_opt[0].sdec_opt[0].flush(state.tokenizers[0])
@@ -14047,6 +14087,14 @@ priv fn finalize_batch_stream_slot(
         "stop"
     }
 
+    if !hit_max && rt.schema_error.is_empty() {
+        if rt.parsed.compiled_schema is .Some(schema) {
+            if !validate_json_against_compiled_schema(schema, std.bytes.of_str(rt.vis_text)) {
+                rt.schema_error = "generation stopped before producing a complete schema-valid JSON value"
+            }
+        }
+    }
+
     let tc_mode = rt.parsed.tool_choice_mode.clone()
     let tc_violated = false
     if !rt.prefill_or_decode_failed && !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" {
@@ -14064,6 +14112,15 @@ priv fn finalize_batch_stream_slot(
             rt.path,
             .InternalError { message: "live inference engine failure during streaming batch turn" },
         ))
+    } else if !rt.schema_error.is_empty() {
+        if rt.path == "/v1/responses" {
+            srv.peers[idx].tx_buf.push_str(rt.rs.emit_failed("structured_output_failed", rt.schema_error))
+        } else {
+            srv.peers[idx].tx_buf.push_str(format_streaming_error_frame(
+                door_for_path(rt.path), rt.path,
+                .StructuredOutputFailed { message: rt.schema_error.clone() },
+            ))
+        }
     } else if tc_violated {
         let tc_msg = "model did not emit required tool_choice '${tc_mode}'"
         if rt.path == "/v1/responses" {
@@ -14211,7 +14268,7 @@ priv fn finalize_batch_stream_slot(
 
     let pfx_enabled = state.config.prefix_cache_mode != "off"
     if rt.use_live_engine {
-        if !rt.prefill_or_decode_failed && !rt.parsed.no_store_cache && pfx_enabled {
+        if !rt.prefill_or_decode_failed && rt.schema_error.is_empty() && !rt.parsed.no_store_cache && pfx_enabled {
             let wait_out = state.terminal_wait_cache.on_tool_call_pause(
                 mut state.ssd_cache_pool,
                 rt.prefix_fnv,
@@ -14653,6 +14710,14 @@ priv fn sample_batch_slot_from_logits(
         mut rt.rng,
         want_k,
     )
+    if chosen < 0i32 {
+        rt.stopped_early = true
+        if rt.parsed.compiled_schema.is_some() {
+            rt.schema_error = "no admissible token for structured output"
+        } else {
+            rt.prefill_or_decode_failed = true
+        }
+    }
     (chosen, lp_entry)
 }
 

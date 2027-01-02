@@ -1221,6 +1221,7 @@ pub enum TypedApiError {
     NotImplemented { message: str },
     PrefillFailed { message: str },
     InternalError { message: str },
+    StructuredOutputFailed { message: str },
 }
 
 pub fn TypedApiError.http_status(err: TypedApiError) -> u16 {
@@ -1229,7 +1230,7 @@ pub fn TypedApiError.http_status(err: TypedApiError) -> u16 {
         .PromptTooLong { .. } => 413u16,
         .ToolChoiceViolation { .. } => 422u16,
         .RequestCancelled { .. } => 499u16,
-        .PrefillFailed { .. } | .InternalError { .. } => 500u16,
+        .PrefillFailed { .. } | .InternalError { .. } | .StructuredOutputFailed { .. } => 500u16,
         .NotImplemented { .. } => 501u16,
         .EmptyToolTask { .. } | .Overloaded { .. } | .EngineUnavailable { .. } => 503u16,
     }
@@ -1248,6 +1249,7 @@ pub fn TypedApiError.error_code(err: TypedApiError) -> str {
         .NotImplemented { .. } => "not_implemented",
         .PrefillFailed { .. } => "prefill_failed",
         .InternalError { .. } => "engine_error",
+        .StructuredOutputFailed { .. } => "structured_output_failed",
     }
 }
 
@@ -1268,6 +1270,7 @@ pub fn TypedApiError.message_text(err: TypedApiError) -> str {
         .NotImplemented { message } => message.clone(),
         .PrefillFailed { message } => message.clone(),
         .InternalError { message } => message.clone(),
+        .StructuredOutputFailed { message } => message.clone(),
     }
 }
 
