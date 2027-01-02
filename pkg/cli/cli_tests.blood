@@ -1311,6 +1311,27 @@ test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detect
     assert plain_plan.contains("reasoning=none")
 }
 
+test "inspect: --help and -h print help and exit 0" {
+    provide { std.sys.Host } {
+        assert run_inspect_command(["inspect", "--help"])? == 0u8
+        assert run_inspect_command(["inspect", "-h"])? == 0u8
+        assert run_inspect_command(["plan", "--help"])? == 0u8
+    }
+}
+
+test "inspect: other arguments are still read as files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-inspect-help-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let good = td.join("--help.json")?
+        std.sys.write_text(good, "{\"model_type\":\"qwen2\",\"num_hidden_layers\":24,\"hidden_size\":896,\"vocab_size\":151936}")?
+        assert run_inspect_command(["inspect", good])? == 0u8
+        assert run_inspect_command(["inspect", td.join("missing.gguf")?])? == 1u8
+        assert run_inspect_command(["inspect", "--helpful"])? == 1u8
+        assert run_inspect_command(["inspect"])? == 2u8
+    }
+}
+
 test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 bytes written into out.mp4" {
     provide { std.sys.Host } {
         // Valid 20-byte ISO BMFF ftyp box ("....ftypisom....isom")
