@@ -98,7 +98,7 @@ public:
         // At most 11 tensors per dense layer plus embedding/norm/head.
         if (!nt || nt > 65536 || nk > (1u << 22) || nk > (f.size() - r.position()) / 13) bad("invalid tensor/metadata count");
         static const std::set<std::string> needed = {
-            "general.architecture", "general.file_type", "general.alignment", "split.count",
+            "general.architecture", "general.file_type", "general.alignment", "split.count", "split.no", "split.tensors.count",
             "qwen3.embedding_length", "qwen3.block_count", "qwen3.attention.head_count",
             "qwen3.attention.head_count_kv", "qwen3.feed_forward_length", "qwen3.context_length",
             "qwen3.attention.key_length", "qwen3.attention.value_length", "qwen3.rope.dimension_count",
@@ -115,7 +115,15 @@ public:
         if (str("general.architecture") != "qwen3") bad("Vulkan GGUF currently supports dense Qwen3");
         file_type_ = integer("general.file_type");
         if (file_type_ != 7 && file_type_ != 15) bad("only Q8_0 and Q4_K_M GGUF weights are supported in this path");
-        if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
+        // llama.cpp's merged GGUF can retain split.count=0 as the single-file marker.
+        // Accept it only with shard index zero and the matching complete tensor count.
+        const uint64_t split_count = integer("split.count", 1);
+        if (split_count > 1 || integer("split.no", 0) != 0) bad("split GGUF isn't supported yet");
+        if (split_count == 0 &&
+            (!metadata_.count("split.no") || !metadata_.count("split.tensors.count")))
+            bad("merged GGUF needs complete split metadata");
+        if (metadata_.count("split.tensors.count") && integer("split.tensors.count") != nt)
+            bad("split GGUF tensor count mismatch");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
         struct Entry { std::string name; Tensor t; uint64_t offset; };

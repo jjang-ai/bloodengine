@@ -18,11 +18,14 @@ static void kv_int(Bytes& out, const std::string& k, uint32_t v) {
 static void kv_real(Bytes& out, const std::string& k, float v) {
     str(out, k); put(out, 6, 4); uint32_t raw; std::memcpy(&raw, &v, 4); put(out, raw, 4);
 }
-static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false, uint32_t ty = 8) {
+static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false, uint32_t ty = 8, int split_count=-1, int split_no=-1, int split_total=-1) {
     Bytes out;
-    put(out, 0x46554747u, 4); put(out, 3, 4); put(out, overlap ? 2 : 1, 8); put(out, 12, 8);
+    put(out, 0x46554747u, 4); put(out, 3, 4); put(out, overlap ? 2 : 1, 8); put(out, 12 + (split_count>=0) + (split_no>=0) + (split_total>=0), 8);
     str(out, "general.architecture"); put(out, 8, 4); str(out, "qwen3");
     kv_int(out, "general.file_type", file_type); kv_int(out, "general.alignment", alignment);
+    if (split_count>=0) { str(out,"split.count"); put(out,2,4); put(out,split_count,2); }
+    if (split_no>=0) { str(out,"split.no"); put(out,2,4); put(out,split_no,2); }
+    if (split_total>=0) { str(out,"split.tensors.count"); put(out,5,4); put(out,split_total,4); }
     kv_int(out, "qwen3.embedding_length", 32); kv_int(out, "qwen3.block_count", 1);
     kv_int(out, "qwen3.attention.head_count", 1); kv_int(out, "qwen3.attention.head_count_kv", 1);
     kv_int(out, "qwen3.feed_forward_length", 64); kv_int(out, "qwen3.context_length", 128);
@@ -75,6 +78,18 @@ int main(int argc, char** argv) {
         try { GgufDenseModel file(path); return false; }
         catch (const std::invalid_argument&) { return true; }
     };
+
+    write(fixture(32,7,32,false,8,0,0,1));
+    { GgufDenseModel file(path); require(file.find("model.embed_tokens.weight")!=nullptr,"complete merged GGUF refused"); }
+    require(rejects(fixture(32,7,32,false,8,0,0,2)), "mismatched merged tensor count accepted");
+    require(rejects(fixture(32,7,32,false,8,0,1,1)), "nonzero merged shard index accepted");
+    require(rejects(fixture(32,7,32,false,8,0,-1,1)), "missing merged shard index accepted");
+    require(rejects(fixture(32,7,32,false,8,0,0,-1)), "missing merged tensor count accepted");
+    require(rejects(fixture(32,7,32,false,8,2,0,1)), "genuine multi-file shard accepted");
+    require(rejects(fixture(32,7,32,false,8,1,1,1)), "nonzero single shard index accepted");
+    require(rejects(fixture(32,7,32,false,8,1,0,2)), "partial single shard accepted");
+    write(fixture(32,7,32,false,8,1,0,1));
+    { GgufDenseModel file(path); require(file.find("model.embed_tokens.weight")!=nullptr,"explicit single GGUF refused"); }
     require(rejects(fixture(3)), "bad alignment accepted");
     require(rejects(fixture(32, 15)), "wrong file type accepted");
     require(rejects(fixture(32, 7, 31)), "bad block shape accepted");
