@@ -89,6 +89,12 @@ enum PipeId : uint32_t {
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCreateFence) \
     X(vkDestroyFence) X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkQueueWaitIdle)
 
+/* #461: AMD's Windows driver 24.10.36 (Vulkan driverVersion 2.0.310) crashes inside
+ * vkCreateComputePipelines for linear_coopmat on the Radeon 610M. Avoid that call altogether. */
+constexpr bool coopmat_driver_crashes(bool windows, uint32_t vendor, uint32_t device, uint32_t driver) {
+    return windows && vendor == 0x1002u && device == 0x164eu && driver == ((2u << 22) | 310u);
+}
+
 class Context {
 public:
     /* Limits the shaders and the splitting of big matrices depend on. */
@@ -99,6 +105,7 @@ public:
     };
     struct Caps {
         uint32_t api_version = 0, vendor_id = 0, device_id = 0;
+        uint32_t driver_version = 0;
         uint32_t subgroup_size = 0, subgroup_ops = 0;
         uint32_t min_subgroup_size = 0, max_subgroup_size = 0, max_compute_workgroup_subgroups = 0;
         bool subgroup_size_control = false, compute_full_subgroups = false, required_subgroup_size_compute = false;
@@ -490,6 +497,15 @@ private:
         pick_device();
         if (!with_device) return;
 
+#if defined(_WIN32)
+        const bool cm_driver_crashes = coopmat_driver_crashes(true, caps.vendor_id, caps.device_id, caps.driver_version);
+#else
+        const bool cm_driver_crashes = coopmat_driver_crashes(false, caps.vendor_id, caps.device_id, caps.driver_version);
+#endif
+        if (cm_driver_crashes && !software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 &&
+            env_u64("BE_VULKAN_COOPMAT", 0) != 0 && caps.coop_matrix) {
+            std::fprintf(stderr, "BloodEngine Vulkan: warning: cooperative matrices are disabled on this AMD Windows driver (#461); using the other shaders\n");
+        }
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qi{};
         qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -513,7 +529,7 @@ private:
                     }
                 }
             }
-            if (picked_m > 0) {
+            if (picked_m > 0 && !cm_driver_crashes) {
                 const uint32_t req_env = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_SG", 0));
                 if (caps.subgroup_size_control && caps.compute_full_subgroups && caps.required_subgroup_size_compute) {
                     uint32_t want_sg = req_env;
@@ -758,6 +774,7 @@ private:
         caps.api_version = props.apiVersion;
         caps.vendor_id = props.vendorID;
         caps.device_id = props.deviceID;
+        caps.driver_version = props.driverVersion;
 
         const auto enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
             gipa_(instance_, "vkEnumerateDeviceExtensionProperties"));
