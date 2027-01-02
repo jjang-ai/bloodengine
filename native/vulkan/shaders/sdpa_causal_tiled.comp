@@ -1,7 +1,7 @@
 #version 450
 // Tiled causal attention (FP32 KV): BM query rows share K/V tiles loaded into shared memory, so each KV
 // position is read once per query tile instead of once per query row. The context is cut into PARTS pieces
-// with 32-position alignment; SPLIT = 1 gives each piece a workgroup (single-token pieces) and sdpa_join.comp
+// with 32-position alignment; SPLIT = 1 gives each piece of a single row a workgroup (one_row) and sdpa_join.comp
 // joins them, while SPLIT = 0 loops pieces inside the workgroup with the same order of sums. Used for FP32 KV
 // with head_dim <= 128 and head_dim % 8 == 0; FP16 KV keeps sdpa_causal_f16.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -52,10 +52,96 @@ shared float s_any;
 
 #define LOAD4(a, base) vec4((a)[(base)], (a)[(base) + 1u], (a)[(base) + 2u], (a)[(base) + 3u])
 
+/* One row (SPLIT = 1): nobody shares the keys and values, so each thread reads its own from the buffers, in blocks of
+ * 512 positions. The sums are the tiled path's, 32 positions at a time in the same order, so the bits are too. */
+void one_row() {
+    const uint BLOCK = BM * BN;
+    uint tid = gl_LocalInvocationID.x, hq = gl_WorkGroupID.x, piece = gl_WorkGroupID.y;
+    if (p.M == 0u) return;
+    uint stride = p.Hkv * p.Hd, head_off = hq / (p.Hq / p.Hkv) * p.Hd;
+    uint qb = (p.row0 * p.Hq + hq) * p.Hd;
+    uint yb = ((p.row0 * p.Hq + hq) * PARTS + piece) * (p.Hd + 2u);
+    uint end = rows[p.row0].y + 1u;
+    uint start = (p.window > 0u && end > p.window) ? end - p.window : 0u;
+    uint size = (end - start + PARTS * BN - 1u) / (PARTS * BN) * BN;
+    uint ps = start + piece * size, pe = min(end, ps + size);
+    if (ps >= pe) { /* sum 0 marks a piece that a short context doesn't need */
+        if (tid == 0u) { y[yb + p.Hd] = 0.0; y[yb + p.Hd + 1u] = 0.0; }
+        return;
+    }
+    precise float acc = 0.0, run_sum = 0.0;
+    float run_max = NEG_INF;
+    for (uint t = ps / BN * BN; t < pe; t += BLOCK) {
+        uint n = min(BLOCK, (pe - t + BN - 1u) / BN * BN), tiles = n / BN;
+        for (uint i = tid; i < n; i += LOCAL) {
+            float v = NEG_INF;
+            if (t + i >= ps && t + i < pe) {
+                uint kb = (t + i) * stride + head_off;
+                precise float sc = 0.0;
+                for (uint d0 = 0u; d0 < p.Hd; d0 += DC) {
+                    uint d1 = min(d0 + DC, p.Hd);
+                    precise vec4 a = vec4(0.0);
+                    for (uint d = d0; d < d1; d += 4u) a = fma(LOAD4(q, qb + d), LOAD4(kc, kb + d), a);
+                    sc += (a.x + a.y) + (a.z + a.w);
+                }
+                v = sc * p.scale;
+            }
+            s_score[i] = v;
+        }
+        barrier();
+        if (tid < tiles) {
+            float m = s_score[tid * BN];
+            for (uint j = 1u; j < BN; ++j) m = max(m, s_score[tid * BN + j]);
+            s_max[tid] = m;
+        }
+        barrier();
+        if (tid == 0u) {
+            float old = run_max;
+            for (uint k = 0u; k < tiles; ++k) {
+                float nm = max(old, s_max[k]);
+                s_keep[k] = old == NEG_INF ? 0.0 : exp(old - nm);
+                s_newmax[k] = nm;
+                old = nm;
+            }
+        }
+        barrier();
+        run_max = s_newmax[tiles - 1u];
+        for (uint i = tid; i < n; i += LOCAL) {
+            float v = s_score[i];
+            s_score[i] = v == NEG_INF ? 0.0 : exp(v - s_newmax[i / BN]);
+        }
+        barrier();
+        if (tid < tiles * 8u) {
+            uint b = (tid >> 3u) * BN + (tid & 7u);
+            precise float w0 = s_score[b], w1 = s_score[b + 8u], w2 = s_score[b + 16u], w3 = s_score[b + 24u];
+            s_red[tid] = (w0 + w1) + (w2 + w3);
+        }
+        if (tid < p.Hd) {
+            uint vb = t * stride + head_off + tid;
+            for (uint k = 0u; k < tiles; ++k) {
+                acc *= s_keep[k];
+                for (uint i = k * BN; i < k * BN + BN; ++i) {
+                    acc = fma(s_score[i], vc[vb + i * stride], acc);
+                }
+            }
+        }
+        barrier();
+        for (uint k = 0u; k < tiles; ++k) {
+            precise float bsum = 0.0;
+            for (uint j = 0u; j < 8u; ++j) bsum += s_red[k * 8u + j];
+            run_sum = run_sum * s_keep[k] + bsum;
+        }
+        barrier();
+    }
+    if (tid < p.Hd) y[yb + tid] = acc;
+    if (tid == 0u) { y[yb + p.Hd] = run_max; y[yb + p.Hd + 1u] = run_sum; }
+}
+
 void main() {
+    if (SPLIT != 0u) { one_row(); return; }
     uint tid = gl_LocalInvocationID.x;
     uint hq = gl_WorkGroupID.x;
-    uint m0 = (SPLIT != 0u) ? 0u : gl_WorkGroupID.y * BM;
+    uint m0 = gl_WorkGroupID.y * BM;
 
     uint hkv = hq / (p.Hq / p.Hkv);
     uint stride = p.Hkv * p.Hd;
@@ -97,9 +183,7 @@ void main() {
     precise vec4 all_acc[4];
     for (uint k = 0u; k < 4u; ++k) all_acc[k] = vec4(0.0);
 
-    uint piece_lo = (SPLIT != 0u) ? gl_WorkGroupID.y : 0u;
-    uint piece_hi = (SPLIT != 0u) ? gl_WorkGroupID.y + 1u : PARTS;
-    for (uint piece = piece_lo; piece < piece_hi; ++piece) {
+    for (uint piece = 0u; piece < PARTS; ++piece) {
         if (tid == 0u) {
             float lo = 3.402823466e38, hi = 0.0;
             for (uint bm = 0u; bm < BM; ++bm) {
@@ -114,25 +198,15 @@ void main() {
             s_tend = hi;
         }
         barrier();
-        bool any_piece = s_any != 0.0;
-        if (!any_piece) {
-            if (SPLIT != 0u && tid < BM && m0 + tid < p.M) {
-                uint row = p.row0 + m0 + tid;
-                uint yb = ((row * p.Hq + hq) * PARTS + piece) * (p.Hd + 2u);
-                y[yb + p.Hd] = 0.0;
-                y[yb + p.Hd + 1u] = 0.0;
-            }
-            continue;
-        }
+        if (s_any == 0.0) continue;
         for (uint k = 0u; k < 4u; ++k) acc[k] = vec4(0.0);
         if (tid < BM) { s_max[tid] = NEG_INF; s_sum[tid] = 0.0; }
         barrier();
 
         uint t_base = uint(s_tbase), t_end = uint(s_tend);
         for (uint t = t_base; t < t_end; t += BN) {
-            /* Score tile: K chunk loaded once for all BM queries, dot products 4 dims at a time.
-             * SPLIT = 1 has one query row; give its BN scores one thread each (tid < BN) with the same sum order. */
-            precise float sc0 = 0.0, sc1 = 0.0, sc2 = 0.0, sc3 = 0.0, sc_line = 0.0;
+            /* Score tile: K chunk loaded once for all BM queries, dot products 4 dims at a time. */
+            precise float sc0 = 0.0, sc1 = 0.0, sc2 = 0.0, sc3 = 0.0;
             for (uint d0 = 0u; d0 < p.Hd; d0 += DC) {
                 uint dc4 = min(DC, p.Hd - d0) >> 2u;
                 for (uint i = tid; i < BN * (DC >> 2u); i += LOCAL) {
@@ -143,130 +217,76 @@ void main() {
                     s_kv[bn * KVSTRIDE4 + j] = val;
                 }
                 barrier();
-                if (SPLIT == 0u) {
-                    bool row_piece = false;
-                    if (bm_s < BM && m0 + bm_s < p.M) {
-                        uint ps = uint(s_start[bm_s] + float(piece) * s_size[bm_s]);
-                        uint pe = min(uint(s_end[bm_s]), ps + uint(s_size[bm_s]));
-                        row_piece = ps < pe;
-                    }
-                    if (row_piece) {
-                        uint qb = bm_s * QSTRIDE4 + (d0 >> 2u);
-                        precise vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
-                        for (uint j = 0u; j < dc4; ++j) {
-                            vec4 xv = s_q[qb + j];
-                            a0 = fma(xv, s_kv[(tg + 0u) * KVSTRIDE4 + j], a0);
-                            a1 = fma(xv, s_kv[(tg + 8u) * KVSTRIDE4 + j], a1);
-                            a2 = fma(xv, s_kv[(tg + 16u) * KVSTRIDE4 + j], a2);
-                            a3 = fma(xv, s_kv[(tg + 24u) * KVSTRIDE4 + j], a3);
-                        }
-                        sc0 += (a0.x + a0.y) + (a0.z + a0.w);
-                        sc1 += (a1.x + a1.y) + (a1.z + a1.w);
-                        sc2 += (a2.x + a2.y) + (a2.z + a2.w);
-                        sc3 += (a3.x + a3.y) + (a3.z + a3.w);
-                    }
-                } else if (tid < BN && p.M > 0u) {
-                    uint ps = uint(s_start[0] + float(piece) * s_size[0]);
-                    uint pe = min(uint(s_end[0]), ps + uint(s_size[0]));
-                    if (ps < pe) {
-                        precise vec4 a = vec4(0.0);
-                        uint qb = d0 >> 2u;
-                        for (uint j = 0u; j < dc4; ++j) {
-                            vec4 xv = s_q[qb + j];
-                            a = fma(xv, s_kv[tid * KVSTRIDE4 + j], a);
-                        }
-                        sc_line += (a.x + a.y) + (a.z + a.w);
-                    }
-                }
-                barrier();
-            }
-
-            if (SPLIT == 0u) {
-                bool is_active = false;
-                uint ps = 0u, pe = 0u;
+                bool row_piece = false;
                 if (bm_s < BM && m0 + bm_s < p.M) {
-                    ps = uint(s_start[bm_s] + float(piece) * s_size[bm_s]);
-                    pe = min(uint(s_end[bm_s]), ps + uint(s_size[bm_s]));
-                    is_active = ps < pe;
+                    uint ps = uint(s_start[bm_s] + float(piece) * s_size[bm_s]);
+                    uint pe = min(uint(s_end[bm_s]), ps + uint(s_size[bm_s]));
+                    row_piece = ps < pe;
                 }
-                uint bn0 = tg, bn1 = tg + 8u, bn2 = tg + 16u, bn3 = tg + 24u;
-                float v0 = (is_active && t + bn0 >= ps && t + bn0 < pe) ? sc0 * p.scale : NEG_INF;
-                float v1 = (is_active && t + bn1 >= ps && t + bn1 < pe) ? sc1 * p.scale : NEG_INF;
-                float v2 = (is_active && t + bn2 >= ps && t + bn2 < pe) ? sc2 * p.scale : NEG_INF;
-                float v3 = (is_active && t + bn3 >= ps && t + bn3 < pe) ? sc3 * p.scale : NEG_INF;
-
-                float lmax = max(max(v0, v1), max(v2, v3));
-                s_red[bm_s * 8u + tg] = lmax;
-                barrier();
-                if (tg == 0u) {
-                    float bmax = s_red[bm_s * 8u];
-                    for (uint j = 1u; j < 8u; ++j) bmax = max(bmax, s_red[bm_s * 8u + j]);
-                    float oldmax = s_max[bm_s];
-                    float nm, keep;
-                    if (bmax == NEG_INF) { nm = oldmax; keep = 1.0; }
-                    else if (oldmax == NEG_INF) { nm = bmax; keep = 0.0; }
-                    else { nm = max(oldmax, bmax); keep = exp(oldmax - nm); }
-                    s_newmax[bm_s] = nm;
-                    s_keep[bm_s] = keep;
-                }
-                barrier();
-                float nm = s_newmax[bm_s];
-                float w0 = (v0 == NEG_INF) ? 0.0 : exp(v0 - nm);
-                float w1 = (v1 == NEG_INF) ? 0.0 : exp(v1 - nm);
-                float w2 = (v2 == NEG_INF) ? 0.0 : exp(v2 - nm);
-                float w3 = (v3 == NEG_INF) ? 0.0 : exp(v3 - nm);
-                s_score[bm_s * BN + bn0] = w0;
-                s_score[bm_s * BN + bn1] = w1;
-                s_score[bm_s * BN + bn2] = w2;
-                s_score[bm_s * BN + bn3] = w3;
-                s_red[bm_s * 8u + tg] = (w0 + w1) + (w2 + w3);
-                barrier();
-                if (tg == 0u) {
-                    precise float bsum = 0.0;
-                    for (uint j = 0u; j < 8u; ++j) bsum += s_red[bm_s * 8u + j];
-                    s_sum[bm_s] = s_sum[bm_s] * s_keep[bm_s] + bsum;
-                    s_max[bm_s] = nm;
-                }
-                barrier();
-            } else {
-                bool is_active = false;
-                uint ps = 0u, pe = 0u;
-                if (p.M > 0u) {
-                    ps = uint(s_start[0] + float(piece) * s_size[0]);
-                    pe = min(uint(s_end[0]), ps + uint(s_size[0]));
-                    is_active = ps < pe;
-                }
-                float v = (is_active && tid < BN && t + tid >= ps && t + tid < pe) ? sc_line * p.scale : NEG_INF;
-                if (tid < BN) s_score[tid] = v;
-                barrier();
-                if (tid == 0u) {
-                    float bmax = s_score[0];
-                    for (uint j = 1u; j < BN; ++j) bmax = max(bmax, s_score[j]);
-                    float oldmax = s_max[0];
-                    float nm, keep;
-                    if (bmax == NEG_INF) { nm = oldmax; keep = 1.0; }
-                    else if (oldmax == NEG_INF) { nm = bmax; keep = 0.0; }
-                    else { nm = max(oldmax, bmax); keep = exp(oldmax - nm); }
-                    s_newmax[0] = nm;
-                    s_keep[0] = keep;
-                }
-                barrier();
-                float nm = s_newmax[0];
-                if (tid < BN) s_score[tid] = (v == NEG_INF) ? 0.0 : exp(v - nm);
-                barrier();
-                if (tid < 8u) {
-                    precise float w0 = s_score[tid], w1 = s_score[tid + 8u], w2 = s_score[tid + 16u], w3 = s_score[tid + 24u];
-                    s_red[tid] = (w0 + w1) + (w2 + w3);
-                }
-                barrier();
-                if (tid == 0u) {
-                    precise float bsum = 0.0;
-                    for (uint j = 0u; j < 8u; ++j) bsum += s_red[j];
-                    s_sum[0] = s_sum[0] * s_keep[0] + bsum;
-                    s_max[0] = nm;
+                if (row_piece) {
+                    uint qb = bm_s * QSTRIDE4 + (d0 >> 2u);
+                    precise vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+                    for (uint j = 0u; j < dc4; ++j) {
+                        vec4 xv = s_q[qb + j];
+                        a0 = fma(xv, s_kv[(tg + 0u) * KVSTRIDE4 + j], a0);
+                        a1 = fma(xv, s_kv[(tg + 8u) * KVSTRIDE4 + j], a1);
+                        a2 = fma(xv, s_kv[(tg + 16u) * KVSTRIDE4 + j], a2);
+                        a3 = fma(xv, s_kv[(tg + 24u) * KVSTRIDE4 + j], a3);
+                    }
+                    sc0 += (a0.x + a0.y) + (a0.z + a0.w);
+                    sc1 += (a1.x + a1.y) + (a1.z + a1.w);
+                    sc2 += (a2.x + a2.y) + (a2.z + a2.w);
+                    sc3 += (a3.x + a3.y) + (a3.z + a3.w);
                 }
                 barrier();
             }
+
+            bool is_active = false;
+            uint ps = 0u, pe = 0u;
+            if (bm_s < BM && m0 + bm_s < p.M) {
+                ps = uint(s_start[bm_s] + float(piece) * s_size[bm_s]);
+                pe = min(uint(s_end[bm_s]), ps + uint(s_size[bm_s]));
+                is_active = ps < pe;
+            }
+            uint bn0 = tg, bn1 = tg + 8u, bn2 = tg + 16u, bn3 = tg + 24u;
+            float v0 = (is_active && t + bn0 >= ps && t + bn0 < pe) ? sc0 * p.scale : NEG_INF;
+            float v1 = (is_active && t + bn1 >= ps && t + bn1 < pe) ? sc1 * p.scale : NEG_INF;
+            float v2 = (is_active && t + bn2 >= ps && t + bn2 < pe) ? sc2 * p.scale : NEG_INF;
+            float v3 = (is_active && t + bn3 >= ps && t + bn3 < pe) ? sc3 * p.scale : NEG_INF;
+
+            float lmax = max(max(v0, v1), max(v2, v3));
+            s_red[bm_s * 8u + tg] = lmax;
+            barrier();
+            if (tg == 0u) {
+                float bmax = s_red[bm_s * 8u];
+                for (uint j = 1u; j < 8u; ++j) bmax = max(bmax, s_red[bm_s * 8u + j]);
+                float oldmax = s_max[bm_s];
+                float nm, keep;
+                if (bmax == NEG_INF) { nm = oldmax; keep = 1.0; }
+                else if (oldmax == NEG_INF) { nm = bmax; keep = 0.0; }
+                else { nm = max(oldmax, bmax); keep = exp(oldmax - nm); }
+                s_newmax[bm_s] = nm;
+                s_keep[bm_s] = keep;
+            }
+            barrier();
+            float nm = s_newmax[bm_s];
+            float w0 = (v0 == NEG_INF) ? 0.0 : exp(v0 - nm);
+            float w1 = (v1 == NEG_INF) ? 0.0 : exp(v1 - nm);
+            float w2 = (v2 == NEG_INF) ? 0.0 : exp(v2 - nm);
+            float w3 = (v3 == NEG_INF) ? 0.0 : exp(v3 - nm);
+            s_score[bm_s * BN + bn0] = w0;
+            s_score[bm_s * BN + bn1] = w1;
+            s_score[bm_s * BN + bn2] = w2;
+            s_score[bm_s * BN + bn3] = w3;
+            s_red[bm_s * 8u + tg] = (w0 + w1) + (w2 + w3);
+            barrier();
+            if (tg == 0u) {
+                precise float bsum = 0.0;
+                for (uint j = 0u; j < 8u; ++j) bsum += s_red[bm_s * 8u + j];
+                s_sum[bm_s] = s_sum[bm_s] * s_keep[bm_s] + bsum;
+                s_max[bm_s] = nm;
+            }
+            barrier();
 
             /* Rescale running outputs once per KV block and add V chunk by chunk, 4 dims at a time. */
             for (uint k = 0u; k < 4u; ++k) {
@@ -319,42 +339,6 @@ void main() {
             }
         }
 
-        if (SPLIT != 0u) {
-            /* This workgroup owns one piece of one query row; write it for sdpa_join.comp. */
-            uint row = p.row0 + m0;
-            bool ok_piece = false;
-            if (m0 < p.M) {
-                uint ps_w = uint(s_start[0] + float(piece) * s_size[0]);
-                uint pe_w = min(uint(s_end[0]), ps_w + uint(s_size[0]));
-                ok_piece = ps_w < pe_w;
-            }
-            uint yb = ((row * p.Hq + hq) * PARTS + piece) * (p.Hd + 2u);
-            if (ok_piece) {
-                for (uint k = 0u; k < 4u; ++k) {
-                    uint idx = tid + k * LOCAL;
-                    if (idx < BM * hd4) {
-                        uint bm_o = idx / hd4;
-                        uint d4 = idx - bm_o * hd4;
-                        if (m0 + bm_o < p.M) {
-                            vec4 a = acc[k];
-                            uint ybase = yb + (d4 << 2u);
-                            y[ybase] = a.x; y[ybase + 1u] = a.y; y[ybase + 2u] = a.z; y[ybase + 3u] = a.w;
-                        }
-                    }
-                }
-                if (tid == 0u) {
-                    y[yb + p.Hd] = s_max[0];
-                    y[yb + p.Hd + 1u] = s_sum[0];
-                }
-            } else {
-                if (tid == 0u && m0 < p.M) {
-                    y[yb + p.Hd] = 0.0;
-                    y[yb + p.Hd + 1u] = 0.0;
-                }
-            }
-            break;
-        }
-
         /* Merge this piece into the running result with sdpa_join.comp's arithmetic. */
         if (tid < BM) {
             uint ps_m = 0u, pe_m = 0u;
@@ -392,8 +376,6 @@ void main() {
         }
         barrier();
     }
-
-    if (SPLIT != 0u) return;
 
     for (uint k = 0u; k < 4u; ++k) {
         uint idx = tid + k * LOCAL;
