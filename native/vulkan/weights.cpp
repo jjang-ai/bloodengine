@@ -86,6 +86,8 @@ void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, cons
     const bool use_cm = coopmat_reads(ctx, m, M);
     const bool wide = wide_reads(m);
     const bool splitk = splitk_reads(m);
+    static const bool splitk_m1_on = env_u64("BE_VULKAN_SPLITK_M1", 1) != 0;
+    const bool splitk_m1 = splitk_m1_on && M == 1u;
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
@@ -97,7 +99,7 @@ void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, cons
         if (use_cm && gx_cm <= ctx.max_groups_x()) {
             ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_cm, (M + 63u) / 64u);
         } else if (splitk && gx_sk <= ctx.max_groups_x()) {
-            ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
+            ctx.dispatch(cb, pool, splitk_m1 ? PIPE_LINEAR_SPLITK_M1 : PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
         } else {
             ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
         }

@@ -65,7 +65,7 @@ struct Buf {
 };
 
 enum PipeId : uint32_t {
-    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_SPLITK_M1, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16, PIPE_SDPA_PARTS, PIPE_SDPA_PARTS_F16, PIPE_SDPA_JOIN,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
     PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_LINEAR_SPLITK, PIPE_EXPERT_ADD,
@@ -615,7 +615,15 @@ private:
 #define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
         PIPE(PIPE_LINEAR, linear, 5, 52);
         PIPE(PIPE_LINEAR_WIDE, linear_wide, 5, 52);
-        PIPE(PIPE_LINEAR_SPLITK, linear_splitk, 5, 52);
+        {
+            const uint32_t vals[1] = {0u};
+            const VkSpecializationMapEntry e0{0, 0, 4};
+            const VkSpecializationInfo spec0{1, &e0, sizeof(vals), vals};
+            make_pipe(PIPE_LINEAR_SPLITK, spv::k_linear_splitk, sizeof(spv::k_linear_splitk), 5, 52, &spec0);
+            const uint32_t vals1[1] = {1u};
+            const VkSpecializationInfo spec1{1, &e0, sizeof(vals1), vals1};
+            make_pipe(PIPE_LINEAR_SPLITK_M1, spv::k_linear_splitk, sizeof(spv::k_linear_splitk), 5, 52, &spec1);
+        }
         if (want_cm) {
             cm_m = picked_m; cm_n = picked_n; cm_k = picked_k; cm_sg = picked_sg;
             const uint32_t spec_vals[4] = {cm_m, cm_n, cm_k, cm_sg};

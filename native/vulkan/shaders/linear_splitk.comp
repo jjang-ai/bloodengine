@@ -6,6 +6,7 @@
 // Every (m, n) uses the exact same 32-lane reduction order regardless of M or BE_PREFILL_CHUNK.
 // The sums are `precise`: without it a driver may regroup or fuse them, and differently for each of the 4 tokens.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint TM1 = 0u;
 
 layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
 layout(set = 0, binding = 1) readonly buffer InW { uvec4 w[]; };
@@ -47,7 +48,7 @@ void main() {
     uint ry  = gl_LocalInvocationID.y;
     uint n   = gl_WorkGroupID.x * 4u + ry;
     uint m0  = gl_WorkGroupID.y * 4u;
-    uint tm_count = (m0 < p.M) ? min(4u, p.M - m0) : 0u;
+    uint tm_count = (TM1 != 0u) ? 1u : ((m0 < p.M) ? min(4u, p.M - m0) : 0u);
     uint k4 = p.K >> 2u;
 
     precise float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
