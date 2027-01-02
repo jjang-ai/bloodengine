@@ -1,0 +1,66 @@
+namespace bloodengine.cli
+
+test "w32d multi-spark serve roce-port separation and tp-world-size/tp-rank/peers aliases" {
+    provide { std.sys.Host } {
+        let serve_cfg = parse_run_config(
+            [
+                "serve",
+                "--model", "/models/dense-30b",
+                "--port", "8088",
+                "--roce-port", "29640",
+                "--tp-world-size", "4",
+                "--tp-rank", "2",
+                "--dcp", "2",
+                "--peers", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+                "--prefill-chunk", "1024",
+            ],
+            true,
+        )
+        assert serve_cfg.is_ok()
+        if serve_cfg is .Ok(cfg) {
+            assert cfg.port == 8088u32
+            assert cfg.roce_port == 29640u32
+            assert cfg.tp == 4u32
+            assert cfg.rank == 2u32
+            assert cfg.dcp == 2u32
+            assert cfg.peer == "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4"
+
+            let v2 = build_metal_runtime_config_with_peer(cfg, 0x12345678u64)
+            let expected_topo = bloodengine.cuda.spark.pack_spark_topology_v2(4u32, 2u32, 2u32)
+            assert v2.reserved0 == expected_topo
+            assert v2.reserved1 == 29640u32
+            assert v2.reserved_ptrs[0] == 0x12345678u64
+            assert v2.reserved_ptrs[1] == 1024u64
+
+            let sopts = build_spark_opts_v2_from_cli(cfg)
+            assert sopts.tp_world_size == 4u32
+            assert sopts.tp_rank == 2u32
+            assert sopts.port == 29640u32
+        }
+
+        // Default serve keeps HTTP port 8080 distinct from default RoCE port 29520.
+        let serve_default = parse_run_config(
+            ["serve", "--model", "/models/dense-30b", "--port", "9000", "--tp", "3", "--rank", "1"],
+            true,
+        )
+        assert serve_default.is_ok()
+        if serve_default is .Ok(cfg) {
+            assert cfg.port == 9000u32
+            assert cfg.roce_port == 29520u32
+            let v2 = build_metal_runtime_config(cfg)
+            assert v2.reserved1 == 29520u32
+            assert v2.reserved_ptrs[0] == 0u64
+        }
+
+        // Non-serve `run` preserves legacy `--port` forwarding to `roce_port`.
+        let run_legacy = parse_run_config(
+            ["run", "--model", "/models/dense-30b", "--tp", "2", "--rank", "0", "--port", "29700"],
+            false,
+        )
+        assert run_legacy.is_ok()
+        if run_legacy is .Ok(cfg) {
+            assert cfg.port == 29700u32
+            assert cfg.roce_port == 29700u32
+        }
+    }
+}

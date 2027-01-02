@@ -1,0 +1,75 @@
+namespace bloodengine.runtime
+
+test "w32d c11 scheduler clears SLOT_FLAG_IS_VL on prefill to decode transition while keeping SPECDEC_ACTIVE" {
+    // 1. Standard plan_next_step: single-step and multi-chunk VL prefill -> decode.
+    let sched = BatchScheduler.new(256u32)
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 1001u64,
+        prompt_tokens: 137u32,
+        cached_tokens: 0u32,
+        max_tokens: 32u32,
+        flags: SLOT_FLAG_IS_VL | SLOT_FLAG_SPECDEC_ACTIVE | SLOT_FLAG_GREEDY_T0,
+    })
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 1002u64,
+        prompt_tokens: 317u32,
+        cached_tokens: 0u32,
+        max_tokens: 32u32,
+        flags: SLOT_FLAG_IS_VL | SLOT_FLAG_SPECDEC_ACTIVE,
+    })
+
+    // Step 1: slot 0 completes 137-tok prefill and transitions to decode (IS_VL cleared!);
+    // slot 1 consumes first 119 tokens of its 317-tok prefill (still in Prefill, IS_VL retained!).
+    let p1 = sched.plan_next_step()
+    assert p1.prefill_slots == 2u32
+    assert sched.slots.phase_code[0] == 1u8
+    assert (sched.slots.flags[0] & SLOT_FLAG_IS_VL) == 0u16
+    assert (sched.slots.flags[0] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16
+    assert (sched.slots.flags[0] & SLOT_FLAG_GREEDY_T0) != 0u16
+    assert sched.slots.phase_code[1] == 0u8
+    assert (sched.slots.flags[1] & SLOT_FLAG_IS_VL) != 0u16
+
+    // Step 2: slot 1 finishes remaining 198 tokens -> transitions to Decode and clears IS_VL!
+    let p2 = sched.plan_next_step()
+    assert p2.decode_slots == 1u32
+    assert p2.prefill_slots == 1u32
+    assert sched.slots.phase_code[1] == 1u8
+    assert (sched.slots.flags[1] & SLOT_FLAG_IS_VL) == 0u16
+    assert (sched.slots.flags[1] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16
+
+    // 2. Aligned plan_next_step_aligned also clears SLOT_FLAG_IS_VL on Prefill -> Decode!
+    let sched_a = BatchScheduler.new(512u32)
+    sched_a.admit_spec(BatchAdmitSpec {
+        request_id: 2001u64,
+        prompt_tokens: 200u32,
+        cached_tokens: 0u32,
+        max_tokens: 16u32,
+        flags: SLOT_FLAG_IS_VL | SLOT_FLAG_SPECDEC_ACTIVE,
+    })
+    let pa = sched_a.plan_next_step_aligned(25.0, 16_000.0)
+    assert pa.prefill_slots == 1u32
+    assert sched_a.slots.phase_code[0] == 1u8
+    assert (sched_a.slots.flags[0] & SLOT_FLAG_IS_VL) == 0u16
+    assert (sched_a.slots.flags[0] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16
+
+    // 3. Multi-chunk prefill completion under plan_next_step_aligned!
+    let sched_b = BatchScheduler.new(128u32)
+    sched_b.admit_spec(BatchAdmitSpec {
+        request_id: 3001u64,
+        prompt_tokens: 2048u32,
+        cached_tokens: 0u32,
+        max_tokens: 16u32,
+        flags: SLOT_FLAG_IS_VL | SLOT_FLAG_SPECDEC_ACTIVE,
+    })
+    let _ = sched_b.plan_next_step_aligned(25.0, 16_000.0)
+    assert sched_b.slots.phase_code[0] == 0u8
+    assert (sched_b.slots.flags[0] & SLOT_FLAG_IS_VL) != 0u16
+    let step_guard: u32 = 0u32
+    while sched_b.slots.phase_code[0] == 0u8 && step_guard < 32u32 {
+        let _ = sched_b.plan_next_step_aligned(25.0, 16_000.0)
+        step_guard += 1u32
+    }
+    assert sched_b.slots.phase_code[0] == 1u8
+    assert (sched_b.slots.flags[0] & SLOT_FLAG_IS_VL) == 0u16
+    assert (sched_b.slots.flags[0] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16
+}

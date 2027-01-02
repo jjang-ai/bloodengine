@@ -325,6 +325,13 @@ int32_t be_roce_allgather_bf16_triangle_3(
     void           *d_out_full_bf16,
     size_t          shard_elems,
     void           *cuda_stream);
+/* Uneven-count byte AllGatherv across WS=1..4 (padded single-collective exchange + exact contiguous unpack) */
+int32_t be_roce_allgatherv_bytes(
+    be_roce_comm_t *comm,
+    const void     *d_in_local,
+    void           *d_out_full,
+    const size_t   *rank_bytes,
+    void           *cuda_stream);
 /* 1-launch zero-CPU-sync GPU-direct switchless 1-hop/2-hop ring broadcast (WS=1..4, CUDA-Graph safe, auto-chunked) */
 int32_t be_roce_broadcast_bytes(
     be_roce_comm_t *comm, void *d_buf, size_t nbytes, uint32_t root_rank, void *cuda_stream);

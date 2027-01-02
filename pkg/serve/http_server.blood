@@ -14907,7 +14907,7 @@ priv fn try_admit_streaming_request_into_batch(
     }
 
     let slot_flags: u16 = (if parsed.validated_sampling.greedy { bloodengine.runtime.SLOT_FLAG_GREEDY_T0 } else { 0u16 })
-        | (if !fsm_opt.is_empty() { bloodengine.runtime.SLOT_FLAG_HAS_FSM } else { 0u16 })
+        | (if !fsm_opt.is_empty() { bloodengine.runtime.SLOT_FLAG_HAS_FSM } else { bloodengine.runtime.SLOT_FLAG_SPECDEC_ACTIVE })
         | (if !parsed.multimodal.attachments.is_empty() { bloodengine.runtime.SLOT_FLAG_IS_VL } else { 0u16 })
     let wg_hash = bloodengine.runtime.compute_workload_group_hash(
         parsed.prompt_cache_key,
