@@ -116,6 +116,39 @@ priv fn w21e_recv_nb(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std
     got
 }
 
+/// Wait until at least `expected` loopback peers are accepted and every `.ReadingRequest` peer
+/// has buffered its complete HTTP request before stepping a zero-latency mock engine (#306).
+priv fn w21e_wait_accepted(mut srv: ConcurrentBatchServerLoop, expected: u32) needs { std.sys.Net } {
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    while srv.active_connections() < expected && std.perf.now_ns() < deadline {
+        let _ = srv.accept_pending()
+    }
+    let pi: u64 = 0u64
+    while pi < srv.peers.len() {
+        if srv.peers[pi].phase == .ReadingRequest {
+            while std.perf.now_ns() < deadline {
+                let _ = w21e_recv_nb(srv.peer_fds.view_linear()[pi], mut srv.peers[pi].rx_buf)
+                let raw = std.text.from_utf8_lossy(srv.peers[pi].rx_buf.view_of())
+                if raw.contains("\r\n\r\n") {
+                    if !raw.starts_with("POST ") || raw.ends_with("}") {
+                        break
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+}
+
+/// Briefly yield when `poll_and_step` had no socket work so tight test loops don't burn through
+/// their spin cap before loopback packets arrive under heavy parallel load.
+priv fn w21e_pause_if_idle(work: u32) {
+    if work == 0u32 {
+        let end = std.perf.now_ns() + 500_000u64
+        while std.perf.now_ns() < end {}
+    }
+}
+
 /// Two long streams and one short plain request against an engine that keeps `places` chats, the third chat
 /// arriving while the others run. Starting a chat when every place is taken ends the oldest one, as the engine does.
 @derive(Copy)
@@ -274,9 +307,10 @@ test "waiting chats get a free place in the order they arrived" {
         let client_rx: Vec<std.bytes.Bytes> = []
         let finished: Vec<u64> = []
         let options_while_full = false
+        let deadline = std.perf.now_ns() + 10_000_000_000u64
         let spins: u32 = 0u32
         // A new stream every second step, so four wait while the first writes; client 5 sends OPTIONS.
-        while spins < 900u32 && finished.len() < 5u64 {
+        while std.perf.now_ns() < deadline && finished.len() < 5u64 {
             if client_fds.len() < 6u64 && spins % 2u32 == 0u32 {
                 let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
                     e => {
@@ -295,8 +329,9 @@ test "waiting chats get a free place in the order they arrived" {
                 let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
                 std.Vec.push_linear(mut client_fds, move c)
                 client_rx.push(std.bytes.Bytes.with_capacity(8192u64))
+                w21e_wait_accepted(mut srv, client_fds.len().to_u32())
             }
-            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            let work = srv.poll_and_step(mut st, |cmd| match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
@@ -321,6 +356,12 @@ test "waiting chats get a free place in the order they arrived" {
                     if !seen { finished.push(ci) }
                 }
                 ci += 1u64
+            }
+            if client_fds.len() == 6u64 && !options_while_full && srv.active_batch_slots() == 1u32 {
+                let pause_end = std.perf.now_ns() + 1_000_000u64
+                while std.perf.now_ns() < pause_end {}
+            } else {
+                w21e_pause_if_idle(work)
             }
             spins += 1u32
         }
@@ -365,11 +406,12 @@ test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadP
             }
         }
         let _ = try std.sys.Net.set_nonblocking(c0, true)
-        let body0 = "{\"model\":\"w21e-bug3-pfx\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":8}"
+        let body0 = "{\"model\":\"w21e-bug3-pfx\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
         let wire0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body0.len()}\r\n\r\n${body0}"
         let _ = try std.sys.Net.send(c0, std.bytes.of_str(wire0))
         std.Vec.push_linear(mut client_fds, move c0)
         client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+        w21e_wait_accepted(mut srv, 1u32)
 
         let spins: u32 = 0u32
         while srv.active_batch_slots() != 1u32 && spins < 300u32 {
@@ -414,6 +456,7 @@ test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadP
         let _ = try std.sys.Net.send(c1, std.bytes.of_str(wire1))
         std.Vec.push_linear(mut client_fds, move c1)
         client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+        w21e_wait_accepted(mut srv, 2u32)
 
         let saw_two_concurrent = false
         spins = 0u32
@@ -1466,6 +1509,7 @@ test "w24b_mixed_greedy_and_sampled_chats_batch_into_single_sampled_step" {
             let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
             std.Vec.push_linear(mut client_fds, move c)
         }
+        w21e_wait_accepted(mut srv, 3u32)
 
         let sampled_batch_calls: u32 = 0u32
         let greedy_batch_calls: u32 = 0u32
@@ -1599,6 +1643,7 @@ test "w24b_sampled_batch_unsupported_falls_back_to_pr89_greedy_batch_plus_warm_d
             let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
             std.Vec.push_linear(mut client_fds, move c)
         }
+        w21e_wait_accepted(mut srv, 3u32)
 
         let sampled_attempts: u32 = 0u32
         let greedy_batch_calls: u32 = 0u32
@@ -2141,6 +2186,7 @@ test "w25a_bug3_streaming_fused_logprobs_live_batch_and_exact_alignment_holdback
         let w_pl = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body_pl.len()}\r\n\r\n${body_pl}"
         let _ = try std.sys.Net.send(c_lp, std.bytes.of_str(w_lp))
         let _ = try std.sys.Net.send(c_plain, std.bytes.of_str(w_pl))
+        w21e_wait_accepted(mut srv, 2u32)
 
         let rx_lp = std.bytes.Bytes.with_capacity(8192u64)
         let rx_pl = std.bytes.Bytes.with_capacity(4096u64)
@@ -2211,6 +2257,10 @@ test "w25a_bug3_streaming_fused_logprobs_live_batch_and_exact_alignment_holdback
             let txt_lp = std.text.from_utf8_lossy(rx_lp.view_of())
             if txt_lp.contains("\"logprobs\":{\"content\":[") && !txt_lp.contains("data: [DONE]") {
                 saw_early_sse_chunk = true
+            }
+            if !saw_early_sse_chunk && lp_step >= 1u64 && lp_step < 8u64 {
+                let pause_end = std.perf.now_ns() + 1_000_000u64
+                while std.perf.now_ns() < pause_end {}
             }
             let txt_pl = std.text.from_utf8_lossy(rx_pl.view_of())
             if txt_lp.contains("data: [DONE]") && txt_pl.contains("data: [DONE]") { break }
@@ -2318,7 +2368,7 @@ test "w25a_bug4_max_batch_2_decouples_tcp_accept_and_props_total_slots" {
             } else if k == 6u32 {
                 "GET /props HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             } else {
-                let mt = if k < 2u32 { 8u32 } else { 3u32 }
+                let mt = if k < 2u32 { 40u32 } else { 3u32 }
                 let body = "{\"model\":\"w25a-max-batch-2\",\"prompt\":\"hi\",\"enable_thinking\":false,\"temperature\":0,\"stream\":true,\"max_tokens\":${mt}}"
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
             }
@@ -2327,6 +2377,7 @@ test "w25a_bug4_max_batch_2_decouples_tcp_accept_and_props_total_slots" {
             rxs.push(std.bytes.Bytes.with_capacity(4096u64))
             k += 1u32
         }
+        w21e_wait_accepted(mut srv, 7u32)
 
         let max_peers: u64 = 0u64
         let max_active: u32 = 0u32
@@ -2368,6 +2419,10 @@ test "w25a_bug4_max_batch_2_decouples_tcp_accept_and_props_total_slots" {
                 }
                 if i < 4u64 && txt.contains("data: [DONE]") { done_chats += 1u32 }
                 i += 1u64
+            }
+            if !(health_while_full && options_while_full && props_while_full) && act == 2u32 {
+                let pause_end = std.perf.now_ns() + 1_000_000u64
+                while std.perf.now_ns() < pause_end {}
             }
             spins += 1u32
         }
@@ -2700,10 +2755,11 @@ priv fn long_prompt_reads(part_code: i32, saved: u32, by_key: bool) -> Vec<(u32,
     let body = "{\"model\":\"long-prompt\",\"messages\":[{\"role\":\"user\",\"content\":\"${long_text}\"}],\"enable_thinking\":false,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":2,\"temperature\":0}"
     let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
     let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+    w21e_wait_accepted(mut srv, 1u32)
     let resets: u32 = 0u32
-    let spins: u32 = 0u32
-    while spins < 600u32 && (resets < 1u32 || srv.active_batch_slots() > 0u32) {
-        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    while std.perf.now_ns() < deadline && (resets < 1u32 || srv.active_batch_slots() > 0u32) {
+        let work = srv.poll_and_step(mut st, |cmd| match cmd {
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2109u64 },
             .PrefillPart { prompt_ids, end_pos, .. } => {
                 if part_code == -10i32 {
@@ -2734,7 +2790,7 @@ priv fn long_prompt_reads(part_code: i32, saved: u32, by_key: bool) -> Vec<(u32,
             .PhysFootprint => .Footprint { bytes: 0u64 },
             .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
         }, |_| .Unavailable)
-        spins += 1u32
+        w21e_pause_if_idle(work)
     }
     if part_code == 0i32 && !by_key { assert st.prefix_cache_hits == (if saved > 0u32 { 1u64 } else { 0u64 }) }
     std.sys.Net.close_quiet(move c)
@@ -2975,12 +3031,13 @@ priv fn run_chats_in_places(sampling: str, chats: u32, n_places: u32) -> TwoPlac
         client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
         n += 1u32
     }
+    w21e_wait_accepted(mut srv, chats)
 
     // Every chat reads A, then B, C, D, B, ...: a token given to the wrong chat or lost shows in the text.
     let places: Vec<u64> = []
-    let spins: u32 = 0u32
-    while spins < 600u32 && out.good_replies < chats {
-        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    while std.perf.now_ns() < deadline && out.good_replies < chats {
+        let work = srv.poll_and_step(mut st, |cmd| match cmd {
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
             .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .Prefill { session_id, .. } => {
@@ -3071,7 +3128,7 @@ priv fn run_chats_in_places(sampling: str, chats: u32, n_places: u32) -> TwoPlac
             if said == "ABCDB" && txt.contains("data: [DONE]") { out.good_replies += 1u32 }
             ci += 1u64
         }
-        spins += 1u32
+        w21e_pause_if_idle(work)
     }
     client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
     srv.close()

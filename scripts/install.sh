@@ -6,7 +6,7 @@
 #   curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend auto|metal|cuda-spark|cuda-blackwell|vulkan --from-source
 #
 # Environment overrides:
-#   BLOODENGINE_VERSION=v0.1.0-beta.2   Pin a specific release tag (default: latest release)
+#   BLOODENGINE_VERSION=v0.1.0-beta.N   Pin a specific release tag (default: latest release)
 #   BLOODENGINE_HOME=$HOME/.bloodengine Installation root (bin/, lib/, metallib/)
 #   BLOODENGINE_BACKEND=auto            Force backend target
 #
@@ -167,7 +167,9 @@ resolve_latest_tag() {
     if [ -n "$TAG" ]; then
         printf '%s\n' "$TAG"
     else
-        printf 'v0.1.0-beta.2\n'
+        err "Could not read the list of releases from api.github.com."
+        err "Try again later, or name a version from https://github.com/${REPO}/releases with --version <tag>."
+        exit 1
     fi
 }
 
@@ -255,21 +257,25 @@ install_prebuilt() {
 
     http_get "${URL}" "${TMP_DIR}/${TARBALL}"
 
-    if http_get "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-        EXPECTED="$(grep " ${TARBALL}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' || true)"
-        if [ -n "$EXPECTED" ]; then
-            if command -v sha256sum >/dev/null 2>&1; then
-                ACTUAL="$(sha256sum "${TMP_DIR}/${TARBALL}" | awk '{print $1}')"
-            else
-                ACTUAL="$(shasum -a 256 "${TMP_DIR}/${TARBALL}" | awk '{print $1}')"
-            fi
-            if [ "$EXPECTED" != "$ACTUAL" ]; then
-                err "SHA-256 mismatch for ${TARBALL} (expected ${EXPECTED}, got ${ACTUAL})."
-                exit 1
-            fi
-            say "SHA-256 verified."
-        fi
+    if ! http_get "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+        err "Could not download SHA256SUMS.txt for ${TAG}, so ${TARBALL} can't be verified. Nothing was installed."
+        exit 1
     fi
+    EXPECTED="$(grep " ${TARBALL}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' || true)"
+    if [ -z "$EXPECTED" ]; then
+        err "SHA256SUMS.txt for ${TAG} has no entry for ${TARBALL}, so it can't be verified. Nothing was installed."
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL="$(sha256sum "${TMP_DIR}/${TARBALL}" | awk '{print $1}')"
+    else
+        ACTUAL="$(shasum -a 256 "${TMP_DIR}/${TARBALL}" | awk '{print $1}')"
+    fi
+    if [ "$EXPECTED" != "$ACTUAL" ]; then
+        err "SHA-256 mismatch for ${TARBALL} (expected ${EXPECTED}, got ${ACTUAL}). Nothing was installed."
+        exit 1
+    fi
+    say "SHA-256 verified."
 
     mkdir -p "${INSTALL_HOME}/bin" "${INSTALL_HOME}/lib" "${INSTALL_HOME}/metallib"
     EXTRACT_DIR="${TMP_DIR}/extract"

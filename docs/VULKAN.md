@@ -17,6 +17,8 @@ The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and
 
 The first V4 GGUF path ([#175](https://github.com/jjang-ai/bloodengine/issues/175)) reads a single dense Qwen3 Q8_0 file. The original signed bytes and FP16 block scale are losslessly repacked into the existing 8-bit affine shader layout (32 code bytes and two FP32 values per 32 weights, instead of the GGUF's 34 bytes). This is a correctness-first implementation, not the final compact or fast kernel. The Q4_K_M path handles Q4_K and Q6_K tensors with lossless repacking into existing packed affine4 and affine6 shaders: 192 and 320 bytes per 256 weights, respectively (versus 144 and 210 in the file). Neither requires shared shader changes. Other GGUF formats, split files, partial RoPE, and sparse or sliding-window Qwen3 are rejected rather than guessed.
 
+Qwen4 support ([#192](https://github.com/jjang-ai/bloodengine/issues/192)) currently runs only safetensors models made entirely of `linear_attention` layers (single chat). Standard Qwen4 checkpoints use `indexed_attention` on every fourth layer by default (and may include PLE layers), which are refused until those layers are implemented.
+
 ## Build and use
 
 Needs CMake, `glslangValidator` and `spirv-val` to build. Running it only needs the system's Vulkan loader.
@@ -47,7 +49,9 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 ```sh
 ctest --test-dir native/vulkan/build --output-on-failure     # config and GGUF CPU-only checks
 native/vulkan/build/be_vulkan_ops_test                      # every shader against FP64, under a second
+native/vulkan/build/be_vulkan_qwen4_gdn_test                # Qwen4 conv1d/GDN gated RMSNorm and hyper-connection shaders against FP64
 cd native/vulkan/tests
+python3 vulkan_qwen4_model_test.py ../build/libbloodengine_vulkan.so  # Qwen4 linear-attention models, needs torch and transformers
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so   # synthetic Q8_0, FP64 parity
 python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so   # mixed Q4_K/Q6_K, FP64 parity

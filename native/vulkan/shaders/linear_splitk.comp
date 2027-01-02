@@ -4,6 +4,7 @@
 // 32 threads cooperate across K per output row (coalesced 16-byte weight loads),
 // 4 rows share a workgroup, and up to 4 tokens reuse each loaded weight in registers.
 // Every (m, n) uses the exact same 32-lane reduction order regardless of M or BE_PREFILL_CHUNK.
+// The sums are `precise`: without it a driver may regroup or fuse them, and differently for each of the 4 tokens.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
@@ -36,6 +37,11 @@ float half_word(uint word, uint i) {
     return uintBitsToFloat(word);
 }
 
+float sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint ry  = gl_LocalInvocationID.y;
@@ -44,7 +50,7 @@ void main() {
     uint tm_count = (m0 < p.M) ? min(4u, p.M - m0) : 0u;
     uint k4 = p.K >> 2u;
 
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    precise float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     if (tm_count > 0u && n < p.N) {
         uint xb0 = (p.x_row0 + m0) * k4;
         uint xb1 = xb0 + (tm_count > 1u ? k4 : 0u);
@@ -54,7 +60,7 @@ void main() {
         if (p.fmt == 0u) {
             uint v = p.K >> 3u;
             uint row = n * v;
-            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+            precise vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
             for (uint i = tid; i < v; i += 32u) {
                 uvec4 q = w[row + i];
                 vec4 lo = uintBitsToFloat(q << 16u), hi = uintBitsToFloat(q & 0xFFFF0000u);
@@ -67,14 +73,14 @@ void main() {
                 if (tm_count > 2u) { s2 = fma(x[xb2 + o0], w0, s2); s2 = fma(x[xb2 + o1], w1, s2); }
                 if (tm_count > 3u) { s3 = fma(x[xb3 + o0], w0, s3); s3 = fma(x[xb3 + o1], w1, s3); }
             }
-            acc0 = dot(s0, vec4(1.0));
-            if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
-            if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
-            if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+            acc0 = sum4(s0);
+            if (tm_count > 1u) acc1 = sum4(s1);
+            if (tm_count > 2u) acc2 = sum4(s2);
+            if (tm_count > 3u) acc3 = sum4(s3);
         } else if (p.fmt == 1u) {
             uint v = p.K >> 3u;
             uint row = n * v;
-            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+            precise vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
             for (uint i = tid; i < v; i += 32u) {
                 uvec4 q = w[row + i];
                 vec2 h0 = unpackHalf2x16(q.x), h1 = unpackHalf2x16(q.y);
@@ -88,10 +94,10 @@ void main() {
                 if (tm_count > 2u) { s2 = fma(x[xb2 + o0], w0, s2); s2 = fma(x[xb2 + o1], w1, s2); }
                 if (tm_count > 3u) { s3 = fma(x[xb3 + o0], w0, s3); s3 = fma(x[xb3 + o1], w1, s3); }
             }
-            acc0 = dot(s0, vec4(1.0));
-            if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
-            if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
-            if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+            acc0 = sum4(s0);
+            if (tm_count > 1u) acc1 = sum4(s1);
+            if (tm_count > 2u) acc2 = sum4(s2);
+            if (tm_count > 3u) acc3 = sum4(s3);
         } else if (p.bits == 6u) {
             // 6-bit affine: 64 weights = 12 uint32 = 3 uvec4 per iteration (4 chunks of 16 weights).
             uint chunks64 = p.K >> 6u;
@@ -118,27 +124,27 @@ void main() {
                     float bi = half_word(b_raw[wi], gi);
                     {
                         vec4 x0 = x[xb0 + o], x1 = x[xb0 + o + 1u], x2 = x[xb0 + o + 2u], x3 = x[xb0 + o + 3u];
-                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
-                        vec4 xs = (x0 + x1) + (x2 + x3);
-                        acc0 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc0));
+                        precise vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        precise vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc0 = fma(sc, sum4(xq), fma(bi, sum4(xs), acc0));
                     }
                     if (tm_count > 1u) {
                         vec4 x0 = x[xb1 + o], x1 = x[xb1 + o + 1u], x2 = x[xb1 + o + 2u], x3 = x[xb1 + o + 3u];
-                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
-                        vec4 xs = (x0 + x1) + (x2 + x3);
-                        acc1 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc1));
+                        precise vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        precise vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc1 = fma(sc, sum4(xq), fma(bi, sum4(xs), acc1));
                     }
                     if (tm_count > 2u) {
                         vec4 x0 = x[xb2 + o], x1 = x[xb2 + o + 1u], x2 = x[xb2 + o + 2u], x3 = x[xb2 + o + 3u];
-                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
-                        vec4 xs = (x0 + x1) + (x2 + x3);
-                        acc2 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc2));
+                        precise vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        precise vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc2 = fma(sc, sum4(xq), fma(bi, sum4(xs), acc2));
                     }
                     if (tm_count > 3u) {
                         vec4 x0 = x[xb3 + o], x1 = x[xb3 + o + 1u], x2 = x[xb3 + o + 2u], x3 = x[xb3 + o + 3u];
-                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
-                        vec4 xs = (x0 + x1) + (x2 + x3);
-                        acc3 = fma(sc, dot(xq, vec4(1.0)), fma(bi, dot(xs, vec4(1.0)), acc3));
+                        precise vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        precise vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc3 = fma(sc, sum4(xq), fma(bi, sum4(xs), acc3));
                     }
                 }
             }
@@ -148,10 +154,10 @@ void main() {
             uint row = n * (p.wpr >> 2u);
             for (uint i = tid; i < total_v; i += 32u) {
                 uvec4 q = w[row + i];
-                vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
-                vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
-                vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
-                vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
+                precise vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
+                precise vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
+                precise vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
+                precise vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
                 for (uint j = 0u; j < 4u; ++j) {
                     vec4 qv = vec4((uvec4(q[j]) >> uvec4(0u, 8u, 16u, 24u)) & 255u);
                     uint o = 4u * i + j;
@@ -166,10 +172,10 @@ void main() {
                 uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
                 float sc = half_word(s_raw[wi], gi);
                 float bi = half_word(b_raw[wi], gi);
-                acc0 = fma(sc, dot(xq0, vec4(1.0)), acc0); acc0 = fma(bi, dot(xs0, vec4(1.0)), acc0);
-                if (tm_count > 1u) { acc1 = fma(sc, dot(xq1, vec4(1.0)), acc1); acc1 = fma(bi, dot(xs1, vec4(1.0)), acc1); }
-                if (tm_count > 2u) { acc2 = fma(sc, dot(xq2, vec4(1.0)), acc2); acc2 = fma(bi, dot(xs2, vec4(1.0)), acc2); }
-                if (tm_count > 3u) { acc3 = fma(sc, dot(xq3, vec4(1.0)), acc3); acc3 = fma(bi, dot(xs3, vec4(1.0)), acc3); }
+                acc0 = fma(sc, sum4(xq0), acc0); acc0 = fma(bi, sum4(xs0), acc0);
+                if (tm_count > 1u) { acc1 = fma(sc, sum4(xq1), acc1); acc1 = fma(bi, sum4(xs1), acc1); }
+                if (tm_count > 2u) { acc2 = fma(sc, sum4(xq2), acc2); acc2 = fma(bi, sum4(xs2), acc2); }
+                if (tm_count > 3u) { acc3 = fma(sc, sum4(xq3), acc3); acc3 = fma(bi, sum4(xs3), acc3); }
             }
         } else {
             uint v = p.gs >> 5u;
@@ -177,10 +183,10 @@ void main() {
             uint row = n * (p.wpr >> 2u);
             for (uint i = tid; i < total_v; i += 32u) {
                 uvec4 q = w[row + i];
-                vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
-                vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
-                vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
-                vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
+                precise vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
+                precise vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
+                precise vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
+                precise vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
                 for (uint j = 0u; j < 4u; ++j) {
                     uint t = q[j];
                     vec4 qlo = vec4((uvec4(t) >> uvec4(0u, 4u, 8u, 12u)) & 15u);
@@ -207,10 +213,10 @@ void main() {
                 uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
                 float sc = half_word(s_raw[wi], gi);
                 float bi = half_word(b_raw[wi], gi);
-                acc0 = fma(sc, dot(xq0, vec4(1.0)), acc0); acc0 = fma(bi, dot(xs0, vec4(1.0)), acc0);
-                if (tm_count > 1u) { acc1 = fma(sc, dot(xq1, vec4(1.0)), acc1); acc1 = fma(bi, dot(xs1, vec4(1.0)), acc1); }
-                if (tm_count > 2u) { acc2 = fma(sc, dot(xq2, vec4(1.0)), acc2); acc2 = fma(bi, dot(xs2, vec4(1.0)), acc2); }
-                if (tm_count > 3u) { acc3 = fma(sc, dot(xq3, vec4(1.0)), acc3); acc3 = fma(bi, dot(xs3, vec4(1.0)), acc3); }
+                acc0 = fma(sc, sum4(xq0), acc0); acc0 = fma(bi, sum4(xs0), acc0);
+                if (tm_count > 1u) { acc1 = fma(sc, sum4(xq1), acc1); acc1 = fma(bi, sum4(xs1), acc1); }
+                if (tm_count > 2u) { acc2 = fma(sc, sum4(xq2), acc2); acc2 = fma(bi, sum4(xs2), acc2); }
+                if (tm_count > 3u) { acc3 = fma(sc, sum4(xq3), acc3); acc3 = fma(bi, sum4(xs3), acc3); }
             }
         }
     }
@@ -228,7 +234,8 @@ void main() {
         if (tid < 2u)  s_red[ry][tid] += s_red[ry][tid + 2u];
         barrier();
         if (tid == 0u && n < p.N) {
-            y[(m0 + t) * p.y_stride + p.row0 + n] = (s_red[ry][0] + s_red[ry][1]) * p.y_scale;
+            precise float sum = s_red[ry][0] + s_red[ry][1];
+            y[(m0 + t) * p.y_stride + p.row0 + n] = sum * p.y_scale;
         }
         barrier();
     }

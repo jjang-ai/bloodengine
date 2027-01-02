@@ -2293,6 +2293,11 @@ priv fn parse_openai_message_tool_calls(mc: std.json.Cursor) -> Result<Vec<Parse
     .Ok(out)
 }
 
+// Counts from a request stop at 2^31 - 1, so that sums made from them fit in 32 bits.
+priv fn clamp_count_u32(v: u64) -> u32 {
+    if v > 2_147_483_647u64 { 2_147_483_647u32 } else { v.to_u32() }
+}
+
 priv fn parse_positive_clamped_u32_cursor(
     mc: std.json.Cursor,
     param_name: str,
@@ -3341,7 +3346,7 @@ priv fn extract_inference_request(
     let prompt_tokens_override: Option<u32> = match cur.opt_u64("prompt_tokens") catch {
         std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid prompt_tokens field", param: "prompt_tokens" }) }
     } {
-        .Some(v) => .Some(v.to_u32()),
+        .Some(v) => .Some(clamp_count_u32(v)),
         .None => .None,
     }
     let simulate_empty_tool = cur.bool_or("simulate_empty_tool_task", false) catch { std.json.Bad { .. } => false }
@@ -6295,7 +6300,7 @@ priv fn compute_cache_salt_hash(cache_group: str, media_hash: u64) -> u64 {
 }
 
 priv fn detect_trailing_thinking_strip_offset(prompt: str) -> u64 {
-    for suf in ["<think>\n\n</think>\n", "<think></think>", "<|channel>thought\n\n<channel|>\n", "<|channel>thought\n", "<think>\n", "<think>", "[THINK]\n\n[/THINK]\n", "[THINK]"] {
+    for suf in ["<think>\n\n</think>\n", "<think></think>", "<|channel>thought\n\n<channel|>\n", "<|channel>thought\n<channel|>", "<|channel>thought\n", "<think>\n", "<think>", "[THINK]\n\n[/THINK]\n", "[THINK]"] {
         if prompt.len() > suf.len() && prompt.ends_with(suf) {
             return prompt.len() - suf.len()
         }
@@ -6687,6 +6692,7 @@ priv fn prepare_rendered_prompt_plan(
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
         schema_reply: parsed.compiled_schema.is_some(),
+        gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tok_tpl),
     }
 
     if !parsed.messages.is_empty() {
@@ -10163,7 +10169,7 @@ priv fn handle_ollama_embed(
     }
 
     let explicit_pt_opt: Option<u32> = match cur.opt_u64("prompt_tokens") catch { std.json.Bad { .. } => .None } {
-        .Some(v) => .Some(v.to_u32()),
+        .Some(v) => .Some(clamp_count_u32(v)),
         .None => .None,
     }
     let max_input_toks: u32 = 0u32
@@ -11127,6 +11133,9 @@ priv fn handle_detokenize(state: HttpServerState, req: HttpRequest) -> HttpRespo
         let iv = ec.as_i64() catch {
             std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "tokens entries must be integers", param: "tokens" }) }
         }
+        if iv < -2147483648i64 || iv > 2147483647i64 {
+            return error_door_response(.OpenAi, .InvalidRequest { message: "tokens entries must be 32-bit integers", param: "tokens" })
+        }
         ids.push(iv.to_i32())
     }
     let skip_special = cur.bool_or("skip_special_tokens", true) catch { std.json.Bad { .. } => true }
@@ -11312,6 +11321,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
         schema_reply: parsed.compiled_schema.is_some(),
+        gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tok_tpl),
     }
     let rendered = ""
     let prefix_hex = ""
