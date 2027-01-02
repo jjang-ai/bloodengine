@@ -349,6 +349,15 @@ int main() {
     try {
         Bench t;
         std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
+        std::printf("caps:   %s\n", t.ctx.caps.summary().c_str());
+        if (t.ctx.caps.api_version < VK_API_VERSION_1_1) throw std::runtime_error("caps: api_version < 1.1");
+        if (t.ctx.caps.subgroup_size != 0 && (t.ctx.caps.subgroup_size & (t.ctx.caps.subgroup_size - 1)) != 0)
+            throw std::runtime_error("caps: subgroup_size is not a power of two");
+        if (t.ctx.caps.subgroup_size_control && t.ctx.caps.min_subgroup_size > t.ctx.caps.max_subgroup_size)
+            throw std::runtime_error("caps: invalid subgroup size control range");
+        for (const auto& s : t.ctx.caps.coop_shapes) {
+            if (s.M == 0 || s.N == 0 || s.K == 0) throw std::runtime_error("caps: zero cooperative matrix dimension");
+        }
         rmsnorm(t, 2, 64, 0);
         rmsnorm(t, 3, 1027, 2);
         linear(t, FMT_BF16, 0, 3, 17, 75, 0);
