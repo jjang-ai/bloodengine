@@ -391,7 +391,7 @@ def dense(layers=1):
     return cfg, weights
 
 
-def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, bare=None, **metadata):
+def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, bare=None, blobs=None, **metadata):
     def string(s):
         return pack("<Q", len(s)) + s.encode()
 
@@ -428,6 +428,9 @@ def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=No
         header += string(tname) + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, kind, len(data))
         if name == "rope_freqs":
             data.extend(pack(f"<{len(rope_freqs)}f", *rope_freqs))
+        elif blobs and name in blobs:
+            data.extend(blobs[name])          # pre-encoded tensor bytes (e.g. quantized blocks)
+            data.extend(bytes(-len(data) % 32))
         elif kind:  # F16 or BF16
             data.extend(bytes(2 * math.prod(dims)))
             data.extend(bytes(-len(data) % 32))

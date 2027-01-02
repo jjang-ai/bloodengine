@@ -19,6 +19,7 @@
  */
 #include "spark_engine.h"
 #include "../../common/be_ct_scales.h"
+#include "../../common/be_gguf_iq_grids.h"
 #include "bloodengine_abi.h"
 #include "spark_seat_plan.h"
 #include "be_ssd_cache.h"
@@ -1424,10 +1425,15 @@ static inline uint32_t gdn_grouped_slot(uint32_t v, uint32_t hk, uint32_t hv) {
 /* Regroup the value-head slots of a GDN weight vector on the host: download `len`
  * floats, move the value region (the first hv*per floats when value_first, else the
  * last hv*per) from tiled to grouped order, and re-upload. sign_a converts
- * ssm_a = -exp(A_log) into A_log = log(max(-x, 1e-30)). */
+ * ssm_a = -exp(A_log) into A_log = log(max(-x, 1e-30)). Geometries that cannot be
+ * regrouped throw a TensorLoadError naming `name` instead of silently skipping the
+ * permutation; callers pass "<layer>.<tensor>" for a diagnosable message. */
 static void gdn_regroup_value_vec(float* d, uint32_t len, uint32_t hk, uint32_t hv,
-                                  uint32_t per, bool value_first, bool sign_a) {
-    if (!d || !len || !hk || !hv || !per || hv % hk || per > len) return;
+                                  uint32_t per, bool value_first, bool sign_a,
+                                  const std::string& name = "gdn") {
+    if (!d || !len || !hk || !hv || !per) return;   // nothing loaded or regrouping not requested
+    if (hv % hk != 0u) throw TensorLoadError{name, "value heads must be a positive multiple of key heads"};
+    if (per > len)     throw TensorLoadError{name, "value-head width exceeds the vector length"};
     const uint32_t nv = std::min(hv, len / per);          // whole value heads that fit
     const uint32_t vlen = nv * per;
     const uint32_t base = value_first ? 0u : len - vlen;
@@ -1442,6 +1448,205 @@ static void gdn_regroup_value_vec(float* d, uint32_t len, uint32_t hk, uint32_t 
             out[j] = sign_a ? std::log(std::max(-in[j], 1e-30f)) : in[j];
     }
     cudaMemcpy(d, dst.data(), size_t(len) * 4, cudaMemcpyHostToDevice);
+}
+
+/* K-quant family scale/min unpack shared by the Q4_K and Q5_K decoders below;
+ * mirrors k_eng_gemv_gguf_q4_k/q5_k: sub-block fields 0..3 pack into scales[is] and
+ * scales[is+4] (6 bits each), fields 4..7 spread 4+2 bits across two bytes. */
+static inline void gguf_k_scale_fields(const uint8_t* sc, uint32_t is0,
+                                       uint8_t& s0, uint8_t& m0, uint8_t& s1, uint8_t& m1) {
+    const uint32_t is1 = is0 + 1u;
+    if (is0 < 4u) { s0 = static_cast<uint8_t>(sc[is0] & 63u);     m0 = static_cast<uint8_t>(sc[is0 + 4u] & 63u); }
+    else          { s0 = static_cast<uint8_t>((sc[is0 + 4u] & 15u) | ((sc[is0 - 4u] >> 6u) << 4u));
+                    m0 = static_cast<uint8_t>((sc[is0 + 4u] >> 4u) | ((sc[is0      ] >> 6u) << 4u)); }
+    if (is1 < 4u) { s1 = static_cast<uint8_t>(sc[is1] & 63u);     m1 = static_cast<uint8_t>(sc[is1 + 4u] & 63u); }
+    else          { s1 = static_cast<uint8_t>((sc[is1 + 4u] & 15u) | ((sc[is1 - 4u] >> 6u) << 4u));
+                    m1 = static_cast<uint8_t>((sc[is1 + 4u] >> 4u) | ((sc[is1     ] >> 6u) << 4u)); }
+}
+
+/* Host mirror of the engine's __device__ kEngIq4NlLut (spark_engine_kernels.cuh); keep in sync. */
+static const float kHostIq4NlLut[16] = {
+    -127.f, -104.f,  -83.f,  -65.f,  -49.f,  -35.f,  -22.f,  -10.f,
+       1.f,   13.f,   25.f,   38.f,   53.f,   69.f,   89.f,  113.f
+};
+
+/* Decode packed GGUF quantized rows to F32 on the host. Mirrors the EngGguf* block
+ * layouts and GEMV decodes in spark_engine_kernels.cuh so a quantized tensor can be
+ * regrouped (see reorder_gdn_value_heads) without touching its kernels: when a GDN
+ * value-head width is not a whole number of quant blocks, byte-level column moves
+ * would split shared scales from their values. Columns past the last whole block stay
+ * zero; MAT_GGUF_EXT delegates to be_dequant_gguf_ext_row (be_gguf_iq_grids.h). */
+static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_t* w,
+                                  uint32_t n_rows, uint32_t k, std::vector<float>& out) {
+    out.assign(static_cast<size_t>(n_rows) * k, 0.0f);
+    if (!w || !n_rows || !k) return;
+    auto h2f = [](uint16_t bits) -> float { __half h; memcpy(&h, &bits, sizeof(h)); return __half2float(h); };
+    uint32_t qblk = 32u, bsz = 0u;
+    switch (kind) {
+        case MAT_GGUF_Q4_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ40)); break;
+        case MAT_GGUF_Q4_1:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ41)); break;
+        case MAT_GGUF_Q5_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ50)); break;
+        case MAT_GGUF_Q5_1:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ51)); break;
+        case MAT_GGUF_Q8_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ80)); break;
+        case MAT_GGUF_IQ4_NL: bsz = static_cast<uint32_t>(sizeof(EngGgufIQ4NL)); break;
+        case MAT_GGUF_Q2_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ2K)); break;
+        case MAT_GGUF_Q3_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ3K)); break;
+        case MAT_GGUF_Q4_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ4K)); break;
+        case MAT_GGUF_Q5_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ5K)); break;
+        case MAT_GGUF_Q6_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ6K)); break;
+        case MAT_GGUF_EXT: {
+            uint32_t qk32 = 0u, b32 = 0u;
+            if (!be_gguf_ext_geom(ext_gtype, &qk32, &b32) || qk32 == 0u) return;
+            qblk = qk32; bsz = b32;
+            break;
+        }
+        default: return;   // unknown codec stays zero-filled
+    }
+    const uint64_t row_bytes = (static_cast<uint64_t>(k) / qblk) * bsz;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        const uint8_t* src_row = w + static_cast<size_t>(r) * row_bytes;
+        float* dst = out.data() + static_cast<size_t>(r) * k;
+        if (kind == MAT_GGUF_EXT) {          // decodes whole rows, blocks handled inside
+            be_dequant_gguf_ext_row(ext_gtype, src_row, k, dst);
+            continue;
+        }
+        for (uint32_t b = 0; b < k / qblk; ++b) {
+            const uint8_t* bk = src_row + static_cast<size_t>(b) * bsz;
+            float* o = dst + static_cast<size_t>(b) * qblk;
+            switch (kind) {
+                case MAT_GGUF_Q4_0: {
+                    const EngGgufQ40* p = reinterpret_cast<const EngGgufQ40*>(bk);
+                    const float d = h2f(p->d), mn = 0.0f;   // symmetric: no min field
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) - 8u) + mn;
+                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   - 8) + mn;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q4_1: {
+                    const EngGgufQ41* p = reinterpret_cast<const EngGgufQ41*>(bk);
+                    const float d = h2f(p->d), m = h2f(p->m);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>(p->qs[c] & 15u) + m;
+                        o[16u + c] = d * static_cast<float>(p->qs[c] >> 4)   + m;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_0: {   // mirrors k_eng_gemv_gguf_q5_0: nibble + high bit from qh
+                    const EngGgufQ50* p = reinterpret_cast<const EngGgufQ50*>(bk);
+                    const float d = h2f(p->d), mn = 0.0f;
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) + mn;
+                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) + mn;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_1: {   // mirrors k_eng_gemv_gguf_q5_1: nibble + high bit from qh, plus min
+                    const EngGgufQ51* p = reinterpret_cast<const EngGgufQ51*>(bk);
+                    const float d = h2f(p->d), m = h2f(p->m);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) + m;
+                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) + m;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q8_0: {
+                    const EngGgufQ80* p = reinterpret_cast<const EngGgufQ80*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 32u; ++c) o[c] = d * static_cast<float>(p->qs[c]);
+                    break;
+                }
+                case MAT_GGUF_IQ4_NL: {
+                    const EngGgufIQ4NL* p = reinterpret_cast<const EngGgufIQ4NL*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = kHostIq4NlLut[p->qs[c] & 15u] * d;
+                        o[16u + c] = kHostIq4NlLut[p->qs[c] >> 4]   * d;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q2_K: {
+                    const EngGgufQ2K* p = reinterpret_cast<const EngGgufQ2K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t c = 0; c < 128u; ++c) {
+                        const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
+                        const uint8_t sc = p->scales[g * 8u + 2u * s + (l >> 4u)];
+                        const uint32_t q = (p->qs[g * 32u + l] >> (2u * s)) & 3u;
+                        o[c] = d * static_cast<float>(sc & 15u) * static_cast<float>(q)
+                             - dmin * static_cast<float>(sc >> 4);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q3_K: {
+                    const EngGgufQ3K* p = reinterpret_cast<const EngGgufQ3K*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 128u; ++c) {
+                        const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
+                        const uint32_t is = g * 8u + 2u * s + (l >> 4u);
+                        const uint32_t low4 = (is < 8u) ? (p->scales[is] & 15u)
+                                                        : ((p->scales[is - 8u] >> 4u) & 15u);
+                        const uint32_t hi2  = (p->scales[8u + (is & 3u)] >> (2u * (is >> 2u))) & 3u;
+                        const int32_t sc6 = static_cast<int32_t>(low4 | (hi2 << 4)) - 32;
+                        const uint8_t hm = p->hmask[l];
+                        const uint32_t q = (((p->qs[g * 32u + l] >> (2u * s)) & 3u)
+                                          | (((hm >> (4u * g + s)) & 1u) << 2u)) - 4u;
+                        o[c] = d * static_cast<float>(sc6) * static_cast<float>(q);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q4_K: {
+                    const EngGgufQ4K* p = reinterpret_cast<const EngGgufQ4K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t grp = 0u; grp < 4u; ++grp) {
+                        uint8_t s0, m0, s1, m1;
+                        gguf_k_scale_fields(p->scales, grp * 2u, s0, m0, s1, m1);
+                        const uint32_t base = grp * 64u;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            const uint8_t qb = p->qs[grp * 32u + l];
+                            o[base + l]      = d * static_cast<float>(s0) * static_cast<float>(qb & 15u) - dmin * static_cast<float>(m0);
+                            o[base + 32u + l] = d * static_cast<float>(s1) * static_cast<float>(qb >> 4)   - dmin * static_cast<float>(m1);
+                        }
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_K: {
+                    const EngGgufQ5K* p = reinterpret_cast<const EngGgufQ5K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t grp = 0u; grp < 4u; ++grp) {
+                        uint8_t s0, m0, s1, m1;
+                        gguf_k_scale_fields(p->scales, grp * 2u, s0, m0, s1, m1);
+                        const uint32_t base = grp * 64u;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            const uint8_t qb = p->qs[grp * 32u + l];
+                            const uint32_t q0 = static_cast<uint32_t>(qb & 15u)
+                                              + (((p->qh[l] >> (2u * grp)) & 1u) << 4u);
+                            const uint32_t q1 = static_cast<uint32_t>(qb >> 4)
+                                              + (((p->qh[l] >> (2u * grp + 1u)) & 1u) << 4u);
+                            o[base + l]       = d * static_cast<float>(s0) * static_cast<float>(q0) - dmin * static_cast<float>(m0);
+                            o[base + 32u + l] = d * static_cast<float>(s1) * static_cast<float>(q1) - dmin * static_cast<float>(m1);
+                        }
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q6_K: {
+                    const EngGgufQ6K* p = reinterpret_cast<const EngGgufQ6K*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t h = 0u; h < 2u; ++h) {          // two 128-value halves per block
+                        for (uint32_t l = 0u; l < 32u; ++l) {     // four 6-bit strips per half
+                            const uint32_t is = l >> 4u, hb = h * 32u + l, b64 = h * 64u + l;
+                            const float sc0 = static_cast<float>(p->scales[h * 8u + is]);
+                            o[h * 128u + l]      = d * sc0 * static_cast<float>((int32_t)((p->ql[b64] & 15u) | (((p->qh[hb] >> 0) & 3u) << 4)) - 32);
+                            o[h * 128u + 32u + l] = d * static_cast<float>(p->scales[h * 8u + is + 2u]) * static_cast<float>((int32_t)((p->ql[b64] & 15u) | (((p->qh[hb] >> 2) & 3u) << 4)) - 32);
+                            o[h * 128u + 64u + l] = d * static_cast<float>(p->scales[h * 8u + is + 4u]) * static_cast<float>((int32_t)((p->ql[b64] >> 4) | (((p->qh[hb] >> 4) & 3u) << 4)) - 32);
+                            o[h * 128u + 96u + l] = d * static_cast<float>(p->scales[h * 8u + is + 6u]) * static_cast<float>((int32_t)((p->ql[b64] >> 4) | (((p->qh[hb] >> 6) & 3u) << 4)) - 32);
+                        }
+                    }
+                    break;
+                }
+                default: break;   // unreachable: filtered by the outer switch
+            }
+        }
+    }
 }
 
 /* Load matrix with optional tensor parallel sharding:
@@ -1523,18 +1728,24 @@ static bool read_matrix(
     // grouped[k*G + j] = tiled[k + j*HK] with G = HV/HK; identity when HV == HK.
     // Rows mode permutes the last hv*per rows (the value region of attn_qkv, attn_gate,
     // ssm_alpha/ssm_beta); columns mode regroups per-column groups of every row
-    // (ssm_out). Quantized codecs whose bytes-per-column is not uniform (K-quant
-    // family) only regroup exactly when per*row_bytes divides the row evenly.
+    // (ssm_out). Geometry that cannot be regrouped throws a TensorLoadError instead of
+    // silently skipping; the GGUF quantized branch decodes K-quant families to BF16
+    // first when a value-head width is not a whole number of blocks, so uniform-width
+    // rows reach this lambda for every codec.
     auto reorder_gdn_value_heads = [&](void* rows, size_t bytes) {
         const uint32_t hk = pairs.gdn_hk, hv = pairs.gdn_hv, per = pairs.gdn_per;
-        if (!hk || !hv || !per || hv % hk || !n_loc || !bytes) return;
+        if (!hk || !hv || !per || !n_loc || !bytes) return;   // regrouping disabled or empty tensor
+        if (hv % hk != 0u) throw TensorLoadError{prefix, "hv must be a positive multiple of hk"};
         const size_t width = bytes / n_loc;                 // bytes per row, any codec
         std::vector<uint8_t> out(bytes);
         uint8_t* src = static_cast<uint8_t*>(rows);
         uint8_t* dst = out.data();
         if (pairs.gdn_cols) {
             // ssm_out [H, v_dim]: value heads span the columns, `per` per head.
-            if (k_loc % per || per * hv != k_loc || (width * per) % k_loc) return;
+            if (k_loc % per || per * hv != k_loc)
+                throw TensorLoadError{prefix, "columns must tile into hv equal value-head groups"};
+            if ((width * per) % k_loc)
+                throw TensorLoadError{prefix, "encoded row width does not divide by the value heads"};
             const size_t chunk = (width * per) / k_loc;     // bytes per value-head column group
             for (uint32_t r = 0; r < n_loc; ++r) {
                 for (uint32_t v = 0; v < hv; ++v) {
@@ -1547,7 +1758,8 @@ static bool read_matrix(
             // Value heads span rows, `per` rows each; the value region is the last
             // hv*per rows of the local shard (TP row sharding assumes value-head
             // blocks align with shard boundaries).
-            if (n_loc < hv * per) return;
+            if (n_loc < hv * per)
+                throw TensorLoadError{prefix, "rows must cover hv * per value-head rows"};
             const uint32_t base = n_loc - hv * per;
             memcpy(dst, src, size_t(base) * width);
             for (uint32_t v = 0; v < hv; ++v) {
@@ -2340,6 +2552,24 @@ static bool read_matrix(
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
         if (!read_rows(pw, row_bytes, (c0 / qblk) * bsz, (k_loc / qblk) * bsz, hw.data())) return false;
         unpair_rows(hw);
+        /* GDN column regrouping with a value-head width that is not a whole number of
+         * quant blocks (e.g. DV=128 inside 256-column K-quant blocks): byte-level moves
+         * would split shared scales from their values, so decode to BF16 first and let
+         * reorder_gdn_value_heads permute uniform-width rows instead. */
+        if (pairs.gdn_cols && pairs.gdn_per && (pairs.gdn_per % qblk) != 0u) {
+            std::vector<float> dec(static_cast<size_t>(n_loc) * k_loc);
+            host_gguf_decode_rows(out.kind, out.bits, hw.data(), n_loc, k_loc, dec);
+            reorder_gdn_value_heads(dec.data(), dec.size() * sizeof(float));
+            std::vector<uint16_t> bf16(dec.size());
+            for (size_t i = 0; i < dec.size(); ++i) bf16[i] = host_f32_to_bf16(dec[i]);
+            out.kind = MAT_BF16;
+            out.N = n_loc; out.K = k_loc;
+            cudaMalloc(&out.d_w, bf16.size() * 2);
+            cudaMemcpy(out.d_w, bf16.data(), bf16.size() * 2, cudaMemcpyHostToDevice);
+            out.bytes = bf16.size() * 2; total_bytes += out.bytes;
+            attach_optional_bias();
+            return true;
+        }
         reorder_gdn_value_heads(hw.data(), hw.size());
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
@@ -9608,10 +9838,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 /* Regroup the value heads of the GDN weight vectors from tiled to grouped
                  * order. ssm_a stores -exp(A_log); the kernels take A_log and apply exp
                  * themselves, so convert back with A_log = log(max(-x, 1e-30)). */
-                gdn_regroup_value_vec(L.d_gdn_a_log,   gdn_a_len,   L.gdn_hk, L.gdn_hv, 1u, true, true);
-                gdn_regroup_value_vec(L.d_gdn_dt_bias, gdn_dtb_len, L.gdn_hk, L.gdn_hv, 1u, true, false);
+                gdn_regroup_value_vec(L.d_gdn_a_log,   gdn_a_len,   L.gdn_hk, L.gdn_hv, 1u, true, true,
+                                      lp + ".ssm_a");
+                gdn_regroup_value_vec(L.d_gdn_dt_bias, gdn_dtb_len, L.gdn_hk, L.gdn_hv, 1u, true, false,
+                                      lp + ".ssm_dt.bias");
                 gdn_regroup_value_vec(L.d_gdn_conv_w,  gdn_conv_len, L.gdn_hk, L.gdn_hv,
-                                      L.gdn_dv * L.gdn_conv_k, false, false);
+                                      L.gdn_dv * L.gdn_conv_k, false, false, lp + ".ssm_conv1d.weight");
                 const size_t gc_bytes = static_cast<size_t>(gdn_slots) * conv_dim * (L.gdn_conv_k - 1u) * 4;
                 const size_t gs_bytes = static_cast<size_t>(gdn_slots) * L.gdn_hv * L.gdn_dk * L.gdn_dv * 4;
                 if ((gc_bytes && (cudaMalloc(&L.d_gdn_conv_st, gc_bytes) != cudaSuccess || !L.d_gdn_conv_st)) ||
