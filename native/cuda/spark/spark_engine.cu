@@ -8966,7 +8966,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
         uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
-        const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
+        // Some converters emit only expert-specific FFN keys. Fall back from the
+        // generic key to the shared-expert (closest dense-FFN analogue) and then
+        // to the per-expert FFN length before giving up.
+        uint64_t g_inter = 0ULL;
+        std::string g_inter_key;
+        for (const std::string& ffl_key : {arch + ".feed_forward_length",
+                                           arch + ".expert_shared_feed_forward_length",
+                                           arch + ".expert_feed_forward_length"}) {
+            const auto ffl_it = ts.gguf_u64_kv.find(ffl_key);
+            if (ffl_it != ts.gguf_u64_kv.end() && ffl_it->second > 0ULL) {
+                g_inter = ffl_it->second;
+                g_inter_key = ffl_key;
+                break;
+            }
+        }
         const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
         if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
         /* Draft blocks are counted in block_count, but aren't layers of the model. */
@@ -8975,6 +8989,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
         if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
+        if (g_inter_key != arch + ".feed_forward_length") {
+            fprintf(stderr, "Spark: %s missing in GGUF %s, using %s = %llu for intermediate_size\n",
+                    (arch + ".feed_forward_length").c_str(), mpath.c_str(),
+                    g_inter_key.c_str(), static_cast<unsigned long long>(g_inter));
+        }
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
         e->info.num_layers        = static_cast<uint32_t>(g_layers);
         e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
