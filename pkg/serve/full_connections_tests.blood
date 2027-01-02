@@ -270,10 +270,15 @@ test "serve_full_connections_keep_a_request_nobody_read_yet" {
             let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
             p += 1u32
         }
+        // A piece of a request counts from the moment it was read, not from the start of that pass over the sockets.
+        let piece: [u8] = "GET /hea"
+        if (try std.sys.Net.send(fds.view_linear()[0], piece)) is .Err(_) { ok = false }
+        let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+        let fresh = srv.peers[0].last_activity_ns > srv.last_read_ns
         // Silent for a second when the sockets were last read. Then, as during an engine call, its request
         // comes in and a new client knocks.
         srv.peers[0].last_activity_ns = srv.last_read_ns - 1_000_000_000u64
-        let req: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        let req: [u8] = "lth HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         if (try std.sys.Net.send(fds.view_linear()[0], req)) is .Err(_) { ok = false }
         match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
             .Ok(s) => std.Vec.push_linear(mut fds, move s),
@@ -285,6 +290,7 @@ test "serve_full_connections_keep_a_request_nobody_read_yet" {
         fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
         srv.close()
         assert ok
+        assert fresh
         assert kept
         assert answered
     }
