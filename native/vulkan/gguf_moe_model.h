@@ -82,20 +82,21 @@ struct GgufMoeMemory {
     uint64_t total() const { return weights + kv + scratch; }
 };
 
-struct GgufMoeTooLarge : std::runtime_error { using std::runtime_error::runtime_error; };
-
 inline std::string gguf_moe_size(uint64_t bytes) {
     char text[64];
     std::snprintf(text, sizeof(text), "%.2f GiB (%.1f MiB)", static_cast<double>(bytes) / 1073741824.0, static_cast<double>(bytes) / 1048576.0);
     return text;
 }
 
-/* Every expert stays in device memory, so a model that doesn't fit there is refused before anything is allocated. */
-inline void check_gguf_moe_memory(const GgufMoeMemory& need, uint64_t available) {
-    if (need.total() <= available) return;
-    throw GgufMoeTooLarge("this qwen3moe GGUF model needs " + gguf_moe_size(need.total()) + " of device memory (weights after repacking " +
-                          gguf_moe_size(need.weights) + ", chat memory " + gguf_moe_size(need.kv) + ", scratch " + gguf_moe_size(need.scratch) +
-                          "), but this device has only " + gguf_moe_size(available) + " available");
+/* Advisory only: a model estimated larger than the device memory gets a warning and loads anyway. Weights that
+ * don't fit go to system memory, as for dense models. Returns whether a warning was written. */
+inline bool warn_gguf_moe_memory(const GgufMoeMemory& need, uint64_t available, std::FILE* out = stderr) {
+    if (need.total() <= available) return false;
+    const std::string msg = "this qwen3moe GGUF model needs " + gguf_moe_size(need.total()) + " of device memory (weights after repacking " +
+                            gguf_moe_size(need.weights) + ", chat memory " + gguf_moe_size(need.kv) + ", scratch " + gguf_moe_size(need.scratch) +
+                            "), but this device has only " + gguf_moe_size(available) + " available";
+    std::fprintf(out, "BloodEngine Vulkan: warning: %s\n", msg.c_str());
+    return true;
 }
 
 class GgufMoeModel final : public TensorModel {

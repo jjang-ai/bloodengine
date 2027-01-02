@@ -9,6 +9,7 @@ import ctypes as C
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from vulkan_gguf_moe_expert_order_check import Gguf, Safetensors, check
 from vulkan_gguf_q8_live import Config, Stats
 
 LVP = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
-OK, VULKAN, ALLOC_FAILED = 0, 4, -4
+OK, VULKAN = 0, 4
 LIMIT = 2e-3
 
 
@@ -69,6 +70,25 @@ def env(**values):
                 del os.environ[k]
             else:
                 os.environ[k] = v
+
+
+@contextlib.contextmanager
+def captured_stderr(log):
+    """Collect what the library writes to file descriptor 2; the yielded list holds the text afterwards."""
+    text, err = [], os.dup(2)
+    try:
+        with open(log, "wb") as f:
+            sys.stderr.flush()
+            os.dup2(f.fileno(), 2)
+            try:
+                yield text
+            finally:
+                os.dup2(err, 2)
+    finally:
+        os.close(err)
+        text.append(log.read_text(errors="replace"))
+        sys.stderr.write(text[0])
+        sys.stderr.flush()
 
 
 def halves(x):
@@ -343,12 +363,18 @@ def main():
             with env(BE_VULKAN_MAX_BUFFER=expert * 5 // 2, BE_PREFILL_CHUNK=16), Engine(lib, path, context=64) as engine:
                 assert lib.be_engine_v2_context_tokens(engine.h) >= 45
                 words += run(engine, c, cases[:4], label + " split")
+            # The memory estimate is advisory: too little reported memory gives a warning, and the model still loads.
             with env(BE_VULKAN_MOE_MEMORY=65536):
-                refused = Engine(lib, path)
-                if refused.h:
-                    lib.be_engine_v2_destroy(refused.h)
-                assert refused.rc == ALLOC_FAILED, f"{label}: memory refusal gave {refused.rc}"
-    print(f"qwen3moe: {words}/{words} greedy words, full-vocabulary FP64, split-buffer and memory checks passed")
+                with captured_stderr(tmp / "stderr.log") as log:
+                    engine = Engine(lib, path)
+                with engine:
+                    size = r"\d+\.\d+ GiB \((\d+\.\d+) MiB\)"
+                    found = re.search(rf"warning: this qwen3moe GGUF model needs {size} of device memory .*has only {size} available", log[0])
+                    assert found, f"{label}: no memory warning in {log[0]!r}"
+                    need, have = map(float, found.groups())
+                    assert have == 0.1 and need > have, f"{label}: memory warning sizes {need} and {have}"
+                    words += run(engine, c, cases, label + " memory warning")
+    print(f"qwen3moe: {words}/{words} greedy words, full-vocabulary FP64, split-buffer and memory warning checks passed")
 
 
 if __name__ == "__main__":

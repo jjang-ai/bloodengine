@@ -300,11 +300,10 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     prompt_rows_ = fixed_rows_ ? cap_ : std::min(cap_, 32u);
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
-    if (gguf_moe) { /* before any allocation: all experts have to fit in device memory */
+    if (gguf_moe) { /* advisory: warn before allocating when the estimate exceeds device memory, then load anyway */
         const GgufMoeRuntime run{max_seq_, kv_fp16_ ? 2u : 4u, cap_, slots_.size(), ctx_.sdpa_parts, ctx_.max_buffer};
         const uint64_t have = env_u64("BE_VULKAN_MOE_MEMORY", ctx_.info.vram_bytes ? ctx_.info.vram_bytes : ctx_.info.host_ram_bytes);
-        try { check_gguf_moe_memory(gguf_moe->memory(run), have); }
-        catch (const GgufMoeTooLarge& e) { throw OutOfMemory(e.what()); }
+        warn_gguf_moe_memory(gguf_moe->memory(run), have);
     }
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */

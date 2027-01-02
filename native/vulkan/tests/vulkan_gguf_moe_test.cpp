@@ -1,4 +1,4 @@
-/* CPU-only checks of the qwen3moe GGUF loader: metadata, expert order, repacking, splitting and memory. MIT License. */
+/* CPU-only checks of the qwen3moe GGUF loader: metadata, expert order, repacking, splitting and the memory warning. MIT License. */
 #include "gguf_moe_model.h"
 #include <functional>
 #include <iostream>
@@ -226,6 +226,20 @@ static void check_order(GgufMoeModel& m, const std::string& which, uint32_t ty, 
     }
 }
 
+/* What the memory warning writes to `log`. Fails when the result and the output disagree. */
+static std::string memory_warning(const std::string& log, const GgufMoeMemory& need, uint64_t available) {
+    std::FILE* f = std::fopen(log.c_str(), "w+b");
+    if (!f) throw std::runtime_error("cannot write temporary test log");
+    const bool warned = warn_gguf_moe_memory(need, available, f);
+    std::rewind(f);
+    char text[1024];
+    const std::string msg(text, std::fread(text, 1, sizeof(text), f));
+    std::fclose(f);
+    std::remove(log.c_str());
+    if (warned == msg.empty()) throw std::runtime_error("memory warning result disagrees with its output: " + msg);
+    return msg;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     const std::string path = argv[1];
@@ -360,17 +374,18 @@ int main(int argc, char** argv) {
             require(need.weights == q8 / 32 * 40 + f32 * 4, "repacked weight estimate");
             require(need.kv == 2 * 2 * 128 * 48 * 4, "KV estimate");
             require(need.scratch == (16 * (2 * 96 + 192 + 3 * 96 + 3 * 48 + 3 * 128 + 5 + 4) + 7 + 4 * 32 * 26) * 4, "scratch estimate");
-            check_gguf_moe_memory(need, need.total());
-            ++passed;
-            std::string msg;
-            try { check_gguf_moe_memory(need, 4096); } catch (const GgufMoeTooLarge& e) { msg = e.what(); }
-            require(msg.find(gguf_moe_size(need.total())) != std::string::npos && msg.find(gguf_moe_size(4096)) != std::string::npos, "refusal names both sizes: " + msg);
+            /* The warning is advisory: going over the available memory returns normally. */
+            const std::string log = path + ".log";
+            require(memory_warning(log, need, need.total()).empty(), "no warning when the estimate fits");
+            require(memory_warning(log, need, need.total() + 1).empty(), "no warning with memory to spare");
+            require(!memory_warning(log, need, need.total() - 1).empty(), "warning one byte over");
+            const std::string msg = memory_warning(log, need, 65536);
+            require(msg.find(gguf_moe_size(need.total())) != std::string::npos && msg.find(gguf_moe_size(65536)) != std::string::npos, "warning names both sizes: " + msg);
         }
-        std::string msg;
         const uint64_t GiB = uint64_t{1} << 30;
-        try { check_gguf_moe_memory({24 * GiB, GiB + GiB / 2, GiB / 2}, 16 * GiB); } catch (const GgufMoeTooLarge& e) { msg = e.what(); }
-        require(msg.find("needs 26.00 GiB (26624.0 MiB)") != std::string::npos && msg.find("only 16.00 GiB (16384.0 MiB) available") != std::string::npos,
-                "oversized refusal: " + msg);
+        const std::string msg = memory_warning(path + ".log", {24 * GiB, GiB + GiB / 2, GiB / 2}, 16 * GiB);
+        require(msg.rfind("BloodEngine Vulkan: warning: ", 0) == 0 && msg.find("needs 26.00 GiB (26624.0 MiB)") != std::string::npos &&
+                msg.find("only 16.00 GiB (16384.0 MiB) available") != std::string::npos, "oversized warning: " + msg);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;
