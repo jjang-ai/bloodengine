@@ -6,6 +6,7 @@ pub enum BackendKind {
     Metal,
     CudaSpark,
     CudaBlackwell,
+    Hip,
 }
 
 /// Hardware target profile across the three BloodEngine silicon tiers.
@@ -27,6 +28,8 @@ pub enum HardwareTarget {
     NvidiaB200,
     /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB GDDR7 @ 1,792 GB/s).
     RtxPro6000Blackwell,
+    /// AMD Radeon AI PRO R9700 (gfx1201, RDNA4, wave32, 64 CUs, 32 GB GDDR6 @ 640 GB/s, no native FP4).
+    Rdna4R9700,
 }
 
 /// Activation and raw tensor data types.

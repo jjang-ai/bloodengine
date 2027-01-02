@@ -126,7 +126,7 @@ pub fn select_kv_plan(
                 group_size: 64u32,
             }
         },
-        .CudaSpark | .CudaBlackwell => {
+        .CudaSpark | .CudaBlackwell | .Hip => {
             // 1. Native compressed MLA FP4 (890 B/tok -> ~906 MiB @ 1M tokens)
             if cfg.native_kv_hint == .CompressedMlaFp4 {
                 return KvPlan {
