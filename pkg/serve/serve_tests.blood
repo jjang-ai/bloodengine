@@ -2869,7 +2869,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool prop
         ChatMessage { role: "user", content: "Hello" },
     ]
     let r1 = memo.render_incremental(.ChatMlQwen, t1_msgs, tools, ChatRenderOptions {})
-    assert r1.cache_hit_turns == 0u32 && r1.newly_rendered_turns == 2u32
+    assert r1.cache_hit_turns == 0u32 && r1.newly_rendered_turns == 1u32 // the system text shares one turn with the tools
     assert r1.prefix_sha256_hex.len() == 64u64
     assert r1.boundaries.stable_prefix_end >= 1024u32
 
@@ -2880,7 +2880,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool prop
         ChatMessage { role: "user", content: "Next question" },
     ]
     let r2 = memo.render_incremental(.ChatMlQwen, t2_msgs, tools, ChatRenderOptions {})
-    assert r2.cache_hit_turns == 2u32 && r2.newly_rendered_turns == 2u32 && memo.hits == 1u64
+    assert r2.cache_hit_turns == 1u32 && r2.newly_rendered_turns == 2u32 && memo.hits == 1u64
     assert r2.boundaries.pre_final_user_end > r2.boundaries.stable_prefix_end
 
     // 6. `applying_utility_thinking_off` disables thinking deterministically!
