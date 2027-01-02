@@ -1460,13 +1460,13 @@ priv fn gguf_bundle_sampling_defaults(gtok: bloodengine.formats.GgufEmbeddedToke
     defaults
 }
 
-/// Auto-load a `LoadedTokenizer` (and optional GGUF architecture and sampling metadata) from either:
+/// Auto-load a `LoadedTokenizer` (with optional GGUF architecture, sampling metadata and declared weight type) from either:
 /// 1. A standalone `.gguf` file via `bloodengine.formats.read_gguf_tokenizer_metadata` + `to_hf_tokenizer_json`
 /// 2. A model directory containing `tokenizer.json` via `load_tokenizer_for_model_dir`
 /// 3. A model directory WITHOUT `tokenizer.json` containing a `.gguf` file!
 priv fn load_cli_tokenizer_from_model_path(
     model_path: str,
-) -> Option<(bloodengine.serve.LoadedTokenizer, str, Option<bloodengine.serve.BundleSamplingDefaults>)> needs { std.sys.Fs } {
+) -> Option<(bloodengine.serve.LoadedTokenizer, str, Option<bloodengine.serve.BundleSamplingDefaults>, str)> needs { std.sys.Fs } {
     if model_path.is_empty() || model_path == "bloodengine-default" {
         return .None
     }
@@ -1478,9 +1478,10 @@ priv fn load_cli_tokenizer_from_model_path(
         if gtok_opt is .Some(gtok) {
             let arch = gtok.architecture.clone()
             let sampling = gguf_bundle_sampling_defaults(gtok)
+            let weight_quantization = bloodengine.formats.gguf_file_type_name(gtok.file_type)
             let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
             if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
-                return .Some((move tok, arch, .Some(sampling)))
+                return .Some((move tok, arch, .Some(sampling), weight_quantization))
             }
         }
         return .None
@@ -1494,7 +1495,7 @@ priv fn load_cli_tokenizer_from_model_path(
         || (std.sys.Fs.exists(qwen_tik_path) ?? false)
     {
         if bloodengine.serve.load_tokenizer_for_model_dir(model_path) is .Ok(tok) {
-            return .Some((move tok, "", .None))
+            return .Some((move tok, "", .None, "unknown"))
         }
     }
 
@@ -1519,7 +1520,8 @@ priv fn load_cli_tokenizer_from_model_path(
         let sampling = gguf_bundle_sampling_defaults(gtok)
         let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
         if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
-            return .Some((move tok, arch, .Some(sampling)))
+            // A GGUF tokenizer sidecar is not evidence of the directory's weights.
+            return .Some((move tok, arch, .Some(sampling), "unknown"))
         }
     }
     .None
@@ -1531,7 +1533,12 @@ test "standalone GGUF sampling metadata uses bundle precedence" {
         b.push_str("GGUF")
         b.push_u32_le(3u32)
         b.push_u64_le(0u64)
-        b.push_u64_le(5u64)
+        b.push_u64_le(6u64)
+        let file_type_key = "general.file_type"
+        b.push_u64_le(file_type_key.len())
+        b.push_str(file_type_key)
+        b.push_u32_le(4u32)
+        b.push_u32_le(15u32)
         let arch_key = "general.architecture"
         b.push_u64_le(arch_key.len())
         b.push_str(arch_key)
@@ -1565,11 +1572,12 @@ test "standalone GGUF sampling metadata uses bundle precedence" {
         b.push_u32_le(6u32)
         b.push_u32_le(std.f32.to_bits(0.7f32))
         std.sys.Fs.write("sampling.gguf", b.into_vec())?
-        let .Some((_, arch, .Some(defaults))) = load_cli_tokenizer_from_model_path("sampling.gguf") else {
+        let .Some((_, arch, .Some(defaults), weight_quantization)) = load_cli_tokenizer_from_model_path("sampling.gguf") else {
             assert false
             return
         }
         assert arch == "qwen2"
+        assert weight_quantization == "Q4_K_M"
         let cli_def = bloodengine.serve.RawSamplingParams.defaults()
         let .Ok(empty) = bloodengine.serve.ExplicitSamplingOverrides.from_request_json(std.bytes.of_str("{}")) else {
             assert false
@@ -1860,7 +1868,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     // Auto-attach tokenizer from standalone `.gguf` or model directory (zero external tokenizer.json needed!)
     let tok_loaded: Option<bloodengine.serve.LoadedTokenizer> = match load_cli_tokenizer_from_model_path(cfg.model) {
-        .Some((tok, _, _)) => .Some(move tok),
+        .Some((tok, _, _, _)) => .Some(move tok),
         .None => .None,
     }
     let prompt = parse_csv_i32(cfg.ids_csv)
@@ -3600,9 +3608,14 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 }
             }
         }
-        if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch, gguf_sampling)) {
+        if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch, gguf_sampling, weight_quantization)) {
             if state.config.model_arch.is_empty() && !gguf_arch.is_empty() {
                 state.config.model_arch = gguf_arch
+            }
+            for i in 0u64..state.loaded_models.len() {
+                if state.loaded_models[i].id == cfg.model {
+                    state.loaded_models[i].weight_quantization = weight_quantization.clone()
+                }
             }
             if !tok.chat_template.is_empty() {
                 state.config.chat_template = tok.chat_template.clone()

@@ -1393,6 +1393,8 @@ pub fn VideoJobStore.cancel(mut store: VideoJobStore, id: str) -> (bool, u32) {
 pub struct LoadedModelRecord {
     pub id: str,
     pub arch: str,
+    /// Declared weight quantization, independent of the active KV cache format.
+    pub weight_quantization: str = "unknown",
     pub loaded: bool,
     pub max_context: u32,
 }

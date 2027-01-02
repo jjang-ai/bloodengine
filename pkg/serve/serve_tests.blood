@@ -10472,3 +10472,42 @@ test "stored responses preserve simple SSE item identity and timestamps" {
     }
     assert count == 3u64
 }
+
+test "ollama weight quantization metadata never substitutes KV precision" {
+    // No inspected weight metadata: the filename is not proof of a file type.
+    let state = HttpServerState.new(HttpServerConfig { model_id: "renamed-Q4_K_M.gguf", kv_precision: "Q8_0" })
+    let tags = dispatch_http_request(mut state, make_test_http_req(.Get, "/api/tags", "", [], true))
+    assert tags.status == 200u16
+    assert std.text.from_utf8_lossy(tags.body).contains("\"quantization_level\":\"unknown\"")
+    let show = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{\"model\":\"renamed-Q4_K_M.gguf\"}", [], true))
+    assert show.status == 200u16
+    assert std.text.from_utf8_lossy(show.body).contains("\"quantization_level\":\"unknown\"")
+    let health = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
+    assert std.text.from_utf8_lossy(health.body).contains("\"kv_precision\":\"Q8_0\"")
+}
+
+
+test "ollama weight quantization metadata follows individual catalog records" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "truth.gguf", kv_precision: "Q8_0" })
+    state.loaded_models[0u64].weight_quantization = "Q4_K_M"
+    let tags = dispatch_http_request(mut state, make_test_http_req(.Get, "/api/tags", "", [], true))
+    assert std.text.from_utf8_lossy(tags.body).contains("\"quantization_level\":\"Q4_K_M\"")
+    let show = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{}", [], true))
+    assert std.text.from_utf8_lossy(show.body).contains("\"quantization_level\":\"Q4_K_M\"")
+    // Registering another model must not reuse the original model or the new KV setting.
+    let load = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/load-model", "{\"model\":\"other.gguf\",\"kv_precision\":\"BF16\"}", [], true))
+    assert load.status == 200u16
+    let current = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{}", [], true))
+    assert std.text.from_utf8_lossy(current.body).contains("\"quantization_level\":\"unknown\"")
+    let old = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{\"model\":\"truth.gguf\"}", [], true))
+    assert std.text.from_utf8_lossy(old.body).contains("\"quantization_level\":\"Q4_K_M\"")
+    let health = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
+    assert std.text.from_utf8_lossy(health.body).contains("\"kv_precision\":\"BF16\"")
+    let tags2 = dispatch_http_request(mut state, make_test_http_req(.Get, "/api/tags", "", [], true))
+    let root = std.json.Cursor.new(tags2.body)
+    let models = root.field("models")?
+    let first = models.index(0u64)?.field("details")?
+    let second = models.index(1u64)?.field("details")?
+    assert first.str_or("quantization_level", "")? == "Q4_K_M"
+    assert second.str_or("quantization_level", "")? == "unknown"
+}

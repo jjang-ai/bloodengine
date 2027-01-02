@@ -9713,16 +9713,23 @@ priv fn handle_ollama_generate(
     ndjson_response(200u16, line)
 }
 
+priv fn ollama_weight_quantization(state: HttpServerState, model: str) -> str {
+    for m in state.loaded_models {
+        if m.id == model { return m.weight_quantization.clone() }
+    }
+    "unknown"
+}
+
 priv fn handle_ollama_tags(state: HttpServerState) -> HttpResponse {
     let out = "{\"models\":["
     if state.loaded_models.is_empty() {
-        out.push("{\"name\":${std.json.encode(state.config.model_id)},\"model\":${std.json.encode(state.config.model_id)},\"size\":0,\"digest\":\"sha256:bloodengine\",\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(state.config.model_arch)},\"quantization_level\":${std.json.encode(state.config.kv_precision)}}}")
+        out.push("{\"name\":${std.json.encode(state.config.model_id)},\"model\":${std.json.encode(state.config.model_id)},\"size\":0,\"digest\":\"sha256:bloodengine\",\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(state.config.model_arch)},\"quantization_level\":${std.json.encode("unknown")}}}")
     } else {
         let i: u64 = 0u64
         while i < state.loaded_models.len() {
             if i > 0u64 { out.push(",") }
             let m = state.loaded_models[i]
-            out.push("{\"name\":${std.json.encode(m.id)},\"model\":${std.json.encode(m.id)},\"size\":0,\"digest\":\"sha256:bloodengine\",\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(m.arch)},\"quantization_level\":${std.json.encode(state.config.kv_precision)}}}")
+            out.push("{\"name\":${std.json.encode(m.id)},\"model\":${std.json.encode(m.id)},\"size\":0,\"digest\":\"sha256:bloodengine\",\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(m.arch)},\"quantization_level\":${std.json.encode(m.weight_quantization)}}}")
             i += 1u64
         }
     }
@@ -9837,7 +9844,7 @@ priv fn handle_ollama_show(state: HttpServerState, req: HttpRequest) -> HttpResp
     caps.push("]")
     let tpl_str = state_tokenizer_chat_template(state)
     let eff_tpl = if tpl_str.is_empty() { "{{ .Prompt }}" } else { tpl_str }
-    let body = "{\"modelfile\":\"FROM ${model}\",\"parameters\":\"num_ctx ${max_ctx}\",\"template\":${std.json.encode(eff_tpl)},\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(arch)},\"quantization_level\":${std.json.encode(state.config.kv_precision)}},\"capabilities\":${caps}}"
+    let body = "{\"modelfile\":\"FROM ${model}\",\"parameters\":\"num_ctx ${max_ctx}\",\"template\":${std.json.encode(eff_tpl)},\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(arch)},\"quantization_level\":${std.json.encode(ollama_weight_quantization(state, model))}},\"capabilities\":${caps}}"
     json_response(200u16, body)
 }
 

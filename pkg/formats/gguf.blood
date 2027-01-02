@@ -309,9 +309,58 @@ pub fn read_gguf_header(path: str) -> GgufHeader needs { std.sys.Fs } fails { st
     read_gguf_header_fd(fd)?
 }
 
-/// Embedded tokenizer & architecture metadata extracted directly from a standalone `.gguf` file.
+/// Declared GGUF model file type (not the tensor `ggml_type` or runtime KV format).
+/// IDs follow the public llama_ftype convention in llama.cpp/include/llama.h.
+/// Missing, obsolete or unrecognized declarations deliberately remain unknown.
+pub fn gguf_file_type_name(file_type: Option<u32>) -> str {
+    let .Some(id) = file_type else { return "unknown" }
+    match id {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4_MOE",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
+        143 => "PTQ1_0",
+        _ => "unknown",
+    }
+}
+
+/// Embedded tokenizer & model metadata extracted directly from a standalone `.gguf` file.
 pub struct GgufEmbeddedTokenizer {
     pub architecture: str,
+    pub file_type: Option<u32> = .None,
     pub model: str,
     pub pre: str,
     pub tokens: Vec<str>,
@@ -722,6 +771,7 @@ priv fn parse_gguf_tokenizer_prefix(
     let alignment: u64 = 32u64
 
     let architecture = ""
+    let file_type: Option<u32> = .None
     let model = ""
     let pre = ""
     let tokens: Vec<str> = []
@@ -774,6 +824,15 @@ priv fn parse_gguf_tokenizer_prefix(
             },
             "general.sampling.penalty_repeat" => {
                 sampling_repetition_penalty = gguf_sampling_float(raw, mut pos, vtype)?
+            },
+            "general.file_type" => {
+                // The documented metadata type is UINT32. An unexpected type
+                // must not prevent an otherwise usable tokenizer from loading.
+                if vtype == 4u32 {
+                    file_type = .Some(gguf_cur_u32(raw, mut pos)?)
+                } else {
+                    gguf_skip_value(raw, mut pos, vtype, 0u32)?
+                }
             },
             "general.alignment" => {
                 let al = gguf_read_scalar_i64(raw, mut pos, vtype)?
@@ -928,6 +987,7 @@ priv fn parse_gguf_tokenizer_prefix(
 
     GgufEmbeddedTokenizer {
         architecture: architecture,
+        file_type: file_type,
         model: model,
         pre: pre,
         tokens: tokens,
