@@ -1280,3 +1280,72 @@ test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detect
     let plain_plan = format_model_plan(plain_v3.core, plain_v3.model_id_hint)
     assert plain_plan.contains("reasoning=none")
 }
+
+test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 bytes written into out.mp4" {
+    provide { std.sys.Host } {
+        // Valid 20-byte ISO BMFF ftyp box ("....ftypisom....isom")
+        let valid_mp4: Vec<u8> = [
+            0u8, 0u8, 0u8, 20u8,
+            102u8, 116u8, 121u8, 112u8,
+            105u8, 115u8, 111u8, 109u8,
+            0u8, 0u8, 2u8, 0u8,
+            105u8, 115u8, 111u8, 109u8,
+        ]
+        assert is_valid_mp4_container(valid_mp4)
+
+        // Raw IEEE-754 float32 pixels (0.5f = 0x3F000000) must be rejected
+        let raw_f32: Vec<u8> = [
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+        ]
+        assert !is_valid_mp4_container(raw_f32)
+        assert !is_valid_mp4_container([0u8, 0u8, 0u8, 12u8, 102u8, 116u8, 121u8])
+
+        // End-to-end mock diffusion binary writing raw float32 into --out out.mp4 must fail closed
+        let td = std.r#test.TempDir.with_prefix("bloodengine_vid_p0_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bad_script = td.join("bad_raw_f32_diff.sh")?
+        let body = "#!/bin/sh\n"
+        body.push("OUT=\"\"\n")
+        body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        body.push("  case \"$$1\" in\n")
+        body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        body.push("    *) shift ;;\n")
+        body.push("  esac\n")
+        body.push("done\n")
+        body.push("printf '\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077' > \"$$OUT\"\n")
+        write_test_exec_script(bad_script, body)?
+
+        let .Ok(cfg) = parse_run_config(
+            ["serve", "--model", "/models/wan22", "--diffusion-bin", bad_script],
+            true,
+        ) else {
+            assert false
+            return
+        }
+        let rep = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "wan22",
+            prompt: "mountain sunrise",
+            negative_prompt: "",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 5u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 42u64,
+            tiled_vae: true,
+        })
+        match rep {
+            .Error { status, code, message } => {
+                assert status == 500u16
+                assert code == "media_invalid_mp4_container"
+                assert message.contains("ftyp")
+            },
+            _ => { assert false },
+        }
+    }
+}

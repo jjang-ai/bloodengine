@@ -3016,6 +3016,23 @@ priv fn format_native_decision_stdout_json(
     out
 }
 
+/// Validates that `bytes` begins with an ISO BMFF `ftyp` MP4/MOV box header so
+/// raw float32 frame dumps can never be silently served as an `.mp4` container.
+pub fn is_valid_mp4_container(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 {
+        return false
+    }
+    if bytes[4u64] != 102u8 || bytes[5u64] != 116u8 || bytes[6u64] != 121u8 || bytes[7u64] != 112u8 {
+        return false
+    }
+    let box_sz: u64 =
+        (bytes[0u64].to_u64() << 24u64) |
+        (bytes[1u64].to_u64() << 16u64) |
+        (bytes[2u64].to_u64() << 8u64) |
+        bytes[3u64].to_u64()
+    box_sz == 0u64 || (box_sz >= 12u64 && box_sz <= bytes.len())
+}
+
 /// Dispatch a `MediaExecCmd` directly to a native BloodEngine media binary via `std.sys.Process.run`
 /// (explicit argv with zero shell invocation, guaranteed `TempDir` cleanup via `defer`, and clean
 /// `.Unavailable` fallback whenever no matching binary exists on disk).
@@ -3239,6 +3256,13 @@ pub fn dispatch_native_media_cmd(
                     e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read video output: ${e}" } },
                 }
                 if !bytes.is_empty() {
+                    if !is_valid_mp4_container(bytes) {
+                        return .Error {
+                            status: 500u16,
+                            code: "media_invalid_mp4_container",
+                            message: "video diffusion binary '${bin}' wrote non-MP4 payload into out.mp4 (missing ISO BMFF ftyp header; refusing to serve raw float32 bytes as MP4)",
+                        }
+                    }
                     let b64 = std.enc.base64_str(bytes, .Standard)
                     let body = "{\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(eff_m)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}"
                     return .OkJson { json: body }
