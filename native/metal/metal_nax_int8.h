@@ -21552,7 +21552,7 @@ inline void nx16_qmm_aff_db64_core(
     uint mc = min(16u, p.M - m0), gpr = p.K >> p.gsh;
     uint k_per = ((p.K / p.sk) + 63u) & ~63u;
     uint k_beg = ki * k_per, k_end = min(p.K, k_beg + k_per);
-    if (k_beg >= k_end) return;
+    /* A slice past the end (2,688 inputs in 8 slices) still stores its zeros: be_m_sk_reduce adds all of them. */
 
     constexpr auto desc = matmul2d_descriptor(
         16, 16, 64, false, true, true,
