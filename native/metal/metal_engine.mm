@@ -21200,9 +21200,14 @@ kernel void be_m5_nax_bf16_coop(
                     break;
                 }
             }
+            /* OLMo 2, OLMo 3 and EXAONE 4 only norm what attention and MLP give out. The folder loader refuses them too. */
+            if (ts.count("blk.0.post_ffw_norm.weight") && !ts.count("blk.0.attn_norm.weight")) {
+                fprintf(stderr, "Unsupported layer layout: %s has no norm before attention\n", arch.c_str());
+                return 1;
+            }
             if (gu64.count(arch + ".expert_weights_norm")) {
                 moe_norm_topk = (gu64[arch + ".expert_weights_norm"] != 0u);
-            } else if (arch == "olmoe") {
+            } else if (arch == "olmoe" || arch == "qwen2moe") { /* llama.cpp leaves the key out; both families keep the plain shares */
                 moe_norm_topk = false;
             } else if (arch == "deepseek2" || arch == "mistral4") {
                 /* Match HF DeepseekV2Config.norm_topk_prob=False default for softmax V2/V2-Lite;
@@ -22464,7 +22469,7 @@ kernel void be_m5_nax_bf16_coop(
             V = (uint32_t)cfg->i64("vocab_size", 32000);
             num_experts = (uint32_t)cfg->i64("num_experts", cfg->i64("num_local_experts", cfg->i64("n_routed_experts", 0)));
             top_k = (uint32_t)cfg->i64("num_experts_per_tok", cfg->i64("top_k_experts", 0));
-            moe_norm_topk = cfg->boolean("norm_topk_prob", mt != "olmoe");
+            moe_norm_topk = cfg->boolean("norm_topk_prob", mt != "olmoe" && mt != "qwen2_moe");
             num_loops = (uint32_t)std::max<int64_t>(1, cfg->i64("num_loops", 1));
             skip_loop_final_norm = cfg->boolean("skip_loop_final_norm", false);
             uint32_t num_dense_layers = (uint32_t)cfg->i64("num_dense_layers", cfg->i64("first_k_dense_replace", 0));
