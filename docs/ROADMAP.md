@@ -68,7 +68,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 |---|---|
 | macOS on Apple Silicon | Everything for Mac. Intel Macs: no ready-made toolchain |
 | Linux, x86-64 or arm64 | Everything for Spark and Blackwell, and all no-GPU jobs |
-| Windows | `V3` and `V9` run in Windows itself. For RTX 50 and the no-GPU jobs, use [Linux inside Windows (WSL)](#windows). A build of the whole program for Windows is being worked on (`X3`) |
+| Windows | `V3` and `V9` run in Windows itself. RTX 50 cards answer chats [in Windows itself](#rtx-50-in-windows-itself) too, but that is new (`X3`). For everything else, use [Linux inside Windows (WSL)](#windows) |
 
 RTX 6000, RTX 5000 and Quadro are names of several cards. Run `nvidia-smi`: only the ones with **Blackwell** in the name can use the CUDA engine here. The rest use Vulkan.
 
@@ -147,7 +147,7 @@ Start with a small model. Large ones come after that works.
 
 ### Windows
 
-For AMD, Intel and older NVIDIA cards, go to [their own steps](#amd-intel-and-older-nvidia-cards): those run in Windows itself. The rest of this part is for RTX 50 cards and the no-GPU jobs.
+For AMD, Intel and older NVIDIA cards, go to [their own steps](#amd-intel-and-older-nvidia-cards): those run in Windows itself. RTX 50 cards can [do the same](#rtx-50-in-windows-itself). This part is the way through Linux, for RTX 50 cards and the no-GPU jobs.
 
 In PowerShell as administrator, then restart and open Ubuntu:
 
@@ -156,6 +156,39 @@ wsl --install -d Ubuntu-24.04
 ```
 
 Inside Ubuntu, run `sudo apt update && sudo apt install -y git curl clang cmake`, then follow [All machines](#all-machines-get-the-code). Your `C:` drive is at `/mnt/c`. RTX 50 owners can go on with the steps above: install the NVIDIA driver in Windows only, and CUDA 13 inside Ubuntu. Nobody has reported that route here yet, so notes on what went wrong are a finished job.
+
+### RTX 50 in Windows itself
+
+New, and tried on one machine so far: Windows 11, an RTX 5070 Ti, CUDA 13.4 and Qwen3-1.7B (Q8_0, 1.8 GB). You need:
+
+- Visual Studio 2022 or newer, or its Build Tools, with "Desktop development with C++" (that brings CMake and Ninja). Tried with the 14.44 compiler.
+- CUDA 13, and Git
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) (`blood-0.0.30-windows-x86_64.zip`) and a [Clang](https://github.com/llvm/llvm-project/releases) archive for Windows, version 18 or newer, each unpacked into a folder of its own. Tried with Clang 23.
+
+Then, in the "x64 Native Tools Command Prompt", with your own two folders in the first line:
+
+```bat
+set PATH=C:\tools\blood\bin;C:\tools\llvm\bin;%PATH%
+set BLOOD_CC=C:\tools\llvm\bin\clang.exe
+set NVCC_APPEND_FLAGS=--use-local-env
+
+git clone https://github.com/jjang-ai/bloodengine.git
+cd bloodengine
+blood build bloodengine.cli.main -o bloodengine.exe
+cmake -G Ninja -S native/cuda -B native/cuda/build -DCMAKE_BUILD_TYPE=Release -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a
+cmake --build native/cuda/build -j 4
+
+bloodengine discover
+native\cuda\build\be_blackwell_verify.exe
+bloodengine serve --model C:\models\model.gguf --max-batch 1 --max-context 4096 --port 8080
+```
+
+What to know:
+
+- **Works:** `discover`, `serve` with chats, streaming, tool calls and JSON answers, and the card's own checks.
+- **The first answer to a question can differ from a repeated one**, because the repeated one comes from the prompt cache. Both are sensible, but the stream step of [`server_test.py`](SERVER-TEST.md) can fail for it when the cache starts empty. With `--prefix-cache off` every step passes.
+- **Not there:** RoCE and io_uring (Linux only), and the image, video and sound programs. The Vulkan engine hasn't been tried with this program on Windows, nor have model folders or models over 4 GB.
+- **46 of 2,726 kernels use stack memory or spill registers** when built with CUDA 13.4. With CUDA 13.0 on Linux none do. The ones traced so far come from CUDA 13.4's compiler: for example, its `__ldg`, now a built-in, lets loops unroll 16 times. CUDA 13.4 on Linux wasn't compared.
 
 ### AMD, Intel and older NVIDIA cards
 
@@ -302,7 +335,7 @@ Good places to make a mark. Open an issue with a short plan first.
 |---|---|---|---|---|
 | X1 | **LoRA adapters for chat models,** chosen per request. Today only the image side loads them. | any GPU | open | Matches merged weights |
 | X2 | **CPU engine** for small models, tests and machines without a graphics card. | any | open | A small GGUF answers on a laptop |
-| X3 | **Windows build of the whole program.** Blood 0.0.30 has an experimental Windows toolchain; the native code uses Linux and Mac system calls. Plan and progress: [162](https://github.com/jjang-ai/bloodengine/issues/162). | any | busy | `discover` runs, then `serve` answers a chat |
+| X3 | **Windows build of the whole program.** `discover`, `serve` and the CUDA engine work on an RTX 5070 Ti ([steps](#rtx-50-in-windows-itself)). Missing: other cards and models, the Vulkan engine, the image, video and sound programs, and no stack use with CUDA 13.4. Plan and progress: [162](https://github.com/jjang-ai/bloodengine/issues/162). | any | busy | `discover` runs, then `serve` answers a chat |
 | X4 | **Speed per watt:** energy per token next to tokens per second. | any GPU | open | [The benchmark](BENCHMARK.md) reports it |
 | X5 | **Tune itself to the machine:** measure once at first start, keep the best settings. | any GPU | open | Never slower than the defaults |
 | X6 | **Sleep and wake:** free the GPU when idle and come back in seconds. An Ollama request with `keep_alive: 0` frees it; doing so by itself after a quiet time is missing. | any GPU | part | Exact answers after wake-up |
