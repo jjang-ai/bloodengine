@@ -43,7 +43,7 @@ struct Qwen4Runtime {
     std::vector<Layer> layers{2};
     struct {
         bool loaded=true, engaged=false, prev_was_chunk=false;
-        unsigned kv_len=0, last_pos=~0u;
+        unsigned kv_len=0, kv_valid_start=0, last_pos=~0u;
         int last_anchor=-1;
         std::vector<Layer> layers{1};
     } mtp;
@@ -172,6 +172,17 @@ def instrument(source):
         guard = source.index("#if defined(__CUDACC__)", source.index(func))
         other = source.index("} else if (e->frontier_kind == 2u", guard)
         end = source.rindex("}", other, source.index("#else", other))
+        source = source[:guard] + "#if 1" + source[source.index("\n", guard):other] + source[end:]
+    # Saved chats in a folder are split: K/V rows, and everything else of the state.
+    func = source.index("static inline bool spark_frontier_supports_kv_delta(")
+    source = source[:func] + source[func:].replace("#if defined(__CUDACC__)", "#if 1", 1)
+    source = re.sub(r"(        case [2-8]u: return e->\w+_rt != nullptr.*\n)", "", source)
+    for func in ("static size_t spark_frontier_kv_delta_bytes(", "static bool spark_copy_frontier_kv_delta(",
+                 "static bool spark_copy_frontier_compact_tail("):
+        guard = source.index("#if defined(__CUDACC__)", source.index(func))
+        other = source.index("} else if (e->frontier_kind == 2u", guard)
+        tail = source.index("    if (cur_off != need", other) if "copy" in func else source.index("    return total;", other)
+        end = source.rindex("    }\n", other, tail)
         source = source[:guard] + "#if 1" + source[source.index("\n", guard):other] + source[end:]
     return source
 
