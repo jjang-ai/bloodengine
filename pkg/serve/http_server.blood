@@ -6130,6 +6130,27 @@ priv fn resolve_live_turn_stops(
     }
 }
 
+priv fn live_turn_stops(state: HttpServerState, parsed: ParsedInferenceRequest, model: str, prompt: str) -> ResolvedStopConfig {
+    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
+    let cfg = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, prompt)
+    if parsed.plain_text && syntax == .HarmonyChannels && !parsed.stop_sequences.contains("<|end|>") {
+        // Plain text shows `<|end|>`, which only ends the thinking; a chat's parser takes it away before the stop words.
+        let stops: Vec<str> = []
+        for s in cfg.stop_strings {
+            if s != "<|end|>" { stops.push(s.clone()) }
+        }
+        cfg.stop_strings = stops
+    }
+    cfg
+}
+
+/// Whether a JSON schema for plain text waits for the end of the thinking that `prompt` has opened.
+priv fn plain_schema_waits(parsed: ParsedInferenceRequest, syntax: ReasoningSyntax, max_tokens: u32, prompt: str) -> bool {
+    if syntax == .Disabled || !parsed.enable_thinking || parsed.reasoning_effort == .None { return false }
+    let mode: ThinkingMode = if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
+    StreamingReasoningParser.new(syntax, parsed.reasoning_effort, mode, max_tokens, prompt, []).state == .InReasoning
+}
+
 priv fn family_has_explicit_native_tool_envelope(family: ChatTemplateFamily) -> bool {
     match family {
         .DeepSeekV2Chat => false,
@@ -7427,7 +7448,7 @@ priv fn execute_live_turn_seeded_with(
 
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
-    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
+    let resolved_stops = live_turn_stops(state, parsed, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -7457,8 +7478,13 @@ priv fn execute_live_turn_seeded_with(
 
     let fsm_opt: Vec<CompiledJsonSchemaFsm> = []
     if parsed.compiled_schema is .Some(schema) {
-        let wait_think = eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
-        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, syntax))
+        let think_syntax = if parsed.plain_text { resolve_server_reasoning_syntax_for_state(state, model) } else { syntax }
+        let wait_think = if parsed.plain_text {
+            plain_schema_waits(parsed, think_syntax, eff_max_tokens, rendered_prompt)
+        } else {
+            eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
+        }
+        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, think_syntax))
     }
 
     let events: Vec<TurnStreamEvent> = []
@@ -12270,7 +12296,7 @@ priv fn try_stream_live_tcp_request(
     }
 
     let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
-    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
+    let resolved_stops = live_turn_stops(state, parsed, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -14973,7 +14999,7 @@ priv fn try_admit_streaming_request_into_batch(
     }
 
     let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
-    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
+    let resolved_stops = live_turn_stops(state, parsed, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
     let eff_max_tokens = match compute_effective_output_budget(eff_ctx, prompt_tokens, parsed, eff_think) {
@@ -14998,8 +15024,13 @@ priv fn try_admit_streaming_request_into_batch(
     }
     let fsm_opt: Vec<CompiledJsonSchemaFsm> = []
     if parsed.compiled_schema is .Some(schema) {
-        let wait_think = eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
-        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, syntax))
+        let think_syntax = if parsed.plain_text { resolve_server_reasoning_syntax_for_state(state, model) } else { syntax }
+        let wait_think = if parsed.plain_text {
+            plain_schema_waits(parsed, think_syntax, eff_max_tokens, rendered_prompt)
+        } else {
+            eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
+        }
+        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, think_syntax))
     }
 
     let slot_flags: u16 = (if parsed.validated_sampling.greedy { bloodengine.runtime.SLOT_FLAG_GREEDY_T0 } else { 0u16 })

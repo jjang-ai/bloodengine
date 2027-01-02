@@ -115,3 +115,57 @@ test "a text completion goes on behind Muse's thinking, also where <|eom|> is li
         assert out.contains("\"text\":\"b") && out.split("\"text\":\"")[1].split("\"")[0].contains("c")
     }
 }
+
+test "a text completion goes on behind gpt-oss's thinking, also where <|end|> is listed as an end sign" {
+    provide { std.sys.MemFs } {
+        let added = ""
+        let id: i32 = 7i32
+        for t in ["<|end|>", "<|return|>", "<|channel|>", "<|message|>", "<|start|>"] {
+            if id > 7i32 { added.push(",") }
+            added.push("{\"id\":${id},\"content\":\"${t}\",\"special\":true}")
+            id += 1i32
+        }
+        let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1,\"b\":2,\"c\":3},\"merges\":[]},\"added_tokens\":[${added}]}"))
+        for asked in [false, true] {
+            let .Ok(tok) = load_tokenizer_json_file("tokenizer.json") else { assert false; return }
+            tok.eos_token_ids = [7i32, 8i32]
+            let st = HttpServerState.new(HttpServerConfig { model_id: "gpt-oss-20b", model_arch: "gpt_oss", prefix_cache_mode: "off" })
+            st.attach_tokenizer(move tok)
+            st.attach_live_engine(2704u64)
+            let at: u64 = 0u64
+            let stop = if asked { ",\"stop\":[\"<|end|>\"]" } else { "" }
+            let req = make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"a\",\"max_tokens\":9${stop}}", [], true)
+            let res = dispatch_http_request_with(mut st, req, |cmd| {
+                let ids: [i32] = [2i32, 7i32, 3i32, 8i32]
+                match cmd {
+                    .Prefill { .. } => {
+                        at = 1u64
+                        .Prefill { res: LivePrefillResult { ok: true, first_token: ids[0], stats: LiveStepTelemetry.zero() } }
+                    },
+                    .Decode { .. } => {
+                        let t = if at < ids.len() { ids[at] } else { 8i32 }
+                        at += 1u64
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [t], stats: LiveStepTelemetry.zero() } }
+                    },
+                    other => writes_text(other, "-", mut at),
+                }
+            })
+            let out = std.text.from_utf8_lossy(res.body)
+            assert res.status == 200u16
+            // A stop word the client asked for still ends the text.
+            assert out.split("\"text\":\"")[1].split("\"")[0].contains("c") == !asked
+        }
+    }
+}
+
+test "a JSON schema for a text completion waits for the end of the thinking the prompt has opened" {
+    provide { std.sys.Net.Live } {
+        let schema = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"],\"additionalProperties\":false}}}"
+        let written = "why</think>{\"x\":1}"
+        for streamed in [false, true] {
+            let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"hi<think>\",\"max_tokens\":${written.len()},\"stream\":${streamed},${schema}}"
+            // The quotes of the JSON are escaped in the reply, and `reply_text` cuts at the first of each piece.
+            assert reply_text("/v1/completions", body, written, streamed)?.starts_with("why</think>{")
+        }
+    }
+}
