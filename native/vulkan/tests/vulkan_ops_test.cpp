@@ -5,6 +5,7 @@
  */
 #include "dense_model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -490,6 +491,35 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
     t.clear();
 }
 
+/* The router against a plain sort: the same experts in the same order, and their share of the softmax. */
+static void expert_choose(Bench& t, uint32_t M, uint32_t E, uint32_t chosen, uint32_t norm, bool ties) {
+    auto logits = noise(size_t(M) * E, 6.0);
+    if (ties) for (float& v : logits) v = std::floor(v); /* few values, so the lower expert has to win often */
+    const Buf bl = t.in(logits), bi = t.out(size_t(M) * chosen * 4), bw = t.out(size_t(M) * chosen * 4);
+    const uint32_t pc[4] = {M, E, chosen, norm};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_EXPERT_CHOOSE, {&bl, &bi, &bw}, pc, sizeof(pc), M); });
+    std::vector<double> want_w;
+    std::vector<uint32_t> want_ids, order(E);
+    for (uint32_t m = 0; m < M; ++m) {
+        const float* x = logits.data() + size_t(m) * E;
+        for (uint32_t e = 0; e < E; ++e) order[e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return x[a] > x[b]; });
+        double total = 0.0;
+        for (uint32_t e = 0; e < (norm ? chosen : E); ++e) total += std::exp(double(x[order[e]]) - x[order[0]]);
+        for (uint32_t c = 0; c < chosen; ++c) {
+            want_ids.push_back(order[c]);
+            want_w.push_back(std::exp(double(x[order[c]]) - x[order[0]]) / total);
+        }
+    }
+    const auto raw = t.read(bi, want_ids.size());
+    const std::string name = "router " + std::to_string(chosen) + " of " + std::to_string(E) + (norm ? " norm" : "") + (ties ? " ties" : "");
+    const bool same = std::memcmp(raw.data(), want_ids.data(), want_ids.size() * 4) == 0;
+    if (!same) ++g_failed;
+    std::printf("%s %-34s %s\n", same ? "ok  " : "FAIL", (name + " experts").c_str(), same ? "the same" : "differ");
+    check(name + " weights", t.read(bw, want_w.size()), want_w, 1e-6);
+    t.clear();
+}
+
 /* Direct VK_KHR_cooperative_matrix (F16*F16+F32) check against FP64: exercises interior direct coopMatStore (M=64, N=64, y_scale=1), sC_tail edge/scaled tiles, all 5 weight formats, BF16/FP16/FP32 affine scale formats, and non-zero row0/y_stride part splits. */
 static void coopmat_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t M, uint32_t N, uint32_t K, uint32_t gs, float y_scale, uint32_t sb_fmt = FMT_BF16, uint32_t row0 = 0, uint32_t y_stride = 0) {
     if (!t.ctx.coopmat_ready) return;
@@ -660,6 +690,15 @@ int main() {
         expert_linear(t, FMT_AFFINE, 8, FMT_F16,  3, 5, 2, 13, 192, 16, true);
         expert_linear(t, FMT_AFFINE, 8, FMT_F32,  2, 5, 2, 18, 192, 32, false);
         expert_linear(t, FMT_FP8,    0, FMT_F32,  2, 4, 2, 13, 136,  0, true);  /* FP8 fallback */
+        for (const uint32_t norm : {0u, 1u}) {
+            for (const bool ties : {false, true}) {
+                expert_choose(t, 1, 128, 8, norm, ties);
+                expert_choose(t, 5, 256, 8, norm, ties);
+                expert_choose(t, 2, 11, 3, norm, ties);     /* fewer experts than invocations */
+                expert_choose(t, 3, 100, 100, norm, ties);  /* all of them */
+                expert_choose(t, 2, 4096, 128, norm, ties); /* the most the shader allows */
+            }
+        }
         attention(t, 4, 2, 16, 0, 0);
         attention(t, 3, 1, 62, 1023, 0);
         attention(t, 2, 2, 128, 2100, 0);
