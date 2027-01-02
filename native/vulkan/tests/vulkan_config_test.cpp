@@ -5,6 +5,7 @@
  */
 #include "bloodengine_engine_abi.h"
 #include "dense_model.h"
+#include "qwen4_model.h"
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,13 @@ DenseModel::DenseModel(const std::string&, uint32_t, uint32_t)
     : ctx_((++construction_attempts, throw std::runtime_error("expected no-GPU construction sentinel"), false)) {}
 DenseModel::~DenseModel() {}
 void DenseModel::step(const int32_t*, const uint32_t*, uint32_t, const Group*, uint32_t, uint32_t, bool) {
+    throw std::runtime_error("unexpected step");
+}
+Qwen4Model::Qwen4Model(const std::string&, uint32_t)
+    : ctx_((++construction_attempts, throw std::runtime_error("expected no-GPU construction sentinel"), false)) {}
+Qwen4Model::~Qwen4Model() {}
+void Qwen4Model::reset_state() {}
+void Qwen4Model::step(const int32_t*, uint32_t, uint32_t, bool) {
     throw std::runtime_error("unexpected step");
 }
 }
