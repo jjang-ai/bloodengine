@@ -15325,7 +15325,8 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         if n == 0u64 {
                             peer_closed = true
                         } else {
-                            srv.peers[i].last_activity_ns = now_ns
+                            // Not `now_ns`: a long request earlier in this pass is no silence of this client.
+                            srv.peers[i].last_activity_ns = std.perf.now_ns()
                             work += 1u32
                         }
                     },
