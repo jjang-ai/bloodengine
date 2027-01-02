@@ -161,6 +161,24 @@ class QualityUnitTest(unittest.TestCase):
         good_py3 = good.replace("```python\n", "```python3\n", 1)
         self.assertEqual(quality_test.verify_coding_merge_intervals(good_py3), (True, ""))
 
+        good_iter = (
+            "```python\ndef merge_intervals(intervals):\n"
+            "    it = iter(sorted(intervals))\n"
+            "    first = next(it, None)\n"
+            "    if first is None:\n        return []\n"
+            "    out = [[first[0], first[1]]]\n"
+            "    for s, e in it:\n"
+            "        if s <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], e)\n"
+            "        else:\n            out.append([s, e])\n"
+            "    return out\n```"
+        )
+        self.assertEqual(quality_test.verify_coding_merge_intervals(good_iter), (True, ""))
+
+        deep_unary = "```python\ndef merge_intervals(intervals):\n    return " + ("+" * 6000) + "0\n```"
+        ok_deep, err_deep = quality_test.verify_coding_merge_intervals(deep_unary)
+        self.assertFalse(ok_deep)
+        self.assertTrue(err_deep)
+
         bad_logic = "```python\ndef merge_intervals(intervals):\n    return intervals\n```"
         ok, err = quality_test.verify_coding_merge_intervals(bad_logic)
         self.assertFalse(ok)

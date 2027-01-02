@@ -116,12 +116,13 @@ _apply_limits()
 _CODE = {code_repr}
 _NS = {{"__builtins__": {{
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-    "enumerate": enumerate, "filter": filter, "float": float, "int": int,
-    "isinstance": isinstance, "len": len, "list": list, "map": map,
-    "max": max, "min": min, "range": range, "reversed": reversed,
-    "set": set, "sorted": sorted, "str": str, "sum": sum, "tuple": tuple,
-    "zip": zip, "ValueError": ValueError, "TypeError": TypeError,
-    "IndexError": IndexError, "KeyError": KeyError,
+    "divmod": divmod, "enumerate": enumerate, "filter": filter, "float": float,
+    "int": int, "isinstance": isinstance, "iter": iter, "len": len,
+    "list": list, "map": map, "max": max, "min": min, "next": next,
+    "pow": pow, "range": range, "reversed": reversed, "round": round,
+    "set": set, "slice": slice, "sorted": sorted, "str": str, "sum": sum,
+    "tuple": tuple, "zip": zip, "IndexError": IndexError, "KeyError": KeyError,
+    "StopIteration": StopIteration, "TypeError": TypeError, "ValueError": ValueError,
 }}}}
 exec(compile(_CODE, "<candidate>", "exec"), _NS, _NS)
 _fn = _NS.get("merge_intervals")
@@ -237,6 +238,8 @@ def check_code_ast(code):
         tree = ast.parse(code)
     except SyntaxError as exc:
         return False, f"Python syntax error: {exc.msg}"
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return False, f"Python parse error: {type(exc).__name__}"
 
     has_target = False
     for stmt in tree.body:
