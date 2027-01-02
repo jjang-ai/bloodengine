@@ -164,6 +164,60 @@ static void linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t M, uint32_t N
     t.clear();
 }
 
+/* Verify that the specialized M=1 decode pipeline and M=4 prefill pipeline produce bit-exact outputs
+ * for both row 0 (full 4-token tile) and row 4 (1-token tail running alone in the M=4 pipeline). */
+static void splitk_m1_m4_parity(Bench& t, uint32_t fmt, uint32_t bits, uint32_t N, uint32_t K, uint32_t gs) {
+    const uint32_t M5 = 5;
+    const auto x = noise(size_t(M5) * K);
+    std::vector<uint32_t> packed;
+    std::vector<uint16_t> half, s, b;
+    Matrix m;
+    m.N = N; m.K = K; m.fmt = fmt; m.bits = bits;
+    size_t row_bytes = 0;
+    if (fmt == FMT_AFFINE) {
+        m.gs = gs; m.gpr = K / gs; m.wpr = K * bits / 32; m.sb_fmt = FMT_BF16;
+        packed.assign(size_t(N) * m.wpr, 0);
+        for (uint32_t i = 0; i < N * m.gpr; ++i) { s.push_back(to_bf16(float(rnd() * 0.1))); b.push_back(to_bf16(float(rnd()))); }
+        for (uint32_t n = 0; n < N; ++n) for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t q = uint32_t((rnd() + 1.0) * (1u << (bits - 1))) & ((1u << bits) - 1u), bit = k * bits, at = n * m.wpr + bit / 32;
+            packed[at] |= q << (bit % 32);
+            if (bit % 32 + bits > 32) packed[at + 1] |= q >> (32 - bit % 32);
+        }
+        row_bytes = m.wpr * 4;
+    } else {
+        const auto full = noise(size_t(N) * K);
+        for (size_t i = 0; i < full.size(); ++i) {
+            if (fmt == FMT_BF16) half.push_back(to_bf16(full[i]));
+            else {
+                const uint32_t f = uint32_t((full[i] + 1.0f) * 511.0f), sign = i & 1, sub = i % 7 == 0;
+                half.push_back(uint16_t(sign << 15 | (sub ? 0u : 14u << 10) | f));
+            }
+        }
+        row_bytes = K * 2;
+    }
+    const uint8_t* src = fmt == FMT_AFFINE ? reinterpret_cast<uint8_t*>(packed.data()) : reinterpret_cast<uint8_t*>(half.data());
+    Matrix::Part p;
+    p.row0 = 0; p.rows = N;
+    p.w = t.in(std::vector<uint8_t>(src, src + size_t(N) * row_bytes));
+    if (fmt == FMT_AFFINE) { p.s = t.in(s); p.b = t.in(b); }
+    m.parts.push_back(p);
+    const Buf bx = t.in(x), by1_r0 = t.out(size_t(N) * 4), by1_r4 = t.out(size_t(N) * 4), by5 = t.out(size_t(M5) * N * 4);
+    t.run([&](auto cb, auto pool) { record_linear(t.ctx, cb, pool, m, bx, by1_r0, 1, 0); });
+    t.run([&](auto cb, auto pool) { record_linear(t.ctx, cb, pool, m, bx, by1_r4, 1, 4); });
+    t.run([&](auto cb, auto pool) { record_linear(t.ctx, cb, pool, m, bx, by5, M5, 0); });
+    const auto got1_r0 = t.read(by1_r0, N), got1_r4 = t.read(by1_r4, N), got5 = t.read(by5, size_t(M5) * N);
+    uint32_t diffs_r0 = 0, diffs_r4 = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        if (std::memcmp(&got1_r0[i], &got5[i], sizeof(float)) != 0) ++diffs_r0;
+        if (std::memcmp(&got1_r4[i], &got5[size_t(4) * N + i], sizeof(float)) != 0) ++diffs_r4;
+    }
+    const char* names[] = {"bf16", "fp16", "fp32", "affine", "fp8"};
+    const std::string label = std::string("splitk m1/m4 parity ") + names[fmt] + (bits ? std::to_string(bits) : "");
+    if (diffs_r0 == 0 && diffs_r4 == 0) std::printf("ok   %-34s bit-exact row0+row4 (%u floats each)\n", label.c_str(), N);
+    else { std::printf("FAIL %-34s row0=%u row4=%u of %u floats differ\n", label.c_str(), diffs_r0, diffs_r4, N); ++g_failed; }
+    t.clear();
+}
+
 /* Two chats in one step: rotate, write both caches, then attend with and without a window. */
 static void attention(Bench& t, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t start, uint32_t window) {
     const uint32_t M = 3, seq = start + M, half = Hd / 2;
@@ -646,6 +700,13 @@ int main() {
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
         linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */
         for (const uint32_t bits : {2u, 3u, 4u, 5u, 6u, 8u}) linear(t, FMT_AFFINE, bits, 2, 67, 192, bits == 5 ? 32 : 64);
+        if (!t.ctx.coopmat_ready || env_u64("BE_VULKAN_COOPMAT_MIN_M", 16) > 5) {
+            splitk_m1_m4_parity(t, FMT_BF16,   0, 67, 136,  0);
+            splitk_m1_m4_parity(t, FMT_F16,    0, 67, 136,  0);
+            splitk_m1_m4_parity(t, FMT_AFFINE, 4, 67, 192, 32);
+            splitk_m1_m4_parity(t, FMT_AFFINE, 6, 67, 192, 16);
+            splitk_m1_m4_parity(t, FMT_AFFINE, 8, 67, 192, 32);
+        }
         /* Direct expert_linear checks: odd output widths (rem 1/2/3), both x_per_choice modes, mid-expert parts, all splitk & fallback formats. */
         expert_linear(t, FMT_BF16,   0, FMT_BF16, 3, 5, 2, 67, 136,  0, false);
         expert_linear(t, FMT_BF16,   0, FMT_BF16, 3, 5, 2, 13, 136,  0, true);

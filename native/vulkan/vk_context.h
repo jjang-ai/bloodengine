@@ -65,7 +65,14 @@ struct Buf {
 };
 
 enum PipeId : uint32_t {
-    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_LINEAR, PIPE_LINEAR_WIDE,
+    PIPE_LINEAR_SPLITK,
+    PIPE_LINEAR_SPLITK_BF16_M1, PIPE_LINEAR_SPLITK_BF16_M4,
+    PIPE_LINEAR_SPLITK_FP16_M1, PIPE_LINEAR_SPLITK_FP16_M4,
+    PIPE_LINEAR_SPLITK_Q4_M1, PIPE_LINEAR_SPLITK_Q4_M4,
+    PIPE_LINEAR_SPLITK_Q6_M1, PIPE_LINEAR_SPLITK_Q6_M4,
+    PIPE_LINEAR_SPLITK_Q8_M1, PIPE_LINEAR_SPLITK_Q8_M4,
+    PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16, PIPE_SDPA_PARTS, PIPE_SDPA_PARTS_F16, PIPE_SDPA_JOIN,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
     PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_LINEAR_SPLITK, PIPE_EXPERT_ADD,
@@ -263,6 +270,29 @@ public:
     void copy(VkCommandBuffer cb, const Buf& src, const Buf& dst, VkDeviceSize bytes) {
         const VkBufferCopy c{0, 0, bytes};
         vkCmdCopyBuffer(cb, src.buf, dst.buf, 1, &c);
+    }
+
+    void ensure_splitk_pipe(PipeId id) {
+        if (pipes_[id].pipe != VK_NULL_HANDLE) return;
+        uint32_t max_tm = 4u, kind = 0u;
+        switch (id) {
+            case PIPE_LINEAR_SPLITK:         max_tm = 4u; kind = 0u; break;
+            case PIPE_LINEAR_SPLITK_BF16_M1: max_tm = 1u; kind = 1u; break;
+            case PIPE_LINEAR_SPLITK_BF16_M4: max_tm = 4u; kind = 1u; break;
+            case PIPE_LINEAR_SPLITK_FP16_M1: max_tm = 1u; kind = 2u; break;
+            case PIPE_LINEAR_SPLITK_FP16_M4: max_tm = 4u; kind = 2u; break;
+            case PIPE_LINEAR_SPLITK_Q4_M1:   max_tm = 1u; kind = 3u; break;
+            case PIPE_LINEAR_SPLITK_Q4_M4:   max_tm = 4u; kind = 3u; break;
+            case PIPE_LINEAR_SPLITK_Q6_M1:   max_tm = 1u; kind = 4u; break;
+            case PIPE_LINEAR_SPLITK_Q6_M4:   max_tm = 4u; kind = 4u; break;
+            case PIPE_LINEAR_SPLITK_Q8_M1:   max_tm = 1u; kind = 5u; break;
+            case PIPE_LINEAR_SPLITK_Q8_M4:   max_tm = 4u; kind = 5u; break;
+            default: return;
+        }
+        const uint32_t vals[2] = {max_tm, kind};
+        const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+        const VkSpecializationInfo sp{2, entries, sizeof(vals), vals};
+        make_pipe(id, spv::k_linear_splitk, sizeof(spv::k_linear_splitk), 5, 52, &sp);
     }
 
     void dispatch(VkCommandBuffer cb, VkDescriptorPool pool, PipeId id, std::initializer_list<const Buf*> bufs,
@@ -615,7 +645,7 @@ private:
 #define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
         PIPE(PIPE_LINEAR, linear, 5, 52);
         PIPE(PIPE_LINEAR_WIDE, linear_wide, 5, 52);
-        PIPE(PIPE_LINEAR_SPLITK, linear_splitk, 5, 52);
+        /* Specialized linear_splitk pipelines are compiled lazily on first use in ensure_splitk_pipe(). */
         if (want_cm) {
             cm_m = picked_m; cm_n = picked_n; cm_k = picked_k; cm_sg = picked_sg;
             const uint32_t spec_vals[4] = {cm_m, cm_n, cm_k, cm_sg};

@@ -79,6 +79,18 @@ bool coopmat_reads(const Context& ctx, const Matrix& m, uint32_t M) {
     return false;
 }
 
+PipeId splitk_pipe(const Matrix& m, uint32_t M) {
+    const bool m1 = (M == 1u);
+    if (m.fmt == FMT_BF16) return m1 ? PIPE_LINEAR_SPLITK_BF16_M1 : PIPE_LINEAR_SPLITK_BF16_M4;
+    if (m.fmt == FMT_F16)  return m1 ? PIPE_LINEAR_SPLITK_FP16_M1 : PIPE_LINEAR_SPLITK_FP16_M4;
+    if (m.fmt == FMT_AFFINE) {
+        if (m.bits == 4) return m1 ? PIPE_LINEAR_SPLITK_Q4_M1 : PIPE_LINEAR_SPLITK_Q4_M4;
+        if (m.bits == 6) return m1 ? PIPE_LINEAR_SPLITK_Q6_M1 : PIPE_LINEAR_SPLITK_Q6_M4;
+        if (m.bits == 8) return m1 ? PIPE_LINEAR_SPLITK_Q8_M1 : PIPE_LINEAR_SPLITK_Q8_M4;
+    }
+    return PIPE_LINEAR_SPLITK;
+}
+
 } // namespace
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
@@ -97,7 +109,9 @@ void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, cons
         if (use_cm && gx_cm <= ctx.max_groups_x()) {
             ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_cm, (M + 63u) / 64u);
         } else if (splitk && gx_sk <= ctx.max_groups_x()) {
-            ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
+            const PipeId sk = splitk_pipe(m, M);
+            ctx.ensure_splitk_pipe(sk);
+            ctx.dispatch(cb, pool, sk, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
         } else {
             ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
         }
