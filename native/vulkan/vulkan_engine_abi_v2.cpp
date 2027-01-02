@@ -122,7 +122,7 @@ void feed(be_engine_v2_s& e, Session& s, const int32_t* tok, uint32_t n, bool wa
     DenseModel& m = *e.model;
     std::vector<uint32_t> pos(m.max_rows());
     for (uint32_t done = 0; done < n;) {
-        const uint32_t rows = std::min(m.max_rows(), n - done);
+        const uint32_t rows = std::min(m.prompt_rows(), n - done);
         const uint32_t start = static_cast<uint32_t>(s.tokens.size());
         for (uint32_t i = 0; i < rows; ++i) pos[i] = start + i;
         const DenseModel::Group g{s.slot, 0, rows};

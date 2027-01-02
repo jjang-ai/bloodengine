@@ -35,7 +35,7 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 |---|---|
 | `BE_VULKAN_DEVICE=N` | use device N of `discover` |
 | `BE_VULKAN_CPU_ONLY=1` | software drivers only |
-| `BE_PREFILL_CHUNK=N` | prompt tokens per step, 256 by default |
+| `BE_PREFILL_CHUNK=N` | prompt tokens per step; without it the engine starts at 32 and goes up to 256 as the measured time allows |
 | `BE_VULKAN_KV_FP16=1` | FP16 chat memory |
 | `BE_VULKAN_PLAIN=1` | only the plain shaders, to compare speed or results |
 | `BE_VULKAN_VERBOSE=1` | print how many steps were replayed |
