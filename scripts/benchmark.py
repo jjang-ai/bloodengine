@@ -9,10 +9,11 @@ What it does:
      (plus `--max-context` sized to the suite, and any `--serve-args`).
   2. Waits for /health, then runs a fixed prompt suite over the
      OpenAI-compatible /v1/chat/completions SSE endpoint.
-  3. Each request gets a unique `[bench ...]` nonce prefix so the prefix cache
-     always misses — every rep measures a cold prefill.
-  4. Reports per-test medians of prompt tokens, TTFT, prefill tok/s and
-     decode tok/s, plus a header block (machine, OS, git commit, binary,
+  3. Each request gets a unique `[bench ...]` nonce prefix so it cannot
+     reuse the entire prompt; fixed chat-template tokens may still be cached.
+  4. Reports per-test medians of client-visible TTFT, total wall time,
+     end-to-end output tokens/s, and server-reported prefill/decode rates
+     where available, plus a header block (machine, OS, git commit, binary,
      model, serve flags, date, reps, tier).
 
 Usage:
@@ -34,6 +35,7 @@ Licensed under the MIT License.
 
 import argparse
 import json
+import math
 import os
 import platform
 import shlex
@@ -221,6 +223,83 @@ def tokenize(base, text):
                      {"model": MODEL_ID, "prompt": text}, timeout=300)["count"]
 
 
+def token_count(value):
+    """Reject bools, floats and negative values in token accounting."""
+    return value if type(value) is int and 0 <= value <= 0xffffffff else None
+
+
+def positive_ms(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        return value if math.isfinite(value) and value > 0 else None
+    except OverflowError:
+        return None
+
+
+def phase_rate(count, duration_ms):
+    if not count or duration_ms is None:
+        return None
+    rate = count * 1000 / duration_ms
+    return rate if math.isfinite(rate) else None
+
+
+def server_rates(usage, timings, wall_s):
+    """Rates from engine durations, never from the spacing of SSE frames.
+
+    The OpenAiTimings contract is prompt_n = prompt_tokens - cache_n and
+    predicted_n = completion_tokens. The server may omit timings (or emit
+    zero durations for an unavailable phase), so missing values stay None.
+    Reject inconsistent counts/over-wall durations rather than borrowing
+    unrelated client timings. A client stopwatch can measure delivery and
+    total time, not phase boundaries in a buffered response.
+    """
+    if timings is None:
+        return None, None, None, "absent"
+    if not isinstance(timings, dict):
+        return None, None, None, "invalid_metadata"
+    pt = token_count(usage.get("prompt_tokens"))
+    ct = token_count(usage.get("completion_tokens"))
+    cached = token_count(timings.get("cache_n"))
+    pn = token_count(timings.get("prompt_n"))
+    dn = token_count(timings.get("predicted_n"))
+    pm = positive_ms(timings.get("prompt_ms"))
+    dm = positive_ms(timings.get("predicted_ms"))
+    details = usage.get("prompt_tokens_details")
+    # Details are optional; an explicitly supplied cached_tokens must be
+    # a valid count, rather than being silently treated as missing.
+    has_usage_cached = isinstance(details, dict) and "cached_tokens" in details
+    usage_cached = (token_count(details["cached_tokens"]) if has_usage_cached else None)
+    if (None in (pt, ct, cached, pn, dn) or pn + cached != pt or dn != ct
+            or (has_usage_cached and (usage_cached is None or usage_cached != cached))):
+        return None, None, None, "invalid_counts"
+    # Allow small stopwatch/scheduling differences, but reject phase times
+    # materially larger than the whole client-observed request.
+    wall_ms = wall_s * 1000
+    if (pm or 0) + (dm or 0) > wall_ms + max(5.0, wall_ms * 0.05):
+        return None, None, cached, "invalid_duration"
+    pf = phase_rate(pn, pm)
+    dec = phase_rate(dn, dm)
+    status = "valid" if pf is not None and dec is not None else "partial"
+    return pf, dec, cached, status
+
+
+def delivery_state(ct, chunks, ttft_s, span_s, wall_s):
+    """Describe the observed delivery, not the cause of transport batching."""
+    if not chunks:
+        return "no_content"
+    if ct <= 1:
+        return "single_token"
+    if chunks == 1:
+        return "single_frame"
+    # Heuristic, not a hardware speed limit: nearly all elapsed time before
+    # the first content and nearly all subsequent content arriving at once.
+    if (ct >= 8 and wall_s > 0 and ttft_s is not None and span_s is not None
+            and ttft_s >= 0.9 * wall_s and span_s <= 0.1 * wall_s):
+        return "buffered_looking"
+    return "multi_frame"
+
+
 def chat(base, prompt, max_tokens, request_timeout):
     body = {"model": MODEL_ID,
             "messages": [{"role": "user", "content": prompt}],
@@ -232,7 +311,9 @@ def chat(base, prompt, max_tokens, request_timeout):
                                  headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     first = last = None
-    usage = None
+    content_frames = 0
+    usage = timings = None
+    completed = False
     with urllib.request.urlopen(req, timeout=request_timeout) as resp:
         for line in resp:
             line = line.strip()
@@ -240,11 +321,14 @@ def chat(base, prompt, max_tokens, request_timeout):
                 continue
             payload = line[5:].strip()
             if payload == b"[DONE]":
+                completed = True
                 break
             try:
                 j = json.loads(payload)
             except ValueError:
                 continue
+            if j.get("error"):
+                raise RuntimeError("stream returned an error: %s" % j["error"])
             ch = (j.get("choices") or [{}])[0]
             d = ch.get("delta") or {}
             if d.get("content") or d.get("reasoning_content"):
@@ -252,20 +336,29 @@ def chat(base, prompt, max_tokens, request_timeout):
                 if first is None:
                     first = now
                 last = now
+                content_frames += 1
             if j.get("usage"):
                 usage = j["usage"]
-    if usage is None:
+                # OpenAI-compatible timings belong to the same usage chunk.
+                timings = j.get("timings")
+    wall_s = time.perf_counter() - t0
+    if not completed:
+        raise RuntimeError("stream ended without [DONE]")
+    if not isinstance(usage, dict):
         raise RuntimeError("stream ended without usage data")
-    ttft = (first - t0) if first is not None else None
-    pt = usage.get("prompt_tokens") or 0
-    ct = usage.get("completion_tokens") or 0
-    # (ct - 1) intervals between ct generated tokens
-    dec = ((ct - 1) / (last - first)) if (first is not None
-                                        and last is not None
-                                        and last > first
-                                        and ct > 1) else None
-    pf = (pt / ttft) if (ttft and pt) else None
-    return {"prompt_tok": pt, "compl_tok": ct, "ttft_s": ttft,
+    pt = token_count(usage.get("prompt_tokens"))
+    ct = token_count(usage.get("completion_tokens"))
+    if pt is None or ct is None:
+        raise RuntimeError("stream returned invalid usage token counts")
+    ttft_s = (first - t0) if first is not None else None
+    span_s = (last - first) if first is not None else None
+    pf, dec, cached, timing_status = server_rates(usage, timings, wall_s)
+    return {"prompt_tok": pt, "compl_tok": ct, "ttft_s": ttft_s,
+            "wall_s": wall_s,
+            "completion_e2e_tps": ct / wall_s if wall_s > 0 else None,
+            "stream_span_s": span_s, "content_frames": content_frames,
+            "delivery": delivery_state(ct, content_frames, ttft_s, span_s, wall_s),
+            "server_timing_status": timing_status, "cached_tok": cached,
             "prefill_tps": pf, "decode_tps": dec}
 
 
@@ -358,6 +451,7 @@ def main():
         "serve_args": shorten(" ".join(serve_tail[1:])),
         "tier": args.tier,
         "reps": args.reps,
+        "timing_basis": "client TTFT/wall; server prefill/decode (null if unavailable)",
     }
 
     results = []
@@ -392,11 +486,13 @@ def main():
                     r = chat(srv.base, prompt, max_tokens,
                              args.request_timeout)
                     reps.append(r)
-                    log("  %-12s rep%d  pt=%-6d ct=%-4d ttft=%7.2fs "
-                        "prefill=%7.1f t/s decode=%6.1f t/s"
+                    log("  %-12s rep%d  pt=%-6d ct=%-4d ttft=%ss wall=%ss "
+                        "e2e=%s t/s prefill=%s t/s decode=%s t/s [%s; %s]"
                         % (name, rep, r["prompt_tok"], r["compl_tok"],
-                           r["ttft_s"] or -1, r["prefill_tps"] or -1,
-                           r["decode_tps"] or -1))
+                           fmt(r["ttft_s"], 3), fmt(r["wall_s"], 3),
+                           fmt(r["completion_e2e_tps"]), fmt(r["prefill_tps"]),
+                           fmt(r["decode_tps"]), r["delivery"],
+                           r["server_timing_status"]))
                 except Exception as e:
                     errors += 1
                     log("  %-12s rep%d  ERROR: %s" % (name, rep, e))
@@ -407,6 +503,20 @@ def main():
                 "prompt_tok": median_or_none([r["prompt_tok"] for r in reps]),
                 "compl_tok": median_or_none([r["compl_tok"] for r in reps]),
                 "ttft_s": median_or_none([r["ttft_s"] for r in reps]),
+                "wall_s": median_or_none([r["wall_s"] for r in reps]),
+                "completion_e2e_tps": median_or_none([r["completion_e2e_tps"] for r in reps]),
+                "stream_span_s": median_or_none([r["stream_span_s"] for r in reps]),
+                "content_frames": median_or_none([r["content_frames"] for r in reps]),
+                "server_timing_status_counts": {
+                    status: sum(r["server_timing_status"] == status for r in reps)
+                    for status in sorted({r["server_timing_status"] for r in reps})
+                },
+                "cached_tok": median_or_none([r["cached_tok"] for r in reps]),
+                "buffered_reps": sum(r["delivery"] in ("buffered_looking", "single_frame")
+                                     for r in reps),
+                "prefill_timing_reps": sum(r["prefill_tps"] is not None for r in reps),
+                "decode_timing_reps": sum(r["decode_tps"] is not None for r in reps)
+                                      if show_decode else 0,
                 "prefill_tps": median_or_none([r["prefill_tps"] for r in reps]),
                 "decode_tps": (median_or_none([r["decode_tps"] for r in reps])
                                if show_decode else None),
@@ -419,22 +529,27 @@ def main():
     else:
         out("\n" + "=" * 72)
         out("BloodEngine benchmark — T6")
-        out("=" * 72)
+        out("=" * 100)
         for k in ("machine", "repo_commit", "binary", "model",
-                  "serve_args", "date_utc", "tier", "reps"):
+                  "serve_args", "date_utc", "tier", "reps", "timing_basis"):
             v = header[k]
             if k == "machine":
                 v = ", ".join("%s=%s" % (kk, vv) for kk, vv in sorted(v.items()))
             out("%-14s %s" % (k + ":", v))
-        out("-" * 72)
-        out("%-13s %4s %9s %9s %11s %11s" %
-            ("test", "reps", "prompt", "ttft_s", "prefill_t/s", "decode_t/s"))
+        out("-" * 100)
+        out("%-13s %4s %7s %8s %8s %9s %10s %10s %5s %5s" %
+            ("test", "reps", "prompt", "ttft_s", "wall_s", "e2e_t/s",
+             "prefill_t/s", "decode_t/s", "p/d", "burst"))
         for r in results:
-            out("%-13s %4d %9s %9s %11s %11s" %
+            out("%-13s %4d %7s %8s %8s %9s %10s %10s %5s %5d" %
                 (r["test"], r["reps"], fmt(r["prompt_tok"], 0),
-                 fmt(r["ttft_s"], 2), fmt(r["prefill_tps"], 1),
-                 fmt(r["decode_tps"], 1)))
-        out("=" * 72)
+                 fmt(r["ttft_s"], 3), fmt(r["wall_s"], 3),
+                 fmt(r["completion_e2e_tps"]), fmt(r["prefill_tps"]),
+                 fmt(r["decode_tps"]),
+                 "%d/%d" % (r["prefill_timing_reps"], r["decode_timing_reps"]),
+                 r["buffered_reps"]))
+        out("p/d: reps with server phase timings; burst: single-frame or buffered-looking reps.")
+        out("=" * 100)
         if errors:
             log("%d rep(s) errored — see %s" % (errors, log_path))
     return 2 if errors else 0

@@ -33,8 +33,30 @@ header block plus a median table.
   `--max-batch 1` so small machines don't exhaust memory); no manual server
   needed. Serve logs go to the system temp dir as
   `bloodengine-bench-serve.log` (`$TMPDIR` on macOS).
-- Every request carries a unique nonce prefix, so the prefix cache always
-  misses and each rep measures a cold prefill.
+- Each request has a unique nonce prefix, preventing reuse of the entire
+  prompt. Fixed chat-template tokens can still be cached; `cached_tok`
+  in JSON reports the median server-reported cached token count.
+- `ttft_s` measures time until the client receives its first content or
+  reasoning SSE delta, not necessarily engine prefill. `wall_s` measures
+  request start through the completed SSE turn; `completion_e2e_tps` is
+  usage completion tokens divided by that wall time (includes prefill).
+- `prefill_tps` and `decode_tps` now come only from validated server
+  phase durations in the final SSE usage chunk. Prefill counts uncached
+  prompt tokens; decode counts reported completion tokens. Missing, zero
+  or inconsistent timings result in an unavailable phase rate (`null`
+  in JSON, `-` in the table), not an estimate from frame arrival spacing.
+  The per-phase medians show how many reps had timings (`p/d` column;
+  `prefill_timing_reps` and `decode_timing_reps` in JSON). Short prefill
+  probes suppress decode rates as before.
+- `burst` counts multi-token reps delivered in a single content frame or
+  with a buffered-looking stream (at least eight completion tokens, first
+  content after 90% of wall time, content span at most 10% of wall time).
+  This is a delivery heuristic, not proof of where buffering occurred.
+  A server may complete inference and then send dozens of frames together;
+  calculating (tokens - 1) / (last frame - first frame) can produce impossible
+  rates. `stream_span_s`, `content_frames`, and `server_timing_status_counts`
+  are retained in JSON for diagnostics. Compare the new server-derived
+  phase rates only with other reports using the same timing basis.
 - The printed `repo_commit` is the git HEAD of the checkout containing the
   script — it identifies the source tree, not necessarily the exact binary
   build; `+dirty` marks uncommitted changes to tracked files.
@@ -49,4 +71,5 @@ header block plus a median table.
 - Serve is launched with the repo root as working directory so the native
   engine library is found; for non-standard installs pass e.g.
   `--serve-args "--engine-lib /path/to/libbloodengine_metal.dylib"`.
-- Python 3.9+, standard library only.
+- Python 3.9+, standard library only. Host-only regression tests:
+  `python3 -m unittest discover -s scripts -p test_benchmark.py`.
