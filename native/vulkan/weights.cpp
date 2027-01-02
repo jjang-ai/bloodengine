@@ -5,6 +5,7 @@
  */
 #include "weights.h"
 #include "gguf_dense_model.h"
+#include "gguf_moe_model.h"
 
 #include <cmath>
 
@@ -271,7 +272,7 @@ Matrix load_matrix(Context& ctx, TensorModel& st, const std::string& base, uint6
 }
 
 /* One matrix made of equal ones below each other, as the experts of a layer are. */
-Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias) {
+Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias, uint64_t expert_rows) {
     std::vector<Source> from;
     from.reserve(bases.size());
     for (const std::string& base : bases) {
@@ -283,7 +284,9 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
     if (all > UINT32_MAX) refuse(bases[0] + ": too many rows");
     Matrix m = from[0].m;
     m.N = static_cast<uint32_t>(all);
-    const uint64_t per_part = std::min<uint64_t>(ctx.max_buffer / std::max(w_row, sb_row), all);
+    const uint64_t per_part = expert_rows ? gguf_expert_rows_per_part(ctx.max_buffer, std::max(w_row, sb_row), expert_rows, all)
+                                          : std::min<uint64_t>(ctx.max_buffer / std::max(w_row, sb_row), all);
+    const Tensor* experts = expert_rows && bases.size() == 1 ? st.find(bases[0] + ".weight") : nullptr;
     if (per_part == 0) refuse(bases[0] + ": one row is larger than this device's buffers");
     try {
         for (uint64_t r = 0; r < all; r += per_part) {
@@ -307,7 +310,8 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
                     std::vector<float> scales_fp(batch * m.gpr), biases_fp(batch * m.gpr);
                     for (uint64_t j = 0; j < rows; j += batch) {
                         const uint64_t count = std::min(batch, rows - j);
-                        for (uint64_t k = 0; k < count; ++k) {
+                        if (experts) repack_gguf_expert_rows(*experts, row + j, count, codes.data(), scales_fp.data(), biases_fp.data());
+                        else for (uint64_t k = 0; k < count; ++k) {
                             const uint8_t* in = f.w + (row + j + k) * f.gguf_row;
                             uint8_t* out = codes.data() + k * w_row;
                             float* scale = scales_fp.data() + k * m.gpr;
