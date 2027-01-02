@@ -37,12 +37,14 @@ def main():
 
     for sh in shaders:
         spv = odir / f"{sh.stem}.spv"
+        src = sh.read_text(encoding="utf-8")
+        target_env = "vulkan1.2" if "GL_KHR_cooperative_matrix" in src else "vulkan1.1"
         subprocess.run(
-            [args.glslang, "-V", "--target-env", "vulkan1.1", f"-I{sdir}", "-o", str(spv), str(sh)],
+            [args.glslang, "-V", "--target-env", target_env, f"-I{sdir}", "-o", str(spv), str(sh)],
             check=True,
         )
         subprocess.run(
-            [args.spirv_val, "--target-env", "vulkan1.1", str(spv)],
+            [args.spirv_val, "--target-env", target_env, str(spv)],
             check=True,
         )
         raw = spv.read_bytes()

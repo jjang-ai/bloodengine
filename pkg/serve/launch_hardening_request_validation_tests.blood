@@ -1,0 +1,41 @@
+namespace bloodengine.serve
+
+test "launch_hardening_missing_and_wrong_type_request_fields_return_400" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "val-model",
+        max_context: 4096u32,
+        allow_stub_placeholders: true,
+        prefix_cache_mode: "off",
+    })
+
+    let bad_cases: Vec<(str, str)> = [
+        ("/v1/chat/completions", "{\"model\":\"val-model\"}"),
+        ("/v1/chat/completions", "{\"model\":\"val-model\",\"messages\":[123]}"),
+        ("/v1/chat/completions", "{\"model\":\"val-model\",\"messages\":[{\"role\":123,\"content\":\"hi\"}]}"),
+        ("/v1/chat/completions", "{\"model\":\"val-model\",\"messages\":[{\"content\":\"hi\"}]}"),
+        ("/v1/chat/completions", "{\"model\":\"val-model\",\"messages\":[{\"role\":\"user\",\"content\":12345}]}"),
+        ("/v1/chat/completions", "{\"model\":\"val-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":\"bad\"}"),
+        ("/v1/completions", "{\"model\":\"val-model\"}"),
+        ("/v1/completions", "{\"model\":\"val-model\",\"prompt\":12345}"),
+        ("/v1/responses", "{\"model\":\"val-model\"}"),
+        ("/v1/messages", "{\"model\":\"val-model\",\"max_tokens\":16}"),
+    ]
+
+    for pair in bad_cases {
+        let r = dispatch_http_request(mut st, make_test_http_req(.Post, pair.0, pair.1, [], true))
+        assert r.status == 400u16
+    }
+
+    // Valid OpenAI/LangChain assistant tool_calls message with `content: null` MUST remain 200!
+    let r_null = dispatch_http_request(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"val-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"ok\"}]}",
+            [],
+            true,
+        ),
+    )
+    assert r_null.status == 200u16
+}

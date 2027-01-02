@@ -277,6 +277,14 @@ pub struct ChatRenderOptions {
     pub tool_choice_directive: str = "",
     /// The reply has to follow a schema, which starts at its first word or behind the thinking.
     pub schema_reply: bool = false,
+    /// Gemma 4 without thinking: the larger models open their reply with an empty thought channel, E2B and E4B with
+    /// nothing (they think in plain words behind one). `gemma4_template_closes_thought` reads it from the template.
+    pub gemma4_closed_thought: bool = false,
+}
+
+/// Whether the chat template of a Gemma 4 model writes the empty thought channel when thinking is off.
+pub fn gemma4_template_closes_thought(chat_template: str) -> bool {
+    chat_template.contains("<|channel>thought\\n<channel|>") || chat_template.contains("<|channel>thought\n<channel|>")
 }
 
 /// Deterministically disable reasoning/thinking for internal utility calls
@@ -292,6 +300,7 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         preserve_thinking: false,
         tool_choice_directive: opts.tool_choice_directive.clone(),
         schema_reply: opts.schema_reply,
+        gemma4_closed_thought: opts.gemma4_closed_thought,
     }
 }
 
@@ -414,6 +423,14 @@ pub fn fold_strict_alternation_messages(
             && out[out.len() - 1u64].tool_calls.is_empty()
         if can_coalesce {
             let last_idx = out.len() - 1u64
+            // A turn with parts is written from its parts alone, so the text of a turn without any becomes one.
+            if out[last_idx].parts.is_empty() != eff_parts.is_empty() {
+                if eff_parts.is_empty() {
+                    if !eff_content.is_empty() { eff_parts.push(.Text { text: eff_content.clone() }) }
+                } else if !out[last_idx].content.is_empty() {
+                    out[last_idx].parts.push(.Text { text: out[last_idx].content.clone() })
+                }
+            }
             if !eff_content.is_empty() {
                 if !out[last_idx].content.is_empty() {
                     out[last_idx].content.push("\n\n")
@@ -1365,15 +1382,18 @@ priv fn render_preamble(
         },
         .Gemma34 => {
             out.push("<bos>")
-            if !tools_json.is_empty() || !dir.is_empty() {
-                out.push("<|turn>developer\n")
+            // One system turn holds the word that turns thinking on and the tools.
+            let thinks = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
+            if thinks || !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|turn>system\n")
+                if thinks { out.push("<|think|>\n") }
                 if !tools_json.is_empty() {
                     out.push("<|tool>")
                     out.push(tools_json)
                     out.push("<tool|>")
                 }
                 append_tool_choice_directive_if_any(mut out, dir)
-                out.push("\n<turn|>\n")
+                out.push("<turn|>\n")
             }
         },
         .Gemma3 => {
@@ -2767,8 +2787,8 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             let strip_off = base.len().to_u32()
             if eff_think {
                 base.push("<|channel>thought\n")
-            } else if opts.utility_task {
-                base.push("<|channel>thought\n\n<channel|>\n")
+            } else if opts.gemma4_closed_thought {
+                base.push("<|channel>thought\n<channel|>")
             }
             (base, strip_off)
         },

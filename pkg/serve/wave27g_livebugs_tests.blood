@@ -1253,15 +1253,20 @@ test "serve_sse_stream_tracks_specdec_accept_rate_and_phys_footprint" {
     assert !std.text.from_utf8_lossy(health.body).contains("\"accept_rate\":0.0")
 }
 
-/// A stand-in engine that writes down how each prompt pass is asked to draw its word.
-priv fn note_first_draw(cmd: LiveEngineCmd, mut asked: Vec<Option<LiveFirstTokenDraw>>) -> LiveEngineReply {
+/// A stand-in engine that writes down how each prompt pass is asked to draw its word, and the seed of every step after it.
+priv fn note_first_draw(cmd: LiveEngineCmd, mut asked: Vec<Option<LiveFirstTokenDraw>>, mut seeds: Vec<u64>) -> LiveEngineReply {
     match cmd {
         .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2701u64 },
         .Prefill { first_draw, .. } => {
             asked.push(first_draw)
             .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }
         },
-        .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } },
+        .Decode { req, .. } => {
+            seeds.push(req.rng_seed)
+            // One word, then two at once, as with kept guesses, then the end.
+            let words: Vec<i32> = if seeds.len() == 1u64 { [10i32] } else if seeds.len() == 2u64 { [10i32, 10i32] } else { [2i32] }
+            .Decode { res: LiveDecodeResult { ok: true, tokens: words, stats: LiveStepTelemetry.zero() } }
+        },
         .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
         .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
         .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
@@ -1274,6 +1279,11 @@ priv fn note_first_draw(cmd: LiveEngineCmd, mut asked: Vec<Option<LiveFirstToken
 
 /// What the server asks of the prompt pass for one chat, in order.
 priv fn first_draws_asked(backend: str, settings: str, streamed: bool) -> Vec<Option<LiveFirstTokenDraw>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let seeds: Vec<u64> = []
+    asked_of_engine(backend, settings, streamed, mut seeds)?
+}
+
+priv fn asked_of_engine(backend: str, settings: str, streamed: bool, mut seeds: Vec<u64>) -> Vec<Option<LiveFirstTokenDraw>> needs { std.sys.Net } fails { std.sys.IoError } {
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"<|im_start|>\":1,\"<|im_end|>\":2,\"user\":3,\"assistant\":4,\"\\n\":5,\"hi\":6,\"ok\":10},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let asked: Vec<Option<LiveFirstTokenDraw>> = []
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return asked }
@@ -1287,10 +1297,10 @@ priv fn first_draws_asked(backend: str, settings: str, streamed: bool) -> Vec<Op
     })
     st.attach_tokenizer(move tok)
     st.attach_live_engine(2701u64)
-    let body = "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"stream\":${streamed},${settings}}"
+    let body = "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":${streamed},${settings}}"
     if !streamed {
         // Logprobs end in an error here, after the prompt pass: the stand-in engine has none to give.
-        let _ = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body, [], true), |cmd| note_first_draw(cmd, mut asked))
+        let _ = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body, [], true), |cmd| note_first_draw(cmd, mut asked, mut seeds))
         return asked
     }
     let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
@@ -1303,13 +1313,28 @@ priv fn first_draws_asked(backend: str, settings: str, streamed: bool) -> Vec<Op
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     let until = std.perf.now_ns() + 10_000_000_000u64
     while std.perf.now_ns() < until {
-        let _ = srv.poll_and_step(mut st, |cmd| note_first_draw(cmd, mut asked), |_| .Unavailable)
+        let _ = srv.poll_and_step(mut st, |cmd| note_first_draw(cmd, mut asked, mut seeds), |_| .Unavailable)
         let _ = w21e_recv_nb(c, mut rx)
         if std.text.from_utf8_lossy(rx.view_of()).contains("data: [DONE]") { break }
     }
     std.sys.Net.close_quiet(move c)
     srv.close()
     asked
+}
+
+test "every step of a reply gets the seed of the request" {
+    // The engine adds the word's place itself. Counting the steps into the seed made the words depend on how many
+    // guesses each step kept, and the number of guesses follows measured times.
+    provide { std.sys.Net.Live } {
+        for backend in ["Spark-CUDA", "Metal-V2"] {
+            for streamed in [false, true] {
+                let seeds: Vec<u64> = []
+                let _ = asked_of_engine(backend, "\"temperature\":0.8,\"seed\":77", streamed, mut seeds)?
+                assert seeds.len() == 3u64
+                for s in seeds { assert s == 77u64 }
+            }
+        }
+    }
 }
 
 test "the first word of a reply is drawn with the settings of the request" {

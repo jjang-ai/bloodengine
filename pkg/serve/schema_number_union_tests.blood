@@ -1,0 +1,75 @@
+namespace bloodengine.serve
+
+priv fn union_accepts(schema: str, value: str) -> bool {
+    let .Ok(c) = CompiledJsonSchema.compile(schema) else { return false }
+    validate_json_against_compiled_schema(c, std.bytes.of_str(value))
+}
+
+test "number branches of a union each keep their own range" {
+    let s = "{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":100,\"maximum\":200}]}"
+    assert union_accepts(s, "3")
+    assert union_accepts(s, "150")
+    assert !union_accepts(s, "50")
+}
+
+test "number branches keep their ranges inside a list and next to other types" {
+    let s = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"number\",\"minimum\":100,\"maximum\":200},{\"type\":\"null\"}]}}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    assert union_accepts(s, "{\"a\":[3,150.5,null,1]}")
+    assert !union_accepts(s, "{\"a\":[7.5]}")
+    assert !union_accepts(s, "{\"a\":[50]}")
+    assert !union_accepts(s, "{\"a\":[150")
+}
+
+test "number branches may overlap, and a fixed value keeps its place next to them" {
+    let s = "{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":20},{\"type\":\"number\",\"minimum\":15,\"maximum\":30}]}"
+    assert union_accepts(s, "17") && union_accepts(s, "17.5") && union_accepts(s, "3.5") && !union_accepts(s, "0.5") && !union_accepts(s, "31") && union_accepts(s, "30")
+    let many = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":10,\"maximum\":15},{\"type\":\"integer\",\"minimum\":20,\"maximum\":25},{\"type\":\"integer\",\"minimum\":-9,\"maximum\":-7}]}}"
+    assert union_accepts(many, "[1,12,24,-8,5,10,20,3,3,3,3,3,3,3]") && !union_accepts(many, "[1,12,26]") && !union_accepts(many, "[-1]")
+    assert union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "5") && union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "100")
+    assert !union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "6")
+    assert union_accepts("{\"type\":[\"integer\",\"null\"],\"minimum\":3}", "4") && !union_accepts("{\"type\":[\"integer\",\"null\"],\"minimum\":3}", "2")
+}
+
+priv fn list_of(n: u32) -> str {
+    "{\"type\":\"array\",\"minItems\":${n},\"maxItems\":${n},\"items\":{\"anyOf\":[{\"type\":\"integer\",\"maximum\":5},{\"type\":\"integer\",\"minimum\":100}]}}"
+}
+
+test "number branches leave the lanes of a surrounding union alone" {
+    let s = "{\"anyOf\":[${list_of(1u32)},${list_of(2u32)},${list_of(3u32)},${list_of(4u32)},${list_of(5u32)}]}"
+    assert union_accepts(s, "[1]") && union_accepts(s, "[1,100]") && union_accepts(s, "[1,1,1,1,1]") && union_accepts(s, "[100,1,1,1,100]")
+    assert !union_accepts(s, "[1,1,1,1,50]") && !union_accepts(s, "[1,1,1,1,1,1]")
+}
+
+test "a union of more than eight number branches keeps all of them, and overlong numbers need an open branch" {
+    let all = ""
+    for i in 1u32..11u32 {
+        if i > 1u32 { all = "${all}," }
+        all = "${all}{\"type\":\"integer\",\"minimum\":${i * 10u32},\"maximum\":${i * 10u32 + 2u32}}"
+    }
+    let s = "{\"anyOf\":[${all}]}"
+    assert union_accepts(s, "11") && union_accepts(s, "102") && !union_accepts(s, "13") && !union_accepts(s, "103")
+    let long = "1".repeat(80u64)
+    assert !union_accepts(s, long)
+    assert union_accepts("{\"anyOf\":[${all},{\"type\":\"integer\"}]}", long)
+    assert union_accepts("{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"number\",\"maximum\":5}]}", long)
+}
+
+priv fn check_pair(x: str, y: str) {
+    let v = ["-9", "-7", "-3", "-2.5", "0", "0.5", "2", "2.0", "2.5", "4", "4e0", "9.5", "9.6", "1e1", "12", "15", "15.5", "16", "16.5", "1200", "-", "1."]
+    let u = "{\"anyOf\":[${x},${y}]}"
+    let l = "{\"type\":\"array\",\"items\":${u}}"
+    // Next to a number branch, an integer range in front also takes the fractions inside it.
+    let front = if y.contains("number") { x.replace("integer", "number") } else { x.clone() }
+    for n in v {
+        let want = union_accepts(front, n) || union_accepts(y, n)
+        assert union_accepts(u, n) == want
+        assert union_accepts(l, "[${n}, ${n}]") == want
+    }
+}
+
+test "a number union accepts what its branches accept, and a model that wrote a fraction can finish it" {
+    let b = ["{\"type\":\"integer\",\"minimum\":-3,\"maximum\":4}", "{\"type\":\"number\",\"exclusiveMinimum\":2,\"maximum\":9.5}", "{\"type\":\"integer\",\"minimum\":12}", "{\"type\":\"number\",\"minimum\":15,\"exclusiveMaximum\":16}", "{\"type\":\"integer\",\"exclusiveMaximum\":-7}"]
+    for i in 0u64..5u64 {
+        for j in 0u64..5u64 { check_pair(b[i], b[j]) }
+    }
+}

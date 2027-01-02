@@ -1449,19 +1449,19 @@ priv fn str_strip_chars(s: str, chars: str, left: bool, right: bool) -> str {
             while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 9u8 || raw[hi - 1u64] == 10u8 || raw[hi - 1u64] == 13u8) { hi -= 1u64 }
         }
     } else {
-        let cb: [u8] = chars
+        // A character is taken or left as a whole, so the cut never falls inside one.
         if left {
             while lo < hi {
-                let b = raw[lo]
-                let found = for c in cb { if c == b { break true } } else { false }
-                if found { lo += 1u64 } else { break }
+                let next = lo + 1u64
+                while next < hi && !s.is_char_boundary(next) { next += 1u64 }
+                if chars.contains(s[lo..next]) { lo = next } else { break }
             }
         }
         if right {
             while hi > lo {
-                let b = raw[hi - 1u64]
-                let found = for c in cb { if c == b { break true } } else { false }
-                if found { hi -= 1u64 } else { break }
+                let prev = hi - 1u64
+                while prev > lo && !s.is_char_boundary(prev) { prev -= 1u64 }
+                if chars.contains(s[prev..hi]) { hi = prev } else { break }
             }
         }
     }

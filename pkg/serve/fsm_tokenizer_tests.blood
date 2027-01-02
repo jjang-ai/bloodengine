@@ -890,6 +890,36 @@ test "NFC joins letters and marks of every script" {
     ] {
         assert normalize_nfc_fast(apart, false) == joined
     }
+    // Marks in the wrong order, 100,000 of them: one step per mark, not one per pair.
+    let low = "\u{300}".repeat(50000u64)
+    let high = "\u{315}".repeat(50000u64)
+    let many = "a"
+    many.push(high)
+    many.push(low)
+    let begun = std.perf.now_ns()
+    let done = normalize_nfc_fast(many, false)
+    assert std.perf.now_ns() - begun < 5_000_000_000u64
+    let want = "à"
+    want.push("\u{300}".repeat(49999u64))
+    want.push(high)
+    assert done == want
+    // Runs of 32 marks (swapped) and 33 (counted), one after the other, with equal marks that must keep their order.
+    for length in [2u64, 32u64, 33u64, 34u64] {
+        let text = ""
+        let sorted = ""
+        for _ in 0u64..3u64 {
+            text.push("x")
+            text.push("\u{315}\u{301}".repeat(length / 2u64))
+            sorted.push("x")
+            sorted.push("\u{301}".repeat(length / 2u64))
+            if length % 2u64 == 1u64 {
+                text.push("\u{300}")
+                sorted.push("\u{300}")
+            }
+            sorted.push("\u{315}".repeat(length / 2u64))
+        }
+        assert normalize_nfc_fast(text, false) == sorted
+    }
 }
 
 test "a split rule nobody knows leaves the text whole" {

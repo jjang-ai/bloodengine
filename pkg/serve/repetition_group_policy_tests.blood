@@ -73,6 +73,8 @@ priv fn verify_penalty_group_policy(backend: str, path: str, min_p: f32, presenc
                 .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: stats } }
             },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } },
+            // Chats drawn on the CPU may ask for their scores together; this engine can't.
+            .DecodeBatch { vocab_cap, .. } if vocab_cap > 0u32 => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
             .DecodeBatch { session_ids, slot_params, .. } => {
                 groups += 1u32
                 if session_ids.len() != 2u64 || slot_params.len() != 2u64 {
@@ -109,8 +111,8 @@ priv fn verify_penalty_group_policy(backend: str, path: str, min_p: f32, presenc
     srv.close()
     assert done == expected_done
     assert groups == 3u32 && wrong_groups == 0u32
-    // First token from the CPU sampler for each request; 3 more for repetition.
-    assert evals == (if mixed { 6u32 } else { 2u32 })
+    // All four tokens of the repetition request come from the CPU sampler, the others' from the engine.
+    assert evals == (if mixed { 4u32 } else { 0u32 })
     let i: u64 = 0u64
     for rx in client_rx {
         let txt = std.text.from_utf8_lossy(rx.view_of())

@@ -1116,17 +1116,53 @@ pub fn nfc_scalars(text: [u32]) -> Vec<u32> {
         nfc_push_apart(cp, mut apart)
     }
     // marks on one letter in their order, equal ones as they came
-    let i: u64 = 1u64
+    let marks: Vec<u32> = []
+    let place: Vec<u64> = []
+    let i: u64 = 0u64
     while i < apart.len() {
         let rank = nfc_mark_order(apart[i])
-        let at = i
-        while rank != 0u32 && at > 0u64 && nfc_mark_order(apart[at - 1u64]) > rank {
-            let held = apart[at - 1u64]
-            apart[at - 1u64] = apart[at]
-            apart[at] = held
-            at -= 1u64
+        if rank == 0u32 {
+            i += 1u64
+            continue
         }
-        i += 1u64
+        // One run of marks. Most are in order already, and that costs no memory.
+        let last = rank
+        let in_order = true
+        let end = i + 1u64
+        while end < apart.len() {
+            let next = nfc_mark_order(apart[end])
+            if next == 0u32 { break }
+            in_order = in_order && last <= next
+            last = next
+            end += 1u64
+        }
+        if !in_order && end - i <= 32u64 {
+            for k in (i + 1u64)..end {
+                let at = k
+                while at > i && nfc_mark_order(apart[at - 1u64]) > nfc_mark_order(apart[at]) {
+                    let held = apart[at - 1u64]
+                    apart[at - 1u64] = apart[at]
+                    apart[at] = held
+                    at -= 1u64
+                }
+            }
+        } else if !in_order {
+            // A long run is counted into its classes: moving each mark by swaps takes minutes on 100,000 of them.
+            marks.clear()
+            place.clear()
+            for _ in 0u64..257u64 { place.push(0u64) }
+            for k in i..end {
+                marks.push(apart[k])
+                place[nfc_mark_order(apart[k]).to_u64() + 1u64] += 1u64
+            }
+            for r in 1u64..257u64 { place[r] += place[r - 1u64] }
+            for mark in marks {
+                let class = nfc_mark_order(mark).to_u64()
+                apart[i + place[class]] = mark
+                place[class] += 1u64
+            }
+        }
+        i = end
     }
     let out: Vec<u32> = Vec.with_capacity(apart.len())
     let base: Option<u64> = .None

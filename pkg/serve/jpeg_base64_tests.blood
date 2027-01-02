@@ -1,0 +1,10 @@
+namespace bloodengine.serve
+
+test "a bare base64 JPEG is a picture, not a path" {
+    assert validate_local_media_url("/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==") == .Ok(.BareBase64)
+    assert validate_local_media_url_with_root("/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==", "/srv/media") == .Ok(.BareBase64)
+    assert validate_local_media_url("/9j/4AAQSkZJRgAB\nAQAAAQABAAD/2Q==") == .Ok(.BareBase64)
+    assert validate_local_media_url("/etc/hosts").is_err()
+    assert validate_local_media_url("/9j/../etc/passwd").is_err()
+    assert validate_local_media_url("/9j/photo.jpg").is_err()
+}

@@ -1,10 +1,10 @@
 /*
- * gguf_q8_model.h — bounded mapped GGUF tensor view for the first Vulkan Q8_0 path.
+ * gguf_dense_model.h — bounded mapped GGUF tensor view for dense Qwen3.
  * MIT License. The Blood CLI continues to own GGUF tokenizer/model metadata
  * and the native ABI reads only the data needed to execute these weights.
  */
-#ifndef BLOODENGINE_VULKAN_GGUF_Q8_MODEL_H
-#define BLOODENGINE_VULKAN_GGUF_Q8_MODEL_H
+#ifndef BLOODENGINE_VULKAN_GGUF_DENSE_MODEL_H
+#define BLOODENGINE_VULKAN_GGUF_DENSE_MODEL_H
 
 #include "safetensors_map.h"
 #include <algorithm>
@@ -36,9 +36,60 @@ inline void repack_q8_row(const uint8_t* src, uint32_t width, uint8_t* codes, fl
     }
 }
 
-class GgufQ8Model final : public TensorModel {
+/* The grouped K formats use 256-element superblocks. Decode only the integer
+ * fields and FP16 block coefficients. Convert exactly into the existing packed
+ * affine4/affine6 layout; no float weight materialization or requantization. */
+inline float gguf_scale(const uint8_t* p) {
+    const float d = gguf_half(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+    if (!std::isfinite(d)) throw std::invalid_argument("GGUF K block has a nonfinite scale");
+    return d;
+}
+
+inline void repack_q4k_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
+    if (!width || width % 256u) throw std::invalid_argument("GGUF Q4_K requires complete superblocks");
+    for (uint32_t i = 0; i < width / 256; ++i, src += 144, codes += 128, scales += 8, biases += 8) {
+        const float d = gguf_scale(src), dm = gguf_scale(src + 2);
+        const uint8_t* sm = src + 4;
+        for (uint32_t g = 0; g < 8; ++g) {
+            const uint32_t sc = g < 4 ? sm[g] & 63u : (sm[g+4] & 15u) | ((sm[g-4] >> 6u) << 4u);
+            const uint32_t mn = g < 4 ? sm[g+4] & 63u : (sm[g+4] >> 4u) | ((sm[g] >> 6u) << 4u);
+            scales[g] = d * sc;
+            biases[g] = -dm * mn;
+            const uint8_t* q = src + 16 + (g / 2) * 32;
+            const uint32_t sh = (g & 1u) * 4;
+            for (uint32_t j = 0; j < 16; ++j) {
+                const uint32_t a = (q[j*2] >> sh) & 15u, b = (q[j*2+1] >> sh) & 15u;
+                codes[g*16+j] = static_cast<uint8_t>(a | (b << 4));
+            }
+        }
+    }
+}
+
+inline void repack_q6k_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
+    if (!width || width % 256u) throw std::invalid_argument("GGUF Q6_K requires complete superblocks");
+    for (uint32_t i = 0; i < width / 256; ++i, src += 210, codes += 192, scales += 16, biases += 16) {
+        const float d = gguf_scale(src + 208);
+        for (uint32_t g = 0; g < 16; ++g) {
+            const int sc = src[192+g] < 128u ? src[192+g] : static_cast<int>(src[192+g])-256;
+            scales[g] = d * sc;
+            biases[g] = -32.0f * scales[g];
+        }
+        std::fill(codes, codes + 192, 0);
+        for (uint32_t j = 0; j < 256; ++j) {
+            const uint32_t half = j / 128, quadrant = (j % 128) / 32, lane = j % 32;
+            const uint32_t lo = (src[half*64 + (quadrant & 1u)*32 + lane] >> ((quadrant/2)*4)) & 15u;
+            const uint32_t hi = (src[128 + half*32 + lane] >> (2*quadrant)) & 3u;
+            const uint32_t q = lo | (hi << 4);
+            const uint32_t bit = j*6, sh = bit & 7u;
+            codes[bit/8] |= static_cast<uint8_t>(q << sh);
+            if (sh > 2) codes[bit/8+1] |= static_cast<uint8_t>(q >> (8-sh));
+        }
+    }
+}
+
+class GgufDenseModel final : public TensorModel {
 public:
-    explicit GgufQ8Model(const std::string& path) {
+    explicit GgufDenseModel(const std::string& path) {
         files_.push_back(std::make_unique<FileView>(path));
         const FileView& f = *files_.back();
         Reader r(f);
@@ -61,8 +112,9 @@ public:
             Json val = r.value(type, capture);
             if (capture && !metadata_.emplace(key, std::move(val)).second) bad("duplicate metadata key");
         }
-        if (str("general.architecture") != "qwen3") bad("Vulkan Q8_0 first supports dense Qwen3");
-        if (integer("general.file_type") != 7) bad("only Q8_0 GGUF weights are supported in this path");
+        if (str("general.architecture") != "qwen3") bad("Vulkan GGUF currently supports dense Qwen3");
+        file_type_ = integer("general.file_type");
+        if (file_type_ != 7 && file_type_ != 15) bad("only Q8_0 and Q4_K_M GGUF weights are supported in this path");
         if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
@@ -87,10 +139,15 @@ public:
             const uint32_t ty = r.u32();
             e.offset = r.u64();
             if (e.offset % align) bad("unaligned tensor offset");
-            if (ty == 8) {
+            if (ty == 8 && file_type_ == 7) {
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 34) bad("invalid Q8_0 block shape");
                 e.t.dtype = "Q8_0";
                 e.t.bytes = elements / 32 * 34;
+            } else if ((ty == 12 || ty == 14) && file_type_ == 15) {
+                const uint64_t block = ty == 12 ? 144 : 210;
+                if (dims != 2 || width % 256 || elements / 256 > UINT64_MAX / block) bad("invalid K-quant superblock shape");
+                e.t.dtype = ty == 12 ? "Q4_K" : "Q6_K";
+                e.t.bytes = elements / 256 * block;
             } else {
                 const uint64_t item = ty == 0 ? 4 : (ty == 1 || ty == 30) ? 2 : 0;
                 if (!item || elements > UINT64_MAX / item) bad("unsupported or oversized GGUF tensor type");
@@ -137,6 +194,7 @@ public:
     }
 
     const Json& config() const { return config_; }
+    const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" : "GGUF Q4_K_M (affine repack)"; }
 
 private:
     static void bad(const char* what) { throw std::invalid_argument(std::string("GGUF: ") + what); }
@@ -199,6 +257,7 @@ private:
     };
     std::map<std::string, Json> metadata_;
     Json config_;
+    uint64_t file_type_ = 0;
     uint64_t integer(const char* key, uint64_t def = UINT64_MAX) const {
         auto it = metadata_.find(key);
         if (it != metadata_.end()) return it->second.as_u64(key);

@@ -25,6 +25,9 @@ struct Test {
 """ +body+ r"""
     bool loaded=true;
     bool ensure_scratch(unsigned) {return true;}
+    const unsigned* d_start_pos=nullptr;
+    unsigned start_pos=0;
+    bool idx_rewind_blocked(unsigned) {return false;}
     bool begin(unsigned M){
         Test *e=this;
 """ +prefix+ r"""

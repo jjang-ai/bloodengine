@@ -25,6 +25,8 @@ JOBS=""
 KEEP_TMP=0
 FAST_MATH=1
 PER_TARGET=1
+ALLOW_NO_NAX=0
+BASE_ONLY=0
 BUILD_CLI=0
 CLI_OUT="${REPO_ROOT}/build/bloodengine"
 BLOOD_CPU_TARGET="${BLOOD_CPU:-native}"
@@ -39,6 +41,8 @@ Options:
   --jobs <N>            Parallel metal compilation workers (default: auto)
   --no-fast-math        Compile with -fno-fast-math instead of -ffast-math
   --no-per-target       Emit only combined be_metal_{base|nax}.metallib bundles
+  --base-only           Compile only Metal 3.2 base shaders (useful on macOS 15 / Xcode 16 CI)
+  --allow-no-nax        Link be_metal_base.metallib even if Metal 4.0 NAX shaders fail on older SDKs
   --keep-tmp            Preserve intermediate .metal/.air files in <out-dir>/.tmp
   --build-cli [path]    Also build native optimized Blood CLI (`BLOOD_CPU=native --opt 3 --lto thin`)
   --cli-only [path]     Skip .metallib build and ONLY build native optimized Blood CLI
@@ -81,6 +85,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-per-target)
             PER_TARGET=0
+            shift
+            ;;
+        --base-only)
+            BASE_ONLY=1
+            shift
+            ;;
+        --allow-no-nax)
+            ALLOW_NO_NAX=1
             shift
             ;;
         --keep-tmp)
@@ -177,7 +189,7 @@ echo "[be-metal-aot] Targets   : ${TARGETS}"
 echo "[be-metal-aot] Output    : ${OUT_DIR}"
 echo "[be-metal-aot] Jobs      : ${JOBS} (fast_math=${FAST_MATH})"
 
-python3 - "${METAL_SRC_DIR}" "${OUT_DIR}" "${TARGETS}" "${JOBS}" "${FAST_MATH}" "${PER_TARGET}" "${KEEP_TMP}" <<'PYEOF'
+python3 - "${METAL_SRC_DIR}" "${OUT_DIR}" "${TARGETS}" "${JOBS}" "${FAST_MATH}" "${PER_TARGET}" "${KEEP_TMP}" "${BASE_ONLY}" "${ALLOW_NO_NAX}" <<'PYEOF'
 import concurrent.futures
 import hashlib
 import os
@@ -196,6 +208,8 @@ jobs          = max(1, int(sys.argv[4]))
 fast_math     = (sys.argv[5] == "1")
 per_target    = (sys.argv[6] == "1")
 keep_tmp      = (sys.argv[7] == "1")
+base_only     = (sys.argv[8] == "1")
+allow_no_nax  = (sys.argv[9] == "1")
 
 # Target -> ordered list of (unit_name, filename)
 TARGET_FILES = {
@@ -323,6 +337,9 @@ extracted = []
 for _tgt, unit_name, fpath in unit_files:
     extracted.extend(extract_msl_literals(unit_name, fpath))
 
+if base_only:
+    extracted = [it for it in extracted if it["tier"] == "base"]
+
 if not extracted:
     print("error: no MSL shader literals extracted for requested targets.", file=sys.stderr)
     sys.exit(1)
@@ -379,7 +396,8 @@ def link_metallib(air_paths, out_path: Path):
     return 0, r.stderr.strip()
 
 t_start = time.monotonic()
-errors = 0
+base_errors = 0
+nax_errors = 0
 compiled_by_tier = {"base": [], "nax": []}
 compiled_by_unit_tier = {}
 
@@ -389,11 +407,18 @@ try:
         for fut in futs:
             item, air_path, rc, stderr_txt, dt_ms = fut.result()
             if rc != 0:
-                errors += 1
-                print(
-                    f"FAIL [{item['tier']:4s}] {item['unit']}:{item['symbol']} ({item['source_file']}) rc={rc}\n{stderr_txt}",
-                    file=sys.stderr,
-                )
+                if item["tier"] == "nax" and allow_no_nax:
+                    nax_errors += 1
+                    print(
+                        f"SKIP [nax ] {item['unit']}:{item['symbol']} ({item['source_file']}) rc={rc} (--allow-no-nax)",
+                        file=sys.stderr,
+                    )
+                else:
+                    base_errors += 1
+                    print(
+                        f"FAIL [{item['tier']:4s}] {item['unit']}:{item['symbol']} ({item['source_file']}) rc={rc}\n{stderr_txt}",
+                        file=sys.stderr,
+                    )
             else:
                 air_sz = air_path.stat().st_size
                 print(
@@ -406,9 +431,14 @@ try:
                 compiled_by_tier[item["tier"]].append(rec)
                 compiled_by_unit_tier.setdefault((item["unit"], item["tier"]), []).append(rec)
 
-    if errors > 0:
-        print(f"[be-metal-aot] FAILED with {errors} shader compilation error(s).", file=sys.stderr)
+    if base_errors > 0:
+        print(f"[be-metal-aot] FAILED with {base_errors} shader compilation error(s).", file=sys.stderr)
         sys.exit(1)
+
+    if nax_errors > 0 and allow_no_nax:
+        print(f"[be-metal-aot] WARN: {nax_errors} Metal 4.0 NAX shader(s) skipped on this SDK; linking base Metal 3.2 bundle only.", file=sys.stderr)
+        compiled_by_tier["nax"] = []
+        compiled_by_unit_tier = {k: v for k, v in compiled_by_unit_tier.items() if k[1] != "nax"}
 
     fast_math_flag = 1 if fast_math else 0
 

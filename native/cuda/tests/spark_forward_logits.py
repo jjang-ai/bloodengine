@@ -1,4 +1,5 @@
-"""Check on the CPU that forward_logits returns every logit with the short-list head and with a split head."""
+"""Check on the CPU that forward_logits returns every logit with the short-list head and with a split head,
+and that it reports a stopped GPU instead of handing out the numbers of an earlier call."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,9 +22,18 @@ CHECK = r"""
     }
     fail_at = calls + 3;  // two layer sums, then the logits
     assert(be_engine_forward_logits(e, &id, 1, 0, logits.data()) == BE_ERR_COMM_FAILED);
+    fail_at = 0;
+    e->roce_fault = false;
+    assert(be_engine_forward_logits(e, &id, 1, 0, logits.data()) == BE_OK);
+    gpu_stopped = true;
+    assert(be_engine_forward_logits(e, &id, 1, 0, logits.data()) == BE_ERR_DISPATCH_FAILED);
+    gpu_stopped = false;
 """
 # The head's own rows get the number of the token they stand for.
-HEAD = """static void fill_logits(be_engine* e) {
+HEAD = """static bool gpu_stopped = false;
+#undef cudaStreamSynchronize
+#define cudaStreamSynchronize(x) (gpu_stopped ? cudaErrorUnknown : cudaSuccess)
+static void fill_logits(be_engine* e) {
     if (e->cert_head_ready) return;
     for (uint32_t r = 0; r < e->lm_head.N; ++r) e->d_logits[r] = float((r / 16 * 2 + e->opts.tp_rank) * 16 + r % 16 + 1);
 }

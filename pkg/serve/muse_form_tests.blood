@@ -118,3 +118,27 @@ test "a harmony call that carries muse's words in an argument stays a harmony ca
     assert rejected == 0u32 && calls.len() == 1u64
     assert calls[0].name == "save" && calls[0].arguments_json == args
 }
+
+priv fn muse_stops(st: HttpServerState, body: str) -> Vec<i32> {
+    resolve_live_turn_stops(st, .MuseGlimmer, [], "local", rendered_chat("muse_glimmer", body)).eos_token_ids
+}
+
+test "muse glimmer: <|eom|> ends a reply whose answer the prompt has opened, and only then" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]},\"added_tokens\":[{\"id\":7,\"content\":\"<|eom|>\",\"special\":true},{\"id\":8,\"content\":\"<|eot|>\",\"special\":true}]}"))
+        let .Ok(tok) = load_tokenizer_json_file("tokenizer.json") else {
+            assert false
+            return
+        }
+        let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "muse_glimmer" })
+        st.attach_tokenizer(move tok)
+        let chat = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"
+        let tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+        let plain = muse_stops(st, "{${chat},\"enable_thinking\":false}")
+        assert plain.contains(7i32) && plain.contains(8i32)
+        let thinking = muse_stops(st, "{${chat},\"enable_thinking\":true}")
+        assert !thinking.contains(7i32) && thinking.contains(8i32)
+        let calling = muse_stops(st, "{${chat},${tools},\"enable_thinking\":false}")
+        assert !calling.contains(7i32) && calling.contains(8i32)
+    }
+}
