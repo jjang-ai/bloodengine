@@ -43119,6 +43119,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
         }
         uint64_t model_tag = be_ssd_fnv1a_64(mt.c_str(), mt.size());
+        /* Older saves hold scores, and for some MLX exports K/V, made with the wrong norms. */
+        if (is_muse && !is_gguf) model_tag ^= 0x4D5553454E4F524DULL; /* "MUSENORM" */
         {
             /* Sparse attention's index keys are saved with the prompt: a new layout must not read files of an older one */
             uint64_t qsa_layout = 0ULL;
