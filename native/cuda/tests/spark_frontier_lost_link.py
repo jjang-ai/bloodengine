@@ -160,13 +160,22 @@ static bool spark_draw_one(be_engine* e, int32_t tok, uint32_t pos, int32_t* out
 #define cudaStreamEndCapture(...) cudaErrorUnknown
 #define cudaGraphInstantiate(...) cudaErrorUnknown
 #define cudaGraphLaunch(...) cudaErrorUnknown
+static bool frontier_pdl_enabled() { return false; }
 struct Qwen4Runtime {
+    bool idx_rewind_blocked(uint32_t) const { return false; }
     bool prepare_spec_rollback(be_engine*) { return true; }
     struct Layer { bool is_qsa = false, has_indexer = false; uint32_t idx_pooled_done = 0u; };
     uint32_t idx_block_size = 4u;
     int32_t* d_mtp_ids = nullptr;
+    struct {
+        bool ready() const { return false; }
+        bool exl3_proxy_ready() const { return false; }
+        template <class... A> cudaError_t launch_exact_argmax(A&&...) { return cudaSuccess; }
+        template <class... A> cudaError_t run_exl3_proxy_step(A&&...) { return cudaErrorUnknown; }
+        uint32_t launch_count() const { return 0u; }
+    } planar_head;
     bool run_mtp_rows_dev(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, const int32_t*, int, bool, const float* = nullptr) { return false; }
-    struct { std::vector<Layer> layers; uint32_t kv_len = 0u; bool loaded = true; int32_t last_anchor = -1; uint32_t last_pos = 0xFFFFFFFFu; bool engaged = false; } mtp;
+    struct { std::vector<Layer> layers; uint32_t kv_len = 0u, kv_valid_start = 0u; bool loaded = true; int32_t last_anchor = -1; uint32_t last_pos = 0xFFFFFFFFu; bool engaged = false; } mtp;
     bool loaded = true;
     uint32_t max_seq = 128u;
     float* d_last_h4 = nullptr;
@@ -194,7 +203,7 @@ struct Qwen4Runtime {
     bloodengine::spark::qwen4::PleHistoryState snap_ple_hist;
     static bool q4_zero_replay_enabled() { return getenv("BE_QWEN4_ZERO_REPLAY") != nullptr; }
     bool ensure_snapshot_memory() { return true; }
-    struct { bool active = false; } exl3_emb;
+    struct { bool active = false, gpu_ready = false; } exl3_emb;
     float* d_mtp_emb = nullptr;
     bool ensure_exl3_yh_for_graph(be_engine*) { return true; }
     bool ensure_mtp_scratch(uint32_t) { return true; }
@@ -243,6 +252,9 @@ struct Hy41Runtime {
     bool supports_multi_slot() const { return false; }
     void reset_slot_state(uint32_t) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return false; }
+    template <class... A> bool bind_slot_kv_to_solo(A&&...) { return true; }
+    void rollback_if_needed(be_engine*, uint32_t) {}
+    template <class... A> bool forward_rows_slot(be_engine* e, uint32_t, A&&... a) { return forward_rows(e, a...); }
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     bool has_native_spec() const { return true; }
 
