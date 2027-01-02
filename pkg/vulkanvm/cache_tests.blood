@@ -206,3 +206,67 @@ test "fuzz under lru and fifo policies" {
     let cf = ShardCache.new(cfg(8, EvictionKind.Fifo))
     assert run_cache_fuzz(mut cf, 20000, 999)
 }
+
+// --- 8. Review regressions (PR #412 feedback).
+test "review: evict on an invalid line leaves a fresh resident alone" {
+    let c = ShardCache.new(cfg(2, EvictionKind.Clock))
+    let b = c.probe(20)
+    assert b.kind == Lookup.Miss
+    assert b.slot == 0
+    c.complete(0)
+    let a = c.probe(10)
+    assert a.kind == Lookup.Miss
+    assert a.slot == 1
+    c.complete(1)
+    // Evict both: each Invalid line keeps its stale key (20 on slot 0,
+    // 10 on slot 1).
+    assert c.evict(0) is .Some(_)
+    assert c.evict(1) is .Some(_)
+    // Probe A reuses slot 0 (first Invalid); slot 1 still carries key 10.
+    let p = c.probe(10)
+    assert p.kind == Lookup.Miss
+    assert p.slot == 0
+    // Evicting the already-Invalid slot 1 must not erase A's index entry.
+    assert c.evict(1) is .None
+    assert c.resident_count() == 1
+    c.complete(0)
+    let hit = c.probe(10)
+    assert hit.kind == Lookup.Hit
+    assert hit.slot == 0
+}
+
+test "review: clock finds a victim after every line was accessed" {
+    let c = ShardCache.new(cfg(2, EvictionKind.Clock))
+    let a = c.probe(1)
+    c.complete(a.slot)
+    let b = c.probe(2)
+    c.complete(b.slot)
+    assert c.probe(1).kind == Lookup.Hit
+    assert c.probe(2).kind == Lookup.Hit
+    let x = c.probe(3)
+    assert x.kind == Lookup.Miss
+}
+
+/// With a single slot, a second key must not take the slot of an in-flight
+/// read under every eviction policy.
+fn check_inflight_not_victim(policy: EvictionKind) {
+    let c = ShardCache.new(cfg(1, policy))
+    let a = c.probe(7)
+    assert a.kind == Lookup.Miss
+    assert a.slot == 0
+    let b = c.probe(8)
+    assert b.kind == Lookup.Full
+    assert c.state(0) == LineState.InFlight
+    assert c.key_at(0) == 7
+    c.complete(0)
+    let hit = c.probe(7)
+    assert hit.kind == Lookup.Hit
+    assert hit.slot == 0
+    assert c.key_at(0) == 7
+}
+
+test "review: in-flight lines are not taken as victims" {
+    check_inflight_not_victim(EvictionKind.Clock)
+    check_inflight_not_victim(EvictionKind.Lru)
+    check_inflight_not_victim(EvictionKind.Fifo)
+}
