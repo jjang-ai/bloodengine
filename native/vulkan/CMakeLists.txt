@@ -31,6 +31,7 @@ add_custom_target(be_vulkan_shaders DEPENDS "${BE_VK_SPV_HEADER}")
 
 add_library(bloodengine_vulkan SHARED
     dense_model.cpp
+    weights.cpp
     vulkan_engine_abi_v2.cpp
 )
 add_dependencies(bloodengine_vulkan be_vulkan_shaders)
@@ -56,7 +57,7 @@ elseif(WIN32)
 endif()
 
 # Runs every shader on its own against FP64 arithmetic.
-add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp)
+add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp weights.cpp)
 add_dependencies(be_vulkan_ops_test be_vulkan_shaders)
 target_include_directories(be_vulkan_ops_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

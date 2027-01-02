@@ -15,29 +15,6 @@ namespace bloodengine::vulkan {
 
 namespace {
 
-[[noreturn]] void refuse(const std::string& m) { throw std::invalid_argument(m); }
-
-uint32_t cfg_u32(const Json& c, const char* key, uint64_t def, uint64_t max) {
-    const Json* j = c.get(key);
-    const uint64_t v = j ? j->as_u64(key) : def;
-    if (v == 0 || v > max) refuse(std::string("config.json: ") + key + " is missing or out of range");
-    return static_cast<uint32_t>(v);
-}
-double cfg_num(const Json* c, const char* key, double def) {
-    const Json* j = c ? c->get(key) : nullptr;
-    if (!j) return def;
-    if (j->kind != Json::Number || !std::isfinite(j->num)) refuse(std::string("config.json: ") + key + " must be a number");
-    return j->num;
-}
-bool cfg_bool(const Json& c, const char* key, bool def) {
-    const Json* j = c.get(key);
-    return j ? (j->kind == Json::Bool && j->b) : def;
-}
-std::string cfg_str(const Json* c, const char* key, const char* def) {
-    const Json* j = c ? c->get(key) : nullptr;
-    return (j && j->kind == Json::String) ? j->str : def;
-}
-
 /* rs holds the scaling, or is null for none. */
 std::vector<double> rope_frequencies(const Json& cfg, const Json* rs, double theta, uint32_t Hd, double& attention_scale) {
     attention_scale = 1.0;
@@ -149,23 +126,6 @@ void fill_rope_row(const std::vector<double>& inv_freq, uint32_t pos, float* out
     }
 }
 
-void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
-                   const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
-    for (const auto& p : m.parts) {
-        const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
-            M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
-        /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
-        const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-        const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-        ctx.dispatch(cb, pool, PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
-    }
-    if (m.bias.buf) {
-        ctx.compute_barrier(cb);
-        const uint32_t pc[2] = {M, m.N};
-        ctx.dispatch(cb, pool, PIPE_ADD_BIAS, {&y, &m.bias}, pc, sizeof(pc), (m.N + 63) / 64, M);
-    }
-}
-
 DenseModel::DenseModel(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
     try { load(dir, max_context, max_slots); } catch (...) { release(); throw; }
 }
@@ -182,16 +142,11 @@ void DenseModel::release() {
     recorded_.clear();
     ctx_.free_cmd(cb_);
     ctx_.free_pool(pool_);
-    auto free_matrix = [&](Matrix& m) {
-        for (auto& p : m.parts) { ctx_.free(p.w); ctx_.free(p.s); ctx_.free(p.b); }
-        m.parts.clear();
-        ctx_.free(m.bias);
-    };
-    free_matrix(embed_);
-    free_matrix(head_);
+    free_matrix(ctx_, embed_);
+    free_matrix(ctx_, head_);
     for (Layer& l : layers_) {
         for (Buf* b : {&l.norm_attn, &l.norm_mlp, &l.norm_attn_out, &l.norm_mlp_out, &l.q_norm, &l.k_norm}) ctx_.free(*b);
-        for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down, &l.router}) free_matrix(*m);
+        for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down, &l.router}) free_matrix(ctx_, *m);
     }
     for (Slot& s : slots_) {
         for (Buf& b : s.k) ctx_.free(b);
@@ -199,204 +154,6 @@ void DenseModel::release() {
     }
     for (Buf* b : {&final_norm_, &rows_, &rope_, &rope_local_, &out_tok_, &logits_back_, &x_, &norm_, &q_, &k_, &v_, &qn_, &kn_,
                    &attn_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
-}
-
-Buf DenseModel::load_vector(TensorModel& st, const std::string& name, uint64_t n) {
-    Tensor* t = st.find(name);
-    if (!t) refuse("the model has no " + name);
-    if (t->shape != std::vector<uint64_t>{n}) refuse(name + " has an unexpected shape");
-    t->used = true;
-    std::vector<float> v(n);
-    if (t->dtype == "F32") std::memcpy(v.data(), t->data, n * 4);
-    else if (t->dtype == "BF16" || t->dtype == "F16") {
-        for (uint64_t i = 0; i < n; ++i) {
-            uint16_t h;
-            std::memcpy(&h, t->data + 2 * i, 2);
-            if (t->dtype == "BF16") {
-                const uint32_t u = static_cast<uint32_t>(h) << 16;
-                std::memcpy(&v[i], &u, 4);
-            } else {
-                const int e = (h >> 10) & 31, f = h & 1023;
-                const float mag = e == 0 ? std::ldexp(static_cast<float>(f), -24)
-                                : e == 31 ? (f ? NAN : INFINITY) : std::ldexp(static_cast<float>(f + 1024), e - 25);
-                v[i] = (h & 0x8000) ? -mag : mag;
-            }
-        }
-    } else refuse(name + ": type " + t->dtype + " isn't supported here");
-    Buf b = ctx_.alloc(n * 4, Mem::Device, true);
-    ctx_.upload(b, 0, v.data(), n * 4);
-    return b;
-}
-
-namespace {
-
-/* Where the rows of one stored matrix are, before any of them goes to the device. */
-struct Source {
-    Matrix m; /* the layout only, no parts */
-    const uint8_t *w = nullptr, *s = nullptr, *b = nullptr;
-    uint64_t w_row = 0, sb_row = 0;
-    bool q8_0 = false; /* signed GGUF blocks are repacked into the established affine layout at upload */
-    std::vector<uint8_t> one_scale; /* a per-tensor scale, copied for every row */
-};
-
-/* A stack of matrices, [experts][rows][columns], reads as one matrix with experts * rows rows. */
-std::vector<uint64_t> flat_shape(const Tensor* t) {
-    if (t->shape.size() != 3) return t->shape;
-    if (t->shape[1] != 0 && t->shape[0] > UINT32_MAX / t->shape[1]) return {};
-    return {t->shape[0] * t->shape[1], t->shape[2]};
-}
-
-Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K) {
-    Tensor* w = st.find(base + ".weight");
-    if (!w) refuse("the model has no " + base + ".weight");
-    const std::vector<uint64_t> ws = flat_shape(w);
-    if (ws.size() != 2 || ws[0] != N) refuse(base + ".weight has an unexpected shape");
-    w->used = true;
-    Source src;
-    Matrix& m = src.m;
-    m.N = static_cast<uint32_t>(N);
-    m.K = static_cast<uint32_t>(K);
-    Tensor* s = st.find(base + ".scales");
-    Tensor* b = st.find(base + ".biases");
-    if (s || b) {
-        if (!s || !b || w->dtype != "U32") refuse(base + ": only affine weights with scales and biases are supported");
-        const uint64_t W = ws[1];
-        const std::vector<uint64_t> ss = flat_shape(s);
-        if (ss.size() != 2 || ss[0] != N || s->shape != b->shape || s->dtype != b->dtype) refuse(base + ": scales and biases don't match");
-        const uint64_t G = ss[1];
-        if (G == 0 || K % G != 0 || W == 0 || (W * 32) % K != 0) refuse(base + ": weight and scales don't fit this layer's width");
-        m.fmt = FMT_AFFINE;
-        m.bits = static_cast<uint32_t>(std::min<uint64_t>(W * 32 / K, 99));
-        if (m.bits < 2 || m.bits > 8 || m.bits == 7) refuse(base + ": " + std::to_string(m.bits) + "-bit affine weights aren't supported");
-        m.gs = static_cast<uint32_t>(K / G);
-        m.wpr = static_cast<uint32_t>(W);
-        m.gpr = static_cast<uint32_t>(G);
-        if (s->dtype == "BF16") m.sb_fmt = FMT_BF16;
-        else if (s->dtype == "F16") m.sb_fmt = FMT_F16;
-        else if (s->dtype == "F32") m.sb_fmt = FMT_F32;
-        else refuse(base + ".scales: type " + s->dtype + " isn't supported");
-        s->used = b->used = true;
-        src.w_row = W * 4;
-        src.sb_row = G * dtype_bytes(s->dtype);
-        src.s = s->data;
-        src.b = b->data;
-    } else if (w->dtype == "F8_E4M3" || w->dtype == "F8_E5M2") {
-        if (w->dtype != "F8_E4M3") refuse(base + ".weight: type " + w->dtype + " isn't supported yet");
-        if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
-        Tensor* fs = st.find(base + ".weight_scale");
-        if (!fs) fs = st.find(base + ".weight_scale_inv");
-        if (!fs) refuse(base + ": F8_E4M3 weights need a " + base + ".weight_scale");
-        if (fs->dtype == "F32") m.sb_fmt = FMT_F32;
-        else if (fs->dtype == "BF16") m.sb_fmt = FMT_BF16;
-        else if (fs->dtype == "F16") m.sb_fmt = FMT_F16;
-        else refuse(base + ".weight_scale: type " + fs->dtype + " isn't supported yet");
-        uint64_t count = 1;
-        for (const uint64_t d : fs->shape) count *= d;
-        /* One value is per tensor; [N], [N,1] or [1,N] is one scale per row. Anything else (e.g. [N/128, K/128]) is a block layout. */
-        const uint64_t s0 = fs->shape.size() > 0 ? fs->shape[0] : 1, s1 = fs->shape.size() > 1 ? fs->shape[1] : 1;
-        const bool per_tensor = count == 1;
-        const bool per_row = fs->shape.size() <= 2 && ((s0 == N && s1 == 1) || (s0 == 1 && s1 == N));
-        if (!per_tensor && !per_row) refuse(base + ".weight_scale: block FP8 scales aren't supported yet (one scale per tensor or per row is)");
-        fs->used = true;
-        m.fmt = FMT_FP8;
-        m.gs = static_cast<uint32_t>(K);
-        m.gpr = 1;
-        src.w_row = K;
-        src.sb_row = dtype_bytes(fs->dtype);
-        if (per_row) src.s = fs->data;
-        else {
-            src.one_scale.resize(N * src.sb_row);
-            for (uint64_t r = 0; r < N; ++r) std::memcpy(src.one_scale.data() + r * src.sb_row, fs->data, src.sb_row);
-            src.s = src.one_scale.data();
-        }
-    } else if (w->dtype == "Q8_0") {
-        if (ws[1] != K || K % 32u != 0u) refuse(base + ": Q8_0 needs complete 32-value blocks");
-        src.q8_0 = true;
-        m.fmt = FMT_AFFINE;
-        m.bits = 8;
-        m.gs = 32;
-        m.wpr = static_cast<uint32_t>(K / 4);
-        m.gpr = static_cast<uint32_t>(K / 32);
-        m.sb_fmt = FMT_F32;
-        src.w_row = K;
-        src.sb_row = (K / 32) * sizeof(float);
-    } else {
-        if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
-        if (w->dtype == "BF16") m.fmt = FMT_BF16;
-        else if (w->dtype == "F16") m.fmt = FMT_F16;
-        else if (w->dtype == "F32") m.fmt = FMT_F32;
-        else refuse(base + ".weight: type " + w->dtype + " isn't supported yet");
-        src.w_row = K * dtype_bytes(w->dtype);
-    }
-    src.w = w->data;
-    return src;
-}
-
-} // namespace
-
-Matrix DenseModel::load_matrix(TensorModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias) {
-    return load_stack(st, {base}, N, K, need_bias);
-}
-
-/* One matrix made of equal ones below each other, as the experts of a layer are. */
-Matrix DenseModel::load_stack(TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias) {
-    std::vector<Source> from;
-    from.reserve(bases.size());
-    for (const std::string& base : bases) {
-        from.push_back(describe(st, base, N, K));
-        const Matrix &a = from[0].m, &b = from.back().m;
-        if (a.fmt != b.fmt || a.bits != b.bits || a.gs != b.gs || a.sb_fmt != b.sb_fmt) refuse(base + " has another format than " + bases[0]);
-    }
-    const uint64_t w_row = from[0].w_row, sb_row = from[0].sb_row, all = N * bases.size();
-    if (all > UINT32_MAX) refuse(bases[0] + ": too many rows");
-    Matrix m = from[0].m;
-    m.N = static_cast<uint32_t>(all);
-    const uint64_t per_part = std::min<uint64_t>(ctx_.max_buffer / std::max(w_row, sb_row), all);
-    if (per_part == 0) refuse(bases[0] + ": one row is larger than this device's buffers");
-    try {
-        for (uint64_t r = 0; r < all; r += per_part) {
-            const uint64_t n = std::min(per_part, all - r);
-            m.parts.emplace_back();
-            Matrix::Part& p = m.parts.back();
-            p.row0 = static_cast<uint32_t>(r);
-            p.rows = static_cast<uint32_t>(n);
-            const bool scales = m.fmt == FMT_AFFINE || m.fmt == FMT_FP8;
-            p.w = ctx_.alloc(n * w_row, Mem::Device, true);
-            if (scales) p.s = ctx_.alloc(n * sb_row, Mem::Device, true);
-            if (m.fmt == FMT_AFFINE) p.b = ctx_.alloc(n * sb_row, Mem::Device, true);
-            for (uint64_t at = r; at < r + n;) {
-                const Source& f = from[at / N];
-                const uint64_t row = at % N, rows = std::min(N - row, r + n - at), to = at - r;
-                if (f.q8_0) {
-                    // Keep signed codes and their original half scale, not requantized weights.
-                    // Repack bounded row batches; the original mapped file is never rewritten.
-                    const uint64_t batch = std::min<uint64_t>(rows, std::max<uint64_t>(1, (8u << 20) / (w_row + 2 * sb_row)));
-                    std::vector<uint8_t> codes(batch * w_row);
-                    std::vector<float> scales_fp(batch * m.gpr), biases_fp(batch * m.gpr);
-                    for (uint64_t j = 0; j < rows; j += batch) {
-                        const uint64_t count = std::min(batch, rows - j);
-                        for (uint64_t k = 0; k < count; ++k) {
-                            repack_q8_row(f.w + (row + j + k) * m.gpr * 34u, m.K,
-                                          codes.data() + k * w_row, scales_fp.data() + k * m.gpr, biases_fp.data() + k * m.gpr);
-                        }
-                        ctx_.upload(p.w, (to + j) * w_row, codes.data(), count * w_row);
-                        ctx_.upload(p.s, (to + j) * sb_row, scales_fp.data(), count * sb_row);
-                        ctx_.upload(p.b, (to + j) * sb_row, biases_fp.data(), count * sb_row);
-                    }
-                } else {
-                    ctx_.upload(p.w, to * w_row, f.w + row * w_row, rows * w_row);
-                    if (scales) ctx_.upload(p.s, to * sb_row, f.s + row * sb_row, rows * sb_row);
-                    if (m.fmt == FMT_AFFINE) ctx_.upload(p.b, to * sb_row, f.b + row * sb_row, rows * sb_row);
-                }
-                at += rows;
-            }
-        }
-        if (bases.size() == 1 && (need_bias || st.find(bases[0] + ".bias"))) m.bias = load_vector(st, bases[0] + ".bias", N);
-    } catch (...) {
-        for (auto& p : m.parts) { ctx_.free(p.w); ctx_.free(p.s); ctx_.free(p.b); }
-        throw;
-    }
-    return m;
 }
 
 void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
@@ -557,10 +314,10 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     std::string front = "model.", head = "lm_head";
     if (inner && st.find("language_model.model.embed_tokens.weight")) { front = "language_model.model."; head = "language_model.lm_head"; }
     else if (inner && st.find("model.language_model.embed_tokens.weight")) front = "model.language_model.";
-    embed_ = load_matrix(st, front + "embed_tokens", V_, H_, false);
-    final_norm_ = load_vector(st, front + "norm.weight", H_);
+    embed_ = load_matrix(ctx_, st, front + "embed_tokens", V_, H_, false);
+    final_norm_ = load_vector(ctx_, st, front + "norm.weight", H_);
     tied_ = cfg_bool(cfg, "tie_word_embeddings", gemma3) || !st.find(head + ".weight");
-    if (!tied_) head_ = load_matrix(st, head, V_, H_, false);
+    if (!tied_) head_ = load_matrix(ctx_, st, head, V_, H_, false);
 
     const bool attn_bias = cfg_bool(cfg, "attention_bias", false);
     const bool qkv_bias = type == "qwen2" || attn_bias;
@@ -573,39 +330,39 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         l.window = windows[i];
         const uint64_t Q = static_cast<uint64_t>(Hq_) * Hd_, KV = static_cast<uint64_t>(Hkv_) * Hd_;
         if (norm_in_) {
-            l.norm_attn = load_vector(st, p + "input_layernorm.weight", H_);
-            l.norm_mlp = load_vector(st, p + (gemma3 ? "pre_feedforward_layernorm.weight" : "post_attention_layernorm.weight"), H_);
+            l.norm_attn = load_vector(ctx_, st, p + "input_layernorm.weight", H_);
+            l.norm_mlp = load_vector(ctx_, st, p + (gemma3 ? "pre_feedforward_layernorm.weight" : "post_attention_layernorm.weight"), H_);
         }
         if (norm_out_) {
-            l.norm_attn_out = load_vector(st, p + "post_attention_layernorm.weight", H_);
-            l.norm_mlp_out = load_vector(st, p + "post_feedforward_layernorm.weight", H_);
+            l.norm_attn_out = load_vector(ctx_, st, p + "post_attention_layernorm.weight", H_);
+            l.norm_mlp_out = load_vector(ctx_, st, p + "post_feedforward_layernorm.weight", H_);
         }
         if (qk_norm) {
-            l.q_norm = load_vector(st, p + "self_attn.q_norm.weight", qk_norm_whole_ ? Q : Hd_);
-            l.k_norm = load_vector(st, p + "self_attn.k_norm.weight", qk_norm_whole_ ? KV : Hd_);
+            l.q_norm = load_vector(ctx_, st, p + "self_attn.q_norm.weight", qk_norm_whole_ ? Q : Hd_);
+            l.k_norm = load_vector(ctx_, st, p + "self_attn.k_norm.weight", qk_norm_whole_ ? KV : Hd_);
         }
-        l.q = load_matrix(st, p + "self_attn.q_proj", Q, H_, qkv_bias);
-        l.k = load_matrix(st, p + "self_attn.k_proj", KV, H_, qkv_bias);
-        l.v = load_matrix(st, p + "self_attn.v_proj", KV, H_, qkv_bias);
-        l.o = load_matrix(st, p + "self_attn.o_proj", H_, Q, attn_bias);
+        l.q = load_matrix(ctx_, st, p + "self_attn.q_proj", Q, H_, qkv_bias);
+        l.k = load_matrix(ctx_, st, p + "self_attn.k_proj", KV, H_, qkv_bias);
+        l.v = load_matrix(ctx_, st, p + "self_attn.v_proj", KV, H_, qkv_bias);
+        l.o = load_matrix(ctx_, st, p + "self_attn.o_proj", H_, Q, attn_bias);
         if (expert_layer[i]) {
-            l.router = load_matrix(st, p + "mlp.gate", experts_, H_, false);
+            l.router = load_matrix(ctx_, st, p + "mlp.gate", experts_, H_, false);
             /* One tensor per expert as Qwen has it, or all of them stacked as MLX writes it. */
             const bool stacked = st.find(p + "mlp.switch_mlp.gate_proj.weight") != nullptr;
             auto load_experts = [&](const char* name, uint64_t rows, uint64_t columns) {
-                if (stacked) return load_matrix(st, p + "mlp.switch_mlp." + name, rows * experts_, columns, false);
+                if (stacked) return load_matrix(ctx_, st, p + "mlp.switch_mlp." + name, rows * experts_, columns, false);
                 std::vector<std::string> each;
                 for (uint32_t e = 0; e < experts_; ++e) each.push_back(p + "mlp.experts." + std::to_string(e) + "." + name);
-                return load_stack(st, each, rows, columns, false);
+                return load_stack(ctx_, st, each, rows, columns, false);
             };
             l.gate = load_experts("gate_proj", expert_inter_, H_);
             l.up = load_experts("up_proj", expert_inter_, H_);
             l.down = load_experts("down_proj", H_, expert_inter_);
             sets_fixed_ += static_cast<uint32_t>(l.router.parts.size()) + 1;
         } else {
-            l.gate = load_matrix(st, p + "mlp.gate_proj", inter_, H_, mlp_bias);
-            l.up = load_matrix(st, p + "mlp.up_proj", inter_, H_, mlp_bias);
-            l.down = load_matrix(st, p + "mlp.down_proj", H_, inter_, mlp_bias);
+            l.gate = load_matrix(ctx_, st, p + "mlp.gate_proj", inter_, H_, mlp_bias);
+            l.up = load_matrix(ctx_, st, p + "mlp.up_proj", inter_, H_, mlp_bias);
+            l.down = load_matrix(ctx_, st, p + "mlp.down_proj", H_, inter_, mlp_bias);
         }
         sets_fixed_ += 9; /* up to 6 norms, the activation and 2 additions */
         for (const Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down}) sets_fixed_ += static_cast<uint32_t>(m->parts.size()) + 1;
