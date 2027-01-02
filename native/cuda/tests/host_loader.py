@@ -4,9 +4,48 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 from struct import pack
 import subprocess
+import sys
+
+
+def cuda_include_dir():
+    for env in ("CUDA_HOME", "CUDA_PATH"):
+        val = os.getenv(env)
+        if val:
+            return Path(val) / "include"
+    candidates = []
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        candidates.append(Path(nvcc).resolve().parent.parent / "include")
+    candidates.extend([Path("/usr/local/cuda/include"), Path("/opt/cuda/include")])
+    for path in candidates:
+        if (path / "cuda_bf16.h").is_file():
+            return path
+    return Path("/usr/local/cuda/include")
+
+
+def io_uring_link_flags(includes=()):
+    if not sys.platform.startswith("linux"):
+        return []
+    flags = ["-I" + str(d) for d in includes]
+    probe = subprocess.run(
+        ["cc", *flags, "-dM", "-E", "-x", "c", "-"],
+        input=(
+            "#if defined(__linux__) && defined(__has_include)\n"
+            "#if __has_include(<liburing.h>)\n"
+            "#define BE_PROBE_LIBURING 1\n"
+            "#endif\n"
+            "#endif\n"
+        ),
+        text=True,
+        capture_output=True,
+    )
+    if probe.returncode == 0 and "#define BE_PROBE_LIBURING 1" in probe.stdout.splitlines():
+        return ["-luring"]
+    return []
 
 
 def rmsnorm_block(names, kernels):
@@ -295,12 +334,12 @@ int main(int argc, char** argv) {
 }
 '''
     includes = [spark, cuda / "common", cuda.parent / "common", cuda.parent / "include",
-                Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"]
+                cuda_include_dir()]
     flags = ["-Werror", *("-I" + str(d) for d in includes)]
     (tmp / "loader.cpp").write_text(instrument(source) if instrument else source)
     subprocess.run(["cc", *flags, "-c", spark / "spark_io_uring.c", "-o", tmp / "io.o"], check=True)
     subprocess.run(["c++", "-std=c++17", *flags, tmp / "loader.cpp", tmp / "io.o",
-                    "-o", tmp / "loader"], check=True)
+                    *io_uring_link_flags(includes), "-o", tmp / "loader"], check=True)
 
 
 def forward_source(launch="(void)0;"):
@@ -431,6 +470,19 @@ def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=No
 
 if __name__ == "__main__":
     from tempfile import TemporaryDirectory
+    saved_env = {k: os.environ.get(k) for k in ("CUDA_HOME", "CUDA_PATH")}
+    try:
+        os.environ.pop("CUDA_HOME", None)
+        os.environ["CUDA_PATH"] = "/tmp/be_cuda_path_test"
+        assert cuda_include_dir() == Path("/tmp/be_cuda_path_test/include")
+        os.environ["CUDA_HOME"] = "/tmp/be_cuda_home_test"
+        assert cuda_include_dir() == Path("/tmp/be_cuda_home_test/include")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
         build_loader(tmp)
