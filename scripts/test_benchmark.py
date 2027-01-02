@@ -213,18 +213,32 @@ class BenchmarkPromptTest(unittest.TestCase):
                 seen.append(prompt)
 
 
+def keyed_engine(accepted):
+    hook = "    def do_POST(self):\n"
+    assert FAKE_ENGINE.count(hook) == 1
+    return FAKE_ENGINE.replace(
+        hook,
+        hook +
+        "        if self.headers.get('Authorization') != 'Bearer %s':\n"
+        "            self.send_response(401); self.send_header('Content-Length', '0')\n"
+        "            self.end_headers(); return\n" % accepted)
+
+
 class BenchmarkCliTest(unittest.TestCase):
+    def run_cli(self, temp, source, *extra):
+        engine = Path(temp) / "fake-engine"
+        engine.write_text("#!" + sys.executable + "\n" + source)
+        engine.chmod(0o700)
+        return subprocess.run(
+            [sys.executable, benchmark.__file__, "--model", "synthetic",
+             "--engine", str(engine), "--reps", "1", "--idle-power-s", "0", "--json",
+             "--load-timeout", "10", "--request-timeout", "3", *extra],
+            capture_output=True, text=True, timeout=20,
+            env=dict(os.environ, TMPDIR=temp))
+
     def test_cli_with_buffered_synthetic_engine(self):
         with tempfile.TemporaryDirectory() as temp:
-            engine = Path(temp) / "fake-engine"
-            engine.write_text("#!" + sys.executable + "\n" + FAKE_ENGINE)
-            engine.chmod(0o700)
-            proc = subprocess.run(
-                [sys.executable, benchmark.__file__, "--model", "synthetic",
-                 "--engine", str(engine), "--reps", "1", "--idle-power-s", "0", "--json",
-                 "--load-timeout", "10", "--request-timeout", "3"],
-                capture_output=True, text=True, timeout=20,
-                env=dict(os.environ, TMPDIR=temp))
+            proc = self.run_cli(temp, FAKE_ENGINE)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             result = json.loads(proc.stdout)
             self.assertIn("server prefill/decode", result["header"]["timing_basis"])
@@ -263,6 +277,24 @@ class BenchmarkCliTest(unittest.TestCase):
                 self.assertIsNone(row["energy_j"])
                 self.assertIsNone(row["j_per_tok"])
                 self.assertIsNone(row["tok_s_per_w"])
+
+    def test_cli_sends_serve_api_key_and_keeps_it_out_of_the_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = self.run_cli(temp, keyed_engine("bench-key-137"),
+                                "--serve-args", "--api-key bench-key-137")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(json.loads(proc.stdout)["results"]), 3)
+            self.assertNotIn("bench-key-137", proc.stdout)
+            self.assertNotIn("bench-key-137", proc.stderr)
+
+    def test_cli_rejected_api_key_fails_fast(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = self.run_cli(temp, keyed_engine("other-key"),
+                                "--serve-args", "--api-key bench-key-137")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("API key", proc.stderr)
+            self.assertNotIn("did not become ready", proc.stderr)
+            self.assertNotIn("bench-key-137", proc.stderr)
 
 
 class PowerTelemetryTest(unittest.TestCase):
@@ -580,6 +612,19 @@ class PowerTelemetryTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 benchmark.chat("http://unused", "prompt", 100, 1, power_sensor=sensor_err, power_phase="decode")
         self.assertEqual(sensor_err.finished_phase, "decode")
+
+
+class ServeApiKeyArgsTest(unittest.TestCase):
+    def test_last_api_key_wins_like_serve(self):
+        self.assertEqual(benchmark.serve_api_key(
+            ["serve", "--api-key", "a", "--api-key", "b"]), "b")
+        self.assertIsNone(benchmark.serve_api_key(["serve", "--api-key"]))
+
+    def test_redacts_both_key_forms(self):
+        self.assertEqual(benchmark.redact_api_key(
+            ["serve", "--api-key", "a", "--api-key=b", "--port", "1"]),
+            ["serve", "--api-key", "<api-key>", "--api-key=<api-key>",
+             "--port", "1"])
 
 
 if __name__ == "__main__":
