@@ -949,8 +949,12 @@ pub fn StreamingReasoningParser.new(
     ]
 
     let implicit_open = if syntax == .Disabled { false } else { prompt_has_implicit_think_open(syntax, prompt_tail) }
+    // With thinking off the prompt itself opens the text channel, so the reply starts inside it.
+    let in_text = syntax == .InklingChannels && prompt_tail.trim().ends_with("<|content_text|>")
     let init_inkling: InklingChannelState = if syntax == .InklingChannels && implicit_open {
         .Thinking
+    } else if in_text {
+        .Text
     } else {
         .Idle
     }
@@ -960,7 +964,7 @@ pub fn StreamingReasoningParser.new(
         effort: effort,
         thinking_mode: thinking_mode,
         token_budget: effort_token_budget(effort, max_tokens),
-        state: if implicit_open { .InReasoning } else if syntax == .Disabled { .PostThink } else { .PreThink },
+        state: if implicit_open { .InReasoning } else if syntax == .Disabled || in_text { .PostThink } else { .PreThink },
         open_tags: opens,
         close_tags: closes,
         alt_close_bytes: alt_cb,
@@ -6264,7 +6268,9 @@ priv fn dispatch_completed_block(
             emit_parsed_batch(mut parser, res.0, res.1, mut out_calls)
         }
         .HarmonyCommentary => {
-            let with_hdr = if body_str.contains("to=") {
+            // Look for the name in front of the arguments only, they may hold "to=" as well.
+            let args_at = if opt_find(body_str, "{") is .Some(ap) { ap } else { body_str.len() }
+            let with_hdr = if body_str[0u64..args_at].contains("to=") {
                 body_str
             } else {
                 let s = "to=functions."
