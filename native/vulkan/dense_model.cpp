@@ -573,6 +573,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
             ++steps_recorded_;
         } else ++steps_replayed_;
         ctx_.submit_wait(r.cb);
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
         return;
     }
 
@@ -593,6 +595,10 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
     }
     if (outputs) record_back(cb_, pool_, M, outputs, want_logits);
     ctx_.end_submit_wait(cb_);
+    if (outputs) {
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
+    }
 }
 
 } // namespace bloodengine::vulkan

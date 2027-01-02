@@ -61,6 +61,7 @@ struct Buf {
     VkDeviceMemory mem = VK_NULL_HANDLE; /* 0 when the memory belongs to a weight block */
     VkDeviceSize size = 0;
     uint8_t* mapped = nullptr;
+    bool coherent = true;
 };
 
 enum PipeId : uint32_t {
@@ -78,7 +79,7 @@ enum PipeId : uint32_t {
 
 #define BE_VK_DEVICE_FUNCS(X) \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
-    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateShaderModule) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkInvalidateMappedMemoryRanges) X(vkCreateShaderModule) \
     X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) \
     X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets) \
@@ -119,6 +120,7 @@ public:
                 const Block m = alloc_memory(mr.size, mr.memoryTypeBits, kind);
                 b.mem = m.mem;
                 b.mapped = m.mapped;
+                b.coherent = m.coherent;
                 vk_check(vkBindBufferMemory(dev_, b.buf, b.mem, 0), "vkBindBufferMemory");
             }
         } catch (...) { free(b); throw; }
@@ -197,6 +199,15 @@ public:
         vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     }
     void end_submit_wait(VkCommandBuffer cb) { end(cb); submit_wait(cb); }
+    void invalidate(const Buf& b) {
+        if (b.coherent || !b.mem || !b.mapped) return;
+        VkMappedMemoryRange r{};
+        r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        r.memory = b.mem;
+        r.offset = 0;
+        r.size = VK_WHOLE_SIZE;
+        vk_check(vkInvalidateMappedMemoryRanges(dev_, 1, &r), "vkInvalidateMappedMemoryRanges");
+    }
 
     void barrier(VkCommandBuffer cb, VkFlags src_stage, VkFlags src_access, VkFlags dst_stage, VkFlags dst_access) {
         VkMemoryBarrier mb{};
@@ -260,6 +271,7 @@ private:
         VkDeviceSize size = 0, used = 0;
         uint32_t type = 0;
         uint8_t* mapped = nullptr;
+        bool coherent = true;
     };
 
     bool shared_instance_ = false, software_ = false;
@@ -296,14 +308,20 @@ private:
             const VkFlags f = mem_.memoryTypes[i].propertyFlags;
             if (f & ~(L | V | C | H)) continue; /* lazily allocated, protected, or AMD device-coherent */
             const bool host = (f & (V | C)) == (V | C);
+            const bool cached_readback = kind == Mem::Readback && ((f & (V | H)) == (V | H)) &&
+                env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_CACHED_READBACK", 1) != 0;
             int rank;
             if (kind == Mem::Device) {
                 if (!(f & L) && !host) continue;
                 rank = (f & L) ? ((host == uma_) ? 0 : 1) : 2;
+            } else if (kind == Mem::Readback) {
+                if (!host && !cached_readback) continue;
+                if (host && (f & H)) rank = 0;
+                else if (cached_readback) rank = 1;
+                else rank = (f & L) ? 3 : 2;
             } else {
                 if (!host) continue;
-                if (kind == Mem::Readback) rank = (f & H) ? 0 : (f & L) ? 2 : 1;
-                else rank = (f & L) ? 1 : (f & H) ? 2 : 0;
+                rank = (f & L) ? 1 : (f & H) ? 2 : 0;
             }
             found.emplace_back(rank, i);
         }
@@ -325,8 +343,10 @@ private:
             b.size = bytes;
             b.type = t;
             if (vkAllocateMemory(dev_, &ai, nullptr, &b.mem) != VK_SUCCESS) continue;
-            const bool host = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (host && !(kind == Mem::Device && force_staging_)) {
+            const bool vis = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            const bool coh = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            b.coherent = coh;
+            if (vis && (coh || kind == Mem::Readback) && !(kind == Mem::Device && force_staging_)) {
                 void* p = nullptr;
                 if (vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) { vkFreeMemory(dev_, b.mem, nullptr); continue; }
                 b.mapped = static_cast<uint8_t*>(p);

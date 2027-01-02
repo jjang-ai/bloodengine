@@ -304,6 +304,14 @@ typedef struct VkMemoryAllocateInfo {
     uint32_t        memoryTypeIndex;
 } VkMemoryAllocateInfo;
 
+typedef struct VkMappedMemoryRange {
+    VkStructureType sType;
+    const void*     pNext;
+    VkDeviceMemory  memory;
+    VkDeviceSize    offset;
+    VkDeviceSize    size;
+} VkMappedMemoryRange;
+
 typedef struct VkShaderModuleCreateInfo {
     VkStructureType sType;
     const void*     pNext;
@@ -481,6 +489,7 @@ typedef void (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void*);
 typedef VkResult (*PFN_vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
 typedef VkResult (*PFN_vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**);
 typedef void (*PFN_vkUnmapMemory)(VkDevice, VkDeviceMemory);
+typedef VkResult (*PFN_vkInvalidateMappedMemoryRanges)(VkDevice, uint32_t, const VkMappedMemoryRange*);
 typedef VkResult (*PFN_vkCreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo*, const void*, VkShaderModule*);
 typedef void (*PFN_vkDestroyShaderModule)(VkDevice, VkShaderModule, const void*);
 typedef VkResult (*PFN_vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*);

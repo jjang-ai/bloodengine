@@ -57,6 +57,7 @@ struct Bench {
         ctx.copy(cb, b, r, n * 4);
         ctx.barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         ctx.end_submit_wait(cb);
+        ctx.invalidate(r);
         std::vector<float> v(n);
         std::memcpy(v.data(), r.mapped, n * 4);
         ctx.free_cmd(cb);
