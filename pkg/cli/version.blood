@@ -1,0 +1,9 @@
+namespace bloodengine.cli
+
+/// The release this program was built as. `release.yml` puts the tag here; any other build says "dev".
+pub const BLOODENGINE_VERSION: str = "dev"
+
+/// The line that `bloodengine --version` prints.
+pub fn format_version_line(version: str) -> str {
+    if version == "dev" { "bloodengine dev (not a release build)" } else { "bloodengine ${version}" }
+}
