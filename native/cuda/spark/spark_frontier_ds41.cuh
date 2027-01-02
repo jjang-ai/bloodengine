@@ -2987,6 +2987,16 @@ static inline void ds41_compute_group_slice(
  *     - NVFP4: E2M1x2 [E_loc, N, (K+1)/2] U8 + UE4M3 [E_loc, N, (K+15)/16] U8 + gmult[E_loc]
  * ============================================================================ */
 
+/* Rows per piece of the key search and attention inside a longer reading pass; BE_DS41_ATTN_ROWS changes it. */
+static inline uint32_t ds41_attn_piece_rows() {
+    static const uint32_t rows = []() {
+        const char* v = std::getenv("BE_DS41_ATTN_ROWS");
+        const long  n = (v && v[0]) ? std::strtol(v, nullptr, 10) : 0;
+        return (n >= 256 && n <= 16384) ? static_cast<uint32_t>((n + 127) & ~127L) : 2048u;
+    }();
+    return rows;
+}
+
 /* Advisory BePageKinds dual-rank fast-page allocator helper (falls back transparently to cudaMalloc). */
 static inline void* ds41_alloc_weight_slab(
     bloodengine::spark::BeWeightPool* pool, size_t nbytes, bool& out_pool_owned)
@@ -8064,6 +8074,30 @@ struct Ds41Runtime {
             }
         }
 
+        /* A long reading pass helps the experts, but the key search and the attention slow down once a pass has
+         * 4,096 rows. So they go through it in pieces of 2,048 rows. Every row sees the same keys: the piece
+         * before has already put its last 128 into the ring. */
+        const bool fast_wo_ab_mx = (ds41_is_fast_mxfp8(L.wo_a) && ds41_is_fast_mxfp8(L.wo_b));
+        const uint32_t attn_rows = (M > ds41_attn_piece_rows() && d_meta_eff == nullptr && !use_int4_mla_kv &&
+                                    tp_ws == 1u && h_loc == 64u && mq64_bm64_smem_set && fast_wo_ab_mx)
+            ? ds41_attn_piece_rows() : M;
+        for (uint32_t r0 = 0u, pass_rows = M, pass_pos = eff_start_pos; r0 < pass_rows;) {
+        /* A rest of 16 rows or fewer stays with the piece before it: such short passes use the writing kernels. */
+        const uint32_t M             = (pass_rows - r0 <= attn_rows + 16u) ? (pass_rows - r0) : attn_rows;
+        const uint32_t eff_start_pos = pass_pos + r0;
+        const uint32_t m_pad128      = (M + 127u) & ~127u;
+        const size_t   MD            = static_cast<size_t>(M) * D;
+        const unsigned grid_md       = static_cast<unsigned>((MD + 255ULL) / 256ULL);
+        const size_t   r             = r0;
+        __nv_bfloat16* const d_iq_bf16       = this->d_iq_bf16 + r * kIndexHeads * kIndexHeadDim;
+        __nv_bfloat16* const d_iw_bf16       = this->d_iw_bf16 + r * kIndexHeads;
+        __nv_bfloat16* const d_q_bf16        = this->d_q_bf16 + r * h_loc * kHeadDim;
+        __nv_bfloat16* const d_kv_bf16       = this->d_kv_bf16 + r * kHeadDim;
+        __nv_bfloat16* const d_branch_bf16   = this->d_branch_bf16 + r * D;
+        int32_t* const       d_topk_idx      = this->d_topk_idx + r * kIndexTopK;
+        int32_t* const d_l20_cand_blocks = this->d_l20_cand_blocks ? this->d_l20_cand_blocks + r * kCandidateTopKBlocks : nullptr;
+        int32_t* const d_l20_cand_counts = this->d_l20_cand_counts ? this->d_l20_cand_counts + r : nullptr;
+
         /* A4. CSA2 / DSA Top-512 Indexer (Blackwell 426-TFLOPS Hardware MXFP4 TC when FP4 KV!) */
         const KvPool* active_kp = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? &kv_pools[L.kv_src] : nullptr;
         const int active_c_len  = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? meta_host.kv_c_len[L.kv_src] : 0;
@@ -8210,7 +8244,6 @@ struct Ds41Runtime {
         }
 
         /* A5. Joint SWA-128 + Top-512 SDPA + Virtual Sink + Fused InvRoPE (+ direct MXFP8 out on M<=8!) */
-        const bool fast_wo_ab_mx = (ds41_is_fast_mxfp8(L.wo_a) && ds41_is_fast_mxfp8(L.wo_b));
 #ifdef BE_HAS_CUBLASLT
         bool sdpa_wrote_mxfp8 = false;
 #endif
@@ -8511,6 +8544,8 @@ struct Ds41Runtime {
             k_eng_f32_to_bf16<<<grid_md, 256, 0, e->stream>>>(d_branch_f32, d_branch_bf16, MD);
             e->cur_launches++;
         }
+        r0 += M;
+        } /* pieces of the pass */
 
         if (!run_allreduce_bf16(e, d_branch_bf16, MD, "ds41_attn_wo_b")) return false;
 
