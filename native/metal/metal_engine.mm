@@ -9336,13 +9336,16 @@ static bool mtl_split_gguf_mxfp4_experts(id<MTLDevice> dev, MetalLayer& ly, uint
         !split(ly.moe_dq, ly.moe_dq_off, k_dim, inter, dw, ds)) return false;
     auto ones = [&]() -> id<MTLBuffer> {
         id<MTLBuffer> o = [dev newBufferWithLength:(size_t)n_exp * 4u options:MTLResourceStorageModeShared];
+        if (!o) return nil;
         for (uint32_t e = 0u; e < n_exp; ++e) ((float*)[o contents])[e] = 1.0f;
         return o;
     };
+    id<MTLBuffer> gg = ones(), ug = ones(), dg = ones();
+    if (!gg || !ug || !dg) return false;
     ly.moe_gq = gw; ly.moe_gq_off = 0u; ly.moe_gq_len = [gw length]; ly.moe_gq_mmap = false; ly.moe_gs_b = gs;
     ly.moe_uq = uw; ly.moe_uq_off = 0u; ly.moe_uq_len = [uw length]; ly.moe_uq_mmap = false; ly.moe_us_b = us;
     ly.moe_dq = dw; ly.moe_dq_off = 0u; ly.moe_dq_len = [dw length]; ly.moe_dq_mmap = false; ly.moe_ds_b = ds;
-    ly.moe_g_gm = ones(); ly.moe_u_gm = ones(); ly.moe_d_gm = ones();
+    ly.moe_g_gm = gg; ly.moe_u_gm = ug; ly.moe_d_gm = dg;
     ly.moe_kind = 17; ly.moe_dn_kind = 17;
     ly.moe_bits = 0u; ly.moe_dn_bits = 0u;
     ly.moe_gs = 32u; ly.moe_dn_gs = 32u;
