@@ -32,6 +32,26 @@ pub struct KernelProbe {
     pub elapsed_us: f64,
 }
 
+/// C ABI layout matching `be_metal_infer_stats_t` in `native/metal_bridge.h`.
+@repr(C)
+@derive(Eq, Show)
+pub struct MetalInferStats {
+    pub status: i32,
+    pub num_layers: u32,
+    pub hidden_size: u32,
+    pub generated_tokens: u32,
+    pub weight_bytes: u64,
+    pub kv_bytes: u64,
+    pub load_ms: f64,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub prefill_tok_s: f64,
+    pub m3_dispatches: u64,
+    pub m4_nax_dispatches: u64,
+    pub spec_proposed: u32,
+    pub spec_accepted: u32,
+}
+
 /// Safe high-level Apple Silicon Metal device capability snapshot.
 @derive(Show)
 pub struct MetalDeviceInfo {
@@ -173,6 +193,15 @@ pub extern service MetalSys {
         mut out_top_count: u32,
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_decode_next_logprobs"
+    fn run_generate(
+        model_path: [u8],
+        prompt_ids: [i32],
+        max_new_tokens: u32,
+        kv_mode: u32,
+        flags: u32,
+        mut out_tokens: [i32],
+        mut stats: MetalInferStats,
+    ) -> i32 = "be_metal_run_generate"
 }
 
 priv fn decode_fixed_utf8(buf: [u8], len: u32) -> str {
@@ -603,4 +632,44 @@ pub fn MetalEngineV2Handle.decode_next_logprobs(
         top_count: top_cnt,
         stats: stats,
     })
+}
+
+/// Execute native Apple Silicon Metal end-to-end inference via `libbe_lyber.dylib`.
+pub fn run_generate(
+    model_path: str,
+    prompt_ids: [i32],
+    max_new_tokens: u32,
+    kv_mode: u32,
+    flags: u32,
+    mut out_tokens: [i32],
+) -> MetalInferStats needs { MetalSys } fails { MetalError } {
+    let stats = MetalInferStats {
+        status: 0,
+        num_layers: 0,
+        hidden_size: 0,
+        generated_tokens: 0,
+        weight_bytes: 0,
+        kv_bytes: 0,
+        load_ms: 0.0,
+        ttft_ms: 0.0,
+        decode_tok_s: 0.0,
+        prefill_tok_s: 0.0,
+        m3_dispatches: 0,
+        m4_nax_dispatches: 0,
+        spec_proposed: 0,
+        spec_accepted: 0,
+    }
+    let rc = MetalSys.run_generate(
+        std.bytes.of_str(model_path),
+        prompt_ids,
+        max_new_tokens,
+        kv_mode,
+        flags,
+        mut out_tokens,
+        mut stats,
+    )
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    stats
 }
