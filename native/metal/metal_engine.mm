@@ -22018,7 +22018,10 @@ kernel void be_m5_nax_bf16_coop(
                     auto& pl = ly.ple;
                     pl.ngram_size      = gu64[arch + ".ple.ngram_size"] ? (uint32_t)gu64[arch + ".ple.ngram_size"] : 3u;
                     pl.heads_per_ngram = gu64[arch + ".ple.heads_per_ngram"] ? (uint32_t)gu64[arch + ".ple.heads_per_ngram"] : 8u;
-                    pl.ple_dim         = gu64[arch + ".ple.embed_dim"] ? (uint32_t)gu64[arch + ".ple.embed_dim"] : H;
+                    /* llama.cpp's converter writes no ple.embed_dim: the table need not be as wide as the model, its projection knows */
+                    const auto& vp_shape = ts.at(g_ple_vp + ".weight").shape;
+                    pl.ple_dim         = gu64[arch + ".ple.embed_dim"] ? (uint32_t)gu64[arch + ".ple.embed_dim"]
+                                       : (vp_shape.size() == 2u ? (uint32_t)vp_shape[1] : H);
                     pl.conv_k          = gu64[arch + ".ple.conv_kernel"] ? (uint32_t)gu64[arch + ".ple.conv_kernel"]
                                        : (gu64[arch + ".ple.conv_kernel_size"] ? (uint32_t)gu64[arch + ".ple.conv_kernel_size"] : 4u);
                     pl.eos_id          = gu64[arch + ".ple.eos_token_id"] ? (int32_t)gu64[arch + ".ple.eos_token_id"]
