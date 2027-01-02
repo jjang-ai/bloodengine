@@ -265,3 +265,32 @@ test "bad construction fails and mismatched free frees recorded grant" {
     assert a.largest_free() == BLOCK
     assert a.check_invariants()
 }
+
+// --- 19. Aligned-allocation review regressions (PR #323 feedback).
+test "a whole free block serves an aligned request of its own size" {
+    let a = Allocator.new(1024, 64)?
+    assert a.allocate_aligned(1024, 1024) is .Ok(0)
+    assert a.check_invariants()
+    let a2 = Allocator.new(1024, 64)?
+    let off = a2.allocate_aligned(1024, 1024)?
+    assert off == 0
+    a2.deallocate(off, 1024)
+    assert a2.largest_free() == 1024
+    assert a2.check_invariants()
+}
+
+test "an alignment that isn't a power of two is refused" {
+    let a = Allocator.new(1024, 64)?
+    let _x = a.allocate(64)?
+    assert a.allocate_aligned(64, 48) is .Err(_)
+    assert a.allocate_aligned(1024, 48) is .Err(_)
+    assert a.allocate_aligned(64, 0) is .Err(_)
+    assert a.check_invariants()
+}
+
+test "a huge aligned request is refused, not a trap" {
+    let a = Allocator.new(1024, 64)?
+    assert a.allocate_aligned(18446744073709551615, 128) is .Err(_)
+    assert a.allocate_aligned(18446744073709551615, 1024) is .Err(_)
+    assert a.check_invariants()
+}

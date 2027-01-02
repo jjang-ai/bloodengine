@@ -293,36 +293,45 @@ pub fn Allocator.allocate(mut a: Allocator, size: u64) -> Result<u64, AllocFail>
     alloc_unchecked(mut a, size)
 }
 
-/// Exact-fit grant whose start is aligned to `alignment` (power of two,
-/// >= min_size). Over-allocates, then frees leading slack and trailing tail.
+/// Exact-fit grant whose start is aligned to `alignment` (power of two).
+/// Any block order >= alignment is itself aligned to `alignment`, so
+/// requesting max(granted, alignment) bytes gets an already-aligned block
+/// with no leading slack; only the trailing tail needs freeing. (The C++
+/// over-allocated by alignment-minSize, which overflowed near u64::MAX and
+/// rejected a whole-block aligned request as TooLarge.)
 pub fn Allocator.allocate_aligned(mut a: Allocator, size: u64, alignment: u64) -> Result<u64, AllocFail> {
     if size == 0 { return .Err(AllocFail.InvalidSize) }
+    // Validate alignment even when it is <= min_size (the C++ shortcut
+    // accepted non-power-of-two alignments there).
+    if !is_pow2(alignment) { return .Err(AllocFail.TooLarge) }
     if alignment <= a.min_size { return a.allocate(size) }
-    if !is_pow2(alignment) || alignment > a.block_size { return .Err(AllocFail.TooLarge) }
+    if alignment > a.block_size { return .Err(AllocFail.TooLarge) }
+    // A grant can never exceed the block; refusing here also keeps the
+    // rounding arithmetic below clear of the u64 limit.
+    if size > a.block_size { return .Err(AllocFail.TooLarge) }
     let granted_raw = if size < a.min_size { a.min_size } else { size }
     let granted = round_up_min(granted_raw, a.min_size)
-    let padded = granted + alignment - a.min_size
-    let raw = match alloc_unchecked(mut a, padded) {
+    let req = if granted > alignment { granted } else { alignment }
+    let raw = match alloc_unchecked(mut a, req) {
         .Err(e) => return .Err(e)
         .Ok(r) => r
     }
-    // Re-shape the padded grant.
+    // Re-shape the grant: alloc_unchecked handed out round_up_min(req) bytes
+    // at an order-aligned start (so already alignment-aligned) with the rest
+    // of the block free. Trim the grant down to `granted` and return the
+    // remainder of its own grant to the free lists.
     let g = match take_grant(mut a, raw) {
         .None => return .Err(AllocFail.Full)
         .Some(x) => x
     }
     let order = g.order
-    let aligned = ((raw + alignment - 1) / alignment) * alignment
-    if aligned != raw {
-        push_free_range(mut a, raw, aligned - raw)
-    }
-    let tail_start = aligned + granted
-    let tail_len = (raw + padded) - tail_start
+    let tail_start = raw + granted
+    let tail_len = g.size - granted
     if tail_len > 0 {
         push_free_range(mut a, tail_start, tail_len)
     }
-    put_grant(mut a, aligned, Grant { order, size: granted, requested: size })
-    .Ok(aligned)
+    put_grant(mut a, raw, Grant { order, size: granted, requested: size })
+    .Ok(raw)
 }
 
 /// Free a live grant. size 0 frees by the recorded grant (pool convention);
