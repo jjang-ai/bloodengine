@@ -83,6 +83,16 @@ public:
         sent_ = misses_ = 0u;
     }
 
+    void set_media_tokens(int32_t image_token_id, int32_t video_token_id = -1) noexcept {
+        image_token_id_ = image_token_id;
+        video_token_id_ = video_token_id;
+    }
+
+    bool is_media_tok(int32_t t) const noexcept {
+        return (image_token_id_ >= 0 && t == image_token_id_) ||
+               (video_token_id_ >= 0 && t == video_token_id_);
+    }
+
     /* `hist` is the whole chat including the newest token. Fills `out` with up to
      * `min(max_rows - 1, room)` tokens; returns false when there is nothing worth copying. */
     bool propose(const std::vector<int32_t>& hist, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
@@ -90,6 +100,7 @@ public:
         sent_ = 0u;
         const size_t n = hist.size();
         if (max_rows < 2u || room == 0u || n <= kKey) return false;
+        if (is_media_tok(hist[n - 1u])) return false;
         if (!same_chat(hist)) reset(); /* another chat, or this one was cut back */
         index(hist);
 
@@ -97,7 +108,13 @@ public:
         if (!resume(hist, from) && !find(hist, from)) return false;
 
         const uint32_t rows = std::min(max_rows, rows_);
-        const size_t take = std::min<size_t>({ rows - 1u, room, n - from });
+        size_t take = std::min<size_t>({ rows - 1u, room, n - from });
+        for (size_t i = 0u; i < take; ++i) {
+            if (is_media_tok(hist[from + i])) {
+                take = i;
+                break;
+            }
+        }
         if (take == 0u) return false;
         out.assign(hist.begin() + static_cast<std::ptrdiff_t>(from),
                    hist.begin() + static_cast<std::ptrdiff_t>(from + take));
@@ -146,7 +163,15 @@ private:
     /* Index every key that ends before the newest token, so a lookup never finds itself. */
     void index(const std::vector<int32_t>& hist) {
         const size_t end = hist.size() - 1u;
-        for (size_t e = std::max<size_t>(indexed_, kKey); e <= end; ++e) last_[key(hist.data() + e - kKey)] = e;
+        for (size_t e = std::max<size_t>(indexed_, kKey); e <= end; ++e) {
+            bool has_media = false;
+            if (image_token_id_ >= 0 || video_token_id_ >= 0) {
+                for (uint32_t j = 0u; j < kKey; ++j) {
+                    if (is_media_tok(hist[e - kKey + j])) { has_media = true; break; }
+                }
+            }
+            if (!has_media) last_[key(hist.data() + e - kKey)] = e;
+        }
         indexed_ = end + 1u;
         const size_t keep = std::min<size_t>(kTail, indexed_);
         tail_.assign(hist.begin() + static_cast<std::ptrdiff_t>(indexed_ - keep),
@@ -187,6 +212,11 @@ private:
     }
 
     bool find(const std::vector<int32_t>& hist, size_t& from) const {
+        if (image_token_id_ >= 0 || video_token_id_ >= 0) {
+            for (uint32_t j = 0u; j < kKey; ++j) {
+                if (is_media_tok(hist[hist.size() - kKey + j])) return false;
+            }
+        }
         const auto it = last_.find(key(hist.data() + hist.size() - kKey));
         if (it == last_.end() || it->second >= hist.size()) return false;
         from = it->second;
@@ -203,23 +233,50 @@ private:
     uint32_t rows_ = kStartRows;
     uint32_t sent_ = 0u;
     uint32_t misses_ = 0u;
+    int32_t  image_token_id_ = -1;
+    int32_t  video_token_id_ = -1;
 };
 
 /* One chat's text and copy draft, for checks shared by several chats. */
 class SeatCopy {
 public:
+    void set_media_tokens(int32_t image_token_id, int32_t video_token_id = -1) noexcept {
+        image_token_id_ = image_token_id;
+        video_token_id_ = video_token_id;
+        draft_.set_media_tokens(image_token_id, video_token_id);
+    }
+
     /* `n` tokens were run at `pos`. What was there before, such as guesses that failed, is replaced. */
     void note(uint32_t pos, const int32_t* toks, uint32_t n) {
         if (pos > chat_.size()) { chat_.clear(); return; } /* part of the text is missing: don't copy */
         chat_.resize(pos);
-        chat_.insert(chat_.end(), toks, toks + n);
+        chat_.reserve(pos + n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const int32_t t = toks[i];
+            if ((image_token_id_ >= 0 && t == image_token_id_) ||
+                (video_token_id_ >= 0 && t == video_token_id_)) {
+                /* Replace placeholder tokens with position-unique negative sentinels so spans never match! */
+                chat_.push_back(-static_cast<int32_t>(pos + i + 1u));
+            } else {
+                chat_.push_back(t);
+            }
+        }
     }
 
     bool propose(int32_t newest, uint32_t pos, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
         out.clear();
         if (pos == 0u || pos > chat_.size()) return false;
+        if ((image_token_id_ >= 0 && newest == image_token_id_) ||
+            (video_token_id_ >= 0 && newest == video_token_id_)) return false;
         note(pos, &newest, 1u);
-        return draft_.propose(chat_, max_rows, room, out);
+        if (!draft_.propose(chat_, max_rows, room, out)) return false;
+        for (size_t i = 0u; i < out.size(); ++i) {
+            if (out[i] < 0) {
+                out.resize(i);
+                break;
+            }
+        }
+        return !out.empty();
     }
 
     void observe(uint32_t sent, uint32_t accepted) {
@@ -237,6 +294,8 @@ private:
     std::vector<int32_t> chat_;
     CopyDraft draft_;
     float hit_ = 0.95f;
+    int32_t image_token_id_ = -1;
+    int32_t video_token_id_ = -1;
 };
 
 } // namespace bloodengine::spark

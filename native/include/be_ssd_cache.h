@@ -32,6 +32,9 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#if !defined(_WIN32)
+#include <sys/file.h>
+#endif
 #include <unistd.h>
 #include "be_host_bytes.h"
 
@@ -248,6 +251,9 @@ typedef struct be_ssd_cache {
     uint64_t blocks_bytes;
     uint64_t external_bytes;
     int external_rslabs_pinned;
+    /* Cross-process advisory file lock on `<dir>/.lock` for shared-FS safety */
+    int lock_fd;
+    int flock_depth;
 } be_ssd_cache_t;
 
 typedef struct be_ssd_entry_hdr {
@@ -4716,6 +4722,32 @@ static inline void be_ssd_manifest_path(const be_ssd_cache_t *c, char *out, size
     snprintf(out, out_sz, "%s/manifest.bin", c->dir_path);
 }
 
+static inline void be_ssd_lock_path(const be_ssd_cache_t *c, char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/.lock", c->dir_path);
+}
+
+static inline void be_ssd_flock_lock(be_ssd_cache_t *c) {
+#if !defined(_WIN32)
+    if (!c || c->lock_fd < 0) return;
+    if (c->flock_depth++ == 0) {
+        while (flock(c->lock_fd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+#else
+    (void)c;
+#endif
+}
+
+static inline void be_ssd_flock_unlock(be_ssd_cache_t *c) {
+#if !defined(_WIN32)
+    if (!c || c->lock_fd < 0 || c->flock_depth <= 0) return;
+    if (--c->flock_depth == 0) {
+        while (flock(c->lock_fd, LOCK_UN) != 0 && errno == EINTR) {}
+    }
+#else
+    (void)c;
+#endif
+}
+
 /* Fixed 4 MiB BeHostBytes mmap bounce window — NEVER grows with payload size and NEVER retains Malloc Large! */
 static inline void *be_ssd_get_bounce(be_ssd_cache_t *c) {
     if (!c) return NULL;
@@ -4852,8 +4884,8 @@ static inline int be_ssd_stage_unlink(be_ssd_cache_t *c, const char *path) {
     if (!c || !path || !path[0]) return -1;
     char rm_path[608];
     uint64_t seq = __atomic_fetch_add(&c->evict_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
-    int wn = snprintf(rm_path, sizeof(rm_path), "%s/.evict.rm/%llu.rm",
-                      c->dir_path, (unsigned long long)seq);
+    int wn = snprintf(rm_path, sizeof(rm_path), "%s/.evict.rm/pid%ld_%llu.rm",
+                      c->dir_path, (long)getpid(), (unsigned long long)seq);
     if (wn <= 0 || (size_t)wn >= sizeof(rm_path)) return -1;
     if (rename(path, rm_path) != 0) {
         if (errno == ENOENT) return 0;
@@ -5408,11 +5440,17 @@ static inline void be_ssd_cache_thin_checkpoints(be_ssd_cache_t *c, uint32_t max
 }
 
 static inline void be_ssd_save_manifest(const be_ssd_cache_t *c) {
-    char mpath[576], tpath[584];
+    if (!c || !c->slots) return;
+    char mpath[576], tpath[608];
     be_ssd_manifest_path(c, mpath, sizeof(mpath));
-    snprintf(tpath, sizeof(tpath), "%s.tmp", mpath);
+    snprintf(tpath, sizeof(tpath), "%s.pid%ld.tmp", mpath, (long)getpid());
+    be_ssd_cache_t *mc = (be_ssd_cache_t *)c;
+    be_ssd_flock_lock(mc);
     FILE *f = fopen(tpath, "wb");
-    if (!f) return;
+    if (!f) {
+        be_ssd_flock_unlock(mc);
+        return;
+    }
     uint32_t hdr[8] = {
         BE_SSD_MAN_MAGIC, BE_SSD_MAN_VERSION, c->max_slots, c->head,
         c->tail, c->active_entries, c->free_head, 0u
@@ -5421,8 +5459,10 @@ static inline void be_ssd_save_manifest(const be_ssd_cache_t *c) {
     fwrite(&c->used_bytes, sizeof(uint64_t), 1, f);
     fwrite(&c->tick, sizeof(uint64_t), 1, f);
     fwrite(c->slots, sizeof(be_ssd_slot_meta_t), c->max_slots, f);
+    fflush(f);
     fclose(f);
     (void)rename(tpath, mpath);
+    be_ssd_flock_unlock(mc);
 }
 
 static inline int be_ssd_cache_init(
@@ -5434,8 +5474,16 @@ static inline int be_ssd_cache_init(
 {
     if (!c || !dir_path || !dir_path[0]) return -1;
     memset(c, 0, sizeof(*c));
+    c->lock_fd = -1;
     snprintf(c->dir_path, sizeof(c->dir_path), "%s", dir_path);
     (void)mkdir(c->dir_path, 0755);
+#if !defined(_WIN32)
+    {
+        char lpath[576];
+        be_ssd_lock_path(c, lpath, sizeof(lpath));
+        c->lock_fd = open(lpath, O_CREAT | O_RDWR, 0644);
+    }
+#endif
     {
         char bdir[544], rmdir_path[560];
         snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
@@ -5471,6 +5519,7 @@ static inline int be_ssd_cache_init(
 
     char mpath[576];
     be_ssd_manifest_path(c, mpath, sizeof(mpath));
+    be_ssd_flock_lock(c);
     FILE *f = fopen(mpath, "rb");
     if (f) {
         uint32_t hdr[8] = {0};
@@ -5515,6 +5564,7 @@ static inline int be_ssd_cache_init(
                             be_ssd_save_manifest(c);
                         }
                     }
+                    be_ssd_flock_unlock(c);
                     return 0;
                 }
                 memset(c->slots, 0, (size_t)c->max_slots * sizeof(be_ssd_slot_meta_t));
@@ -5522,6 +5572,7 @@ static inline int be_ssd_cache_init(
         }
         fclose(f);
     }
+    be_ssd_flock_unlock(c);
 
     for (uint32_t i = 0; i < c->max_slots; ++i) {
         c->slots[i].slot_id = i;
@@ -5570,6 +5621,11 @@ static inline void be_ssd_cache_free(be_ssd_cache_t *c) {
         be_ssd_save_manifest(c);
         free(c->slots);
         c->slots = NULL;
+    }
+    if (c->lock_fd >= 0) {
+        close(c->lock_fd);
+        c->lock_fd = -1;
+        c->flock_depth = 0;
     }
     if (c->slot_restore_pins) {
         free(c->slot_restore_pins);
@@ -7059,7 +7115,7 @@ static inline int be_ssd_stream_read_iov(
 
 /* Zero-Concat Scatter/Gather Direct-I/O Put with optional NEON exponent-split compression flags
  * (`BE_SSD_FLAG_NONE`, `BE_SSD_FLAG_EXPSPLIT_BF16`, or `BE_SSD_FLAG_EXPSPLIT_F16`). */
-static inline int be_ssd_cache_put_iov_flags(
+static inline int be_ssd_cache_put_iov_flags_locked(
     be_ssd_cache_t *c,
     uint64_t key_hash,
     uint64_t parent_hash,
@@ -7209,6 +7265,28 @@ static inline int be_ssd_cache_put_iov_flags(
     c->active_entries++;
     be_ssd_save_manifest(c);
     return 0;
+}
+
+static inline int be_ssd_cache_put_iov_flags(
+    be_ssd_cache_t *c,
+    uint64_t key_hash,
+    uint64_t parent_hash,
+    uint32_t token_count,
+    uint64_t model_tag,
+    uint64_t token_hash_lo,
+    uint64_t token_hash_hi,
+    const be_ssd_iov_t *iovs,
+    size_t n_iovs,
+    uint32_t pinned,
+    uint32_t flags)
+{
+    if (!c) return -1;
+    be_ssd_flock_lock(c);
+    int rc = be_ssd_cache_put_iov_flags_locked(
+        c, key_hash, parent_hash, token_count, model_tag,
+        token_hash_lo, token_hash_hi, iovs, n_iovs, pinned, flags);
+    be_ssd_flock_unlock(c);
+    return rc;
 }
 
 /* Zero-Concat Scatter/Gather Direct-I/O Put (streams straight from GPU StorageModeShared via 4 MiB mmap bounce!) */

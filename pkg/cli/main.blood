@@ -680,6 +680,7 @@ pub struct CliRunConfig {
     pub rank: u32,
     pub peer: str,
     pub port: u32,
+    pub roce_port: u32,
     pub fabric: str,
     pub direct_io: bool,
     pub cuda_graph: bool,
@@ -847,6 +848,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         rank: 0u32,
         peer: "",
         port: if is_serve { 8080u32 } else { 29520u32 },
+        roce_port: 29520u32,
         fabric: "auto",
         direct_io: true,
         cuda_graph: true,
@@ -1125,8 +1127,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 cfg.max_batch = if b == 0u32 { 1u32 } else { b }
                 cfg.max_batch_explicit = true
             },
-            "--tp" => {
-                if !has_next { return .Err("missing value for --tp") }
+            "--tp" | "--tp-world-size" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 let w = parse_u32_or(args[i], 1u32)
                 cfg.tp = if w == 0u32 { 1u32 } else { w }
@@ -1137,20 +1139,30 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 let d = parse_u32_or(args[i], 1u32)
                 cfg.dcp = if d == 0u32 { 1u32 } else { d }
             },
-            "--rank" => {
-                if !has_next { return .Err("missing value for --rank") }
+            "--rank" | "--tp-rank" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.rank = parse_u32_or(args[i], 0u32)
             },
-            "--peer" => {
-                if !has_next { return .Err("missing value for --peer") }
+            "--peer" | "--peers" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.peer = args[i].clone()
+            },
+            "--roce-port" => {
+                if !has_next { return .Err("missing value for --roce-port") }
+                i += 1u64
+                let rp = parse_u32_or(args[i], 29520u32)
+                cfg.roce_port = if rp == 0u32 || rp > 65535u32 { 29520u32 } else { rp }
             },
             "--port" => {
                 if !has_next { return .Err("missing value for --port") }
                 i += 1u64
-                cfg.port = parse_u32_or(args[i], if is_serve { 8080u32 } else { 29520u32 })
+                let p = parse_u32_or(args[i], if is_serve { 8080u32 } else { 29520u32 })
+                cfg.port = p
+                if !is_serve && p > 0u32 && p <= 65535u32 {
+                    cfg.roce_port = p
+                }
             },
             "--fabric" => {
                 if !has_next { return .Err("missing value for --fabric") }
@@ -1347,6 +1359,11 @@ pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
 
 /// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
 pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRuntimeConfigV2 {
+    build_metal_runtime_config_with_peer(cfg, 0u64)
+}
+
+/// Map `CliRunConfig` into `BeRuntimeConfigV2` with an optional pinned `peer_host` C-string pointer in `reserved_ptrs[0]`.
+pub fn build_metal_runtime_config_with_peer(cfg: CliRunConfig, peer_host_ptr: u64) -> bloodengine.metal.BeRuntimeConfigV2 {
     let kv_mode: u32 = match cfg.kv_cache {
         "int8" | "q8" | "q8_0" => bloodengine.metal.BE_KV_MODE_INT8,
         "fp8" => bloodengine.metal.BE_KV_MODE_FP8,
@@ -1433,13 +1450,13 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         draft_k: cfg.draft_k,
         flags: flags,
         reserved0: if cfg.tp > 1u32 { bloodengine.cuda.spark.pack_spark_topology_v2(cfg.tp, cfg.rank, cfg.dcp) } else { 0u32 },
-        reserved1: if cfg.tp > 1u32 { cfg.port } else { 0u32 },
+        reserved1: if cfg.tp > 1u32 { cfg.roce_port } else { 0u32 },
         model_dir_ptr: 0u64,
         draft_dir_ptr: 0u64,
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
+        reserved_ptrs: [peer_host_ptr, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
@@ -1853,7 +1870,7 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts.weight_mode = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
     opts.tp_world_size = cfg.tp
     opts.tp_rank = cfg.rank
-    opts.port = cfg.port
+    opts.port = cfg.roce_port
     opts.max_context = cfg.max_context
     opts.max_batch_size = cfg.max_batch
     opts.use_cuda_graph = if cfg.cuda_graph { 1u32 } else { 0u32 }
@@ -3815,15 +3832,42 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         }
         let loaded = (cfg.backend != "vulkan" && bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib)) || load_vulkan_engine(cfg)
         if loaded {
-            let rt_cfg = build_metal_runtime_config(cfg)
             let paths = build_metal_v2_paths(cfg)
-            if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
+            let created_handle: Result<bloodengine.metal.MetalEngineV2Handle, bloodengine.metal.MetalError> = provide { std.mem.Arena } {
+                let peer_ptr: u64 = if !cfg.peer.is_empty() {
+                    let c_peer_res = try std.ffi.CStr.from_str(cfg.peer)
+                    if c_peer_res is .Ok(c_peer) { c_peer.as_ptr() } else { 0u64 }
+                } else {
+                    0u64
+                }
+                let rt_cfg = build_metal_runtime_config_with_peer(cfg, peer_ptr)
+                try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)
+            }
+            if created_handle is .Ok(handle) {
                 let label = bloodengine.metal.loaded_engine_v2_label()
                 if state.config.metal_backend_name == "CPU/ControlPlane" && !label.is_empty() && label != "None" {
                     state.config.metal_backend_name = label.clone()
                 }
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
+                if cfg.tp > 1u32 && cfg.rank > 0u32 {
+                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary(cfg)} phys_footprint=${fp})")
+                    if worker_banner is .Err(io_err) {
+                        handle.destroy()
+                        let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                        fail io_err
+                    }
+                    let worker_rc: u8 = match try handle.await_step(0x574F524B45525632u64) {
+                        .Ok(_) => 0u8,
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("BloodEngine Multi-Node Serve Worker rank=${cfg.rank}/${cfg.tp} exited with RoCE error")
+                            1u8
+                        },
+                    }
+                    handle.destroy()
+                    let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                    return worker_rc
+                }
                 state.attach_live_engine(handle.raw)
                 state.config.prefer_fused_decode_logprobs = true
                 // The engine may keep fewer chats apart than the server can connect; the rest wait their turn.
@@ -3930,7 +3974,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?
     write_line("  --spec-parity                   Verify strict 0-ULP AR == SpecDec greedy parity")?
     write_line("  --max-batch <N> (--batch)       Maximum concurrent sequences (1 CLI / 16 serve)")?
-    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--port/--fabric")?
+    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--roce-port/--port/--fabric")?
     write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
