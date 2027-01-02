@@ -1,0 +1,47 @@
+namespace bloodengine.serve
+
+test "a parameter name with a letter outside English reaches the client" {
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"café\":{\"type\":\"string\"}}}}}]"
+    for step in [1000u64, 1u64] {
+        let (seen, calls) = read_with_tools(tools, .Qwen4, "<tool_call>\n<function=f>\n<parameter=café>\nhi\n</parameter>\n</function>\n</tool_call>", step)
+        assert calls.len() == 1u64
+        assert "${seen.trim()}${calls[0].arguments_json}" == "{\"café\":\"hi\"}"
+    }
+}
+
+test "DeepSeek V4 text arguments keep their own line breaks" {
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}}}]"
+    let (_, calls) = read_with_tools(tools, .DeepSeekV4, "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"t\" string=\"true\">\na\n</｜DSML｜parameter>\n<｜DSML｜parameter name=\"n\" string=\"false\">2</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", 5u64)
+    assert calls.len() == 1u64
+    assert calls[0].arguments_json == "{\"t\":\"\\na\\n\",\"n\":2}"
+}
+
+test "DeepSeek text arguments that are empty or a single line break, in the forms of V4 and V4.1" {
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"string\"}}}}}]"
+    for c in [("", ""), ("\n", "\\n"), ("\n\n", "\\n\\n"), ("\na\n", "\\na\\n"), (" a ", " a ")] {
+        for form in [(ChatTemplateFamily.DeepSeekV4, "tool_calls", ""), (ChatTemplateFamily.DeepSeekV41, " calls", " "), (ChatTemplateFamily.DeepSeekV41, " calls", "")] {
+            let b = form.2
+            let text = "<｜DSML｜${form.1}>\n<｜DSML｜${b}invoke name=\"f\">\n<｜DSML｜${b}parameter name=\"t\" string=\"true\">${c.0}</｜DSML｜${b}parameter>\n</｜DSML｜${b}invoke>\n</｜DSML｜${form.1}>"
+            for step in [1000u64, 1u64] {
+                let (_, calls) = read_with_tools(tools, form.0, text, step)
+                let got = if calls.is_empty() { "no call" } else { calls[0].arguments_json }
+                assert "${form.1}${b}: ${got}" == "${form.1}${b}: {\"t\":\"${c.1}\"}"
+            }
+        }
+    }
+}
+
+priv fn read_with_tools(tools: str, family: ChatTemplateFamily, text: str, step: u64) -> (str, Vec<ParsedToolCall>) {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "x" })
+    let pipe = StreamingTurnPipeline.new(.Disabled, .High, .Disabled, 4096u32, "", [], true)
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":${tools}}"
+    if extract_inference_request(st, std.bytes.of_str(body), false) is .Ok(parsed) {
+        configure_turn_pipeline_tools_for_family(mut pipe, parsed, family)
+    }
+    read_pieces(mut pipe.tools, text, step, false)
+}
+
+test "a template with [THINK] is read with those marks, whatever the model is called" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "Ministral-3-14B-Reasoning-2512", model_arch: "mistral3", chat_template: "[SYSTEM_PROMPT]a[THINK]b[/THINK][/SYSTEM_PROMPT][INST]{{ messages[0].content }}[/INST]" })
+    assert resolve_server_reasoning_syntax_for_state(st, "Ministral-3-14B-Reasoning-2512") == .Mistral4
+}

@@ -84,6 +84,8 @@ parameters); temperature zero alone does not disable repetition penalties.
 |---|---|---|---|
 | `--host <addr>` | — | `127.0.0.1` | Bind address for the 5-door HTTP/1.1 + SSE server |
 | `--port <P>` | — | `8000` | Listen port for HTTP/SSE endpoints |
+| `--allow-non-loopback` | — | bool | Answer other machines too; without it they get `403`, also with `--host 0.0.0.0` |
+| `--api-key <key>` | — | any text | Clients must send this key. Use it together with `--allow-non-loopback` |
 | `--allowed-origin <origin>` | — | repeatable (default: browser `Origin` headers refused with `403` for drive-by CSRF safety) | Permit cross-origin browser UI requests from `<origin>` (pass `--allowed-origin http://127.0.0.1:8899` or `--allowed-origin null` for local `file://` chat pages) |
 
 ### Continuous Batching & Multi-Node Distributed Topology (`1× / 2× / 4×` Spark & Datacenter)
