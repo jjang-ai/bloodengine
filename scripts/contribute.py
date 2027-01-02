@@ -206,16 +206,17 @@ def probe_machine(repo_root: Path) -> dict[str, Any]:
 
 
 def find_binary(repo_root: Path, explicit: str | None) -> Path | None:
+    # Resolve the path: `Path("./bloodengine")` is the bare name, which would be looked up on PATH.
     if explicit:
         p = Path(explicit)
-        return p if p.is_file() else None
+        return p.resolve() if p.is_file() else None
     for cand in (
         repo_root / "bloodengine",
         Path.home() / ".bloodengine/bin/bloodengine",
         Path(shutil.which("bloodengine") or ""),
     ):
         if str(cand) and cand.is_file():
-            return cand
+            return cand.resolve()
     return None
 
 
@@ -257,11 +258,17 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     info = probe_machine(repo_root)
     binary = find_binary(repo_root, args.engine)
+    if args.engine and not binary:
+        print(f"error: bloodengine executable not found: {sanitize(args.engine)}", file=sys.stderr)
+        return 1
 
     discover_out = ""
     extra_sections: list[str] = []
     if binary:
-        _, discover_out = run_cmd([str(binary), "discover"], timeout=30)
+        rc, discover_out = run_cmd([str(binary), "discover"], timeout=30)
+        if rc != 0:
+            print(f"error: could not start `{sanitize(str(binary))} discover` (exit {rc}): {sanitize(discover_out)}", file=sys.stderr)
+            return 1
         if args.run_selftest:
             _, st_out = run_cmd([str(binary), "selftest"], timeout=120)
             extra_sections.append("=== bloodengine selftest ===\n" + st_out)
