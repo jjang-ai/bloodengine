@@ -1,0 +1,18 @@
+namespace bloodengine.serve
+
+test "a Llama 3 folder gives blanks and line ends, not the letters that stand for them" {
+    provide { std.sys.MemFs } {
+        // The form of Llama 3's own files: a ByteLevel decoder, and clean_up_tokenization_spaces true.
+        std.sys.Fs.make_dir_all("/llama3") catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text("/llama3/tokenizer.json", "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"Hi\":0,\"Ġthere\":1,\"Ċ\":2,\"Ġ.\":3,\"å¼\":4,\"ł\":5},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"},\"added_tokens\":[{\"id\":9,\"content\":\"<|eot_id|>\",\"special\":true}]}") catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text("/llama3/tokenizer_config.json", "{\"clean_up_tokenization_spaces\":true,\"eos_token\":\"<|eot_id|>\"}") catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Ok(tok) = load_tokenizer_for_model_dir("/llama3") else { assert false; return }
+        assert tok.decode_all([0i32, 1i32, 2i32, 4i32, 5i32, 3i32, 9i32], true) == "Hi there\n张 ."
+        // The same word by word, as in a stream.
+        let dec = TokenizerStreamDecoder.for_tokenizer(tok)
+        let out = dec.decode_stream_delta(tok, 0i32, true)
+        out.push(dec.decode_stream_delta(tok, 1i32, true))
+        out.push(dec.flush(tok))
+        assert out == "Hi there"
+    }
+}
