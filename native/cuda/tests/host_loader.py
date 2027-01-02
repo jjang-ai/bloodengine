@@ -9,6 +9,59 @@ from struct import pack
 import subprocess
 
 
+def rmsnorm_block(names, kernels):
+    """Cut out RMSNorm kernels and run all 256 lanes of a block, each to its next barrier, on one CPU thread."""
+    def cut(mark):
+        start = kernels.index(mark)
+        return kernels[start:kernels.index("\n}", start) + 2] + "\n"
+
+    out = r"""
+#include <functional>
+#include <ucontext.h>
+static ucontext_t lanes_main, lanes[256];
+static char lane_stacks[256][16384];
+static std::function<void()> lane_work;
+static int lanes_done;
+static void lane_entry() { lane_work(); ++lanes_done; }
+static void lane_sync() { swapcontext(&lanes[threadIdx.x], &lanes_main); }
+static float lane_sum(float v) {
+    static float all[256];
+    const unsigned warp = threadIdx.x / 32 * 32;
+    all[threadIdx.x] = v;
+    lane_sync();
+    v = 0;
+    for (unsigned i = 0; i < 32; ++i) v += all[warp + i];
+    return v;
+}
+static void run_block(std::function<void()> f) {
+    lane_work = f;
+    for (unsigned i = 0; i < 256; ++i) {
+        getcontext(&lanes[i]);
+        lanes[i].uc_stack.ss_sp = lane_stacks[i];
+        lanes[i].uc_stack.ss_size = sizeof lane_stacks[i];
+        lanes[i].uc_link = &lanes_main;
+        makecontext(&lanes[i], lane_entry, 0);
+    }
+    lanes_done = 0;
+    do {
+        for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x) swapcontext(&lanes_main, &lanes[threadIdx.x]);
+        assert(lanes_done == 0 || lanes_done == 256);
+    } while (!lanes_done);
+    threadIdx.x = 0;
+}
+"""
+    # The CPU adds floats in the order written, as __fadd_rn does.
+    body = "static float " + cut("eng_sum8_exact(const float")
+    for name in names:
+        body += "static void lane_" + cut(name + "(")
+    for old, new in (("__fadd_rn(", "std::plus<float>()("), ("__shared__", "static"), ("__syncthreads()", "lane_sync()"),
+                     ("warp_reduce_sum(", "lane_sum("), ("__ldg(", "*("), ("eng_prefetch_l2(", "(void)(")):
+        body = body.replace(old, new)
+    for name in names:
+        body += ("template <class... A> static void " + name + "(A... a) { run_block([=] { lane_" + name + "(a...); }); }\n")
+    return out + body
+
+
 def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=None):
     cuda = Path(__file__).resolve().parents[1]
     spark = cuda / "spark"
@@ -107,6 +160,8 @@ template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
 #define cudaDeviceGetAttribute(v,a,d) (*(v)=0, cudaSuccess)
 #define cudaMemGetInfo(f,t) (*(f)=0, *(t)=0, cudaSuccess)
 #define cudaGetDeviceCount(c) (*(c)=0, cudaSuccess)
+#define cudaGetDevice(d) (*(d)=0, cudaSuccess)
+#define cudaGetErrorName(rc) ((rc)==cudaErrorMemoryAllocation ? "cudaErrorMemoryAllocation" : "another error")
 static be_roce_config_t comm;
 #define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
 #define be_roce_close(x) ((void)0)
@@ -133,12 +188,18 @@ struct Hy41Runtime {
     template <class... A> void reset_state(A&&...) {}
     template <class... A> void reset_slot_state(A&&...) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool bind_slot_kv_to_solo(A&&...) { return true; }
+    template <class E, class... A> bool forward_rows_slot(E* e, uint32_t, A&&... a) {
+        return forward_rows(e, std::forward<A>(a)...);
+    }
+    template <class... A> void rollback_if_needed(A&&...) {}
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dfly_propose(A&&...) { return false; }
 };
 struct Ling33Runtime {
+    bool loaded = false;
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
@@ -155,12 +216,39 @@ struct Ling33Runtime {
     template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 struct Ds41Runtime {
+    bool loaded = false;
+    void* d_ctrl_i8_slab = nullptr;
+    void* d_dense_w4 = nullptr;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return supports_multi_slot() ? 32u : 1u; }
+    bool has_native_vision() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    template <class... A> bool run_lm_head_argmax(A&&...) { return false; }
+    template <class... A> bool encode_vision_forward_compat(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dspark_step(A&&...) { return false; }
+    float dsp_ver_base_ms = 1.0f, dsp_ver_slope_ms = 1.0f, dsp_draft_ms_ema = 1.0f;
+    bool seats_can_batch() const { return false; }
+    uint64_t seat_bytes() const { return 0ULL; }
+    uint64_t engram_cache_to_fill = 0u;
+    uint32_t copy_rows = 0u;
+    struct Copies {
+        template <class... A> bool propose(A&&...) { return false; }
+        template <class... A> void observe(A&&...) {}
+        float hit() const { return 1.0f; }
+    } no_copies;
+    Copies& seat_copy(uint32_t) { return no_copies; }
+    template <class... A> bool use_seat(A&&...) { return true; }
+    template <class... A> void reset_all_seats(A&&...) {}
+    template <class... A> bool dspark_propose(A&&...) { return false; }
+    template <class... A> bool forward_seats(A&&...) { return false; }
+    template <class... A> bool check_seats(A&&...) { return false; }
 };
 struct Glm54Runtime {
     template <class... A> bool load(A&&...) { return false; }

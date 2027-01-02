@@ -9,13 +9,19 @@ from host_loader import build_loader, dense, load, shard
 def with_drafter(source):
     # The host build has no cuBLASLt, which the drafter loader asks for.
     start = source.index("static bool df2_load(")
-    return source[:start] + source[start:].replace("#ifndef BE_HAS_CUBLASLT", "#if 0", 1)
+    source = source[:start] + source[start:].replace("#ifndef BE_HAS_CUBLASLT", "#if 0", 1)
+    # A target that norms its own embeddings, as Muse does.
+    line = "    df2.embed_scale       = e->embed_scale;"
+    assert source.count(line) == 1
+    return source.replace(line, "    e->embed_rmsnorm = true;\n" + line)
 
 
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
     build_loader(tmp, """
-    printf("%d %d %u", e->df2.loaded, e->df2.loaded ? e->df2.mask_token_id : 0, e->df2.loaded ? e->df2.selector_top_k : 0);
+    const bool on = e->df2.loaded;
+    printf("%d %d %u", on, on ? e->df2.mask_token_id : 0, on ? e->df2.selector_top_k : 0);
+    if (on) printf(" %g%d", e->df2.embed_scale, e->df2.embed_rmsnorm);
     """, instrument=with_drafter)
     cfg, weights = dense()
     cfg["head_dim"] = 128
@@ -48,10 +54,12 @@ with TemporaryDirectory() as directory:
             assert result.stdout == expected, (settings, result.stdout, result.stderr)
             assert warning in result.stderr, result.stderr
 
-    check("1 136 16", mask_token_id=136)
-    check("1 5 4", mask_token_id=5, selector_top_k=4)
-    check("1 5 16", mask_token_id=5, selector_top_k=17)
-    check("1 5 1", mask_token_id=5, selector_top_k=-1)
+    check("1 136 16 10", mask_token_id=136)
+    check("1 5 4 10", mask_token_id=5, selector_top_k=4)
+    check("1 5 16 10", mask_token_id=5, selector_top_k=17)
+    check("1 5 1 10", mask_token_id=5, selector_top_k=-1)
+    # The drafter takes the plain embedding rows times its own scale, never the target's norm.
+    check("1 5 16 2.50", mask_token_id=5, input_embedding_scale=2.5)
     # Without a mask token the default 201818 belongs to a much larger vocabulary.
     for settings in ({}, {"mask_token_id": 137}, {"mask_token_id": -1}):
         check("0 0 0", warning="mask_token_id", **settings)

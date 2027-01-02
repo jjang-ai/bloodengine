@@ -1,0 +1,166 @@
+namespace bloodengine.serve
+
+// A call with a small mistake must reach the client: an empty reply with "stop" looks like a finished answer.
+
+priv fn edit_tool() -> str {
+    "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"},\"line\":{\"type\":\"integer\"},\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"path\",\"text\"]}}}"
+}
+
+priv fn param(key: str, value: str) -> str {
+    "<parameter=${key}>\n${value}\n</parameter>\n"
+}
+
+/// `(what, text between <tool_call> and </tool_call>, tool, arguments)`
+priv fn wrong_call_cases() -> Vec<(str, str, str, str)> {
+    let p = param("path", "a.ts")
+    let t = param("text", "x")
+    let px = "\"path\":\"a.ts\",\"text\":\"x\""
+    let code = ["const s = '<![CDATA[';", "const s = '<tool_call>';", "const s = '</tool_call>';", "const s = '</parameter>';", "a('</tool_call>')\nb('<tool_call>')"]
+    let out: Vec<(str, str, str, str)> = [
+        ("right", "\n<function=edit>\n${p}${t}</function>\n", "edit", "{${px}}"),
+        ("extra argument", "\n<function=edit>\n${p}${t}${param("zzz", "1")}</function>\n", "edit", "{${px},\"zzz\":1}"),
+        ("missing argument", "\n<function=edit>\n${p}</function>\n", "edit", "{\"path\":\"a.ts\"}"),
+        ("yes for a boolean", "\n<function=edit>\n${p}${t}${param("all", "yes")}</function>\n", "edit", "{${px},\"all\":\"yes\"}"),
+        ("range for an integer", "\n<function=edit>\n${p}${t}${param("line", "10-20")}</function>\n", "edit", "{${px},\"line\":\"10-20\"}"),
+        ("broken list", "\n<function=edit>\n${p}${t}${param("todos", "[{'a': 'it's'}]")}</function>\n", "edit", "{${px},\"todos\":\"[{'a': 'it's'}]\"}"),
+        ("unknown tool", "\n<function=write_file>\n${p}${t}</function>\n", "write_file", "{${px}}"),
+        ("no closing tag", "\n<function=edit>\n${p}${t}", "edit", "{${px}}"),
+        ("JSON form, missing argument", "{\"name\":\"edit\",\"arguments\":{\"path\":\"a.ts\"}}", "edit", "{\"path\":\"a.ts\"}"),
+    ]
+    for c in code {
+        out.push(("tag in code: ${c}", "\n<function=edit>\n${p}${param("text", c)}</function>\n", "edit", "{\"path\":\"a.ts\",\"text\":${std.json.encode(c)}}"))
+    }
+    out
+}
+
+/// The server's settings for a chat with the `edit` tool.
+priv fn edit_parser(choice: str) -> StreamingTurnPipeline {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen4exp" })
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[${edit_tool()}]${choice}}"
+    let pipe = StreamingTurnPipeline.new(.Qwen3Think, .High, .Disabled, 4096u32, "", [], true)
+    if extract_inference_request(st, std.bytes.of_str(body), false) is .Ok(parsed) {
+        configure_turn_pipeline_tools_for_family(mut pipe, parsed, .Qwen4)
+    }
+    pipe
+}
+
+priv fn read_pieces(mut tools: StreamingToolParser, text: str, step: u64, cut_off: bool) -> (str, Vec<ParsedToolCall>) {
+    let seen = ""
+    let calls: Vec<ParsedToolCall> = []
+    let raw: [u8] = text
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let end = if i + step < raw.len() { i + step } else { raw.len() }
+        let d = tools.feed_bytes(raw[i..end])
+        seen.push(d.visible_delta)
+        for c in move d.tool_calls { calls.push(move c) }
+        i = end
+    }
+    let d = tools.finish_with_truncation_mode(cut_off)
+    seen.push(d.visible_delta)
+    for c in move d.tool_calls { calls.push(move c) }
+    (seen, calls)
+}
+
+test "a tool call with a small mistake is handed on, whole and in pieces" {
+    for (what, body, name, args) in wrong_call_cases() {
+        for step in [1u64, 7u64, 100_000u64] {
+            let pipe = edit_parser("")
+            let (seen, calls) = read_pieces(mut pipe.tools, "I'll look.<tool_call>${body}</tool_call>", step, false)
+            assert calls.len() == 1u64
+            assert calls[0].name == name && calls[0].arguments_json == args
+            assert seen == "I'll look."
+        }
+    }
+}
+
+test "a wrong tool call doesn't take the next one with it" {
+    let good = "<tool_call>\n<function=edit>\n${param("path", "b.ts")}${param("text", "y")}</function>\n</tool_call>"
+    for step in [1u64, 100_000u64] {
+        let pipe = edit_parser("")
+        let open = "<tool_call>\n<function=edit>\n${param("path", "a.ts")}</tool_call>\n"
+        let (_, calls) = read_pieces(mut pipe.tools, "${open}${good}", step, false)
+        assert calls.len() == 2u64
+        assert calls[0].arguments_json == "{\"path\":\"a.ts\"}" && calls[1].arguments_json == "{\"path\":\"b.ts\",\"text\":\"y\"}"
+
+        // An unknown tool is left out when another call says what to do next.
+        let mixed = edit_parser("")
+        let (_, rest) = read_pieces(mut mixed.tools, "<tool_call>\n<function=nope>\n</function>\n</tool_call>\n${good}", step, false)
+        assert rest.len() == 1u64 && rest[0].name == "edit"
+    }
+}
+
+test "tags in the code of one call leave the next call alone" {
+    let good = "<tool_call>\n<function=edit>\n${param("path", "b.ts")}${param("text", "y")}</function>\n</tool_call>"
+    for c in ["a('</tool_call>')\nb('<tool_call>')", "'</tool_call>', '<tool_call>', '</tool_call>', '<tool_call>'", "a('<tool_call>')\nb('</tool_call>')", "a('</tool_call>')"] {
+        for step in [1u64, 7u64, 64u64, 100_000u64] {
+            let pipe = edit_parser("")
+            let first = "<tool_call>\n<function=edit>\n${param("path", "a.ts")}${param("text", c)}</function>\n</tool_call>\n"
+            let (_, calls) = read_pieces(mut pipe.tools, "${first}${good}", step, false)
+            assert calls.len() == 2u64
+            assert calls[0].arguments_json == "{\"path\":\"a.ts\",\"text\":${std.json.encode(c)}}"
+            assert calls[1].arguments_json == "{\"path\":\"b.ts\",\"text\":\"y\"}"
+        }
+    }
+}
+
+test "a call nobody can read is shown as text, and half a call is never handed on" {
+    let p = param("path", "a.ts")
+    // The value isn't closed, so the file would be cut short.
+    let half = "<tool_call>\n<function=edit>\n${p}<parameter=text>\nline 1\nline"
+    for step in [1u64, 100_000u64] {
+        for (text, cut_off) in [("${half}</tool_call>", false), (half.clone(), false), (half.clone(), true), ("<tool_call>{bad json</tool_call>", false), ("<tool_call>\n<function=edit>\n${p}", true)] {
+            let pipe = edit_parser("")
+            let (seen, calls) = read_pieces(mut pipe.tools, text, step, cut_off)
+            assert calls.is_empty()
+            assert seen == text
+        }
+    }
+}
+
+test "tool_choice still limits which tools can be called" {
+    let pipe = edit_parser(",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"edit\"}}")
+    let (_, calls) = read_pieces(mut pipe.tools, "<tool_call>\n<function=write_file>\n</function>\n</tool_call>", 1u64, false)
+    assert calls.is_empty()
+}
+
+priv fn chat_reply(call: str, stream: bool) -> (u16, str) {
+    // Each piece is one token, so the text of the reply is exact.
+    let tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"plan\":1,\"hi\":2,${std.json.encode(call)}:3},\"merges\":[]},\"added_tokens\":[{\"id\":90,\"content\":\"<think>\",\"special\":false},{\"id\":91,\"content\":\"</think>\",\"special\":false},{\"id\":92,\"content\":\"<tool_call>\",\"special\":false},{\"id\":93,\"content\":\"</tool_call>\",\"special\":false},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}]}"
+    let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { return (0u16, "bad tokenizer") }
+    tok.eos_token_ids = [99i32]
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen4exp", prefix_cache_mode: "off" })
+    st.attach_live_engine(1701u64)
+    st.attach_tokenizer(move tok)
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[${edit_tool()}],\"stream\":${stream},\"max_tokens\":64}"
+    let resp = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32, 92i32, 3i32, 93i32, 99i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    (resp.status, std.text.from_utf8_lossy(resp.body))
+}
+
+test "the chat server answers with the call, and takes it back in the history" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen4exp" })
+    for (what, body, name, args) in wrong_call_cases() {
+        let (status, reply) = chat_reply(body, false)
+        assert status == 200u16
+        assert reply.contains("\"finish_reason\":\"tool_calls\"")
+        let call = "\"function\":{\"name\":\"${name}\",\"arguments\":${std.json.encode(args)}}"
+        assert reply.contains(call)
+        let (_, streamed) = chat_reply(body, true)
+        assert streamed.contains("\"finish_reason\":\"tool_calls\"") && streamed.contains("\"name\":\"${name}\"")
+        let next = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",${call}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"error: text is missing\"}],\"tools\":[${edit_tool()}]}"
+        assert extract_inference_request(st, std.bytes.of_str(next), false).is_ok()
+    }
+}

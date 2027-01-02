@@ -15,7 +15,9 @@
  *      AR-safety valve, verbatim prompt-lookup ring) + strict 0-ULP verify parity
  */
 
+#ifndef BE_MTP_CPU_ONLY
 #include <Metal/Metal.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef BE_MTP_CPU_ONLY
 #include "../include/be_metal_aot.h"
 #include "../include/be_ssd_cache.h"
 
@@ -1469,6 +1472,7 @@ struct BeMtpProxy2Head {
         return b_out_score ? *(const float*)[b_out_score contents] : -INFINITY;
     }
 };
+#endif /* !BE_MTP_CPU_ONLY */
 
 /* ============================================================================
  * Wave 22C Addendum: Flat-Verify-Aware Native MTP Adaptive Depth Controller
@@ -1707,6 +1711,90 @@ struct BeNativeMtpAdaptiveDepth {
     }
 };
 
+/* ============================================================================
+ * Draft depth by measured speed, depth 0 = no draft
+ *   The controller above compares with plain steps, but sees one only after it
+ *   has stopped drafting, so drafting that is always slower never stops. This
+ *   one times plain steps too, runs the fastest depth and now and then tries
+ *   its neighbours, more rarely while they keep losing.
+ * ============================================================================ */
+struct BeMtpDepthBySpeed : BeNativeMtpAdaptiveDepth {
+    static constexpr uint32_t kTry = 4u, kStayMin = 16u, kStayMax = 512u;
+
+    double   words[kMaxDepth + 1u]{}, ms[kMaxDepth + 1u]{}; /* sums that fade by a twentieth per step */
+    uint32_t best = 0u, now = 0u, left = 0u, stay = kStayMin, turn = 0u, sweep = 0u;
+    bool     started = false, trying = false;
+
+    void reset(uint32_t init_depth = 3u, uint32_t cap = kMaxDepth) {
+        BeNativeMtpAdaptiveDepth::reset(init_depth, cap);
+        memset(words, 0, sizeof(words));
+        memset(ms, 0, sizeof(ms));
+        best = 0u; now = 0u; left = 0u; stay = kStayMin; turn = 0u; sweep = 0u;
+        started = false; trying = false;
+    }
+
+    double speed(uint32_t d) const { return ms[d] > 0.0 ? words[d] / ms[d] : 0.0; }
+
+    /* True while parked at depth 0 (best == 0 && now == 0 && !trying) with > 0 plain AR steps
+     * remaining before next_block() probes a non-zero depth.
+     *   - Before choose_depth(): true on every remaining parked step (incl. final step left == 1).
+     *   - After choose_depth() decremented `left`: true on all parked steps EXCEPT the final step
+     *     right before a re-probe (where left == 0), so that final step refreshes mtp.b_h_last. */
+    bool is_parked_skip_commit() const {
+        return started && best == 0u && now == 0u && !trying && left > 0u;
+    }
+
+    void observe(uint32_t d, uint32_t n_words, double t) {
+        if (d > kMaxDepth || !(t > 0.0) || !std::isfinite(t)) return;
+        words[d] = 0.95 * words[d] + n_words;
+        ms[d]    = 0.95 * ms[d] + t;
+    }
+    void observe_ar(double t) { observe(0u, 1u, t); }
+    void observe_spec(uint32_t d, uint32_t accepted, double d_ms, double v_ms) {
+        if (d >= 1u && d <= max_depth && !trying && ms[best] <= 0.0) { best = d; now = d; }
+        observe(d, 1u + accepted, d_ms + v_ms);
+    }
+
+    void next_block() {
+        if (trying) { /* 3 %: a near tie doesn't swap depths back and forth */
+            trying = false;
+            const bool up = now > best;
+            if (speed(now) > 1.03 * speed(best)) { best = now; stay = kStayMin; turn = up ? 0u : 1u; left = kTry; return; } /* and on the same way */
+            stay = std::min(kStayMax, stay * 2u);
+            now = best; left = stay;
+            return;
+        }
+        /* A depth that got slower while it ran gives way without waiting for a try */
+        for (uint32_t d = 0u; d <= max_depth; ++d) if (speed(d) > 1.03 * speed(best)) { best = d; stay = kStayMin; }
+        const uint32_t probe_d = (best == 0u && max_depth >= 2u) ? (2u + (sweep++ % (max_depth - 1u))) : 1u;
+        const uint32_t other[3] = {
+            best + 1u,
+            best > 0u ? best - 1u : (seed_depth > 1u ? seed_depth : probe_d),
+            best > 0u ? 0u : probe_d
+        };
+        for (uint32_t i = 0u; i < 3u; ++i) { /* one that was far slower only gets a try when nothing else is left */
+            now = other[turn++ % 3u];
+            if (now <= max_depth && now != best && (ms[now] <= 0.0 || speed(now) > 0.7 * speed(best))) break;
+        }
+        if (now > max_depth || now == best) now = best > 0u ? best - 1u : probe_d;
+        trying = true; left = kTry;
+    }
+
+    uint32_t choose_depth(uint32_t rem_gen, uint32_t forced_depth = 0u) {
+        if (rem_gen <= 1u) return 0u;
+        const uint32_t cap = std::min<uint32_t>(rem_gen - 1u, max_depth);
+        if (forced_depth > 0u) return std::min<uint32_t>(forced_depth, cap);
+        if (!started) { started = true; best = std::min(seed_depth, cap); now = 0u; trying = true; left = kTry; } /* plain steps first */
+        if (left == 0u) {
+            if (trying && ms[best] <= 0.0) { now = std::min(best, cap); best = now; trying = false; left = 2u * kTry; }
+            else next_block();
+        }
+        --left;
+        return std::min(now, cap);
+    }
+};
+
+#ifndef BE_MTP_CPU_ONLY
 /* ============================================================================
  * Wave 22C Addendum: Zero-Compute Suffix-Copy Drafter + Parallel Tree Feeder
  *   - Bounded exact-token Suffix Automaton (CAPACITY = 32,768)
@@ -2379,3 +2467,4 @@ struct BeMetalNativeMtp {
 };
 
 using BeMetalMtp = BeMetalNativeMtp;
+#endif /* !BE_MTP_CPU_ONLY */

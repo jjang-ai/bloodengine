@@ -1,0 +1,44 @@
+namespace bloodengine.serve
+
+test "launch_hardening_promoted_plain_reply_reports_zero_reasoning_tokens" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+        prefix_cache_mode: "off",
+    })
+    let tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"H\":1,\"i\":2,\"!\":3},\"merges\":[]},\"added_tokens\":[{\"id\":90,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":91,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":92,\"content\":\"<think>\",\"special\":true},{\"id\":93,\"content\":\"</think>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else {
+        assert false
+        return
+    }
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(7001u64)
+
+    // Qwen3 emits plain visible answer "Hi!" without `</think>` then native EOS `<|im_end|>`.
+    // Provisional reasoning is cleared and promoted to `content: "Hi!"`, so `reasoning_tokens` MUST be 0!
+    let r = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"H\"}],\"max_tokens\":8}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { req, .. } => {
+                let next: Vec<i32> = if req.last_token == 1i32 { [2i32] } else if req.last_token == 2i32 { [3i32] } else { [91i32] }
+                .Decode { res: LiveDecodeResult { ok: true, tokens: next, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    assert r.status == 200u16
+    let body = std.text.from_utf8_lossy(r.body)
+    assert body.contains("\"content\":\"Hi!\"")
+    assert !body.contains("\"reasoning_tokens\"")
+}

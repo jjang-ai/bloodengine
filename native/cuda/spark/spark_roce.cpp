@@ -22,6 +22,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if !defined(_WIN32) /* Windows has no RoCE support: it builds the unavailable branch below. */
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -32,6 +33,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>

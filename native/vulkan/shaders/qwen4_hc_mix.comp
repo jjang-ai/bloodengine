@@ -1,0 +1,29 @@
+#version 450
+// Mixes the hyper-connection streams: mixed[m, d] = mean_s(sigmoid(mix_raw[m, s, d]) * normed[m, s, d]).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InNormed { float normed[]; };
+layout(set = 0, binding = 1) readonly buffer InMix { float mix_raw[]; };
+layout(set = 0, binding = 2) writeonly buffer OutMixed { float mixed[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint hc_count;
+    uint D;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || d >= p.D || p.hc_count == 0u) return;
+
+    uint base = m * p.hc_count * p.D;
+    float acc = 0.0;
+    for (uint s = 0u; s < p.hc_count; ++s) {
+        uint i = base + s * p.D + d;
+        float x = mix_raw[i];
+        float g = (x >= 0.0) ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+        acc = fma(g, normed[i], acc);
+    }
+    mixed[m * p.D + d] = acc * (1.0 / float(p.hc_count));
+}

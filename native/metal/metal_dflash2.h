@@ -3979,7 +3979,7 @@ struct BeMetalDFlash2Drafter {
         if ((d_head.K & 63u) != 0u || d_head.N < 100000u || !d_head.w || !d_head.s || !d_head.b) return;
         const uint32_t N = std::min<uint32_t>(d_head.N, tier2_base_vocab);
         const uint32_t K = d_head.K, gs = 64u, gpr = K / gs, wpr = K / 8u;
-        const uint8_t* sw = (const uint8_t*)[d_head.w contents];
+        const uint8_t* sw = (const uint8_t*)[d_head.w contents] + d_head.w_off;
         const uint16_t* ss = (const uint16_t*)[d_head.s contents];
         const uint16_t* sb = (const uint16_t*)[d_head.b contents];
         if (!sw || !ss || !sb) return;
@@ -4027,7 +4027,8 @@ struct BeMetalDFlash2Drafter {
                 }
             }
         }
-        q4_head.w = bw; q4_head.s = bs; q4_head.b = bb;
+        q4_head.w = bw; q4_head.w_off = 0u; q4_head.w_len = (size_t)N * wpr * 4u; q4_head.is_mmap = false;
+        q4_head.s = bs; q4_head.b = bb;
         q4_head.kind = 4u; q4_head.bits = 4u; q4_head.gs = gs; q4_head.wpr = wpr;
         q4_head.N = N; q4_head.K = K;
         weight_bytes += [bw length] + [bs length] + [bb length];

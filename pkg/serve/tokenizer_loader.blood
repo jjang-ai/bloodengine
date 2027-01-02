@@ -42,8 +42,45 @@ pub enum TokenizerSplitPattern {
     DigitIndividual,
     PunctuationRun,
     Literal { needle: str },
+    /// The other regexes of the cl100k and o200k kind, by what sets them apart.
+    Words { cut: TokenizerWordCut },
     /// `[a-bc-d]+`, such as DeepSeek's and Hy4.1's `[一-龥぀-ゟ゠-ヿ]+`; inclusive ranges.
     ScalarRanges { ranges: Vec<(u32, u32)> },
+}
+
+/// What the word regexes of the cl100k and o200k kind differ in. They all read
+/// `contraction | [^\r\n\p{L}\p{N}]?letters | digits | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`.
+@derive(Copy, Eq, Show)
+pub struct TokenizerWordCut {
+    /// o200k: a word also ends where a capital follows a small letter.
+    pub by_case: bool,
+    /// `[\p{L}\p{M}]+` for letters (Qwen3.5, Qwen4), not `\p{L}+` (Llama 3, Qwen2).
+    pub letters_take_marks: bool,
+    /// `[^\s\p{L}\p{N}]+` for punctuation, without `\p{M}` in it.
+    pub punct_takes_marks: bool,
+    /// Digits in one chunk, 0 for no limit.
+    pub max_digits: u64,
+    /// Groups of three counted from the right: 1234567 is 1, 234, 567.
+    pub digits_from_right: bool,
+    /// `'s`, `'ll` and the like: a chunk of their own, or behind the word when `by_case`.
+    pub contractions: bool,
+    /// Punctuation takes the slashes behind it along with the newlines.
+    pub punct_takes_slash: bool,
+    /// Kimi: Chinese characters are chunks of their own.
+    pub han_apart: bool,
+}
+
+priv const WORD_CUT_CL100K: TokenizerWordCut = TokenizerWordCut {
+    by_case: false, letters_take_marks: false, punct_takes_marks: true, max_digits: 3u64, digits_from_right: false,
+    contractions: true, punct_takes_slash: false, han_apart: false,
+}
+priv const WORD_CUT_QWEN2: TokenizerWordCut = TokenizerWordCut {
+    by_case: false, letters_take_marks: false, punct_takes_marks: true, max_digits: 1u64, digits_from_right: false,
+    contractions: true, punct_takes_slash: false, han_apart: false,
+}
+priv const WORD_CUT_O200K: TokenizerWordCut = TokenizerWordCut {
+    by_case: true, letters_take_marks: true, punct_takes_marks: true, max_digits: 3u64, digits_from_right: false,
+    contractions: true, punct_takes_slash: true, han_apart: false,
 }
 
 /// HuggingFace `tokenizer.json` pre-tokenizer classification (supports full chained `Sequence`).
@@ -261,13 +298,47 @@ priv fn in_scalar_ranges(ranges: [(u32, u32)], cp: u32) -> bool {
     false
 }
 
-priv fn classify_hf_split_regex(rx: str) -> TokenizerSplitPattern {
-    if rx.is_empty() {
+/// Pattern of a regex that takes one character before a word: `[^\r\n\p{L}\p{N}]?`.
+priv fn word_split_pattern(rx: str, by_case: bool) -> TokenizerSplitPattern {
+    let cut = TokenizerWordCut {
+        by_case: by_case,
+        letters_take_marks: by_case || rx.contains("\\p{M}"),
+        punct_takes_marks: !rx.contains("[^\\s\\p{L}\\p{M}\\p{N}]"),
+        max_digits: if rx.contains("{1,3}") || rx.contains("{1, 3}") {
+            3u64
+        } else if rx.contains("\\p{N}+") || rx.contains("[0-9]+") {
+            0u64
+        } else if rx.contains("\\p{N}|") || rx.contains("\\p{N}{1}") || rx.contains("[0-9]|") {
+            1u64
+        } else {
+            3u64
+        },
+        digits_from_right: rx.contains("(?=(?:\\p{N}{3})*(?!\\p{N}))"),
+        contractions: rx.contains("'s") || rx.contains("'(?i:[sdmt]") || rx.contains("'(?:[sdmt]") || rx.contains("'ll"),
+        punct_takes_slash: rx.contains("[\\r\\n/]"),
+        han_apart: rx.contains("\\p{Han}"),
+    }
+    if cut == WORD_CUT_CL100K {
+        return .Cl100kLlama3
+    }
+    if cut == WORD_CUT_QWEN2 {
+        return .Qwen2IndividualDigit
+    }
+    if cut == WORD_CUT_O200K {
+        return .O200k
+    }
+    .Words { cut: cut }
+}
+
+priv fn classify_hf_split_regex(raw_rx: str) -> TokenizerSplitPattern {
+    if raw_rx.is_empty() {
         return .Literal { needle: "" }
     }
+    // Some files write the line breaks as such, `\n` in the JSON and not `\\n`.
+    let rx = raw_rx.replace("\r", "\\r").replace("\n", "\\n")
     // `o200k` family (`[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` + `[\p{Ll}\p{M}]`)
     if rx.contains("\\p{Lu}") && rx.contains("\\p{Ll}") {
-        return .O200k
+        return word_split_pattern(rx, true)
     }
     if parse_scalar_class_regex(rx) is .Some(ranges) {
         return .ScalarRanges { ranges: ranges }
@@ -281,20 +352,17 @@ priv fn classify_hf_split_regex(rx: str) -> TokenizerSplitPattern {
     let has_letters = rx.contains("\\p{L}")
     let has_contractions = rx.contains("'s") || rx.contains("'re") || rx.contains("'ve") || rx.contains("'ll")
     if has_letters || has_contractions {
+        if rx.contains("[^\\r\\n\\p{L}\\p{N}]") {
+            return word_split_pattern(rx, false)
+        }
         if rx.contains("{1,3}") || rx.contains("{1, 3}") {
             return .Cl100kLlama3
         }
         if rx.contains("\\p{N}+") || rx.contains("[0-9]+") {
-            if rx.contains("[^\\r\\n\\p{L}\\p{N}]") {
-                return .Cl100kLlama3
-            }
             return .Gpt2
         }
         if rx.contains("\\p{N}") || rx.contains("[0-9]") {
             return .Qwen2IndividualDigit
-        }
-        if rx.contains("[^\\r\\n\\p{L}\\p{N}]") {
-            return .Cl100kLlama3
         }
         return .Gpt2
     }
@@ -1536,6 +1604,10 @@ priv fn infer_tiktoken_split_pattern_from_config(raw_cfg: [u8]) -> TokenizerSpli
     if low.contains("o200k") || txt.contains("\\p{Lu}") || txt.contains("\\p{Ll}") {
         return .O200k
     }
+    if low.contains("kimi") || low.contains("moonshot") {
+        // the regex is in Kimi's own tokenization_kimi.py, not in the config
+        return classify_hf_split_regex(bloodengine.core.gguf_pre_tokenizer("kimi-k2").splits[0])
+    }
     if low.contains("qwen") || txt.contains("<|im_start|>") {
         return .Qwen2IndividualDigit
     }
@@ -1848,73 +1920,6 @@ priv fn lowercase_unicode_scalar(cp: u32) -> u32 {
     cp
 }
 
-/// Canonical Latin-1 NFD `(base, combining_mark)` -> NFC precomposed scalar (`0` if no composition).
-@inline
-priv fn try_compose_nfc_pair(base: u32, mark: u32) -> u32 {
-    if mark == 0x0300u32 { // grave
-        if base == 0x41u32 { return 0xC0u32 }
-        if base == 0x45u32 { return 0xC8u32 }
-        if base == 0x49u32 { return 0xCCu32 }
-        if base == 0x4Fu32 { return 0xD2u32 }
-        if base == 0x55u32 { return 0xD9u32 }
-        if base == 0x61u32 { return 0xE0u32 }
-        if base == 0x65u32 { return 0xE8u32 }
-        if base == 0x69u32 { return 0xECu32 }
-        if base == 0x6Fu32 { return 0xF2u32 }
-        if base == 0x75u32 { return 0xF9u32 }
-    } else if mark == 0x0301u32 { // acute
-        if base == 0x41u32 { return 0xC1u32 }
-        if base == 0x45u32 { return 0xC9u32 }
-        if base == 0x49u32 { return 0xCDu32 }
-        if base == 0x4Fu32 { return 0xD3u32 }
-        if base == 0x55u32 { return 0xDAu32 }
-        if base == 0x59u32 { return 0xDDu32 }
-        if base == 0x61u32 { return 0xE1u32 }
-        if base == 0x65u32 { return 0xE9u32 }
-        if base == 0x69u32 { return 0xEDu32 }
-        if base == 0x6Fu32 { return 0xF3u32 }
-        if base == 0x75u32 { return 0xFAu32 }
-        if base == 0x79u32 { return 0xFDu32 }
-    } else if mark == 0x0302u32 { // circumflex
-        if base == 0x41u32 { return 0xC2u32 }
-        if base == 0x45u32 { return 0xCAu32 }
-        if base == 0x49u32 { return 0xCEu32 }
-        if base == 0x4Fu32 { return 0xD4u32 }
-        if base == 0x55u32 { return 0xDBu32 }
-        if base == 0x61u32 { return 0xE2u32 }
-        if base == 0x65u32 { return 0xEAu32 }
-        if base == 0x69u32 { return 0xEEu32 }
-        if base == 0x6Fu32 { return 0xF4u32 }
-        if base == 0x75u32 { return 0xFBu32 }
-    } else if mark == 0x0303u32 { // tilde
-        if base == 0x41u32 { return 0xC3u32 }
-        if base == 0x4Eu32 { return 0xD1u32 }
-        if base == 0x4Fu32 { return 0xD5u32 }
-        if base == 0x61u32 { return 0xE3u32 }
-        if base == 0x6Eu32 { return 0xF1u32 }
-        if base == 0x6Fu32 { return 0xF5u32 }
-    } else if mark == 0x0308u32 { // diaeresis
-        if base == 0x41u32 { return 0xC4u32 }
-        if base == 0x45u32 { return 0xCBu32 }
-        if base == 0x49u32 { return 0xCFu32 }
-        if base == 0x4Fu32 { return 0xD6u32 }
-        if base == 0x55u32 { return 0xDCu32 }
-        if base == 0x61u32 { return 0xE4u32 }
-        if base == 0x65u32 { return 0xEBu32 }
-        if base == 0x69u32 { return 0xEFu32 }
-        if base == 0x6Fu32 { return 0xF6u32 }
-        if base == 0x75u32 { return 0xFCu32 }
-        if base == 0x79u32 { return 0xFFu32 }
-    } else if mark == 0x030Au32 { // ring above
-        if base == 0x41u32 { return 0xC5u32 }
-        if base == 0x61u32 { return 0xE5u32 }
-    } else if mark == 0x0327u32 { // cedilla
-        if base == 0x43u32 { return 0xC7u32 }
-        if base == 0x63u32 { return 0xE7u32 }
-    }
-    0u32
-}
-
 priv fn normalize_nfc_fast(text: str, compat_nfkc: bool) -> str {
     let raw: [u8] = text
     let all_ascii = true
@@ -1931,6 +1936,8 @@ priv fn normalize_nfc_fast(text: str, compat_nfkc: bool) -> str {
     }
 
     let scalars: Vec<u32> = Vec.with_capacity(raw.len())
+    // nothing below U+0300 changes without a mark behind it
+    let beyond_latin = false
     let pos: u64 = 0u64
     while pos < raw.len() {
         let dec = decode_utf8_scalar_at(raw, pos)
@@ -1942,17 +1949,15 @@ priv fn normalize_nfc_fast(text: str, compat_nfkc: bool) -> str {
                 cp = cp - 0xFEE0u32
             }
         }
-        if !scalars.is_empty() && cp >= 0x0300u32 && cp <= 0x036Fu32 {
-            let prev = scalars[scalars.len() - 1u64]
-            let composed = try_compose_nfc_pair(prev, cp)
-            if composed != 0u32 {
-                scalars[scalars.len() - 1u64] = composed
-                pos += dec.1
-                continue
-            }
-        }
+        beyond_latin = beyond_latin || cp >= 0x0300u32
         scalars.push(cp)
         pos += dec.1
+    }
+    if !beyond_latin && !compat_nfkc {
+        return text.clone()
+    }
+    if beyond_latin {
+        scalars = nfc_scalars(scalars)
     }
 
     let out: Vec<u8> = Vec.with_capacity(raw.len())
@@ -2205,129 +2210,205 @@ priv fn scan_hf_whitespace_branch(raw: [u8], pos: u64, split_newlines: bool) -> 
     cur
 }
 
-/// Native UTF-8 scanner for `cl100k` / Llama-3 / DeepSeek / GLM (`max_digits = 3`) and
-/// Qwen2 / Qwen3 / Qwen4 (`max_digits = 1`):
-/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,max_digits}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-priv fn scan_cl100k_or_qwen_into(text: str, max_digits: u64, mut out: Vec<str>) {
+/// Script=Han, as in Kimi's `[\p{Han}]+`.
+priv fn is_unicode_han(cp: u32) -> bool {
+    if cp < 0x2E80u32 {
+        return false
+    }
+    (cp >= 0x2E80u32 && cp <= 0x2E99u32)
+        || (cp >= 0x2E9Bu32 && cp <= 0x2EF3u32)
+        || (cp >= 0x2F00u32 && cp <= 0x2FD5u32)
+        || cp == 0x3005u32
+        || cp == 0x3007u32
+        || (cp >= 0x3021u32 && cp <= 0x3029u32)
+        || (cp >= 0x3038u32 && cp <= 0x303Bu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFA6Du32)
+        || (cp >= 0xFA70u32 && cp <= 0xFAD9u32)
+        || (cp >= 0x16FE2u32 && cp <= 0x16FE3u32)
+        || (cp >= 0x16FF0u32 && cp <= 0x16FF1u32)
+        || (cp >= 0x20000u32 && cp <= 0x3347Fu32 && unicode_class(cp) == 3u32)
+}
+
+/// End of the run of letters from `start` on, `start` if there is none.
+priv fn match_letter_run(raw: [u8], start: u64, letters_take_marks: bool) -> u64 {
+    let end = start
+    while end < raw.len() {
+        let d = decode_utf8_scalar_at(raw, end)
+        if !is_unicode_letter(d.0) && !(letters_take_marks && is_unicode_mark(d.0)) {
+            break
+        }
+        end += d.1
+    }
+    end
+}
+
+/// End of `[capitals, caseless, marks]*[small, caseless, marks]+` from `start` on, `start` if there is no match.
+/// With no small or caseless letter to end on, the regex's second branch takes the capitals alone.
+priv fn match_case_word(raw: [u8], start: u64, han_apart: bool) -> u64 {
+    let end = start
+    // where the last caseless letter or mark of the first part ends, for the way back
+    let last_either = start
+    while end < raw.len() {
+        let d = decode_utf8_scalar_at(raw, end)
+        let kind = unicode_class(d.0)
+        if (kind != 1u32 && kind != 3u32 && kind != 4u32) || (han_apart && is_unicode_han(d.0)) {
+            break
+        }
+        end += d.1
+        if kind != 1u32 {
+            last_either = end
+        }
+    }
+    let capitals_end = end
+    while end < raw.len() {
+        let d = decode_utf8_scalar_at(raw, end)
+        let kind = unicode_class(d.0)
+        if kind < 2u32 || kind > 4u32 || (han_apart && is_unicode_han(d.0)) {
+            break
+        }
+        end += d.1
+    }
+    if end > capitals_end {
+        return end
+    }
+    if last_either > start { last_either } else { capitals_end }
+}
+
+/// Native UTF-8 scanner for the regexes `TokenizerWordCut` describes: cl100k, Llama 3, Qwen, o200k, Tekken, Kimi.
+priv fn scan_word_cut_into(text: str, cut: TokenizerWordCut, mut out: Vec<str>) {
     let raw: [u8] = text
     let n = raw.len()
     let pos: u64 = 0u64
     while pos < n {
-        // 1. `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
-        let clen = match_english_contraction_at(raw, pos, true)
-        if clen > 0u64 {
-            out.push(text[pos..(pos + clen)].clone())
-            pos += clen
-            continue
-        }
-
-        let dec0 = decode_utf8_scalar_at(raw, pos)
-        let cp0 = dec0.0
-        let len0 = dec0.1
-
-        // 2. `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`
-        if is_unicode_letter_or_mark(cp0) {
-            let end = pos + len0
-            while end < n {
-                let d = decode_utf8_scalar_at(raw, end)
-                if !is_unicode_letter_or_mark(d.0) {
-                    break
-                }
-                end += d.1
-            }
-            out.push(text[pos..end].clone())
-            pos = end
-            continue
-        }
-        if !is_unicode_newline(cp0) && !is_unicode_number(cp0) && (pos + len0) < n {
-            let dec1 = decode_utf8_scalar_at(raw, pos + len0)
-            if is_unicode_letter_or_mark(dec1.0) {
-                let end = pos + len0 + dec1.1
-                while end < n {
-                    let d = decode_utf8_scalar_at(raw, end)
-                    if !is_unicode_letter_or_mark(d.0) {
-                        break
-                    }
-                    end += d.1
-                }
-                out.push(text[pos..end].clone())
-                pos = end
-                continue
-            }
-        }
-
-        // 3. `\p{N}{1,max_digits}` (`1..3` for Llama-3/cl100k/DeepSeek, `1` for Qwen2/3/4)
-        if is_unicode_number(cp0) {
-            let end = pos + len0
-            let count: u64 = 1u64
-            while count < max_digits && end < n {
+        let end = match_word_cut_at(raw, pos, cut)
+        out.push(text[pos..end].clone())
+        // Counted from the right, what follows the first group of a number are whole threes: one count per number.
+        let in_number = cut.digits_from_right && is_unicode_number(decode_utf8_scalar_at(raw, pos).0)
+        pos = end
+        while in_number && end < n {
+            let group: u64 = 0u64
+            while group < 3u64 && end < n {
                 let d = decode_utf8_scalar_at(raw, end)
                 if !is_unicode_number(d.0) {
                     break
                 }
                 end += d.1
-                count += 1u64
+                group += 1u64
+            }
+            if group == 0u64 {
+                break
             }
             out.push(text[pos..end].clone())
             pos = end
-            continue
         }
-
-        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
-        let p_start = if cp0 == 32u32 && (pos + 1u64) < n { pos + 1u64 } else { pos }
-        if p_start < n {
-            let dp = decode_utf8_scalar_at(raw, p_start)
-            if !is_unicode_whitespace(dp.0) && !is_unicode_letter_or_mark(dp.0) && !is_unicode_number(dp.0) {
-                let end = p_start + dp.1
-                while end < n {
-                    let d = decode_utf8_scalar_at(raw, end)
-                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
-                        break
-                    }
-                    end += d.1
-                }
-                while end < n {
-                    let d = decode_utf8_scalar_at(raw, end)
-                    if !is_unicode_newline(d.0) {
-                        break
-                    }
-                    end += d.1
-                }
-                out.push(text[pos..end].clone())
-                pos = end
-                continue
-            }
-        }
-
-        // 5 & 6 & 7. `\s*[\r\n]+|\s+(?!\S)|\s+`
-        if is_unicode_whitespace(cp0) {
-            let end = scan_hf_whitespace_branch(raw, pos, true)
-            out.push(text[pos..end].clone())
-            pos = end
-            continue
-        }
-
-        // Fallback single scalar guarantee (strict forward progress on UTF-8 boundary!)
-        out.push(text[pos..(pos + len0)].clone())
-        pos += len0
     }
 }
 
-/// Cf (format) scalars. `is_unicode_punct_or_symbol` counts them as symbols, `[\p{P}\p{S}]` doesn't.
-@inline
-priv fn is_unicode_format(cp: u32) -> bool {
-    cp == 0x00ADu32
-        || (cp >= 0x0600u32 && cp <= 0x0605u32)
-        || cp == 0x061Cu32
-        || cp == 0x06DDu32
-        || cp == 0x070Fu32
-        || cp == 0x180Eu32
-        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
-        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
-        || (cp >= 0x2060u32 && cp <= 0x206Fu32)
-        || cp == 0xFEFFu32
-        || (cp >= 0xFFF9u32 && cp <= 0xFFFBu32)
-        || (cp >= 0xE0001u32 && cp <= 0xE007Fu32)
+/// End of the chunk that starts at `pos`, always behind `pos`.
+priv fn match_word_cut_at(raw: [u8], pos: u64, cut: TokenizerWordCut) -> u64 {
+    let n = raw.len()
+    let dec0 = decode_utf8_scalar_at(raw, pos)
+    let cp0 = dec0.0
+    let after = pos + dec0.1
+
+    // 1. Chinese characters, or a contraction
+    if cut.han_apart && is_unicode_han(cp0) {
+        let end = after
+        while end < n {
+            let d = decode_utf8_scalar_at(raw, end)
+            if !is_unicode_han(d.0) {
+                break
+            }
+            end += d.1
+        }
+        return end
+    }
+    if cut.contractions && !cut.by_case {
+        let clen = match_english_contraction_at(raw, pos, true)
+        if clen > 0u64 {
+            return pos + clen
+        }
+    }
+
+    // 2. letters, with at most one scalar before them that is no newline, letter or number
+    if !is_unicode_newline(cp0) && !is_unicode_number(cp0) {
+        let end = pos
+        if !is_unicode_letter(cp0) && !(cut.letters_take_marks && is_unicode_mark(cp0)) && after < n {
+            let word = if cut.by_case {
+                match_case_word(raw, after, cut.han_apart)
+            } else {
+                match_letter_run(raw, after, cut.letters_take_marks)
+            }
+            if word > after {
+                end = word
+            }
+        }
+        if end == pos {
+            end = if cut.by_case {
+                match_case_word(raw, pos, cut.han_apart)
+            } else {
+                match_letter_run(raw, pos, cut.letters_take_marks)
+            }
+        }
+        if end > pos {
+            if cut.by_case && cut.contractions {
+                end += match_english_contraction_at(raw, end, true)
+            }
+            return end
+        }
+    }
+
+    // 3. digits
+    if is_unicode_number(cp0) {
+        let total: u64 = 1u64
+        let end = after
+        let end_of = [after, after, after]
+        while end < n && (cut.max_digits == 0u64 || cut.digits_from_right || total < cut.max_digits) {
+            let d = decode_utf8_scalar_at(raw, end)
+            if !is_unicode_number(d.0) {
+                break
+            }
+            end += d.1
+            if total < 3u64 {
+                end_of[total] = end
+            }
+            total += 1u64
+        }
+        if cut.digits_from_right && total > 3u64 {
+            let first = total % 3u64
+            return end_of[if first == 0u64 { 2u64 } else { first - 1u64 }]
+        }
+        return end
+    }
+
+    // 4. punctuation and symbols, with one space before them and the newlines behind them
+    let punct = if cp0 == 32u32 { after } else { pos }
+    let end = punct
+    while end < n {
+        let d = decode_utf8_scalar_at(raw, end)
+        if is_unicode_whitespace(d.0)
+            || is_unicode_letter(d.0)
+            || is_unicode_number(d.0)
+            || (!cut.punct_takes_marks && is_unicode_mark(d.0))
+        {
+            break
+        }
+        end += d.1
+    }
+    if end > punct {
+        while end < n && (raw[end] == 10u8 || raw[end] == 13u8 || (cut.punct_takes_slash && raw[end] == 47u8)) {
+            end += 1u64
+        }
+        return end
+    }
+
+    // 5. whitespace
+    if is_unicode_whitespace(cp0) {
+        return scan_hf_whitespace_branch(raw, pos, true)
+    }
+    after
 }
 
 /// Native UTF-8 scanner for DeepSeek-V3/V3.1/V4/V4.1:
@@ -2357,29 +2438,13 @@ priv fn scan_deepseek_v3_regex_into(text: str, mut out: Vec<str>) {
     }
 }
 
-/// Private Use (`Co`) and Unicode noncharacters (`Cn` sentinel ranges) that `is_unicode_punct_or_symbol`
-/// does not filter out, but `[\p{P}\p{S}]` must never match.
-@inline
-priv fn is_unicode_private_or_nonchar(cp: u32) -> bool {
-    (cp >= 0xE000u32 && cp <= 0xF8FFu32)
-        || (cp >= 0xFDD0u32 && cp <= 0xFDEFu32)
-        || (cp & 0xFFFFu32) >= 0xFFFEu32
-        || (cp >= 0xF0000u32 && cp <= 0xFFFFDu32)
-        || (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
-}
-
-@inline
-priv fn is_deepseek_punct_or_symbol(cp: u32) -> bool {
-    is_unicode_punct_or_symbol(cp) && !is_unicode_format(cp) && !is_unicode_private_or_nonchar(cp)
-}
-
 /// End of the DeepSeek-V3 match that starts at `pos`, or `pos` if there is none.
 priv fn match_deepseek_v3_at(raw: [u8], pos: u64) -> u64 {
     let n = raw.len()
     let dec0 = decode_utf8_scalar_at(raw, pos)
     let cp0 = dec0.0
     let after = pos + dec0.1
-    let sym0 = is_deepseek_punct_or_symbol(cp0)
+    let sym0 = is_unicode_punct_or_symbol(cp0)
 
     // 1. one ASCII punctuation mark and the ASCII letters behind it
     if sym0 && cp0 < 0x80u32 {
@@ -2413,7 +2478,7 @@ priv fn match_deepseek_v3_at(raw: [u8], pos: u64) -> u64 {
     let end = marks
     while end < n {
         let d = decode_utf8_scalar_at(raw, end)
-        if !is_deepseek_punct_or_symbol(d.0) {
+        if !is_unicode_punct_or_symbol(d.0) {
             break
         }
         end += d.1
@@ -2453,11 +2518,11 @@ priv fn scan_gpt2_regex_into(text: str, mut out: Vec<str>) {
 
         if after_sp < n {
             let d1 = decode_utf8_scalar_at(raw, after_sp)
-            if is_unicode_letter_or_mark(d1.0) {
+            if is_unicode_letter(d1.0) {
                 let end = after_sp + d1.1
                 while end < n {
                     let d = decode_utf8_scalar_at(raw, end)
-                    if !is_unicode_letter_or_mark(d.0) {
+                    if !is_unicode_letter(d.0) {
                         break
                     }
                     end += d.1
@@ -2483,7 +2548,7 @@ priv fn scan_gpt2_regex_into(text: str, mut out: Vec<str>) {
                 let end = after_sp + d1.1
                 while end < n {
                     let d = decode_utf8_scalar_at(raw, end)
-                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
+                    if is_unicode_whitespace(d.0) || is_unicode_letter(d.0) || is_unicode_number(d.0) {
                         break
                     }
                     end += d.1
@@ -2496,115 +2561,6 @@ priv fn scan_gpt2_regex_into(text: str, mut out: Vec<str>) {
 
         if is_unicode_whitespace(cp0) {
             let end = scan_hf_whitespace_branch(raw, pos, false)
-            out.push(text[pos..end].clone())
-            pos = end
-            continue
-        }
-
-        out.push(text[pos..(pos + len0)].clone())
-        pos += len0
-    }
-}
-
-/// Native UTF-8 scanner for `o200k` (GPT-4o / Kimi / modern CamelCase + attached-contraction regex).
-priv fn scan_o200k_regex_into(text: str, mut out: Vec<str>) {
-    let raw: [u8] = text
-    let n = raw.len()
-    let pos: u64 = 0u64
-    while pos < n {
-        let dec0 = decode_utf8_scalar_at(raw, pos)
-        let cp0 = dec0.0
-        let len0 = dec0.1
-
-        // Optional leading `[^\r\n\p{L}\p{N}]` before a letter run
-        let word_start = if is_unicode_letter_or_mark(cp0) {
-            pos
-        } else if !is_unicode_newline(cp0) && !is_unicode_number(cp0) && (pos + len0) < n {
-            let d1 = decode_utf8_scalar_at(raw, pos + len0)
-            if is_unicode_letter_or_mark(d1.0) { pos + len0 } else { n }
-        } else {
-            n
-        }
-
-        if word_start < n {
-            // Branch 1: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
-            // Branch 2: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
-            let cur = word_start
-            let non_lower_cnt: u64 = 0u64
-            while cur < n {
-                let d = decode_utf8_scalar_at(raw, cur)
-                if is_unicode_letter_or_mark(d.0) && !is_unicode_lower_letter(d.0) {
-                    non_lower_cnt += 1u64
-                    cur += d.1
-                } else {
-                    break
-                }
-            }
-            let lower_cnt: u64 = 0u64
-            while cur < n {
-                let d = decode_utf8_scalar_at(raw, cur)
-                if is_unicode_lower_letter(d.0) || is_unicode_mark(d.0) {
-                    lower_cnt += 1u64
-                    cur += d.1
-                } else {
-                    break
-                }
-            }
-            if lower_cnt > 0u64 || non_lower_cnt > 0u64 {
-                let clen = match_english_contraction_at(raw, cur, true)
-                cur += clen
-                out.push(text[pos..cur].clone())
-                pos = cur
-                continue
-            }
-        }
-
-        // Branch 3: `\p{N}{1,3}`
-        if is_unicode_number(cp0) {
-            let end = pos + len0
-            let cnt: u64 = 1u64
-            while cnt < 3u64 && end < n {
-                let d = decode_utf8_scalar_at(raw, end)
-                if !is_unicode_number(d.0) {
-                    break
-                }
-                end += d.1
-                cnt += 1u64
-            }
-            out.push(text[pos..end].clone())
-            pos = end
-            continue
-        }
-
-        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
-        let p_start = if cp0 == 32u32 && (pos + 1u64) < n { pos + 1u64 } else { pos }
-        if p_start < n {
-            let dp = decode_utf8_scalar_at(raw, p_start)
-            if !is_unicode_whitespace(dp.0) && !is_unicode_letter_or_mark(dp.0) && !is_unicode_number(dp.0) {
-                let end = p_start + dp.1
-                while end < n {
-                    let d = decode_utf8_scalar_at(raw, end)
-                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
-                        break
-                    }
-                    end += d.1
-                }
-                while end < n {
-                    let d = decode_utf8_scalar_at(raw, end)
-                    if !is_unicode_newline(d.0) && d.0 != 47u32 {
-                        break
-                    }
-                    end += d.1
-                }
-                out.push(text[pos..end].clone())
-                pos = end
-                continue
-            }
-        }
-
-        // Branch 5..7: `\s*[\r\n]+|\s+(?!\S)|\s+`
-        if is_unicode_whitespace(cp0) {
-            let end = scan_hf_whitespace_branch(raw, pos, true)
             out.push(text[pos..end].clone())
             pos = end
             continue
@@ -2914,19 +2870,16 @@ priv fn apply_single_pretokenizer_step(
             .Split { pattern, behavior, invert } => {
                 match pattern {
                     .Cl100kLlama3 => {
-                        if behavior == .Isolated && !invert {
-                            scan_cl100k_or_qwen_into(text, 3u64, mut out)
-                        } else {
-                            let tmp: Vec<str> = []
-                            scan_cl100k_or_qwen_into(text, 3u64, mut tmp)
-                            for t in move tmp { out.push(move t) }
-                        }
+                        scan_word_cut_into(text, WORD_CUT_CL100K, mut out)
                     },
                     .Qwen2IndividualDigit => {
-                        scan_cl100k_or_qwen_into(text, 1u64, mut out)
+                        scan_word_cut_into(text, WORD_CUT_QWEN2, mut out)
                     },
                     .O200k => {
-                        scan_o200k_regex_into(text, mut out)
+                        scan_word_cut_into(text, WORD_CUT_O200K, mut out)
+                    },
+                    .Words { cut } => {
+                        scan_word_cut_into(text, cut, mut out)
                     },
                     .DeepSeekV3 => {
                         scan_deepseek_v3_regex_into(text, mut out)

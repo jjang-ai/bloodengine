@@ -447,6 +447,31 @@ static inline bool glm54_cuda_malloc(T*& ptr, size_t count) {
  *   e.g. total=64, align=1, ws=3 -> {22, 22, 20}
  *        total=2048, align=128, ws=3 -> {768, 640, 640}
  *        total=12288, align=128, ws=3 -> {4096, 4096, 4096} */
+static inline size_t glm54_roce_shard_cap(size_t chunk_elems, uint32_t tp_ws) noexcept {
+    const size_t ws = std::max<size_t>(tp_ws, 1u);
+    const size_t raw = (chunk_elems + ws - 1u) / ws;
+    return (raw + 31u) & ~static_cast<size_t>(31u);
+}
+
+static inline std::string glm54_resolve_moe_experts_prefix(
+    const TensorStore& ts, const std::string& mp, uint32_t e0)
+{
+    const std::string sw  = mp + ".switch_mlp";
+    const std::string sw0 = sw + "." + std::to_string(e0);
+    if (ts.has(sw + ".gate_proj.jt_packed") || ts.has(sw + ".gate_proj.tq2_packed") ||
+        ts.has(sw + ".gate_proj.weight") || ts.has(sw + ".gate_proj.weight_packed") ||
+        ts.has(sw + ".gate_proj.trellis") ||
+        ts.has(sw + ".gate_up_proj.jt_packed") || ts.has(sw + ".gate_up_proj.tq2_packed") ||
+        ts.has(sw + ".gate_up_proj.weight") || ts.has(sw + ".gate_up_proj.trellis") ||
+        ts.has(sw + ".w1.jt_packed") || ts.has(sw + ".w1.tq2_packed") ||
+        ts.has(sw + ".w1.weight") || ts.has(sw + ".w1.trellis") ||
+        ts.has(sw0 + ".gate_proj.weight") || ts.has(sw0 + ".gate_proj.weight_packed") ||
+        ts.has(sw0 + ".gate_proj.trellis") || ts.has(sw0 + ".w1.weight") || ts.has(sw0 + ".w1.trellis")) {
+        return sw;
+    }
+    return mp + ".experts";
+}
+
 static inline bool glm54_tp_partition(
     uint32_t total, uint32_t align, uint32_t rank, uint32_t ws,
     uint32_t& out_start, uint32_t& out_count)
@@ -1339,6 +1364,49 @@ static inline bool glm54_load_moe3d_bf16(
     if (out_pool_owned) *out_pool_owned = false;
     if (e_count == 0u || r_count == 0u || c_count == 0u) return false;
 
+    const size_t total = static_cast<size_t>(e_count) * r_count * c_count;
+    std::vector<uint16_t> hbf(total);
+
+    /* Fast path: 3D stacked dense BF16/F16/F32 (`switch_mlp.{gate,up,down}_proj.weight` [E, N, K]) */
+    const std::string s3d = experts_prefix + "." + proj_name;
+    if (const TensorEntry* ps = ts.get(s3d + ".weight");
+        ps && ps->shape.size() == 3 && !ts.has(s3d + ".scales") && !ts.has(s3d + ".weight_scale") &&
+        (ps->dtype == "BF16" || ps->dtype == "F16" || ps->dtype == "F32") &&
+        ps->shape[0] >= static_cast<uint64_t>(e_start) + e_count &&
+        ps->shape[1] == n_full && ps->shape[2] == k_full) {
+        const size_t esz = (ps->dtype == "F32") ? 4u : 2u;
+        if (r_start == 0u && r_count == n_full && c_start == 0u && c_count == k_full && ps->dtype == "BF16") {
+            ts.read_named(s3d + ".weight",
+                          static_cast<uint64_t>(e_start) * n_full * k_full * 2ULL,
+                          hbf.data(), total * 2ULL);
+        } else {
+            std::vector<uint8_t> exp_raw(static_cast<size_t>(r_count) * k_full * esz);
+            for (uint32_t ei = 0u; ei < e_count; ++ei) {
+                const uint64_t row0 = static_cast<uint64_t>(e_start + ei) * n_full + r_start;
+                ts.read_named(s3d + ".weight", row0 * k_full * esz, exp_raw.data(), exp_raw.size());
+                for (uint32_t r = 0u; r < r_count; ++r) {
+                    uint16_t* dst = hbf.data() + (static_cast<size_t>(ei) * r_count + r) * c_count;
+                    const uint8_t* srow = exp_raw.data() + (static_cast<size_t>(r) * k_full + c_start) * esz;
+                    if (ps->dtype == "BF16") {
+                        memcpy(dst, srow, static_cast<size_t>(c_count) * 2ULL);
+                    } else {
+                        for (uint32_t c = 0u; c < c_count; ++c) {
+                            dst[c] = host_f32_to_bf16(host_elem_to_f32(srow, ps->dtype, c));
+                        }
+                    }
+                }
+            }
+        }
+        bool ow = false;
+        out.d_w = static_cast<__nv_bfloat16*>(glm54_alloc_slab(total * sizeof(__nv_bfloat16), pool, ow));
+        if (!out.d_w) return false;
+        if (out_pool_owned) *out_pool_owned = ow;
+        cudaMemcpy(out.d_w, hbf.data(), total * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        tot_bytes += total * sizeof(__nv_bfloat16);
+        out.E = e_count; out.N = r_count; out.K = c_count;
+        return true;
+    }
+
     const std::string p0 = experts_prefix + "." + std::to_string(e_start) + "." + proj_name;
     const TensorEntry* pe0 = ts.get(p0 + ".weight");
     if (!pe0 || pe0->shape.size() != 2 || ts.has(p0 + ".scales") || ts.has(p0 + ".weight_scale") ||
@@ -1347,8 +1415,6 @@ static inline bool glm54_load_moe3d_bf16(
     }
     if (pe0->shape[0] != n_full || pe0->shape[1] != k_full) return false;
 
-    const size_t total = static_cast<size_t>(e_count) * r_count * c_count;
-    std::vector<uint16_t> hbf(total);
     std::vector<uint8_t> exp_raw;
     for (uint32_t ei = 0u; ei < e_count; ++ei) {
         const std::string wname = experts_prefix + "." + std::to_string(e_start + ei) + "." + proj_name + ".weight";
@@ -1818,9 +1884,10 @@ struct Glm54Runtime {
     bool cert_head_checked = false;
 
     static constexpr size_t kRoceRelayFreeChunk = 1048576ULL; /* 4 x 262144 (2 MiB RS4 <= 16 MiB staging) */
-    float*         d_roce_rs_f32       = nullptr; /* [262144] */
-    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [262144] */
-    __nv_bfloat16* d_roce_ag_full_bf16 = nullptr; /* [1048576] */
+    size_t         roce_shard_cap      = 0u;      /* >= ceil(kRoceRelayFreeChunk / tp_ws), 32-aligned */
+    float*         d_roce_rs_f32       = nullptr; /* [roce_shard_cap] */
+    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [roce_shard_cap] */
+    __nv_bfloat16* d_roce_ag_full_bf16 = nullptr; /* [kRoceRelayFreeChunk] */
 
     /* EXL3 MoE Prefill Scratch (allocated lazily only for MOE3D_EXL3 on M >= 17) */
     float*   d_exl3_moe_x    = nullptr;
@@ -1907,6 +1974,7 @@ struct Glm54Runtime {
 
     /* Native GLM-5.4-DFlash2 Drafter State */
     bool     df2_loaded       = false;
+    bool     df2_replicated   = false;
     uint32_t df2_num_layers   = bloodengine::spark::glm54::kDf2NumLayers;     /* 5 */
     uint32_t df2_block_size   = bloodengine::spark::glm54::kDf2BlockSize;     /* 8 */
     int32_t  df2_mask_tok     = bloodengine::spark::glm54::kDf2MaskTokenId;   /* 154856 */
@@ -2272,6 +2340,7 @@ struct Glm54Runtime {
         if (h_df2_meta_pin) { cudaFreeHost(h_df2_meta_pin); h_df2_meta_pin = nullptr; }
         if (h_df2_out_pin)  { cudaFreeHost(h_df2_out_pin);  h_df2_out_pin  = nullptr; }
         df2_loaded = false;
+        df2_replicated = false;
         df2_has_selector = false;
         df2_kv_len = 0u;
         df2_last_tap_rows = 0u;
@@ -2332,11 +2401,10 @@ struct Glm54Runtime {
         const uint32_t df2_h = static_cast<uint32_t>(lcfg->get_i64("hidden_size", H));
         if (df2_h != H || df2_head_dim != kDf2HeadDim || df2_num_layers == 0u ||
             df2_kv_heads == 0u || (df2_q_heads % df2_kv_heads) != 0u ||
-            (df2_q_heads % tp_ws) != 0u || (df2_kv_heads % tp_ws) != 0u ||
-            (df2_inter_size % tp_ws) != 0u ||
+            df2_inter_size == 0u ||
             df2_mask_tok < 0 || static_cast<uint32_t>(df2_mask_tok) >= V) {
-            fprintf(stderr, "[spark_glm54] skipping incompatible DFlash2 config at %s (H=%u HD=%u Q=%u KV=%u TP=%u)\n",
-                    ddir.c_str(), df2_h, df2_head_dim, df2_q_heads, df2_kv_heads, tp_ws);
+            fprintf(stderr, "[spark_glm54] skipping incompatible DFlash2 config at %s (H=%u HD=%u Q=%u KV=%u I=%u TP=%u)\n",
+                    ddir.c_str(), df2_h, df2_head_dim, df2_q_heads, df2_kv_heads, df2_inter_size, tp_ws);
             return false;
         }
         if (const JVal* al = cj.get("aux_hidden_state_layer_ids"); al && al->kind == JVal::JArr && al->arr.size() == kDf2NumTaps) {
@@ -2349,9 +2417,36 @@ struct Glm54Runtime {
         dts.use_dio = (e->opts.use_direct_io != 0);
         if (!dts.index_safetensors_dir(ddir)) return false;
 
-        df2_q_heads_loc   = df2_q_heads / tp_ws;
-        df2_kv_heads_loc  = df2_kv_heads / tp_ws;
-        df2_inter_loc     = df2_inter_size / tp_ws;
+        /* Universal 1x/2x/3x/4x DFlash2 sharding:
+         *   - Partition KV heads cleanly via `glm54_tp_partition` (preserving exact GQA ratio q/kv)
+         *     and intermediate_size with 128 -> 32 -> 1 alignment (handles TP=3 non-divisible sizes!).
+         *   - If KV heads or intermediate cannot split across `tp_ws`, replicate the tiny 5L drafter
+         *     cleanly across ranks (zero o_proj/down_proj RoCE AllReduce needed!). */
+        const uint32_t gqa_ratio = df2_q_heads / df2_kv_heads;
+        uint32_t kv_h_start = 0u, kv_h_cnt = df2_kv_heads;
+        uint32_t i_off = 0u, i_loc = df2_inter_size;
+        const bool kv_split_ok = (tp_ws == 1u) || glm54_tp_partition(df2_kv_heads, 1u, tp_rank, tp_ws, kv_h_start, kv_h_cnt);
+        const bool inter_split_ok = (tp_ws == 1u) ||
+            glm54_tp_partition(df2_inter_size, 128u, tp_rank, tp_ws, i_off, i_loc) ||
+            glm54_tp_partition(df2_inter_size,  32u, tp_rank, tp_ws, i_off, i_loc) ||
+            glm54_tp_partition(df2_inter_size,   1u, tp_rank, tp_ws, i_off, i_loc);
+
+        uint32_t q_h_start = 0u;
+        if (tp_ws > 1u && kv_split_ok && inter_split_ok) {
+            df2_replicated   = false;
+            q_h_start        = kv_h_start * gqa_ratio;
+            df2_q_heads_loc  = kv_h_cnt * gqa_ratio;
+            df2_kv_heads_loc = kv_h_cnt;
+            df2_inter_loc    = i_loc;
+        } else {
+            df2_replicated   = (tp_ws > 1u);
+            q_h_start        = 0u;
+            kv_h_start       = 0u;
+            i_off            = 0u;
+            df2_q_heads_loc  = df2_q_heads;
+            df2_kv_heads_loc = df2_kv_heads;
+            df2_inter_loc    = df2_inter_size;
+        }
         df2_kv_cap        = df2_sliding_win + 64u;
         df2_conv_proj_dim = (df2_conv_taps > 0u && df2_conv_group > 0u)
             ? (2u * df2_conv_taps * (H / df2_conv_group)) : 0u;
@@ -2392,12 +2487,11 @@ struct Glm54Runtime {
             df2_has_selector = true;
         }
 
-        const uint32_t q_dim  = df2_q_heads * df2_head_dim;  /* 6144 */
-        const uint32_t q_off  = tp_rank * df2_q_heads_loc * df2_head_dim;
+        const uint32_t q_dim  = df2_q_heads * df2_head_dim;
+        const uint32_t q_off  = q_h_start * df2_head_dim;
         const uint32_t q_loc  = df2_q_heads_loc * df2_head_dim;
-        const uint32_t kv_off = tp_rank * df2_kv_heads_loc * df2_head_dim;
+        const uint32_t kv_off = kv_h_start * df2_head_dim;
         const uint32_t kv_loc = df2_kv_heads_loc * df2_head_dim;
-        const uint32_t i_off  = tp_rank * df2_inter_loc;
 
         df2_layers.resize(df2_num_layers);
         for (uint32_t li = 0u; li < df2_num_layers; ++li) {
@@ -2485,10 +2579,12 @@ struct Glm54Runtime {
         df2_kv_len = 0u;
         spec_ctrl.reset((df2_block_size > 1u) ? (df2_block_size - 1u) : 7u);
         fprintf(stderr,
-                "[spark_glm54] loaded native GLM-5.4-DFlash2 (%uL, 96Q/12KV HD=64, block=%u, mask=%d, "
-                "sel=%u, tp=%u/%u, %.2f GiB weights + %.1f MiB KV) from %s\n",
-                df2_num_layers, df2_block_size, df2_mask_tok,
+                "[spark_glm54] loaded native GLM-5.4-DFlash2 (%uL, %uQ/%uKV HD=%u I_loc=%u, block=%u, mask=%d, "
+                "sel=%u, tp=%u/%u%s, %.2f GiB weights + %.1f MiB KV) from %s\n",
+                df2_num_layers, df2_q_heads_loc, df2_kv_heads_loc, df2_head_dim, df2_inter_loc,
+                df2_block_size, df2_mask_tok,
                 df2_has_selector ? df2_sel_rank : 0u, tp_rank, tp_ws,
+                df2_replicated ? " replicated" : "",
                 static_cast<double>(df_w_bytes) / (1024.0 * 1024.0 * 1024.0),
                 static_cast<double>(df_kv_bytes) / (1024.0 * 1024.0),
                 ddir.c_str());
@@ -2563,10 +2659,10 @@ struct Glm54Runtime {
             free_gpu();
             return false;
         }
-        if (tp_ws >= 3u) {
-            const size_t shard_cap = kRoceRelayFreeChunk >> 2u;
-            if (!glm54_cuda_malloc(d_roce_rs_f32, shard_cap) ||
-                !glm54_cuda_malloc(d_roce_ag_loc_bf16, shard_cap) ||
+        if (tp_ws >= 2u) {
+            roce_shard_cap = glm54_roce_shard_cap(kRoceRelayFreeChunk, tp_ws);
+            if (!glm54_cuda_malloc(d_roce_rs_f32, roce_shard_cap) ||
+                !glm54_cuda_malloc(d_roce_ag_loc_bf16, roce_shard_cap) ||
                 !glm54_cuda_malloc(d_roce_ag_full_bf16, kRoceRelayFreeChunk)) {
                 free_gpu();
                 return false;
@@ -2936,7 +3032,7 @@ struct Glm54Runtime {
                 L.ep_start = e0;
                 L.ep_end   = e0 + ec;
 
-                const std::string ep_base = mp + ".experts";
+                const std::string ep_base = glm54_resolve_moe_experts_prefix(ts, mp, e0);
                 bool exp_ok = false;
 
                 /* Priority 1: ModelOpt NVFP4 (GLM-5.4-NVFP4 native: DIRECT weight_scale_2, 1 read/expert!) */
@@ -2995,9 +3091,12 @@ struct Glm54Runtime {
                         ++cnt_jang_moe;
                         exp_ok = true;
                     } else if (
-                        load_moe3d_stacked_proj(ts, ep_base + ".gate_proj", e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_gate, tot_bytes) &&
-                        load_moe3d_stacked_proj(ts, ep_base + ".up_proj",   e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_up,   tot_bytes) &&
-                        load_moe3d_stacked_proj(ts, ep_base + ".down_proj", e0, ec, H, 0u, H, moe_inter, r0, rc, L.moe_down, tot_bytes)) {
+                        (load_moe3d_stacked_proj(ts, ep_base + ".gate_proj", e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_gate, tot_bytes) &&
+                         load_moe3d_stacked_proj(ts, ep_base + ".up_proj",   e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_up,   tot_bytes) &&
+                         load_moe3d_stacked_proj(ts, ep_base + ".down_proj", e0, ec, H, 0u, H, moe_inter, r0, rc, L.moe_down, tot_bytes)) ||
+                        (load_moe3d_stacked_proj(ts, ep_base + ".w1", e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_gate, tot_bytes) &&
+                         load_moe3d_stacked_proj(ts, ep_base + ".w3", e0, ec, moe_inter, r0, rc, H, 0u, H, L.moe_up,   tot_bytes) &&
+                         load_moe3d_stacked_proj(ts, ep_base + ".w2", e0, ec, H, 0u, H, moe_inter, r0, rc, L.moe_down, tot_bytes))) {
                         ++cnt_jang_moe;
                         exp_ok = true;
                     }
@@ -3451,17 +3550,22 @@ struct Glm54Runtime {
         e->cur_launches++;
     }
 
-    /* MXFP8 RS4/AG4 prefill wire compression (`reduce_scatter_bf16_fp8` + `ce_ffn_mxfp8_ag`, 1.94x less wire on M >= 64!) */
+    /* MXFP8 RS4/AG4 prefill wire compression (`reduce_scatter_bf16_fp8` + `ce_ffn_mxfp8_ag`, 1.94x less wire on M >= 64!).
+     * Bounds chunk size against `roce_shard_cap * tp_ws` (overflow-free for TP=2, 3, 4) and routes any
+     * non-multiple-of-(32*tp_ws) odd-shape tail cleanly via `frontier_allreduce_f32`. */
     bool glm54_reduce_scatter_bf16_fp8_ag(be_engine* e, float* d_buf, size_t count, const char* tag) {
         using namespace bloodengine::spark::glm54_rt;
         if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
-        if ((count % (32ULL * tp_ws)) != 0ULL || !d_roce_ag_loc_bf16 || !d_roce_ag_full_bf16) return false;
+        if (!d_roce_ag_loc_bf16 || !d_roce_ag_full_bf16 || roce_shard_cap == 0u) return false;
         const size_t align_c = 32ULL * tp_ws;
-        const size_t max_ck  = (kRoceRelayFreeChunk / align_c) * align_c;
-        if (max_ck == 0u) return false;
-        for (size_t off = 0u; off < count; off += max_ck) {
-            const size_t ck = std::min(max_ck, count - off);
+        const size_t cap_ck  = std::min(kRoceRelayFreeChunk, roce_shard_cap * static_cast<size_t>(tp_ws));
+        const size_t max_ck  = (cap_ck / align_c) * align_c;
+        const size_t aligned_count = (count / align_c) * align_c;
+        if (max_ck == 0u || aligned_count == 0u) return false;
+        for (size_t off = 0u; off < aligned_count; off += max_ck) {
+            const size_t ck = std::min(max_ck, aligned_count - off);
             const size_t sh = ck / tp_ws;
+            if (sh > roce_shard_cap) return false;
             const unsigned b_ch = static_cast<unsigned>((ck + 255ULL) / 256ULL);
             be_launch_pdl(e->stream, dim3(b_ch), dim3(256u), 0u, glm54_pdl_enabled(),
                           k_eng_f32_to_bf16, d_buf + off, d_roce_ag_full_bf16, ck);
@@ -3480,6 +3584,9 @@ struct Glm54Runtime {
             be_launch_pdl(e->stream, dim3(b_ch), dim3(256u), 0u, glm54_pdl_enabled(),
                           k_eng_bf16_to_f32, d_roce_ag_full_bf16, d_buf + off, ck);
             e->cur_launches += 4u;
+        }
+        if (aligned_count < count) {
+            return frontier_allreduce_f32(e, d_buf + aligned_count, count - aligned_count, tag);
         }
         return true;
     }
@@ -3519,7 +3626,7 @@ struct Glm54Runtime {
         if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
         const size_t h_thresh   = static_cast<size_t>(std::max<uint32_t>(H, 1024u)) * 16ULL;
         const size_t m64_thresh = static_cast<size_t>(std::max<uint32_t>(H, 1024u)) * 64ULL;
-        if (count >= m64_thresh && !force_fp32_ar && (count % (32ULL * tp_ws)) == 0ULL &&
+        if (count >= m64_thresh && !force_fp32_ar &&
             !bloodengine::spark::moe3d::moe3d_stream_is_capturing(e->stream)) {
             const char* mx_env = std::getenv("BE_GLM54_MXFP8_ROCE");
             if (!(mx_env && mx_env[0] == '0') && glm54_reduce_scatter_bf16_fp8_ag(e, d_buf, count, tag)) {
@@ -3671,13 +3778,11 @@ struct Glm54Runtime {
             true, true, true, false);
         moe3d_ensure_coop_scratch(moe_sc, std::min<uint32_t>(max_me, 16u), 1u, std::max(K_in, k_pad), std::max(I_loc, i_pad), H_out);
 
-        const bool can_tc =
 #ifdef BE_HAS_CUBLASLT
+        const bool can_tc =
             (!e->exact_prefill_parity && e->lt_handle != nullptr &&
              (K_in & 127u) == 0u && (I_loc & 127u) == 0u && (H_out & 127u) == 0u &&
              L.moe_gate.kind == MOE3D_EXL3 && L.moe_up.kind == MOE3D_EXL3 && L.moe_down.kind == MOE3D_EXL3);
-#else
-            false;
 #endif
         const uint32_t kb = (K_in + 255u) / 256u;
         const uint32_t hb = (H_out + 255u) / 256u;
@@ -4627,10 +4732,10 @@ struct Glm54Runtime {
                 /*enable_pdl=*/glm54_pdl_enabled(), e->stream);
             e->cur_launches += (kv_splits > 1u) ? 2u : 1u;
 
-            /* O projection + BF16-wire TP AllReduce + Fused Post-Attn Conv (side = 1) + Residual + Post-RMSNorm */
+            /* O projection + BF16-wire TP AllReduce (skipped when replicated) + Fused Post-Attn Conv (side = 1) + Residual + Post-RMSNorm */
             glm54_run_linear(e, L.o_proj, d_df2_attn, d_df2_y, rows, false);
             const float* o_ar_out = d_df2_y;
-            if (tp_ws > 1u && e->roce) {
+            if (!df2_replicated && tp_ws > 1u && e->roce) {
                 if (!force_fp32_ar) {
                     if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
                             e->roce, d_df2_y, nullptr, nullptr, nullptr, d_df2_prep, nullptr, nullptr,
@@ -4667,11 +4772,11 @@ struct Glm54Runtime {
                 mlp_in = d_df2_prep;
             }
 
-            /* Fused 1-Launch Gate+Up+SwiGLU + Down + BF16-wire TP AllReduce + Fused Post-MLP Conv + Residual (+ next in_norm) */
+            /* Fused 1-Launch Gate+Up+SwiGLU + Down + BF16-wire TP AllReduce (skipped when replicated) + Fused Post-MLP Conv + Residual (+ next in_norm) */
             glm54_run_fused_gu_swiglu(e, L.gate_proj, L.up_proj, mlp_in, d_df2_act, rows, &L.down_proj, L.mlp_exl3_same_su);
             glm54_run_linear(e, L.down_proj, d_df2_act, d_df2_y, rows, false);
             const float* dn_ar_out = d_df2_y;
-            if (tp_ws > 1u && e->roce) {
+            if (!df2_replicated && tp_ws > 1u && e->roce) {
                 if (!force_fp32_ar) {
                     if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
                             e->roce, d_df2_y, nullptr, nullptr, nullptr, d_df2_prep, nullptr, nullptr,
@@ -5124,6 +5229,7 @@ struct Glm54Runtime {
         weight_pool.free_all();
         exl3_pf_sc.free_gpu();
         cf(d_roce_rs_f32); cf(d_roce_ag_loc_bf16); cf(d_roce_ag_full_bf16);
+        roce_shard_cap = 0u;
         cf(d_exl3_moe_x); cf(d_exl3_moe_g); cf(d_exl3_moe_u); cf(d_exl3_moe_y);
         cf(d_exl3_moe_toks); cf(d_exl3_moe_wts);
         exl3_moe_x_cap = exl3_moe_g_cap = exl3_moe_u_cap = exl3_moe_y_cap = exl3_moe_tok_cap = 0u;

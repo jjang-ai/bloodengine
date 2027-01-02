@@ -691,11 +691,13 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
         let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
 
         let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
-        let pl = "{\"messages\":[{\"role\":\"user\",\"content\":\"Long prompt to salvage\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":64}"
+        let pl = "{\"messages\":[{\"role\":\"user\",\"content\":\"Long prompt to salvage\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":512}"
         let wr = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pl.len()}\r\n\r\n${pl}"
         std.sys.Net.send(c1, std.bytes.of_str(wr)) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
         let p1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
         std.sys.Net.close_quiet(move c1)
+        let fin_wait1 = std.perf.now_ns() + 2_000_000u64
+        while std.perf.now_ns() < fin_wait1 {}
         serve_single_tcp_connection_with(move p1, mut st_tcp, true) { cmd =>
             match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
@@ -723,11 +725,13 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
 
         // Verify `skip_prefix_cache: true` does NOT salvage on disconnect!
         let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
-        let pl2 = "{\"messages\":[{\"role\":\"user\",\"content\":\"Do not store\"}],\"enable_thinking\":false,\"skip_prefix_cache\":true,\"stream\":true,\"max_tokens\":64}"
+        let pl2 = "{\"messages\":[{\"role\":\"user\",\"content\":\"Do not store\"}],\"enable_thinking\":false,\"skip_prefix_cache\":true,\"stream\":true,\"max_tokens\":512}"
         let wr2 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pl2.len()}\r\n\r\n${pl2}"
         std.sys.Net.send(c2, std.bytes.of_str(wr2)) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
         let p2 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
         std.sys.Net.close_quiet(move c2)
+        let fin_wait2 = std.perf.now_ns() + 2_000_000u64
+        while std.perf.now_ns() < fin_wait2 {}
         serve_single_tcp_connection_with(move p2, mut st_tcp, true) { cmd =>
             match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
@@ -776,15 +780,16 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
         let port_b = srv.bound_port
         let cb = std.sys.Net.connect(std.sys.SocketAddr.localhost(port_b), .None) catch { e => { srv.close(); fail e } }
         let _ = try std.sys.Net.set_nonblocking(cb, true)
-        let pb = "{\"messages\":[{\"role\":\"user\",\"content\":\"Batch prompt salvage\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":64}"
+        let pb = "{\"messages\":[{\"role\":\"user\",\"content\":\"Batch prompt salvage\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":512}"
         let wb = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pb.len()}\r\n\r\n${pb}"
         let _ = try std.sys.Net.send(cb, std.bytes.of_str(wb))
         let cb_fds = Vec.new_linear<std.os.Fd>()
         std.Vec.push_linear(mut cb_fds, move cb)
+        w21e_wait_accepted(mut srv, 1u32)
 
-        let spins: u32 = 0u32
-        while spins < 400u32 {
-            let _ = srv.poll_and_step(mut st_b, |cmd| match cmd {
+        let deadline = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let work = srv.poll_and_step(mut st_b, |cmd| match cmd {
                 .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => {
@@ -809,13 +814,16 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
             if srv.active_batch_slots() == 1u32 {
                 break
             }
-            spins += 1u32
+            w21e_pause_if_idle(work)
         }
+        assert srv.active_batch_slots() == 1u32
         // Close client socket mid-decode right after prefill succeeded!
         cb_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
         // Keep stepping until batch loop observes peer disconnect and salvages + resets!
-        let drain_spins: u32 = 0u32
-        while srv.active_batch_slots() > 0u32 && drain_spins < 400u32 {
+        let drain_dl = std.perf.now_ns() + 5_000_000_000u64
+        while srv.active_batch_slots() > 0u32 && std.perf.now_ns() < drain_dl {
+            let fin_wait_b = std.perf.now_ns() + 1_000_000u64
+            while std.perf.now_ns() < fin_wait_b {}
             let _ = srv.poll_and_step(mut st_b, |cmd| match cmd {
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [66i32], stats: LiveStepTelemetry.zero() } },
@@ -831,7 +839,6 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
                 },
                 _ => .Reset { code: 0i32 },
             }, |_| .Unavailable)
-            drain_spins += 1u32
         }
         srv.close()
     }

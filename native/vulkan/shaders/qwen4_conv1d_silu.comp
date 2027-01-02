@@ -1,0 +1,38 @@
+#version 450
+// Causal depthwise 1D convolution with optional SiLU over flattened mixed_qkv[M, C]. One thread per channel
+// walks every row in order, keeping the (K_conv - 1) tap history in a rolling state buffer.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { float w[]; };
+layout(set = 0, binding = 2) buffer State { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint C;
+    uint K_conv;     // 1..8 (Qwen4 uses 4)
+    uint apply_silu; // 1 = x * sigmoid(x), 0 = raw conv
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.C || p.M == 0u || p.K_conv == 0u || p.K_conv > 8u) return;
+
+    float hist[8];
+    for (uint k = 0u; k + 1u < p.K_conv; ++k) hist[k] = state[k * p.C + c];
+
+    for (uint m = 0u; m < p.M; ++m) {
+        hist[p.K_conv - 1u] = x[m * p.C + c];
+        float acc = 0.0;
+        for (uint k = 0u; k < p.K_conv; ++k) acc = fma(hist[k], w[c * p.K_conv + k], acc);
+        float v = acc;
+        if (p.apply_silu != 0u) {
+            v = (acc >= 0.0) ? acc / (1.0 + exp(-acc)) : acc * exp(acc) / (1.0 + exp(acc));
+        }
+        y[m * p.C + c] = v;
+        for (uint k = 0u; k + 1u < p.K_conv; ++k) hist[k] = hist[k + 1u];
+    }
+
+    for (uint k = 0u; k + 1u < p.K_conv; ++k) state[k * p.C + c] = hist[k];
+}

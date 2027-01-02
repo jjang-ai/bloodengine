@@ -61,13 +61,16 @@ struct Buf {
     VkDeviceMemory mem = VK_NULL_HANDLE; /* 0 when the memory belongs to a weight block */
     VkDeviceSize size = 0;
     uint8_t* mapped = nullptr;
+    bool coherent = true;
 };
 
 enum PipeId : uint32_t {
-    PIPE_LINEAR, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
-    PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_ADD, PIPE_COUNT
+    PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_LINEAR_SPLITK, PIPE_EXPERT_ADD,
+    PIPE_QWEN4_CONV1D_SILU, PIPE_QWEN4_GDN_RECURRENCE, PIPE_QWEN4_GATED_RMSNORM,
+    PIPE_QWEN4_HC_NORM, PIPE_QWEN4_HC_MIX, PIPE_QWEN4_HC_INJECT, PIPE_QWEN4_ACT_ADD, PIPE_COUNT
 };
 
 #define BE_VK_INSTANCE_FUNCS(X) \
@@ -77,7 +80,7 @@ enum PipeId : uint32_t {
 
 #define BE_VK_DEVICE_FUNCS(X) \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
-    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateShaderModule) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkInvalidateMappedMemoryRanges) X(vkCreateShaderModule) \
     X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) \
     X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets) \
@@ -89,9 +92,47 @@ enum PipeId : uint32_t {
 class Context {
 public:
     /* Limits the shaders and the splitting of big matrices depend on. */
+    struct CoopMatShape {
+        uint32_t M = 0, N = 0, K = 0;
+        uint32_t a_type = 0, b_type = 0, c_type = 0, r_type = 0;
+        uint32_t scope = 0;
+    };
+    struct Caps {
+        uint32_t api_version = 0, vendor_id = 0, device_id = 0;
+        uint32_t subgroup_size = 0, subgroup_ops = 0;
+        uint32_t min_subgroup_size = 0, max_subgroup_size = 0, max_compute_workgroup_subgroups = 0;
+        bool subgroup_size_control = false, compute_full_subgroups = false, required_subgroup_size_compute = false;
+        bool vulkan_memory_model = false;
+        bool storage_16bit = false, storage_8bit = false;
+        bool shader_fp16 = false, shader_int8 = false;
+        bool int_dot_product = false;
+        bool shader_bf16 = false, bf16_dot = false, bf16_coopmat = false;
+        bool coop_matrix = false;
+        std::vector<CoopMatShape> coop_shapes;
+
+        std::string summary() const {
+            char buf[384];
+            std::snprintf(
+                buf, sizeof(buf),
+                "api=%u.%u vendor=0x%04x device=0x%04x subgroup=%u(ctrl=%d,%u..%u) "
+                "fp16=%d int8=%d s16=%d s8=%d dot=%d bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
+                VK_API_VERSION_MAJOR(api_version), VK_API_VERSION_MINOR(api_version),
+                vendor_id & 0xFFFFFFu, device_id & 0xFFFFu,
+                subgroup_size, int(subgroup_size_control), min_subgroup_size, max_subgroup_size,
+                int(shader_fp16), int(shader_int8), int(storage_16bit), int(storage_8bit),
+                int(int_dot_product), int(shader_bf16), int(bf16_dot), int(bf16_coopmat),
+                int(coop_matrix), coop_shapes.size());
+            return buf;
+        }
+    };
+
     uint64_t max_buffer = 0;
+    uint32_t max_groups_x() const { return max_groups_[0]; }
     uint64_t device_bytes = 0, host_bytes = 0; /* memory in use, by kind of heap */
     be_device_info_t info{};
+    Caps caps{};
+    uint32_t cm_m = 0, cm_n = 0, cm_k = 0, cm_sg = 0;
+    bool coopmat_ready = false;
 
     explicit Context(bool with_device = true) {
         try { init(with_device); } catch (...) { destroy(); throw; }
@@ -118,6 +159,7 @@ public:
                 const Block m = alloc_memory(mr.size, mr.memoryTypeBits, kind);
                 b.mem = m.mem;
                 b.mapped = m.mapped;
+                b.coherent = m.coherent;
                 vk_check(vkBindBufferMemory(dev_, b.buf, b.mem, 0), "vkBindBufferMemory");
             }
         } catch (...) { free(b); throw; }
@@ -196,6 +238,15 @@ public:
         vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     }
     void end_submit_wait(VkCommandBuffer cb) { end(cb); submit_wait(cb); }
+    void invalidate(const Buf& b) {
+        if (b.coherent || !b.mem || !b.mapped) return;
+        VkMappedMemoryRange r{};
+        r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        r.memory = b.mem;
+        r.offset = 0;
+        r.size = VK_WHOLE_SIZE;
+        vk_check(vkInvalidateMappedMemoryRanges(dev_, 1, &r), "vkInvalidateMappedMemoryRanges");
+    }
 
     void barrier(VkCommandBuffer cb, VkFlags src_stage, VkFlags src_access, VkFlags dst_stage, VkFlags dst_access) {
         VkMemoryBarrier mb{};
@@ -259,6 +310,7 @@ private:
         VkDeviceSize size = 0, used = 0;
         uint32_t type = 0;
         uint8_t* mapped = nullptr;
+        bool coherent = true;
     };
 
     bool shared_instance_ = false, software_ = false;
@@ -295,14 +347,20 @@ private:
             const VkFlags f = mem_.memoryTypes[i].propertyFlags;
             if (f & ~(L | V | C | H)) continue; /* lazily allocated, protected, or AMD device-coherent */
             const bool host = (f & (V | C)) == (V | C);
+            const bool cached_readback = kind == Mem::Readback && ((f & (V | H)) == (V | H)) &&
+                env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_CACHED_READBACK", 1) != 0;
             int rank;
             if (kind == Mem::Device) {
                 if (!(f & L) && !host) continue;
                 rank = (f & L) ? ((host == uma_) ? 0 : 1) : 2;
+            } else if (kind == Mem::Readback) {
+                if (!host && !cached_readback) continue;
+                if (host && (f & H)) rank = 0;
+                else if (cached_readback) rank = 1;
+                else rank = (f & L) ? 3 : 2;
             } else {
                 if (!host) continue;
-                if (kind == Mem::Readback) rank = (f & H) ? 0 : (f & L) ? 2 : 1;
-                else rank = (f & L) ? 1 : (f & H) ? 2 : 0;
+                rank = (f & L) ? 1 : (f & H) ? 2 : 0;
             }
             found.emplace_back(rank, i);
         }
@@ -324,8 +382,10 @@ private:
             b.size = bytes;
             b.type = t;
             if (vkAllocateMemory(dev_, &ai, nullptr, &b.mem) != VK_SUCCESS) continue;
-            const bool host = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (host && !(kind == Mem::Device && force_staging_)) {
+            const bool vis = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            const bool coh = (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            b.coherent = coh;
+            if (vis && (coh || kind == Mem::Readback) && !(kind == Mem::Device && force_staging_)) {
                 void* p = nullptr;
                 if (vkMapMemory(dev_, b.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) { vkFreeMemory(dev_, b.mem, nullptr); continue; }
                 b.mapped = static_cast<uint8_t*>(p);
@@ -364,18 +424,21 @@ private:
         void* lib = nullptr;
         PFN_vkGetInstanceProcAddr gipa = nullptr;
         VkInstance instance = nullptr;
+        uint32_t inst_ver = VK_API_VERSION_1_1;
     };
+    uint32_t inst_ver_ = VK_API_VERSION_1_1;
     void open_instance() {
         static std::mutex lock;
         static Shared shared;
         const std::lock_guard<std::mutex> hold(lock);
         if (!shared.instance) {
             create_instance(); /* throws, and then the next engine tries again */
-            shared = {lib_, gipa_, instance_};
+            shared = {lib_, gipa_, instance_, inst_ver_};
         }
         lib_ = nullptr; /* not ours to close */
         gipa_ = shared.gipa;
         instance_ = shared.instance;
+        inst_ver_ = shared.inst_ver;
         shared_instance_ = true;
     }
 
@@ -399,10 +462,19 @@ private:
         open_library();
         const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa_(nullptr, "vkCreateInstance"));
         if (!create) throw Unavailable("the Vulkan loader is broken");
+        uint32_t inst_ver = VK_API_VERSION_1_1;
+        using PFN_enum_ver = VkResult (*)(uint32_t*);
+        const auto enum_ver = reinterpret_cast<PFN_enum_ver>(gipa_(nullptr, "vkEnumerateInstanceVersion"));
+        if (enum_ver && enum_ver(&inst_ver) == VK_SUCCESS && inst_ver >= VK_API_VERSION_1_1) {
+            inst_ver = std::min<uint32_t>(inst_ver, VK_API_VERSION_1_3);
+        } else {
+            inst_ver = VK_API_VERSION_1_1;
+        }
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = app.pEngineName = "BloodEngine";
-        app.apiVersion = VK_API_VERSION_1_1;
+        inst_ver_ = inst_ver;
+        app.apiVersion = inst_ver;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
@@ -423,11 +495,103 @@ private:
         qi.queueFamilyIndex = queue_family_;
         qi.queueCount = 1;
         qi.pQueuePriorities = &prio;
+        uint32_t picked_m = 0, picked_n = 0, picked_k = 0, picked_sg = 0;
+        bool want_cm = false, use_sg_ctrl = false;
+        std::vector<const char*> dev_exts;
+        const uint32_t eff_api = std::min(inst_ver_, caps.api_version);
+        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0 &&
+            eff_api >= VK_API_VERSION_1_2 && caps.coop_matrix && caps.shader_fp16 && caps.vulkan_memory_model) {
+            for (const auto& c : caps.coop_shapes) {
+                if (c.a_type == VK_COMPONENT_TYPE_FLOAT16_KHR && c.b_type == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    c.c_type == VK_COMPONENT_TYPE_FLOAT32_KHR && c.r_type == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    c.scope == VK_SCOPE_SUBGROUP_KHR &&
+                    c.M > 0 && c.N > 0 && c.K > 0 &&
+                    (16u % c.M) == 0 && (32u % c.N) == 0 && (32u % c.K) == 0) {
+                    if (c.M * c.N * c.K > picked_m * picked_n * picked_k) {
+                        picked_m = c.M; picked_n = c.N; picked_k = c.K;
+                    }
+                }
+            }
+            if (picked_m > 0) {
+                const uint32_t req_env = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_SG", 0));
+                if (caps.subgroup_size_control && caps.compute_full_subgroups && caps.required_subgroup_size_compute) {
+                    uint32_t want_sg = req_env;
+                    if (want_sg == 0u) {
+                        if (picked_m == 8u && picked_n == 8u && caps.min_subgroup_size <= 16u && caps.max_subgroup_size >= 16u) {
+                            want_sg = 16u;
+                        } else if (caps.min_subgroup_size <= 32u && caps.max_subgroup_size >= 32u) {
+                            want_sg = 32u;
+                        } else {
+                            want_sg = caps.subgroup_size;
+                        }
+                    }
+                    const bool fits_wg = caps.max_compute_workgroup_subgroups == 0u ||
+                                         (128u / want_sg) <= caps.max_compute_workgroup_subgroups;
+                    if ((want_sg == 16u || want_sg == 32u) &&
+                        want_sg >= caps.min_subgroup_size && want_sg <= caps.max_subgroup_size && fits_wg) {
+                        picked_sg = want_sg;
+                        use_sg_ctrl = true;
+                        want_cm = true;
+                    }
+                } else if (req_env == 0u && (caps.subgroup_size == 16u || caps.subgroup_size == 32u) &&
+                           (!caps.subgroup_size_control ||
+                            (caps.min_subgroup_size == caps.subgroup_size && caps.max_subgroup_size == caps.subgroup_size))) {
+                    picked_sg = caps.subgroup_size;
+                    want_cm = true;
+                }
+                if (want_cm) {
+                    dev_exts.push_back("VK_KHR_cooperative_matrix");
+                    if (use_sg_ctrl && eff_api < VK_API_VERSION_1_3) {
+                        dev_exts.push_back("VK_EXT_subgroup_size_control");
+                    }
+                }
+            }
+        }
+
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qi;
-        if (vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) { dev_ = nullptr; throw Unavailable("the Vulkan device could not be opened"); }
+        VkPhysicalDeviceShaderFloat16Int8Features en_f16{};
+        VkPhysicalDeviceVulkanMemoryModelFeatures en_vmm{};
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm{};
+        VkPhysicalDeviceSubgroupSizeControlFeatures en_sg{};
+        if (want_cm) {
+            en_f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            en_f16.shaderFloat16 = VK_TRUE;
+            en_vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+            en_vmm.vulkanMemoryModel = VK_TRUE;
+            en_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+            en_cm.cooperativeMatrix = VK_TRUE;
+            en_f16.pNext = &en_vmm;
+            en_vmm.pNext = &en_cm;
+            if (use_sg_ctrl) {
+                en_sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+                en_sg.subgroupSizeControl = VK_TRUE;
+                en_sg.computeFullSubgroups = VK_TRUE;
+                en_cm.pNext = &en_sg;
+            }
+            dci.pNext = &en_f16;
+            dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+            dci.ppEnabledExtensionNames = dev_exts.data();
+        }
+        if (vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) {
+            dev_ = nullptr;
+            if (want_cm) {
+                /* Fall back cleanly to a plain Vulkan 1.1 device if optional coopmat creation fails. */
+                want_cm = false;
+                use_sg_ctrl = false;
+                dci.pNext = nullptr;
+                dci.enabledExtensionCount = 0;
+                dci.ppEnabledExtensionNames = nullptr;
+                if (vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) {
+                    dev_ = nullptr;
+                    throw Unavailable("the Vulkan device could not be opened");
+                }
+            } else {
+                throw Unavailable("the Vulkan device could not be opened");
+            }
+        }
 #define X(f) f = reinterpret_cast<PFN_##f>(vkGetDeviceProcAddr(dev_, #f)); if (!f) throw Unavailable("the Vulkan driver has no " #f);
         BE_VK_DEVICE_FUNCS(X)
 #undef X
@@ -449,6 +613,33 @@ private:
 
 #define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
         PIPE(PIPE_LINEAR, linear, 5, 52);
+        PIPE(PIPE_LINEAR_WIDE, linear_wide, 5, 52);
+        PIPE(PIPE_LINEAR_SPLITK, linear_splitk, 5, 52);
+        if (want_cm) {
+            cm_m = picked_m; cm_n = picked_n; cm_k = picked_k; cm_sg = picked_sg;
+            const uint32_t spec_vals[4] = {cm_m, cm_n, cm_k, cm_sg};
+            const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+            const VkSpecializationInfo spec{4, entries, sizeof(spec_vals), spec_vals};
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsg{};
+            rsg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+            rsg.requiredSubgroupSize = cm_sg;
+            try {
+                make_pipe(PIPE_LINEAR_COOPMAT, spv::k_linear_coopmat, sizeof(spv::k_linear_coopmat), 5, 52,
+                          &spec,
+                          use_sg_ctrl ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
+                          use_sg_ctrl ? &rsg : nullptr);
+                coopmat_ready = true;
+            } catch (...) {
+                Pipe& p = pipes_[PIPE_LINEAR_COOPMAT];
+                if (p.pipe) vkDestroyPipeline(dev_, p.pipe, nullptr);
+                if (p.layout) vkDestroyPipelineLayout(dev_, p.layout, nullptr);
+                if (p.dsl) vkDestroyDescriptorSetLayout(dev_, p.dsl, nullptr);
+                if (p.mod) vkDestroyShaderModule(dev_, p.mod, nullptr);
+                p = Pipe{};
+                cm_m = cm_n = cm_k = cm_sg = 0;
+                coopmat_ready = false;
+            }
+        }
         PIPE(PIPE_EMBED, embed, 5, 44);
         PIPE(PIPE_ADD_BIAS, add_bias, 2, 8);
         PIPE(PIPE_RMSNORM, rmsnorm, 3, 20);
@@ -462,7 +653,15 @@ private:
         PIPE(PIPE_ARGMAX, argmax_f32, 2, 8);
         PIPE(PIPE_EXPERT_CHOOSE, expert_choose, 3, 16);
         PIPE(PIPE_EXPERT_LINEAR, expert_linear, 6, 52);
+        PIPE(PIPE_EXPERT_LINEAR_SPLITK, expert_linear_splitk, 6, 52);
         PIPE(PIPE_EXPERT_ADD, expert_add, 3, 12);
+        PIPE(PIPE_QWEN4_CONV1D_SILU, qwen4_conv1d_silu, 4, 16);
+        PIPE(PIPE_QWEN4_GDN_RECURRENCE, qwen4_gdn_recurrence, 7, 28);
+        PIPE(PIPE_QWEN4_GATED_RMSNORM, qwen4_gated_rmsnorm, 4, 20);
+        PIPE(PIPE_QWEN4_HC_NORM, qwen4_hc_norm, 3, 16);
+        PIPE(PIPE_QWEN4_HC_MIX, qwen4_hc_mix, 3, 12);
+        PIPE(PIPE_QWEN4_HC_INJECT, qwen4_hc_inject, 3, 16);
+        PIPE(PIPE_QWEN4_ACT_ADD, qwen4_act_add, 3, 16);
 #undef PIPE
     }
 
@@ -533,9 +732,149 @@ private:
         std::snprintf(arch, sizeof(arch), "vulkan_%u.%u_%04x", info.compute_major, info.compute_minor, props.vendorID & 0xFFFFFFu);
         info.arch_len = static_cast<uint32_t>(std::strlen(arch));
         std::memcpy(info.arch, arch, info.arch_len);
+        probe_caps(props);
+        if (env_u64("BE_VULKAN_VERBOSE", 0) != 0) {
+            std::fprintf(stderr, "BloodEngine Vulkan: caps %s\n", caps.summary().c_str());
+        }
     }
 
-    void make_pipe(PipeId id, const uint32_t* code, size_t bytes, uint32_t n_bind, uint32_t push) {
+    /* Probe optional Vulkan 1.1+ capabilities without requiring any extension at device creation time. */
+    void probe_caps(const VkPhysicalDeviceProperties& props) {
+        caps = Caps{};
+        caps.api_version = props.apiVersion;
+        caps.vendor_id = props.vendorID;
+        caps.device_id = props.deviceID;
+
+        const auto enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa_(instance_, "vkEnumerateDeviceExtensionProperties"));
+        std::vector<VkExtensionProperties> exts;
+        if (enum_exts) {
+            uint32_t n = 0;
+            if (enum_exts(phys_, nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+                exts.resize(n);
+                if (enum_exts(phys_, nullptr, &n, exts.data()) != VK_SUCCESS) exts.clear();
+            }
+        }
+        auto has_ext = [&](const char* name) {
+            for (const auto& e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
+            return false;
+        };
+
+        const bool has_16s = props.apiVersion >= VK_API_VERSION_1_1 || has_ext("VK_KHR_16bit_storage");
+        const bool has_8s = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_8bit_storage");
+        const bool has_f16i8 = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_shader_float16_int8");
+        const bool has_vmm = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_vulkan_memory_model");
+        const bool has_ssc = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_EXT_subgroup_size_control");
+        const bool has_dot = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_KHR_shader_integer_dot_product");
+        const bool has_bf16 = has_ext("VK_KHR_shader_bfloat16");
+        const bool has_cm = has_ext("VK_KHR_cooperative_matrix");
+
+        const auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            gipa_(instance_, "vkGetPhysicalDeviceProperties2"));
+        if (get_props2) {
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            VkPhysicalDeviceSubgroupProperties sg{};
+            sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            VkPhysicalDeviceSubgroupSizeControlProperties sscp{};
+            sscp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{};
+            cmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+
+            void** tail = &p2.pNext;
+            *tail = &sg; tail = &sg.pNext;
+            if (has_ssc) { *tail = &sscp; tail = &sscp.pNext; }
+            if (has_cm) { *tail = &cmp; tail = &cmp.pNext; }
+            get_props2(phys_, &p2);
+
+            if (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) {
+                caps.subgroup_size = sg.subgroupSize;
+                caps.subgroup_ops = sg.supportedOperations;
+            }
+            if (has_ssc) {
+                caps.min_subgroup_size = sscp.minSubgroupSize;
+                caps.max_subgroup_size = sscp.maxSubgroupSize;
+                caps.max_compute_workgroup_subgroups = sscp.maxComputeWorkgroupSubgroups;
+                caps.required_subgroup_size_compute = (sscp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+            }
+            if (has_cm && (cmp.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+                caps.coop_matrix = true;
+            }
+        }
+
+        const auto get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            gipa_(instance_, "vkGetPhysicalDeviceFeatures2"));
+        if (get_feats2) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            VkPhysicalDevice16BitStorageFeatures f16s{};
+            f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+            VkPhysicalDevice8BitStorageFeatures f8s{};
+            f8s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+            VkPhysicalDeviceShaderFloat16Int8Features ff16{};
+            ff16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            VkPhysicalDeviceSubgroupSizeControlFeatures fssc{};
+            fssc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+            VkPhysicalDeviceShaderIntegerDotProductFeatures fdot{};
+            fdot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+            VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf16{};
+            fbf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{};
+            fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+            VkPhysicalDeviceVulkanMemoryModelFeatures fvmm{};
+            fvmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+
+            void** tail = &f2.pNext;
+            if (has_16s) { *tail = &f16s; tail = &f16s.pNext; }
+            if (has_8s) { *tail = &f8s; tail = &f8s.pNext; }
+            if (has_f16i8) { *tail = &ff16; tail = &ff16.pNext; }
+            if (has_ssc) { *tail = &fssc; tail = &fssc.pNext; }
+            if (has_dot) { *tail = &fdot; tail = &fdot.pNext; }
+            if (has_bf16) { *tail = &fbf16; tail = &fbf16.pNext; }
+            if (has_cm) { *tail = &fcm; tail = &fcm.pNext; }
+            if (has_vmm) { *tail = &fvmm; tail = &fvmm.pNext; }
+            get_feats2(phys_, &f2);
+
+            caps.storage_16bit = has_16s && f16s.storageBuffer16BitAccess != 0;
+            caps.storage_8bit = has_8s && f8s.storageBuffer8BitAccess != 0;
+            caps.shader_fp16 = has_f16i8 && ff16.shaderFloat16 != 0;
+            caps.shader_int8 = has_f16i8 && ff16.shaderInt8 != 0;
+            caps.subgroup_size_control = has_ssc && fssc.subgroupSizeControl != 0;
+            caps.compute_full_subgroups = has_ssc && fssc.computeFullSubgroups != 0;
+            caps.vulkan_memory_model = has_vmm && fvmm.vulkanMemoryModel != 0;
+            caps.int_dot_product = has_dot && fdot.shaderIntegerDotProduct != 0;
+            caps.shader_bf16 = has_bf16 && fbf16.shaderBFloat16Type != 0;
+            caps.bf16_dot = has_bf16 && fbf16.shaderBFloat16DotProduct != 0;
+            caps.bf16_coopmat = has_bf16 && fbf16.shaderBFloat16CooperativeMatrix != 0;
+            caps.coop_matrix = caps.coop_matrix && has_cm && fcm.cooperativeMatrix != 0;
+        }
+
+        if (caps.coop_matrix) {
+            const auto get_cm = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                gipa_(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (get_cm) {
+                uint32_t n = 0;
+                if (get_cm(phys_, &n, nullptr) == VK_SUCCESS && n > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> raw(n);
+                    for (auto& r : raw) r.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (get_cm(phys_, &n, raw.data()) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (raw[i].scope == VK_SCOPE_SUBGROUP_KHR) {
+                                caps.coop_shapes.push_back({
+                                    raw[i].MSize, raw[i].NSize, raw[i].KSize,
+                                    raw[i].AType, raw[i].BType, raw[i].CType, raw[i].ResultType,
+                                    raw[i].scope,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void make_pipe(PipeId id, const uint32_t* code, size_t bytes, uint32_t n_bind, uint32_t push,
+                   const VkSpecializationInfo* spec = nullptr, VkFlags stage_flags = 0, const void* stage_pnext = nullptr) {
         Pipe& p = pipes_[id];
         p.n_bind = n_bind;
         p.push_bytes = push;
@@ -569,9 +908,12 @@ private:
         VkComputePipelineCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.pNext = stage_pnext;
+        ci.stage.flags = stage_flags;
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.module = p.mod;
         ci.stage.pName = "main";
+        ci.stage.pSpecializationInfo = spec;
         ci.layout = p.layout;
         vk_check(vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe), "vkCreateComputePipelines");
     }

@@ -1,0 +1,73 @@
+#version 450
+// linear.comp for the two most common layouts, reading 16 bytes at a time instead of one value:
+// BF16 with K a multiple of 8, and 4-bit affine with groups that are a multiple of 32.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { uvec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer InS { uint s_raw[]; };
+layout(set = 0, binding = 3) readonly buffer InB { uint b_raw[]; };
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint y_stride;
+    uint row0;
+    uint x_row0;
+    float y_scale;
+} p;
+
+float half_word(uint word, uint i) {
+    if (p.sb_fmt == 0u) return uintBitsToFloat((i & 1u) == 0u ? word << 16u : word & 0xFFFF0000u);
+    if (p.sb_fmt == 1u) { vec2 two = unpackHalf2x16(word); return (i & 1u) == 0u ? two.x : two.y; }
+    return uintBitsToFloat(word);
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || n >= p.N) return;
+    uint xb = (p.x_row0 + m) * (p.K >> 2u);
+    float acc = 0.0;
+    if (p.fmt == 0u) {
+        uint v = p.K >> 3u;
+        uint row = n * v;
+        vec4 sum = vec4(0.0);
+        for (uint i = 0u; i < v; ++i) {
+            uvec4 q = w[row + i];
+            vec4 lo = uintBitsToFloat(q << 16u), hi = uintBitsToFloat(q & 0xFFFF0000u);
+            sum = fma(x[xb + 2u * i], vec4(lo.x, hi.x, lo.y, hi.y), sum);
+            sum = fma(x[xb + 2u * i + 1u], vec4(lo.z, hi.z, lo.w, hi.w), sum);
+        }
+        acc = dot(sum, vec4(1.0));
+    } else {
+        uint v = p.gs >> 5u;
+        uint row = n * (p.wpr >> 2u);
+        for (uint g = 0u; g < p.gpr; ++g) {
+            vec4 xq = vec4(0.0), xs = vec4(0.0);
+            for (uint i = g * v; i < (g + 1u) * v; ++i) {
+                uvec4 q = w[row + i];
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 a = x[xb + 8u * i + 2u * j], b = x[xb + 8u * i + 2u * j + 1u];
+                    uint t = q[j];
+                    xq = fma(a, vec4((uvec4(t) >> uvec4(0u, 4u, 8u, 12u)) & 15u), xq);
+                    xq = fma(b, vec4((uvec4(t) >> uvec4(16u, 20u, 24u, 28u)) & 15u), xq);
+                    xs += a + b;
+                }
+            }
+            uint gi = n * p.gpr + g;
+            uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+            acc = fma(half_word(s_raw[wi], gi), dot(xq, vec4(1.0)), acc);
+            acc = fma(half_word(b_raw[wi], gi), dot(xs, vec4(1.0)), acc);
+        }
+    }
+    y[m * p.y_stride + p.row0 + n] = acc * p.y_scale;
+}

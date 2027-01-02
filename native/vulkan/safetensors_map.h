@@ -117,7 +117,22 @@ inline uint64_t dtype_bytes(const std::string& d) {
     return 0; /* a type we don't know: only an error if the model needs the tensor */
 }
 
-class SafetensorsModel {
+/* Both mapped weight containers expose the same logical tensor names and shapes. */
+class TensorModel {
+public:
+    virtual ~TensorModel() = default;
+    Tensor* find(const std::string& name) {
+        auto it = tensors_.find(name);
+        return it == tensors_.end() ? nullptr : &it->second;
+    }
+    const std::map<std::string, Tensor>& all() const { return tensors_; }
+
+protected:
+    std::vector<std::unique_ptr<FileView>> files_;
+    std::map<std::string, Tensor> tensors_;
+};
+
+class SafetensorsModel : public TensorModel {
 public:
     explicit SafetensorsModel(const std::string& dir) {
         std::string index;
@@ -141,16 +156,7 @@ public:
         }
     }
 
-    Tensor* find(const std::string& name) {
-        auto it = tensors_.find(name);
-        return it == tensors_.end() ? nullptr : &it->second;
-    }
-    const std::map<std::string, Tensor>& all() const { return tensors_; }
-
 private:
-    std::vector<std::unique_ptr<FileView>> files_;
-    std::map<std::string, Tensor> tensors_;
-
     void add_file(const std::string& path) {
         files_.push_back(std::make_unique<FileView>(path));
         const FileView& f = *files_.back();

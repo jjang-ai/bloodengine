@@ -5521,6 +5521,7 @@ struct BeFfInklingSdpaP {
     uint has_gate;
     uint has_sink;
     float scale;
+    uint kv_ring_mask;
 };
 
 kernel void be_ff_inkling2_sdpa_q8(
@@ -5564,7 +5565,7 @@ kernel void be_ff_inkling2_sdpa_q8(
     float m_max = -INFINITY, l_sum = 0.0f;
 
     for (uint t = t0 + sg; t < seq; t += 4u) {
-        ulong kh = ulong(t) * p.kvh + kvh;
+        ulong kh = ulong(t & p.kv_ring_mask) * p.kvh + kvh;
         device const char4 *kp4 = (device const char4 *)(k_cache + kh * p.hd);
         device const char4 *vp4 = (device const char4 *)(v_cache + kh * p.hd);
         device const float *ksp = k_scale + kh * gph;
@@ -11038,13 +11039,13 @@ struct BeFrontierFamiliesCtx {
         id<MTLBuffer> v_cache, id<MTLBuffer> v_scale,
         id<MTLBuffer> sinks, id<MTLBuffer> gate, id<MTLBuffer> out,
         uint32_t M, uint32_t start_pos, uint32_t qh, uint32_t kvh, uint32_t hd,
-        uint32_t d_rel, uint32_t rel_extent, uint32_t window, float scale = 0.0f)
+        uint32_t d_rel, uint32_t rel_extent, uint32_t window, float scale = 0.0f, uint32_t kv_ring_mask = 0xFFFFFFFFu)
     {
         if (M == 0u || qh == 0u || hd == 0u) return;
         float sc = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)hd));
-        struct { uint32_t M, sp, qh, kvh, hd, dr, re, win, hg, hs; float sc; } pr = {
+        struct { uint32_t M, sp, qh, kvh, hd, dr, re, win, hg, hs; float sc; uint32_t kv_ring_mask; } pr = {
             M, start_pos, qh, kvh, hd, d_rel, rel_extent, window,
-            gate ? 1u : 0u, sinks ? 1u : 0u, sc
+            gate ? 1u : 0u, sinks ? 1u : 0u, sc, kv_ring_mask
         };
         [enc setComputePipelineState:p_ink_sdpa_q8];
         [enc setBuffer:q offset:0 atIndex:0];

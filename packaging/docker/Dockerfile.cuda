@@ -1,0 +1,48 @@
+# BloodEngine NVIDIA CUDA Container (DGX Spark GB10 or Blackwell RTX 50 / PRO 6000 / GB300) — Roadmap D3
+# Build for DGX Spark:
+#   docker build -f packaging/docker/Dockerfile.cuda --build-arg SPARK_ARCHS=121a --build-arg BUILD_BLACKWELL=OFF -t bloodengine:spark .
+# Build for Blackwell (RTX 50 / PRO 6000 / GB300):
+#   docker build -f packaging/docker/Dockerfile.cuda --build-arg SPARK_ARCHS=120a --build-arg BLACKWELL_ARCHS="100a;103a;120a" -t bloodengine:blackwell .
+
+ARG CUDA_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
+FROM ${CUDA_IMAGE} AS builder
+
+ARG SPARK_ARCHS="121a"
+ARG BLACKWELL_ARCHS="100a;103a;120a"
+ARG BUILD_BLACKWELL="ON"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git clang-18 cmake ninja-build liburing-dev libibverbs-dev librdmacm-dev \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30
+ENV PATH="/root/.blood/bin:${PATH}"
+
+WORKDIR /src
+COPY . .
+RUN mkdir -p /out/lib && \
+    blood build bloodengine.cli.main -o /out/bloodengine && \
+    cmake -S native/cuda -B native/cuda/build \
+      -DBE_SPARK_ARCHS="${SPARK_ARCHS}" \
+      -DBE_BLACKWELL_ARCHS="${BLACKWELL_ARCHS}" \
+      -DBE_BUILD_BLACKWELL="${BUILD_BLACKWELL}" && \
+    cmake --build native/cuda/build -j && \
+    cp native/cuda/build/libbloodengine_cuda_spark.so /out/lib/ && \
+    if [ -f native/cuda/build/libbloodengine_cuda_blackwell.so ]; then \
+      cp native/cuda/build/libbloodengine_cuda_blackwell.so /out/lib/; \
+    fi
+
+ARG CUDA_RUNTIME=nvidia/cuda:13.0.0-runtime-ubuntu24.04
+FROM ${CUDA_RUNTIME}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates liburing2 libibverbs1 librdmacm1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/bloodengine /usr/local/bin/bloodengine
+COPY --from=builder /out/lib/ /usr/local/lib/
+RUN ldconfig
+
+EXPOSE 8080
+ENTRYPOINT ["bloodengine"]
+CMD ["discover"]

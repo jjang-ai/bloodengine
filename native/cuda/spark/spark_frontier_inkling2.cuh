@@ -288,15 +288,35 @@ static inline bool ink2_load_moe_proj(
         ts.read_named(wname, 0ULL, hw.data(), wb);
         ts.read_named(sname, 0ULL, hs.data(), sb);
 
+        /* Compute exact per-expert max(|w|) = max_ue8m0 * 448.0f for tight 0-ULP QMMA.SF deterministic reduction */
+        const size_t e_s_elems = static_cast<size_t>(N) * (K >> 5u);
+        std::vector<float> h_wmax(E, 4.0f);
+        for (uint32_t e = 0u; e < E; ++e) {
+            uint8_t emax = 0u;
+            const uint8_t* sp = hs.data() + static_cast<size_t>(e) * e_s_elems;
+            for (size_t i = 0u; i < e_s_elems; ++i) {
+                if (sp[i] > emax && sp[i] < 255u) emax = sp[i];
+            }
+            const uint32_t bits = (emax == 0u) ? 0x00400000u : (static_cast<uint32_t>(emax) << 23u);
+            float sc = 1.0f;
+            std::memcpy(&sc, &bits, sizeof(float));
+            h_wmax[e] = sc * 448.0f;
+        }
+
         void *d_w = nullptr, *d_s = nullptr;
-        if (cudaMalloc(&d_w, wb) != cudaSuccess || cudaMalloc(&d_s, sb) != cudaSuccess) {
+        float* d_o = nullptr;
+        if (cudaMalloc(&d_w, wb) != cudaSuccess ||
+            cudaMalloc(&d_s, sb) != cudaSuccess ||
+            cudaMalloc(&d_o, E * sizeof(float)) != cudaSuccess) {
             if (d_w) cudaFree(d_w);
             if (d_s) cudaFree(d_s);
+            if (d_o) cudaFree(d_o);
             return false;
         }
         cudaMemcpy(d_w, hw.data(), wb, cudaMemcpyHostToDevice);
         cudaMemcpy(d_s, hs.data(), sb, cudaMemcpyHostToDevice);
-        tot_bytes += wb + sb;
+        cudaMemcpy(d_o, h_wmax.data(), E * sizeof(float), cudaMemcpyHostToDevice);
+        tot_bytes += wb + sb + E * sizeof(float);
 
         out.codec   = INK2_MOE_MXFP8;
         out.E       = E;
@@ -304,7 +324,7 @@ static inline bool ink2_load_moe_proj(
         out.K       = K;
         out.d_w     = d_w;
         out.d_s     = d_s;
-        out.d_outer = nullptr;
+        out.d_outer = d_o;
         return true;
     }
 
@@ -404,9 +424,11 @@ struct Inkling2Runtime {
         BeMatrix       forget_mat;          /* non-owning alias of d_forget_w [D, gate_rank] BF16 */
         __nv_bfloat16* d_gain_w   = nullptr;/* [D, gate_rank] BF16 */
         __nv_bfloat16* d_forget_w = nullptr;/* [D, gate_rank] BF16 */
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_down;
 
         void free_gpu() {
             down.free_gpu();
+            bf12_down.free_gpu();
             gain_mat   = BeMatrix{};
             forget_mat = BeMatrix{};
             if (d_gain_w)   { cudaFree(d_gain_w);   d_gain_w   = nullptr; }
@@ -434,6 +456,13 @@ struct Inkling2Runtime {
         BeMatrix       wk_dv;                 /* [H_kv*HD, D] BF16 */
         BeMatrix       wv_dv;                 /* [H_kv*HD, D] BF16 */
         BeMatrix       wo_ud;                 /* [D, H_q*HD] BF16 */
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_qgrs;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_k;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_v;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_o;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_k_sconv;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_v_sconv;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_router;
         float*         d_q_clip_sc = nullptr; /* [H_q, HD] F32 */
         float*         d_r_clip_sc = nullptr; /* [H_q, d_rel] F32 */
         __nv_bfloat16* d_rel_proj_T = nullptr;/* [rel_extent, d_rel] BF16 */
@@ -466,6 +495,8 @@ struct Inkling2Runtime {
             cf(d_attn_q); cf(d_mlp_q);
             cf(d_attn_norm); cf(d_q_in_norm); cf(d_k_in_norm); cf(d_v_in_norm); cf(d_mlp_norm);
             w_qgrs.free_gpu(); wk_dv.free_gpu(); wv_dv.free_gpu(); wo_ud.free_gpu();
+            bf12_qgrs.free_gpu(); bf12_k.free_gpu(); bf12_v.free_gpu(); bf12_o.free_gpu();
+            bf12_k_sconv.free_gpu(); bf12_v_sconv.free_gpu(); bf12_router.free_gpu();
             cf(d_q_clip_sc); cf(d_r_clip_sc); cf(d_rel_proj_T);
             cf(d_k_sconv_w); cf(d_v_sconv_w);
             k_sconv_proj.free_gpu(); v_sconv_proj.free_gpu();
@@ -515,6 +546,12 @@ struct Inkling2Runtime {
         BeMatrix k_proj_ctx, v_proj_ctx;
         BeMatrix q_proj, k_proj, v_proj, o_proj;
         BeMatrix gate_proj, up_proj, down_proj;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_k_ctx;
+        bloodengine::spark::inkling2::Ink2Bf12Mat bf12_v_ctx;
+        bloodengine::spark::inkling2::Ink2MtpQMat q_qkv;
+        bloodengine::spark::inkling2::Ink2MtpQMat q_o;
+        bloodengine::spark::inkling2::Ink2MtpQMat q_gu;
+        bloodengine::spark::inkling2::Ink2MtpQMat q_down;
         __nv_bfloat16* d_k_ctx_kv = nullptr; /* [max_seq, H_kv, HD] */
         __nv_bfloat16* d_v_ctx_kv = nullptr; /* [max_seq, H_kv, HD] */
 
@@ -525,6 +562,8 @@ struct Inkling2Runtime {
             k_proj_ctx.free_gpu(); v_proj_ctx.free_gpu();
             q_proj.free_gpu(); k_proj.free_gpu(); v_proj.free_gpu(); o_proj.free_gpu();
             gate_proj.free_gpu(); up_proj.free_gpu(); down_proj.free_gpu();
+            bf12_k_ctx.free_gpu(); bf12_v_ctx.free_gpu();
+            q_qkv.free_gpu(); q_o.free_gpu(); q_gu.free_gpu(); q_down.free_gpu();
             cf(d_k_ctx_kv); cf(d_v_ctx_kv);
         }
     };
@@ -639,9 +678,26 @@ struct Inkling2Runtime {
     uint32_t mtp_tap_visits[kMaxTaps] = { 5u, 23u, 41u, 48u };
     float    mtp_alpha[4][4]{};
     uint32_t mtp_ctx_len      = 0u;
-    uint32_t adaptive_k       = 1u;
+    uint32_t adaptive_k       = 2u;
     uint32_t adaptive_streak  = 0u;
+    uint32_t adaptive_cooldown = 0u;
     float    adaptive_ema     = 0.7f;
+    bool     bf12_planar_enabled = true;
+    uint32_t mtp_quant_bits   = 8u;
+    bool     mtp_factored_ok  = false;
+    bloodengine::spark::inkling2::Ink2Proxy2LmHead proxy2_head;
+    bloodengine::spark::inkling2::Ink2Bf12Mat      mtp_bf12_rnn;
+    uint8_t*       d_mtp_u_q4       = nullptr; /* [vocab_real, markov_rank / 2] */
+    __nv_bfloat16* d_mtp_u_sc       = nullptr; /* [vocab_real, markov_rank / 32] */
+    int32_t*       d_mtp_xq8        = nullptr; /* [8, max_mtp_k / 4] */
+    float*         d_mtp_xsc        = nullptr; /* [8, max_mtp_k / 32] */
+    int32_t*       d_mtp_xsum       = nullptr; /* [8, max_mtp_k / 32] */
+    float*         d_mtp_h_biased   = nullptr; /* [7, D] */
+    __nv_bfloat16* d_mtp_base_bf16  = nullptr; /* [7, vocab_real] */
+    int32_t*       d_mtp_mk_top     = nullptr; /* [kInk2MkTopK] */
+    float*         d_mtp_mk_exact   = nullptr; /* [kInk2MkTopK] */
+    int32_t*       d_mtp_anchor_tok = nullptr; /* [1] */
+    int32_t*       h_mtp_preds_pin  = nullptr; /* [8] */
 
     /* Dynamic-pos CUDA Graph capture for Native MTP drafter (K = 1..7, lg = 0:full_lm, 1:cert_head) */
     cudaGraph_t     mtp_graphs[8][2]{};
@@ -846,6 +902,18 @@ struct Inkling2Runtime {
                                   mtp_rnn_proj, tot_bytes, "markov_head.rnn_proj.bias")) return false;
         if (!ink2_load_bf16_exact(mts, "markov_head.hidden_out.weight", 0u, dim, mtp_markov_rank,
                                   mtp_hidden_out, tot_bytes, "markov_head.hidden_out.bias")) return false;
+        if (bf12_planar_enabled && (rnn_in_dim & 255u) == 0u) {
+            (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                reinterpret_cast<const __nv_bfloat16*>(mtp_rnn_proj.d_w),
+                mtp_rnn_proj.N, mtp_rnn_proj.K, mtp_bf12_rnn, e->stream, tot_bytes, frontier_pdl_enabled());
+        }
+
+        /* MTP drafter quantization bits: default INT8-g32 DP4A (override via BE_INK2_MTP_BITS=4|8|16) */
+        mtp_quant_bits = 8u;
+        if (const char* env_mb = std::getenv("BE_INK2_MTP_BITS"); env_mb && env_mb[0]) {
+            const int v = std::atoi(env_mb);
+            if (v == 4 || v == 8 || v == 16) mtp_quant_bits = static_cast<uint32_t>(v);
+        }
 
         mtp_layers.resize(mtp_n_layers);
         const uint32_t q_dim  = H_q * HD;
@@ -871,6 +939,31 @@ struct Inkling2Runtime {
             if (!ink2_load_bf16_exact(mts, p + ".mlp.up_proj.weight",          0u, mtp_inter, dim, ML.up_proj,   tot_bytes)) return false;
             if (!ink2_load_bf16_exact(mts, p + ".mlp.down_proj.weight",        0u, dim, mtp_inter, ML.down_proj, tot_bytes)) return false;
 
+            if (bf12_planar_enabled && (dim & 255u) == 0u) {
+                (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.k_proj_ctx.d_w), kv_dim, dim, ML.bf12_k_ctx, e->stream, tot_bytes, frontier_pdl_enabled());
+                (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.v_proj_ctx.d_w), kv_dim, dim, ML.bf12_v_ctx, e->stream, tot_bytes, frontier_pdl_enabled());
+            }
+            if ((mtp_quant_bits == 4u || mtp_quant_bits == 8u) && mtp_block_size == 8u &&
+                (dim & 31u) == 0u && (q_dim & 31u) == 0u && (mtp_inter & 31u) == 0u) {
+                (void)bloodengine::spark::inkling2::ink2_build_mtp_qmat_qkv(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.q_proj.d_w), q_dim,
+                    reinterpret_cast<const __nv_bfloat16*>(ML.k_proj.d_w), kv_dim,
+                    reinterpret_cast<const __nv_bfloat16*>(ML.v_proj.d_w), kv_dim,
+                    dim, mtp_quant_bits, ML.q_qkv, e->stream, tot_bytes, frontier_pdl_enabled());
+                (void)bloodengine::spark::inkling2::ink2_build_mtp_qmat(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.o_proj.d_w), dim, q_dim,
+                    mtp_quant_bits, ML.q_o, e->stream, tot_bytes, frontier_pdl_enabled());
+                (void)bloodengine::spark::inkling2::ink2_build_mtp_qmat_gu(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.gate_proj.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(ML.up_proj.d_w),
+                    mtp_inter, dim, mtp_quant_bits, ML.q_gu, e->stream, tot_bytes, frontier_pdl_enabled());
+                (void)bloodengine::spark::inkling2::ink2_build_mtp_qmat(
+                    reinterpret_cast<const __nv_bfloat16*>(ML.down_proj.d_w), dim, mtp_inter,
+                    mtp_quant_bits, ML.q_down, e->stream, tot_bytes, frontier_pdl_enabled());
+            }
+
             const size_t kv_b = static_cast<size_t>(max_seq) * kv_dim * sizeof(__nv_bfloat16);
             if (cudaMalloc(&ML.d_k_ctx_kv, kv_b) != cudaSuccess ||
                 cudaMalloc(&ML.d_v_ctx_kv, kv_b) != cudaSuccess) return false;
@@ -879,6 +972,7 @@ struct Inkling2Runtime {
 
         auto af = [](float*& p, size_t n) -> bool { return cudaMalloc(&p, n * sizeof(float)) == cudaSuccess; };
         const size_t B = mtp_block_size;
+        const uint32_t max_mtp_k = std::max<uint32_t>(dim, std::max<uint32_t>(q_dim, mtp_inter));
         bool ok = af(d_mtp_frnn, dim) && af(d_mtp_anchor_emb, dim) &&
                   af(d_mtp_blk_x, B * dim) && af(d_mtp_blk_n, B * dim) &&
                   af(d_mtp_blk_q, B * q_dim) && af(d_mtp_blk_k, B * kv_dim) && af(d_mtp_blk_v, B * kv_dim) &&
@@ -889,12 +983,55 @@ struct Inkling2Runtime {
                   af(d_mtp_mk_raw, 3u * mtp_markov_rank) && af(d_mtp_mk_latent, mtp_markov_rank) &&
                   af(d_mtp_mk_corr, dim) && af(d_mtp_mk_heff, dim) &&
                   (cudaMalloc(&d_mtp_prev_tok, sizeof(int32_t)) == cudaSuccess) &&
+                  (cudaMalloc(&d_mtp_anchor_tok, sizeof(int32_t)) == cudaSuccess) &&
                   (cudaMalloc(&d_mtp_draft_ids, 8u * sizeof(int32_t)) == cudaSuccess) &&
                   (cudaHostAlloc(&h_mtp_draft_pin, 8u * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) &&
+                  (cudaHostAlloc(&h_mtp_preds_pin, 8u * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) &&
                   (cudaMalloc(&d_mtp_ctx_len, sizeof(int32_t)) == cudaSuccess) &&
                   (cudaHostAlloc(&h_mtp_ctx_pin, sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) &&
-                  (cudaHostAlloc(&h_mtp_anchor_pin, sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
+                  (cudaHostAlloc(&h_mtp_anchor_pin, sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) &&
+                  (cudaMalloc(&d_mtp_xq8,  8ULL * ((max_mtp_k + 3u) >> 2u) * sizeof(int32_t)) == cudaSuccess) &&
+                  (cudaMalloc(&d_mtp_xsc,  8ULL * ((max_mtp_k + 31u) >> 5u) * sizeof(float)) == cudaSuccess) &&
+                  (cudaMalloc(&d_mtp_xsum, 8ULL * ((max_mtp_k + 31u) >> 5u) * sizeof(int32_t)) == cudaSuccess);
         if (!ok) return false;
+
+        /* Build 2-bit L2-optimal Lloyd-Max Proxy2 shadow (129 MB) strictly for MTP drafter base logits
+         * (100% of draft tokens are verified by exact target `SparkCertifiedLmHead` -> 0-ULP exact!). */
+        const char* p2_env = std::getenv("BE_PROXY2_HEAD");
+        if (!(p2_env && p2_env[0] == '0') && !proxy2_head.ready() &&
+            e->lm_head.kind == MAT_BF16 && e->lm_head.N >= 32768u && (e->lm_head.K & 63u) == 0u) {
+            (void)proxy2_head.build_bf16(
+                reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
+                e->lm_head.N, e->lm_head.K, e->stream, tot_bytes);
+        }
+
+        /* Build Factored Markov-GRU U_q4 = lm_head @ hidden_out.weight (pure-CUDA TC, ZERO cuBLASLt!) */
+        mtp_factored_ok = false;
+        const char* mf_env = std::getenv("BE_INK2_MTP_FACTORED");
+        if (!(mf_env && mf_env[0] == '0') && proxy2_head.ready() &&
+            mtp_markov_rank == 256u && (dim & 63u) == 0u && e->lm_head.kind == MAT_BF16 && e->lm_head.d_w != nullptr) {
+            const size_t uq_b = static_cast<size_t>(vocab_real) * (mtp_markov_rank >> 1u);
+            const size_t us_b = static_cast<size_t>(vocab_real) * (mtp_markov_rank >> 5u) * sizeof(__nv_bfloat16);
+            const size_t hb_b = 7ULL * dim * sizeof(float);
+            const size_t bl_b = 7ULL * vocab_real * sizeof(__nv_bfloat16);
+            const size_t tk_b = static_cast<size_t>(bloodengine::spark::inkling2::kInk2MkTopK) * sizeof(int32_t);
+            const size_t ex_b = static_cast<size_t>(bloodengine::spark::inkling2::kInk2MkTopK) * sizeof(float);
+            if (cudaMalloc(&d_mtp_u_q4, uq_b) == cudaSuccess &&
+                cudaMalloc(&d_mtp_u_sc, us_b) == cudaSuccess &&
+                cudaMalloc(&d_mtp_h_biased, hb_b) == cudaSuccess &&
+                cudaMalloc(&d_mtp_base_bf16, bl_b) == cudaSuccess &&
+                cudaMalloc(&d_mtp_mk_top, tk_b) == cudaSuccess &&
+                cudaMalloc(&d_mtp_mk_exact, ex_b) == cudaSuccess) {
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((mtp_markov_rank + 63u) >> 6u, (vocab_real + 63u) >> 6u), dim3(256u), 0u, frontier_pdl_enabled(),
+                    bloodengine::spark::inkling2::k_ink2_build_markov_u_q4_pdl,
+                    reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(mtp_hidden_out.d_w),
+                    d_mtp_u_q4, d_mtp_u_sc, vocab_real, dim, mtp_markov_rank);
+                tot_bytes += uq_b + us_b + hb_b + bl_b + tk_b + ex_b;
+                mtp_factored_ok = true;
+            }
+        }
 
         mtp_loaded = true;
         return true;
@@ -1010,21 +1147,29 @@ struct Inkling2Runtime {
 
         const std::string pfx = ts.has("model.llm.embed.weight") ? "model.llm." : "model.";
 
+        /* Planar 128B-coalesced BF12 opt-out check (honors BE_NO_BF12=1, BE_BF12=0, BE_INK2_BF12=0) */
+        bf12_planar_enabled = true;
+        if (const char* e0 = std::getenv("BE_NO_BF12");   e0 && e0[0] == '1') bf12_planar_enabled = false;
+        if (const char* e1 = std::getenv("BE_BF12");      e1 && e1[0] == '0') bf12_planar_enabled = false;
+        if (const char* e2 = std::getenv("BE_INK2_BF12"); e2 && e2[0] == '0') bf12_planar_enabled = false;
+
         /* Embeddings, embed_norm, output_query, final_norm, lm_head (sliced to vocab_real!) */
         if (!ink2_load_bf16_exact(ts, pfx + "embed.weight",   0u, vocab_real, dim, e->embed_tokens, tot_bytes)) return false;
         if (!ink2_load_bf16_exact(ts, pfx + "unembed.weight", 0u, vocab_real, dim, e->lm_head,      tot_bytes)) return false;
-        /* Load-time lossless BF12 (M <= 8, <= 1e-6, 310-322.5 GB/s eff.) shadow + SparkCertifiedLmHead on V >= 32K */
-        spark_attach_bf12_shadow(e->lm_head, e->stream, tot_bytes);
-        if (!e->cert_head_ready && e->lm_head.kind == MAT_BF16 && e->lm_head.N >= 32768u && (e->lm_head.K & 31u) == 0u) {
-            const char* ch_env = std::getenv("BE_CERT_HEAD");
-            if (!(ch_env && ch_env[0] == '0')) {
-                bloodengine::spark::fast::SparkCertifiedLmHead& ch = e->cert_head;
-                if (ch.build_bf16(
-                        reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
-                        e->lm_head.N, e->lm_head.K, e->stream) == cudaSuccess) {
-                    e->cert_head_ready = true;
-                }
+        /* Mathematically certified 0-ULP 4+2-bit exact LM Head (`SparkCertifiedLmHead`, ~1.29 ms M=1 + M=1..16 reuse!) */
+        const char* ch_env = std::getenv("BE_CERT_HEAD");
+        if (!e->cert_head_ready && !(ch_env && ch_env[0] == '0') &&
+            e->lm_head.kind == MAT_BF16 && e->lm_head.N >= 32768u && (e->lm_head.K & 31u) == 0u) {
+            bloodengine::spark::fast::SparkCertifiedLmHead& ch = e->cert_head;
+            if (ch.build_bf16(
+                    reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
+                    e->lm_head.N, e->lm_head.K, e->stream) == cudaSuccess) {
+                e->cert_head_ready = true;
             }
+        }
+        if (!e->cert_head_ready) {
+            /* Fallback: lossless BF12 shadow when certified LM head is disabled */
+            spark_attach_bf12_shadow(e->lm_head, e->stream, tot_bytes);
         }
         if (!load_vec_f32(ts, pfx + "embed_norm.weight",     &d_embed_norm,     nullptr, &tot_bytes, 0u, 0u, dim)) return false;
         if (!load_vec_f32(ts, pfx + "norm.weight",           &e->d_final_norm,  nullptr, &tot_bytes, 0u, 0u, dim)) return false;
@@ -1101,10 +1246,20 @@ struct Inkling2Runtime {
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wk_dv.weight", 0u, kv_dim, dim,   L.wk_dv, tot_bytes)) return false;
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wv_dv.weight", 0u, kv_dim, dim,   L.wv_dv, tot_bytes)) return false;
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wo_ud.weight", 0u, dim,    q_dim, L.wo_ud, tot_bytes)) return false;
-            spark_attach_bf12_shadow(L.w_qgrs, e->stream, tot_bytes);
-            spark_attach_bf12_shadow(L.wk_dv,  e->stream, tot_bytes);
-            spark_attach_bf12_shadow(L.wv_dv,  e->stream, tot_bytes);
-            spark_attach_bf12_shadow(L.wo_ud,  e->stream, tot_bytes);
+            auto attach_planar_or_bf12 = [&](BeMatrix& m, bloodengine::spark::inkling2::Ink2Bf12Mat& pmat) {
+                if (bf12_planar_enabled && m.kind == MAT_BF16 && (m.K & 255u) == 0u) {
+                    if (bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                            reinterpret_cast<const __nv_bfloat16*>(m.d_w),
+                            m.N, m.K, pmat, e->stream, tot_bytes, frontier_pdl_enabled())) {
+                        return;
+                    }
+                }
+                spark_attach_bf12_shadow(m, e->stream, tot_bytes);
+            };
+            attach_planar_or_bf12(L.w_qgrs, L.bf12_qgrs);
+            attach_planar_or_bf12(L.wk_dv,  L.bf12_k);
+            attach_planar_or_bf12(L.wv_dv,  L.bf12_v);
+            attach_planar_or_bf12(L.wo_ud,  L.bf12_o);
 
             if (!ink2_load_flat_f32(ts, lp + ".attn.q_l2_clip.scale",   q_dim,       &L.d_q_clip_sc, tot_bytes)) return false;
             if (!ink2_load_flat_f32(ts, lp + ".attn.rel_l2_clip.scale", H_q * d_rel, &L.d_r_clip_sc, tot_bytes)) return false;
@@ -1118,6 +1273,14 @@ struct Inkling2Runtime {
                 if (!ink2_load_dyn_sconv_static_w(ts, lp + ".attn.v_sconv.static_w", kv_dim, sconv_k, &L.d_v_sconv_w, tot_bytes)) return false;
                 if (!ink2_load_bf16_exact(ts, lp + ".attn.k_sconv.weight_proj", 0u, H_kv * sconv_k, dim, L.k_sconv_proj, tot_bytes)) return false;
                 if (!ink2_load_bf16_exact(ts, lp + ".attn.v_sconv.weight_proj", 0u, H_kv * sconv_k, dim, L.v_sconv_proj, tot_bytes)) return false;
+                if (bf12_planar_enabled && (dim & 255u) == 0u) {
+                    (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                        reinterpret_cast<const __nv_bfloat16*>(L.k_sconv_proj.d_w),
+                        L.k_sconv_proj.N, L.k_sconv_proj.K, L.bf12_k_sconv, e->stream, tot_bytes, frontier_pdl_enabled());
+                    (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                        reinterpret_cast<const __nv_bfloat16*>(L.v_sconv_proj.d_w),
+                        L.v_sconv_proj.N, L.v_sconv_proj.K, L.bf12_v_sconv, e->stream, tot_bytes, frontier_pdl_enabled());
+                }
             }
             if (!ink2_load_flat_f32(ts, lp + ".attn_sconv.weight", dim * sconv_k, &L.d_attn_sconv_w, tot_bytes)) return false;
             if (!ink2_load_flat_f32(ts, lp + ".mlp_sconv.weight",  dim * sconv_k, &L.d_mlp_sconv_w,  tot_bytes)) return false;
@@ -1127,6 +1290,11 @@ struct Inkling2Runtime {
                 auto load_ctrl = [&](const char* cname, Controller& C) -> bool {
                     const std::string cp = lp + ".controllers." + cname;
                     if (!ink2_load_bf16_exact(ts, cp + ".down_weight", 0u, gate_rank, 2u * dim, C.down, tot_bytes)) return false;
+                    if (bf12_planar_enabled && ((2u * dim) & 255u) == 0u) {
+                        (void)bloodengine::spark::inkling2::ink2_build_bf12_mat(
+                            reinterpret_cast<const __nv_bfloat16*>(C.down.d_w),
+                            C.down.N, C.down.K, C.bf12_down, e->stream, tot_bytes, frontier_pdl_enabled());
+                    }
                     if (!load_vec_bf16(ts, cp + ".gain_weight",   &C.d_gain_w,   &tot_bytes)) return false;
                     if (!load_vec_bf16(ts, cp + ".forget_weight", &C.d_forget_w, &tot_bytes)) return false;
                     C.gain_mat        = BeMatrix{};
@@ -1156,7 +1324,7 @@ struct Inkling2Runtime {
 
             /* MoE router & native experts */
             if (!ink2_load_bf16_exact(ts, lp + ".mlp.gate.weight", 0u, n_experts, dim, L.router, tot_bytes)) return false;
-            spark_attach_bf12_shadow(L.router, e->stream, tot_bytes);
+            attach_planar_or_bf12(L.router, L.bf12_router);
             if (ts.has(lp + ".mlp.gate.bias")) {
                 if (!load_vec_f32(ts, lp + ".mlp.gate.bias", &L.d_router_bias, nullptr, &tot_bytes, 0u, 0u, n_experts)) return false;
             }
@@ -1260,23 +1428,63 @@ struct Inkling2Runtime {
         }
     }
 
+    /* Invalidate FP8 cuBLASLt cached input tag whenever an Inkling-2 kernel mutates a buffer
+     * that is subsequently passed to `run_linear()` for M >= 17 prefill! */
+    static inline void invalidate_fp8_x_cache(be_engine* e) {
+#ifdef BE_HAS_CUBLASLT
+        e->fp8_pf.last_x_tag = nullptr;
+#else
+        (void)e;
+#endif
+    }
+
     void run_controller(
         be_engine* e, const Controller& C,
         const float* d_dest, const float* d_msg, const float* d_gamma,
         float* d_out, uint32_t M, bool pdl)
     {
         using namespace bloodengine::spark::inkling2;
-        bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
-            k_ink2_ctrl_concat_rms_pdl, d_dest, d_msg, d_ctrl_cat, M, dim, rms_eps);
-        e->cur_launches++;
-        run_linear(e, C.down, d_ctrl_cat, d_ctrl_h, M, false);
+        if (M >= 17u && !e->exact_prefill_parity && gate_rank == 64u && (dim & 127u) == 0u &&
+            C.down.kind == MAT_BF16 && C.down.d_w != nullptr &&
+            C.d_gain_w != nullptr && C.d_forget_w != nullptr) {
+            /* Prefill TC Fused Controllers (2 kernels total! ZERO d_ctrl_cat, ZERO d_ctrl_g/f, ZERO cuBLASLt!) */
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((M + 63u) >> 6u), dim3(256u), 0u, pdl,
+                k_ink2_ctrl_concat_rms_down_tc_pdl,
+                reinterpret_cast<const __nv_bfloat16*>(C.down.d_w),
+                d_dest, d_msg, d_ctrl_h, M, dim, rms_eps);
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((M + 15u) >> 4u), dim3(256u), 0u, pdl,
+                k_ink2_ctrl_gf_blend_norm_tc_pdl,
+                C.d_gain_w, C.d_forget_w, d_ctrl_h, d_dest, d_msg, d_gamma, d_ctrl_tmp, d_out, M, dim, rms_eps);
+            e->cur_launches += 2u;
+            invalidate_fp8_x_cache(e);
+            return;
+        }
+        if (M <= 16u && !e->exact_prefill_parity && C.bf12_down.valid() && (dim & 255u) == 0u) {
+            uint32_t nl = 0u;
+            launch_ink2_bf12_ctrl_down_1x(C.bf12_down, d_dest, d_msg, d_ctrl_h, M, dim, rms_eps, pdl, e->stream, &nl);
+            e->cur_launches += nl;
+        } else {
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_ink2_ctrl_concat_rms_pdl, d_dest, d_msg, d_ctrl_cat, M, dim, rms_eps);
+            e->cur_launches++;
+            if (M <= 16u && !e->exact_prefill_parity && C.bf12_down.valid()) {
+                uint32_t nl = 0u;
+                launch_ink2_bf12_small_n(C.bf12_down, d_ctrl_cat, d_ctrl_h, M, pdl, e->stream, &nl);
+                e->cur_launches += nl;
+            } else {
+                invalidate_fp8_x_cache(e);
+                run_linear(e, C.down, d_ctrl_cat, d_ctrl_h, M, false);
+            }
+        }
         if (M >= 17u && !e->exact_prefill_parity && C.gain_mat.d_w != nullptr && C.forget_mat.d_w != nullptr) {
+            invalidate_fp8_x_cache(e);
             run_linear(e, C.gain_mat,   d_ctrl_h, d_ctrl_g, M, false);
             run_linear(e, C.forget_mat, d_ctrl_h, d_ctrl_f, M, false);
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
                 k_ink2_ctrl_blend_norm_pdl,
                 d_ctrl_g, d_ctrl_f, d_dest, d_msg, d_gamma, d_out, M, dim, rms_eps);
             e->cur_launches++;
+            invalidate_fp8_x_cache(e);
         } else {
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 3u) >> 2u, (M + 7u) >> 3u), dim3(128u), 0u, pdl,
                 k_ink2_ctrl_gf_blend_pdl,
@@ -1285,6 +1493,11 @@ struct Inkling2Runtime {
                 k_ink2_rmsnorm_rows_pdl, d_ctrl_tmp, d_gamma, d_out, M, dim, rms_eps);
             e->cur_launches += 2u;
         }
+    }
+
+    /* Unified mathematically certified 0-ULP LM Head argmax (strict Law-7 0-ULP M=1 == M=2..16!) */
+    void run_ink2_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
+        run_lm_head_argmax(e, head_in, W);
     }
 
     void launch_attn_res(
@@ -1302,11 +1515,19 @@ struct Inkling2Runtime {
         const float* p3 = (n_src > 3u) ? srcs[3] : nullptr;
         const float* p4 = (n_src > 4u) ? srcs[4] : nullptr;
         const float* p5 = (n_src > 5u) ? srcs[5] : nullptr;
-        bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
-            k_ink2_attn_res_mix_pdl,
-            p0, p1, p2, p3, p4, p5, n_src,
-            d_queries, Q, g0, g1, g2, o0, o1, o2,
-            M, dim, rms_eps);
+        if (M <= 16u) {
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_ink2_attn_res_mix_m16_pdl,
+                p0, p1, p2, p3, p4, p5, n_src,
+                d_queries, Q, g0, g1, g2, o0, o1, o2,
+                M, dim, rms_eps);
+        } else {
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_ink2_attn_res_mix_pdl,
+                p0, p1, p2, p3, p4, p5, n_src,
+                d_queries, Q, g0, g1, g2, o0, o1, o2,
+                M, dim, rms_eps);
+        }
         e->cur_launches++;
     }
 
@@ -1381,30 +1602,86 @@ struct Inkling2Runtime {
             const float* gk = L.is_local ? L.d_attn_norm : L.d_k_in_norm;
             const float* gv = L.is_local ? L.d_attn_norm : L.d_v_in_norm;
 
-            run_controller(e, L.ctrl_attn, dq, d_msg_q, gq, d_xq, M, pdl);
-            run_controller(e, L.ctrl_k,    dk, d_msg_k, gk, d_xk, M, pdl);
-            run_controller(e, L.ctrl_v,    dv, d_msg_v, gv, d_xv, M, pdl);
+            if (M <= 16u && !e->exact_prefill_parity && (dim & 255u) == 0u &&
+                (gate_rank & 1u) == 0u && H_q * HD >= 3u * gate_rank &&
+                L.ctrl_attn.bf12_down.valid() && L.ctrl_k.bf12_down.valid() && L.ctrl_v.bf12_down.valid() &&
+                L.ctrl_attn.d_gain_w != nullptr && L.ctrl_k.d_gain_w != nullptr && L.ctrl_v.d_gain_w != nullptr) {
+                /* 3-launch fused Q/K/V core controllers (ZERO d_ctrl_cat, 192 CTAs = 4 exact waves, Law-7 0-ULP!) */
+                float* hq = d_q_ready;
+                float* hk = d_q_ready + static_cast<size_t>(M) * gate_rank;
+                float* hv = d_q_ready + 2ULL * static_cast<size_t>(M) * gate_rank;
+                uint32_t nl = 0u;
+                launch_ink2_bf12_ctrl_down_3x(
+                    L.ctrl_attn.bf12_down, dq, d_msg_q, hq,
+                    L.ctrl_k.bf12_down,    dk, d_msg_k, hk,
+                    L.ctrl_v.bf12_down,    dv, d_msg_v, hv,
+                    M, dim, rms_eps, pdl, e->stream, &nl);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 3u) >> 2u, 3u, (M + 7u) >> 3u), dim3(128u), 0u, pdl,
+                    k_ink2_ctrl_gf_blend_3x_pdl,
+                    L.ctrl_attn.d_gain_w, L.ctrl_attn.d_forget_w, hq, dq, d_msg_q, d_ctrl_tmp,
+                    L.ctrl_k.d_gain_w,    L.ctrl_k.d_forget_w,    hk, dk, d_msg_k, d_ctrl_g,
+                    L.ctrl_v.d_gain_w,    L.ctrl_v.d_forget_w,    hv, dv, d_msg_v, d_ctrl_f,
+                    M, dim, gate_rank);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(M, 3u), dim3(256u), 0u, pdl,
+                    k_ink2_rmsnorm_rows_3x_pdl,
+                    d_ctrl_tmp, gq, d_xq,
+                    d_ctrl_g,   gk, d_xk,
+                    d_ctrl_f,   gv, d_xv,
+                    M, dim, rms_eps);
+                e->cur_launches += nl + 2u;
+            } else {
+                run_controller(e, L.ctrl_attn, dq, d_msg_q, gq, d_xq, M, pdl);
+                run_controller(e, L.ctrl_k,    dk, d_msg_k, gk, d_xk, M, pdl);
+                run_controller(e, L.ctrl_v,    dv, d_msg_v, gv, d_xv, M, pdl);
+            }
         }
 
-        /* 3. Attention Projections (fused w_qgrs + wk + wv + optional dynamic conv proj) */
+        /* 3. Attention Projections (1-launch fused planar BF12 QGRS+K+V[+dyn_sconv] for M<=16!) */
         e->prof_mark(be_engine::PB_QKV);
-        run_linear(e, L.w_qgrs, x_q_ptr, d_qgrs,  M, false);
-        run_linear(e, L.wk_dv,  x_k_ptr, d_k_raw, M, false);
-        run_linear(e, L.wv_dv,  x_v_ptr, d_v_raw, M, false);
-        const float* dyn_k_p = nullptr;
-        const float* dyn_v_p = nullptr;
-        if (!L.is_local) {
-            run_linear(e, L.k_sconv_proj, x_k_ptr, d_dyn_k, M, false);
-            run_linear(e, L.v_sconv_proj, x_v_ptr, d_dyn_v, M, false);
-            dyn_k_p = d_dyn_k;
-            dyn_v_p = d_dyn_v;
+        const float* dyn_k_p = L.is_local ? nullptr : d_dyn_k;
+        const float* dyn_v_p = L.is_local ? nullptr : d_dyn_v;
+        if (M <= 16u && !e->exact_prefill_parity &&
+            L.bf12_qgrs.valid() && L.bf12_k.valid() && L.bf12_v.valid() &&
+            (L.is_local || (L.bf12_k_sconv.valid() && L.bf12_v_sconv.valid()))) {
+            uint32_t nl = 0u;
+            launch_ink2_bf12_qkv_fused(
+                L.bf12_qgrs, x_q_ptr, d_qgrs,
+                L.bf12_k,    x_k_ptr, d_k_raw,
+                L.bf12_v,    x_v_ptr, d_v_raw,
+                L.is_local ? nullptr : &L.bf12_k_sconv, d_dyn_k,
+                L.is_local ? nullptr : &L.bf12_v_sconv, d_dyn_v,
+                M, pdl, e->stream, &nl);
+            e->cur_launches += nl;
+        } else {
+            invalidate_fp8_x_cache(e);
+            run_linear(e, L.w_qgrs, x_q_ptr, d_qgrs,  M, false);
+            if (!L.is_local) {
+                run_linear(e, L.wk_dv,        x_k_ptr, d_k_raw, M, false);
+                run_linear(e, L.k_sconv_proj, x_k_ptr, d_dyn_k, M, false);
+                run_linear(e, L.wv_dv,        x_v_ptr, d_v_raw, M, false);
+                run_linear(e, L.v_sconv_proj, x_v_ptr, d_dyn_v, M, false);
+            } else {
+                run_linear(e, L.wk_dv,  x_k_ptr, d_k_raw, M, false);
+                run_linear(e, L.wv_dv,  x_v_ptr, d_v_raw, M, false);
+            }
         }
 
-        /* 4. K & V Short Convolutions + L2-Clip/Tau/V-RMS/KV-Write + Relative-Bias Sink Attention */
+        /* 4. K & V Short Convolutions (1-launch paired K+V for M<=16) + L2-Clip/Tau/V-RMS/KV-Write + Attn */
         e->prof_mark(be_engine::PB_ATTN_KV);
         const uint32_t kv_dim = H_kv * HD;
-        run_sconv(e, d_k_raw, L.d_k_sconv_w, dyn_k_p, nullptr, V.off_k_conv, d_k_conv, M, kv_dim, record_hist, pdl);
-        run_sconv(e, d_v_raw, L.d_v_sconv_w, dyn_v_p, nullptr, V.off_v_conv, d_v_conv, M, kv_dim, record_hist, pdl);
+        if (M <= 16u) {
+            float* hk = (record_hist && M <= kMaxConvHistM) ? (d_conv_hist + V.off_k_conv) : nullptr;
+            float* hv = (record_hist && M <= kMaxConvHistM) ? (d_conv_hist + V.off_v_conv) : nullptr;
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((kv_dim + 255u) >> 8u, 2u), dim3(256u), 0u, pdl,
+                k_ink2_sconv_kv_pair_m16_pdl,
+                d_k_raw, L.d_k_sconv_w, dyn_k_p, d_conv_slab + V.off_k_conv, hk, d_k_conv,
+                d_v_raw, L.d_v_sconv_w, dyn_v_p, d_conv_slab + V.off_v_conv, hv, d_v_conv,
+                M, kv_dim, HD, H_kv, conv_slab_elems);
+            e->cur_launches++;
+        } else {
+            run_sconv(e, d_k_raw, L.d_k_sconv_w, dyn_k_p, nullptr, V.off_k_conv, d_k_conv, M, kv_dim, record_hist, pdl);
+            run_sconv(e, d_v_raw, L.d_v_sconv_w, dyn_v_p, nullptr, V.off_v_conv, d_v_conv, M, kv_dim, record_hist, pdl);
+        }
 
         bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(H_q + H_kv, M), dim3(128u), 0u, pdl,
             k_ink2_qkrv_prep_kv_write_pdl,
@@ -1445,9 +1722,16 @@ struct Inkling2Runtime {
             }
         }
 
-        /* 5. Output projection + post-attention short conv + AttnRes block boundary */
+        /* 5. Output projection (coalesced planar BF12 for M<=16) + post-attention short conv + AttnRes boundary */
         e->prof_mark(be_engine::PB_QKV);
-        run_linear(e, L.wo_ud, d_attn_o, d_wo_out, M, false);
+        if (M <= 16u && !e->exact_prefill_parity && L.bf12_o.valid()) {
+            uint32_t nl = 0u;
+            launch_ink2_bf12_gemv(L.bf12_o, nullptr, d_attn_o, d_wo_out, M, pdl, e->stream, &nl);
+            e->cur_launches += nl;
+        } else {
+            invalidate_fp8_x_cache(e);
+            run_linear(e, L.wo_ud, d_attn_o, d_wo_out, M, false);
+        }
 
         e->prof_mark(be_engine::PB_NORM_HC);
         const bool is_boundary = (ar_block_layers > 0u) && ((l % ar_block_layers) == 0u);
@@ -1477,9 +1761,16 @@ struct Inkling2Runtime {
             run_controller(e, L.ctrl_mlp, d_wo_out, d_msg_q, L.d_mlp_norm, d_xq, M, pdl);
         }
 
-        /* 7. MoE (128E top-8 SiTU NVFP4/MXFP8/BF16) + Post-MLP Conv + Fused Residual (+ cur) */
+        /* 7. MoE (48-SM planar BF12 router + 128E top-8 SiTU NVFP4/MXFP8/BF16) + Post-MLP Conv + Fused Residual */
         e->prof_mark(be_engine::PB_MOE_MLP);
-        run_linear(e, L.router, d_xq, d_moe_logits, M, false);
+        if (M <= 16u && !e->exact_prefill_parity && L.bf12_router.valid()) {
+            uint32_t nl = 0u;
+            launch_ink2_bf12_small_n(L.bf12_router, d_xq, d_moe_logits, M, pdl, e->stream, &nl);
+            e->cur_launches += nl;
+        } else {
+            invalidate_fp8_x_cache(e);
+            run_linear(e, L.router, d_xq, d_moe_logits, M, false);
+        }
         uint32_t moe_l = 0u;
         if (launch_ink2_moe_forward(
                 L.w13, L.w2, d_xq, d_moe_logits, L.d_router_bias, d_moe_out, moe_sc,
@@ -1598,7 +1889,7 @@ struct Inkling2Runtime {
                     k_eng_argmax_f32, e->d_logits, vocab_real, e->d_argmax);
                 e->cur_launches += 2u;
             } else {
-                run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(M - 1u) * dim, 1u);
+                run_ink2_lm_head_argmax(e, e->d_norm + static_cast<size_t>(M - 1u) * dim, 1u);
             }
         }
         e->prof_mark(be_engine::PB_NONE);
@@ -1698,8 +1989,16 @@ struct Inkling2Runtime {
                 mtp_alpha[l][0], mtp_alpha[l][1], mtp_alpha[l][2], mtp_alpha[l][3],
                 n, dim, rms_eps);
             e->cur_launches++;
-            run_linear(e, ML.k_proj_ctx, d_mtp_ctx_x, d_mtp_ctx_k, n, false);
-            run_linear(e, ML.v_proj_ctx, d_mtp_ctx_x, d_mtp_ctx_v, n, false);
+            if (n <= 16u && !e->exact_prefill_parity && ML.bf12_k_ctx.valid() && ML.bf12_v_ctx.valid()) {
+                uint32_t nl = 0u;
+                launch_ink2_bf12_gemv(ML.bf12_k_ctx, nullptr, d_mtp_ctx_x, d_mtp_ctx_k, n, pdl, e->stream, &nl);
+                launch_ink2_bf12_gemv(ML.bf12_v_ctx, nullptr, d_mtp_ctx_x, d_mtp_ctx_v, n, pdl, e->stream, &nl);
+                e->cur_launches += nl;
+            } else {
+                invalidate_fp8_x_cache(e);
+                run_linear(e, ML.k_proj_ctx, d_mtp_ctx_x, d_mtp_ctx_k, n, false);
+                run_linear(e, ML.v_proj_ctx, d_mtp_ctx_x, d_mtp_ctx_v, n, false);
+            }
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(H_kv, n), dim3(128u), 0u, pdl,
                 k_ink2_mtp_head_norm_rope_pdl,
                 d_mtp_ctx_k, d_mtp_ctx_v, ML.d_k_norm_ctx, ML.d_k_ctx_kv, ML.d_v_ctx_kv,
@@ -1733,24 +2032,47 @@ struct Inkling2Runtime {
         const uint32_t B  = mtp_block_size;
         const uint32_t et = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
         const float attn_scale = 1.0f / sqrtf(static_cast<float>(HD));
+        const uint32_t q_dim  = H_q * HD;
+        const uint32_t kv_dim = H_kv * HD;
 
-        /* 1. Anchor embedding + embed_norm, initialize 8-row block [anchor_emb; mask_embed x 7] */
+        /* 1. Seed prev_tok from anchor_tok (graph-safe D2D), embed anchor, init B=8 block */
+        cudaMemcpyAsync(d_mtp_prev_tok, d_mtp_anchor_tok, sizeof(int32_t), cudaMemcpyDeviceToDevice, e->stream);
         bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(1u), dim3(256u), 0u, pdl,
-            k_ink2_embed_rmsnorm_pdl, e->embed_tokens.d_w, d_embed_norm, d_mtp_prev_tok, d_mtp_anchor_emb, 1u, dim, et, rms_eps);
+            k_ink2_embed_rmsnorm_pdl, e->embed_tokens.d_w, d_embed_norm, d_mtp_anchor_tok, d_mtp_anchor_emb, 1u, dim, et, rms_eps);
         bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 255u) >> 8u, B), dim3(256u), 0u, pdl,
             k_ink2_mtp_init_block_pdl, d_mtp_anchor_emb, d_mtp_mask_embed, d_mtp_blk_x, B, dim);
         e->cur_launches += 2u;
 
-        /* 2. 3 dense RoPE-1e6 drafter layers on B=8 rows attending to context KV [0..pos) + block KV [0..7] */
+        /* 2. 3 dense RoPE-1e6 drafter layers on B=8 rows (INT4-g32 / INT8-g32 DP4A fused QKV + GU+SwiGLU + ResAdd!) */
         for (uint32_t l = 0u; l < mtp_n_layers; ++l) {
             auto& ML = mtp_layers[l];
+            const bool use_q = (B == 8u) && (d_mtp_xq8 != nullptr) &&
+                               ML.q_qkv.valid() && ML.q_o.valid() && ML.q_gu.valid() && ML.q_down.valid();
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, pdl,
                 k_ink2_rmsnorm_rows_pdl, d_mtp_blk_x, ML.d_in_norm, d_mtp_blk_n, B, dim, rms_eps);
             e->cur_launches++;
 
-            run_linear(e, ML.q_proj, d_mtp_blk_n, d_mtp_blk_q, B, false);
-            run_linear(e, ML.k_proj, d_mtp_blk_n, d_mtp_blk_k, B, false);
-            run_linear(e, ML.v_proj, d_mtp_blk_n, d_mtp_blk_v, B, false);
+            if (use_q) {
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(dim >> 5u, 8u), dim3(32u), 0u, pdl,
+                    k_ink2_mtp_quant_x_g32_pdl, d_mtp_blk_n, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, 8u, dim);
+                const dim3 g_qkv((q_dim + 2u * kv_dim + 15u) >> 4u);
+                if (ML.q_qkv.bits == 4u) {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_qkv, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<4u, false>,
+                        ML.q_qkv.d_w, ML.q_qkv.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_q, d_mtp_blk_k, d_mtp_blk_v, q_dim, kv_dim, kv_dim, dim);
+                } else {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_qkv, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<8u, false>,
+                        ML.q_qkv.d_w, ML.q_qkv.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_q, d_mtp_blk_k, d_mtp_blk_v, q_dim, kv_dim, kv_dim, dim);
+                }
+                e->cur_launches += 2u;
+            } else {
+                run_linear(e, ML.q_proj, d_mtp_blk_n, d_mtp_blk_q, B, false);
+                run_linear(e, ML.k_proj, d_mtp_blk_n, d_mtp_blk_k, B, false);
+                run_linear(e, ML.v_proj, d_mtp_blk_n, d_mtp_blk_v, B, false);
+            }
 
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(H_q, B), dim3(128u), 0u, pdl,
                 k_ink2_mtp_head_norm_rope_pdl,
@@ -1768,22 +2090,67 @@ struct Inkling2Runtime {
                 B, H_q, H_kv, HD, pos, ML.is_local ? mtp_swa_window : 0u, attn_scale, d_pos_dev);
             e->cur_launches += 3u;
 
-            run_linear(e, ML.o_proj, d_mtp_blk_ao, d_mtp_blk_o, B, false);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * dim + 255u) >> 8u), dim3(256u), 0u, pdl,
-                k_ink2_add_f32_pdl, d_mtp_blk_x, d_mtp_blk_o, d_mtp_blk_x, static_cast<size_t>(B) * dim);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, pdl,
-                k_ink2_rmsnorm_rows_pdl, d_mtp_blk_x, ML.d_post_norm, d_mtp_blk_n, B, dim, rms_eps);
-            e->cur_launches += 2u;
+            if (use_q) {
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(q_dim >> 5u, 8u), dim3(32u), 0u, pdl,
+                    k_ink2_mtp_quant_x_g32_pdl, d_mtp_blk_ao, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, 8u, q_dim);
+                const dim3 g_o((dim + 15u) >> 4u);
+                if (ML.q_o.bits == 4u) {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_o, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<4u, true>,
+                        ML.q_o.d_w, ML.q_o.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_x, static_cast<float*>(nullptr), static_cast<float*>(nullptr), dim, 0u, 0u, q_dim);
+                } else {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_o, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<8u, true>,
+                        ML.q_o.d_w, ML.q_o.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_x, static_cast<float*>(nullptr), static_cast<float*>(nullptr), dim, 0u, 0u, q_dim);
+                }
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, pdl,
+                    k_ink2_rmsnorm_rows_pdl, d_mtp_blk_x, ML.d_post_norm, d_mtp_blk_n, B, dim, rms_eps);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(dim >> 5u, 8u), dim3(32u), 0u, pdl,
+                    k_ink2_mtp_quant_x_g32_pdl, d_mtp_blk_n, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, 8u, dim);
+                const dim3 g_gu((mtp_inter + 15u) >> 4u);
+                if (ML.q_gu.bits == 4u) {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_gu, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_gu_swiglu_b8_pdl<4u>,
+                        ML.q_gu.d_w, ML.q_gu.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, d_mtp_blk_a, mtp_inter, dim);
+                } else {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_gu, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_gu_swiglu_b8_pdl<8u>,
+                        ML.q_gu.d_w, ML.q_gu.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, d_mtp_blk_a, mtp_inter, dim);
+                }
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(mtp_inter >> 5u, 8u), dim3(32u), 0u, pdl,
+                    k_ink2_mtp_quant_x_g32_pdl, d_mtp_blk_a, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum, 8u, mtp_inter);
+                if (ML.q_down.bits == 4u) {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_o, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<4u, true>,
+                        ML.q_down.d_w, ML.q_down.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_x, static_cast<float*>(nullptr), static_cast<float*>(nullptr), dim, 0u, 0u, mtp_inter);
+                } else {
+                    bloodengine::cuda_math::be_launch_pdl(e->stream, g_o, dim3(128u), 0u, pdl,
+                        k_ink2_mtp_qmm_b8_pdl<8u, true>,
+                        ML.q_down.d_w, ML.q_down.d_sc, d_mtp_xq8, d_mtp_xsc, d_mtp_xsum,
+                        d_mtp_blk_x, static_cast<float*>(nullptr), static_cast<float*>(nullptr), dim, 0u, 0u, mtp_inter);
+                }
+                e->cur_launches += 7u;
+            } else {
+                run_linear(e, ML.o_proj, d_mtp_blk_ao, d_mtp_blk_o, B, false);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * dim + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_ink2_add_f32_pdl, d_mtp_blk_x, d_mtp_blk_o, d_mtp_blk_x, static_cast<size_t>(B) * dim);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, pdl,
+                    k_ink2_rmsnorm_rows_pdl, d_mtp_blk_x, ML.d_post_norm, d_mtp_blk_n, B, dim, rms_eps);
+                e->cur_launches += 2u;
 
-            run_linear(e, ML.gate_proj, d_mtp_blk_n, d_mtp_blk_g, B, false);
-            run_linear(e, ML.up_proj,   d_mtp_blk_n, d_mtp_blk_u, B, false);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * mtp_inter + 255u) >> 8u), dim3(256u), 0u, pdl,
-                k_ink2_mtp_swiglu_pdl, d_mtp_blk_g, d_mtp_blk_u, d_mtp_blk_a, static_cast<size_t>(B) * mtp_inter);
-            e->cur_launches++;
-            run_linear(e, ML.down_proj, d_mtp_blk_a, d_mtp_blk_o, B, false);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * dim + 255u) >> 8u), dim3(256u), 0u, pdl,
-                k_ink2_add_f32_pdl, d_mtp_blk_x, d_mtp_blk_o, d_mtp_blk_x, static_cast<size_t>(B) * dim);
-            e->cur_launches++;
+                run_linear(e, ML.gate_proj, d_mtp_blk_n, d_mtp_blk_g, B, false);
+                run_linear(e, ML.up_proj,   d_mtp_blk_n, d_mtp_blk_u, B, false);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * mtp_inter + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_ink2_mtp_swiglu_pdl, d_mtp_blk_g, d_mtp_blk_u, d_mtp_blk_a, static_cast<size_t>(B) * mtp_inter);
+                e->cur_launches++;
+                run_linear(e, ML.down_proj, d_mtp_blk_a, d_mtp_blk_o, B, false);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((B * dim + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_ink2_add_f32_pdl, d_mtp_blk_x, d_mtp_blk_o, d_mtp_blk_x, static_cast<size_t>(B) * dim);
+                e->cur_launches++;
+            }
         }
 
         /* 3. Final drafter norm -> d_mtp_blk_h[8, D] */
@@ -1791,7 +2158,19 @@ struct Inkling2Runtime {
             k_ink2_rmsnorm_rows_pdl, d_mtp_blk_x, d_mtp_norm, d_mtp_blk_h, B, dim, rms_eps);
         e->cur_launches++;
 
-        /* 4. RNN-Hidden Markov Head: K steps, 100% GPU-resident using cert_head(row + corr)! */
+        /* 4. RNN-Hidden Markov Head: Factored 1-Read Base Logits + U_q4 DP4A Scan + Top-96 Exact BF16 Rescore! */
+        const bool use_factored = mtp_factored_ok && proxy2_head.ready() &&
+                                  d_mtp_u_q4 != nullptr && d_mtp_base_bf16 != nullptr &&
+                                  mtp_markov_rank == 256u && K >= 1u && K <= 7u;
+        if (use_factored) {
+            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 255u) >> 8u, K), dim3(256u), 0u, pdl,
+                k_ink2_mtp_add_bias_rows_pdl, d_mtp_blk_h, mtp_hidden_out.d_bias, d_mtp_h_biased, K, dim);
+            e->cur_launches++;
+            uint32_t bl_l = 0u;
+            proxy2_head.compute_base_logits_bf16(d_mtp_h_biased, K, d_mtp_base_bf16, pdl, e->stream, &bl_l);
+            e->cur_launches += bl_l;
+        }
+
         cudaMemsetAsync(d_mtp_mk_state, 0, static_cast<size_t>(mtp_markov_rank) * sizeof(float), e->stream);
         const uint32_t rnn_in_dim = 2u * mtp_markov_rank + 2u * dim;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -1801,31 +2180,60 @@ struct Inkling2Runtime {
                 d_mtp_mk_state, d_mtp_mk_w1, d_mtp_prev_tok, row, d_mtp_frnn, d_mtp_mk_in,
                 mtp_markov_rank, dim, vocab_real);
             e->cur_launches++;
-            run_linear(e, mtp_rnn_proj, d_mtp_mk_in, d_mtp_mk_raw, 1u, true);
+            if (mtp_bf12_rnn.valid()) {
+                uint32_t nl = 0u;
+                launch_ink2_bf12_gemv(mtp_bf12_rnn, mtp_rnn_proj.d_bias, d_mtp_mk_in, d_mtp_mk_raw, 1u, pdl, e->stream, &nl);
+                e->cur_launches += nl;
+            } else {
+                run_linear(e, mtp_rnn_proj, d_mtp_mk_in, d_mtp_mk_raw, 1u, true);
+            }
             bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((mtp_markov_rank + 255u) >> 8u), dim3(256u), 0u, pdl,
                 k_ink2_mtp_markov_gru_pdl, d_mtp_mk_raw, d_mtp_mk_state, d_mtp_mk_latent, mtp_markov_rank);
             e->cur_launches++;
-            run_linear(e, mtp_hidden_out, d_mtp_mk_latent, d_mtp_mk_corr, 1u, true);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 255u) >> 8u), dim3(256u), 0u, pdl,
-                k_ink2_add_f32_pdl, row, d_mtp_mk_corr, d_mtp_mk_heff, dim);
-            e->cur_launches++;
-            run_lm_head_argmax(e, d_mtp_mk_heff, 1u);
-            bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(1u), dim3(32u), 0u, pdl,
-                k_ink2_mtp_store_draft_pdl, e->d_argmax, d_mtp_draft_ids, d_mtp_prev_tok, i);
-            e->cur_launches++;
+
+            if (use_factored) {
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 7u) >> 3u), dim3(256u), 0u, pdl,
+                    k_ink2_mtp_hidden_out_add_pdl,
+                    reinterpret_cast<const __nv_bfloat16*>(mtp_hidden_out.d_w),
+                    mtp_hidden_out.d_bias, d_mtp_mk_latent, row, d_mtp_mk_heff, dim, mtp_markov_rank);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(kInk2MkScanCtas), dim3(256u), 0u, pdl,
+                    k_ink2_mtp_markov_scan_u4_pdl,
+                    d_mtp_base_bf16 + static_cast<size_t>(i) * vocab_real,
+                    d_mtp_u_q4, d_mtp_u_sc, d_mtp_mk_latent, d_mtp_mk_top, vocab_real, mtp_markov_rank);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(kInk2MkRescCtas, 1u), dim3(256u), 0u, pdl,
+                    k_ink2_proxy2_rescore_bf16_pdl,
+                    reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
+                    d_mtp_mk_heff, d_mtp_mk_top, d_mtp_mk_exact, 1u, vocab_real, dim, kInk2MkTopK);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(1u), dim3(128u), 0u, pdl,
+                    k_ink2_mtp_markov_pick_store_pdl,
+                    d_mtp_mk_exact, d_mtp_mk_top, d_mtp_draft_ids, d_mtp_prev_tok, i);
+                e->cur_launches += 4u;
+            } else {
+                run_linear(e, mtp_hidden_out, d_mtp_mk_latent, d_mtp_mk_corr, 1u, true);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3((dim + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_ink2_add_f32_pdl, row, d_mtp_mk_corr, d_mtp_mk_heff, dim);
+                e->cur_launches++;
+                run_ink2_lm_head_argmax(e, d_mtp_mk_heff, 1u);
+                bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(1u), dim3(32u), 0u, pdl,
+                    k_ink2_mtp_store_draft_pdl, e->d_argmax, d_mtp_draft_ids, d_mtp_prev_tok, i);
+                e->cur_launches++;
+            }
         }
+
+        /* 5. Zero-sync GPU pack of verify IDs [anchor_tok, draft_0..draft_{K-1}] directly into e->d_tok_in! */
+        bloodengine::cuda_math::be_launch_pdl(e->stream, dim3(1u), dim3(32u), 0u, pdl,
+            k_ink2_mtp_pack_verify_ids_pdl, d_mtp_anchor_tok, d_mtp_draft_ids, e->d_tok_in, K);
+        e->cur_launches++;
     }
 
-    /* Propose K <= block_size - 1 (<= 7) draft tokens using Native `mtp.safetensors` drafter
-     * with dynamic-pos CUDA Graph capture (100% GPU-resident!). */
-    bool mtp_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
-        out_draft.clear();
+    /* Zero-sync GPU-resident MTP proposal: launches captured graph & populates BOTH d_mtp_draft_ids AND e->d_tok_in! */
+    bool mtp_propose_async(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K) {
         if (!mtp_loaded || K == 0u || K >= mtp_block_size || mtp_ctx_len != pos || pos == 0u) return false;
         const bool pdl = frontier_pdl_enabled();
 
         e->prof_mark(be_engine::PB_DRAFT);
         *h_mtp_anchor_pin = anchor_tok;
-        if (cudaMemcpyAsync(d_mtp_prev_tok, h_mtp_anchor_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+        if (cudaMemcpyAsync(d_mtp_anchor_tok, h_mtp_anchor_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
             e->prof_mark(be_engine::PB_NONE);
             return false;
         }
@@ -1833,7 +2241,7 @@ struct Inkling2Runtime {
         const bool use_graph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
                                (d_mtp_ctx_len != nullptr) && (h_mtp_ctx_pin != nullptr);
         if (use_graph) {
-            const uint32_t lg = e->cert_head_ready ? 1u : 0u;
+            const uint32_t lg = (proxy2_head.ready() || e->cert_head_ready) ? 1u : 0u;
             *h_mtp_ctx_pin = static_cast<int32_t>(pos);
             cudaMemcpyAsync(d_mtp_ctx_len, h_mtp_ctx_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
             if (!mtp_graph_ready[K][lg] && mtp_graph_hits[K][lg] < 1u) {
@@ -1869,16 +2277,18 @@ struct Inkling2Runtime {
         } else {
             mtp_propose_body(e, K, pos, nullptr, pdl);
         }
-
-        if (cudaMemcpyAsync(h_mtp_draft_pin, d_mtp_draft_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
-            e->prof_mark(be_engine::PB_NONE);
-            return false;
-        }
-        if (cudaStreamSynchronize(e->stream) != cudaSuccess) {
-            e->prof_mark(be_engine::PB_NONE);
-            return false;
-        }
         e->prof_mark(be_engine::PB_NONE);
+        return true;
+    }
+
+    /* Synchronous wrapper (preserves API compatibility) */
+    bool mtp_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+        out_draft.clear();
+        if (!mtp_propose_async(e, anchor_tok, pos, K)) return false;
+        if (cudaMemcpyAsync(h_mtp_draft_pin, d_mtp_draft_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+            return false;
+        }
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
         out_draft.assign(h_mtp_draft_pin, h_mtp_draft_pin + K);
         return !out_draft.empty();
     }
@@ -1888,30 +2298,40 @@ struct Inkling2Runtime {
         if (budget <= 1u || max_k == 0u) return 0u;
         const uint32_t cap = std::min<uint32_t>(max_k, budget - 1u);
         if (req_k > 0u) return std::min<uint32_t>(req_k, cap);
-        /* Rule-0 adaptive depth in [1..max_k] (never hard-capped!) */
+        /* Rule-0 AR-floor cooldown guard: never regress below AR on unspeculatable streams */
+        if (adaptive_cooldown > 0u) return 0u;
+        /* Rule-0 adaptive depth in [1..max_k] (zero-ramp start K=2, never hard-capped!) */
         return std::min<uint32_t>(std::max<uint32_t>(1u, adaptive_k), cap);
     }
 
     void observe_spec(uint32_t kd, uint32_t acc) {
         if (kd == 0u) return;
         const uint32_t max_k = (mtp_block_size > 1u) ? (mtp_block_size - 1u) : 1u;
-        adaptive_ema = 0.7f * adaptive_ema + 0.3f * (static_cast<float>(acc) / static_cast<float>(kd));
+        const float rate = static_cast<float>(acc) / static_cast<float>(kd);
+        adaptive_ema = 0.72f * adaptive_ema + 0.28f * rate;
         if (acc == kd) {
             ++adaptive_streak;
-            /* Climb freely up to full block_size - 1 (no hard cap!) on sustained full accepts */
-            if (adaptive_streak >= 2u && adaptive_k < max_k) {
+            /* Climb freely up to full block_size - 1 (no hard cap!) on full accepts */
+            if (adaptive_streak >= 1u && adaptive_k < max_k) {
                 adaptive_k = std::min<uint32_t>(max_k, adaptive_k + 1u);
                 adaptive_streak = 0u;
             }
+        } else if (kd >= 2u && acc + 1u == kd) {
+            /* Hold steady when only the final draft token missed (prevents sawtooth collapse to K=1!) */
+            adaptive_streak = 0u;
         } else {
             adaptive_streak = 0u;
             if (adaptive_k > 1u) {
                 adaptive_k = std::max<uint32_t>(1u, adaptive_k - 1u);
+            } else if (acc == 0u && adaptive_ema < 0.22f) {
+                /* AR-floor safety guard: brief cooldown before re-probing K=2 */
+                adaptive_cooldown = 4u;
             }
         }
     }
 
-    /* Full Native `mtp.safetensors` Speculative Step with Zero-Replay Rollback & Strict 0-ULP AR Parity! */
+    /* Full Native `mtp.safetensors` Speculative Step with Zero-Sync Draft->Verify Chain,
+     * Zero-Replay Rollback, & Strict 0-ULP AR Parity! */
     bool generate_mtp_spec(
         be_engine* e,
         int32_t anchor_tok,
@@ -1932,11 +2352,17 @@ struct Inkling2Runtime {
         /* LoopCD-Logits modifies final logits nonlinearly; keep AR fallback for logits modes while
          * LoopCD-Hidden and LoopCD-Off run full 0-ULP batched verification! */
         const bool logits_cd = (loopcd_mode == INK2_LOOPCD_LOGITS || loopcd_mode == INK2_LOOPCD_LOGITS_ADAPTIVE);
-        const uint32_t K = (!logits_cd && has_native_spec() && mtp_ctx_len == pos && pos > 0u)
-                         ? choose_spec_depth(budget, e->opts.draft_k) : 0u;
+        const bool can_spec  = (!logits_cd && has_native_spec() && mtp_ctx_len == pos && pos > 0u);
+        const uint32_t K     = can_spec ? choose_spec_depth(budget, e->opts.draft_k) : 0u;
 
-        std::vector<int32_t> draft;
-        if (K == 0u || !mtp_propose(e, anchor_tok, pos, K, draft) || draft.empty()) {
+        if (K == 0u || !mtp_propose_async(e, anchor_tok, pos, K)) {
+            if (can_spec && e->opts.draft_k == 0u && adaptive_cooldown > 0u) {
+                --adaptive_cooldown;
+                if (adaptive_cooldown == 0u) {
+                    adaptive_k = std::min<uint32_t>(2u, (mtp_block_size > 1u) ? (mtp_block_size - 1u) : 1u);
+                    adaptive_ema = 0.55f;
+                }
+            }
             if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
             if (mtp_loaded) mtp_commit_taps(e, pos, 1u);
@@ -1946,32 +2372,34 @@ struct Inkling2Runtime {
             return !e->roce_fault;
         }
 
-        const uint32_t kd = static_cast<uint32_t>(draft.size());
+        const uint32_t kd = K;
         const uint32_t W  = kd + 1u;
         out_drafted = kd;
-        int32_t verify_ids[8]{};
-        verify_ids[0] = anchor_tok;
-        for (uint32_t j = 0u; j < kd; ++j) verify_ids[j + 1u] = draft[j];
 
-        if (cudaMemcpyAsync(e->d_tok_in, verify_ids, W * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
+        /* ZERO-SYNC CHAIN: e->d_tok_in[0..K] was already populated on GPU by mtp_propose_async! */
         e->prof_in_verify = true;
-        if (!forward_rows(e, e->d_tok_in, verify_ids, W, pos, nullptr, false)) {
+        if (!forward_rows(e, e->d_tok_in, nullptr, W, pos, nullptr, false)) {
             e->prof_in_verify = false;
             return false;
         }
-        run_lm_head_argmax(e, e->d_norm, W);
+        e->prof_mark(be_engine::PB_LM_HEAD);
+        run_ink2_lm_head_argmax(e, e->d_norm, W);
+        e->prof_mark(be_engine::PB_NONE);
         e->prof_in_verify = false;
         if (e->roce_fault) return false;
 
-        int32_t preds[8]{};
-        if (cudaMemcpyAsync(preds, e->d_argmax, W * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
+        /* Single combined pinned D2H readback of BOTH draft_ids[0..K-1] and preds[0..K] -> 1 sync total! */
+        if (cudaMemcpyAsync(h_mtp_draft_pin, d_mtp_draft_ids, kd * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess ||
+            cudaMemcpyAsync(h_mtp_preds_pin, e->d_argmax,     W  * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+            return false;
+        }
         if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
 
         uint32_t acc = 0u;
         for (uint32_t j = 0u; j <= kd; ++j) {
-            const int32_t p = preds[j];
+            const int32_t p = h_mtp_preds_pin[j];
             if (out_count < max_emit) out_toks[out_count++] = p;
-            if (j < kd && p == draft[j]) {
+            if (j < kd && p == h_mtp_draft_pin[j]) {
                 ++acc;
                 if (e->is_eos(p, eos_token_id)) break;
             } else {
@@ -1998,10 +2426,11 @@ struct Inkling2Runtime {
         if (d_conv_slab && conv_slab_elems > 0u) {
             cudaMemsetAsync(d_conv_slab, 0, conv_slab_elems * sizeof(float), e->stream);
         }
-        mtp_ctx_len     = 0u;
-        adaptive_k      = 1u;
-        adaptive_streak = 0u;
-        adaptive_ema    = 0.7f;
+        mtp_ctx_len       = 0u;
+        adaptive_k        = 2u;
+        adaptive_streak   = 0u;
+        adaptive_cooldown = 0u;
+        adaptive_ema      = 0.7f;
     }
 
     /* -------- 1x..4x RoCEv2 Collectives (`FusedAR+Res+RMSNorm` & `Combine+RS4` MXFP8),
@@ -2197,19 +2626,25 @@ struct Inkling2Runtime {
 
         cf(d_mtp_mask_embed); cf(d_mtp_norm); cf(d_mtp_mk_dflare); cf(d_mtp_mk_w1);
         mtp_rnn_proj.free_gpu(); mtp_hidden_out.free_gpu();
+        proxy2_head.free_gpu(); mtp_bf12_rnn.free_gpu();
+        cf(d_mtp_u_q4); cf(d_mtp_u_sc);
+        cf(d_mtp_xq8); cf(d_mtp_xsc); cf(d_mtp_xsum);
+        cf(d_mtp_h_biased); cf(d_mtp_base_bf16); cf(d_mtp_mk_top); cf(d_mtp_mk_exact);
         cf(d_tap_buf); cf(d_mtp_ctx_x); cf(d_mtp_ctx_k); cf(d_mtp_ctx_v);
         cf(d_mtp_frnn); cf(d_mtp_anchor_emb);
         cf(d_mtp_blk_x); cf(d_mtp_blk_n); cf(d_mtp_blk_q); cf(d_mtp_blk_k); cf(d_mtp_blk_v);
         cf(d_mtp_blk_ao); cf(d_mtp_blk_o); cf(d_mtp_blk_g); cf(d_mtp_blk_u); cf(d_mtp_blk_a); cf(d_mtp_blk_h);
         cf(d_mtp_mk_state); cf(d_mtp_mk_in); cf(d_mtp_mk_raw); cf(d_mtp_mk_latent); cf(d_mtp_mk_corr); cf(d_mtp_mk_heff);
-        cf(d_mtp_prev_tok); cf(d_mtp_draft_ids); cf(d_mtp_ctx_len);
+        cf(d_mtp_prev_tok); cf(d_mtp_anchor_tok); cf(d_mtp_draft_ids); cf(d_mtp_ctx_len);
         if (h_mtp_draft_pin)  { cudaFreeHost(h_mtp_draft_pin);  h_mtp_draft_pin  = nullptr; }
+        if (h_mtp_preds_pin)  { cudaFreeHost(h_mtp_preds_pin);  h_mtp_preds_pin  = nullptr; }
         if (h_mtp_ctx_pin)    { cudaFreeHost(h_mtp_ctx_pin);    h_mtp_ctx_pin    = nullptr; }
         if (h_mtp_anchor_pin) { cudaFreeHost(h_mtp_anchor_pin); h_mtp_anchor_pin = nullptr; }
 
         scratch_m_cap = 0u;
         conv_slab_elems = 0u;
         mtp_ctx_len = 0u;
+        mtp_factored_ok = false;
         mtp_loaded = false;
         loaded = false;
     }

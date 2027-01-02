@@ -809,18 +809,30 @@ kernel void be_m_exl3_fwht128_batched(
             float4 h4 = exl3_fwht128_f4(x4 * s4, lane);
             *(device float4 *)(out + ulong(m) * p.D_pad + base) = h4;
         } else {
-            float4 y4 = (p.mode == 2u)
+            float4 y4 = (p.mode == 2u || p.mode == 3u)
                 ? float4(*(device const half4 *)(((device const half *)inp) + ulong(m) * p.D_pad + base))
                 : *(device const float4 *)(inp + ulong(m) * p.D_pad + base);
             float4 r4 = exl3_fwht128_f4(y4, lane) * s4;
             if (p.has_bias != 0u) r4 += b4;
-            device float *dst = out + ulong(m) * p.D_in;
-            if (full4) {
-                *(device float4 *)(dst + base) = r4;
+            if (p.mode == 3u || p.mode == 4u) {
+                half4 h4 = half4(clamp(r4, float4(-65504.0f), float4(65504.0f)));
+                device half *dst_h = ((device half *)out) + ulong(m) * p.D_in;
+                if (full4) {
+                    *(device half4 *)(dst_h + base) = h4;
+                } else {
+                    if (base + 0u < p.D_in) dst_h[base + 0u] = h4.x;
+                    if (base + 1u < p.D_in) dst_h[base + 1u] = h4.y;
+                    if (base + 2u < p.D_in) dst_h[base + 2u] = h4.z;
+                }
             } else {
-                if (base + 0u < p.D_in) dst[base + 0u] = r4.x;
-                if (base + 1u < p.D_in) dst[base + 1u] = r4.y;
-                if (base + 2u < p.D_in) dst[base + 2u] = r4.z;
+                device float *dst = out + ulong(m) * p.D_in;
+                if (full4) {
+                    *(device float4 *)(dst + base) = r4;
+                } else {
+                    if (base + 0u < p.D_in) dst[base + 0u] = r4.x;
+                    if (base + 1u < p.D_in) dst[base + 1u] = r4.y;
+                    if (base + 2u < p.D_in) dst[base + 2u] = r4.z;
+                }
             }
         }
     }
@@ -4558,8 +4570,9 @@ inline __attribute__((always_inline)) void exl3_nax_dir_store_tile16(
     *(threadgroup uint *)(dst_tile + (tc0 + 8u) * ld_bytes + c_off) = w1;
 }
 
+template <bool X_IS_HALF = false>
 inline void exl3_nax_rot_q8_row_core(
-    device const float *xr,
+    device const void *xr_raw,
     device const uint8_t *su_e,
     device int8_t *xq_row,
     device float *xs_slot,
@@ -4584,6 +4597,14 @@ inline void exl3_nax_rot_q8_row_core(
         return;
     }
 
+    auto ld_x4 = [&](uint base) -> float4 {
+        if constexpr (X_IS_HALF) {
+            return float4(*(device const half4 *)(((device const half *)xr_raw) + base));
+        } else {
+            return *(device const float4 *)(((device const float *)xr_raw) + base);
+        }
+    };
+
     const uint n_blks = K >> 7u;
     float local_max = 0.0f;
     uint local_fin = 1u;
@@ -4595,7 +4616,7 @@ inline void exl3_nax_rot_q8_row_core(
             uint blk = (BI) * 8u + sg; \
             if (blk < n_blks) { \
                 uint base = blk * 128u + lane * 4u; \
-                float4 xv = *(device const float4 *)(xr + base); \
+                float4 xv = ld_x4(base); \
                 if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K); \
                 xv *= in_scale; \
                 local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w)); \
@@ -4651,7 +4672,7 @@ inline void exl3_nax_rot_q8_row_core(
     constexpr float kSqrt128    = 11.313708498984761f;
     for (uint blk = sg; blk < n_blks; blk += 8u) {
         uint base = blk * 128u + lane * 4u;
-        float4 xv = *(device const float4 *)(xr + base);
+        float4 xv = ld_x4(base);
         if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K);
         xv *= in_scale;
         local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w));
@@ -4697,7 +4718,7 @@ inline void exl3_nax_rot_q8_row_core(
     } else {
         for (uint blk = sg; blk < n_blks; blk += 8u) {
             uint base = blk * 128u + lane * 4u;
-            float4 xv = *(device const float4 *)(xr + base);
+            float4 xv = ld_x4(base);
             if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K);
             float4 hv = exl3_nax_fwht128_f4(xv * in_scale, lane) * kInvSqrt128;
             float4 qv = rint(hv * inv);
@@ -4731,8 +4752,202 @@ kernel void be_m5_exl3_rot_q8(
     threadgroup float s_mx[8];
     threadgroup uint s_fin[8];
     ulong off = ulong(row) * p.K;
-    exl3_nax_rot_q8_row_core(x + off, su, xq + off, xs + row, rot_tg, s_mx, s_fin,
-                             p.K, p.has_su, p.su_dtype, p.in_scale, p.use_tg_cache != 0u, true, sg, lane);
+    exl3_nax_rot_q8_row_core<false>(x + off, su, xq + off, xs + row, rot_tg, s_mx, s_fin,
+                                    p.K, p.has_su, p.su_dtype, p.in_scale, p.use_tg_cache != 0u, true, sg, lane);
+}
+
+/* Sprint 34A: FP16-input Fused su + H_128 + Per-Row INT8 Quantize (half4 coalesced loads = 2x less input DRAM!) */
+kernel void be_m5_exl3_rot_q8_h16(
+    device const half *x [[buffer(0)]],
+    device const uint8_t *su [[buffer(1)]],
+    device int8_t *xq [[buffer(2)]],
+    device float *xs [[buffer(3)]],
+    constant Exl3RotQ8P &p [[buffer(4)]],
+    threadgroup half *rot_tg [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+    threadgroup float s_mx[8];
+    threadgroup uint s_fin[8];
+    ulong off = ulong(row) * p.K;
+    exl3_nax_rot_q8_row_core<true>(x + off, su, xq + off, xs + row, rot_tg, s_mx, s_fin,
+                                   p.K, p.has_su, p.su_dtype, p.in_scale, p.use_tg_cache != 0u, true, sg, lane);
+}
+
+/* Sprint 34A: Fused Dense MLP Act(gate, up) + su + H_128 + Per-Row INT8 Quantize (ZERO intermediate act buffer!) */
+inline float exl3_nax_sig(float x) {
+    return (x >= 0.0f) ? (1.0f / (1.0f + exp(-x))) : (exp(x) / (1.0f + exp(x)));
+}
+inline float exl3_nax_silu(float x) { return x * exl3_nax_sig(x); }
+inline float exl3_nax_gelu_tanh(float x) {
+    float c = clamp(x, -10.0f, 10.0f);
+    return 0.5f * x * (1.0f + metal::precise::tanh(0.7978845608f * (c + 0.044715f * c * c * c)));
+}
+inline float exl3_nax_act_mul(float g, float u, uint ak) {
+    if (ak == 1u) return exl3_nax_gelu_tanh(g) * u;
+    if (ak == 2u) return exl3_nax_silu(min(g, 10.0f)) * clamp(u, -10.0f, 10.0f);
+    if (ak == 3u) return min(exl3_nax_silu(g), 10.0f) * clamp(u, -10.0f, 10.0f);
+    if (ak == 4u) return exl3_nax_silu(min(g, 20.0f)) * clamp(u, -20.0f, 20.0f);
+    if (ak == 5u) {
+        float cg = min(g, 7.0f), cu = clamp(u, -7.0f, 7.0f);
+        return cg * exl3_nax_sig(1.702f * cg) * (cu + 1.0f);
+    }
+    if (ak == 6u) { float r = max(g, 0.0f); return (r * r) * u; }
+    if (ak == 7u) return min(exl3_nax_silu(g), 4.0f) * clamp(u, -4.0f, 4.0f);
+    return exl3_nax_silu(g) * u;
+}
+struct Exl3MlpActRotQ8P {
+    uint M;
+    uint K;
+    uint has_su;
+    uint su_dtype;
+    float in_scale;
+    uint use_tg_cache;
+    uint act_kind;
+    uint in_half;
+};
+kernel void be_m5_exl3_mlp_act_rot_q8_h16(
+    device const half *gate_raw [[buffer(0)]],
+    device const half *up_raw [[buffer(1)]],
+    device const uint8_t *su [[buffer(2)]],
+    device int8_t *xq [[buffer(3)]],
+    device float *xs [[buffer(4)]],
+    constant Exl3MlpActRotQ8P &p [[buffer(5)]],
+    threadgroup half *rot_tg [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+    threadgroup float s_mx[8];
+    threadgroup uint s_fin[8];
+    const uint tid = sg * 32u + lane;
+    const uint K = p.K, K4 = K >> 2u, n_blks = K >> 7u;
+    const ulong off = ulong(row) * K;
+    device char4 *dst4 = (device char4 *)(xq + off);
+    const bool in_h16 = (p.in_half != 0u);
+    device const half *gr_h = gate_raw + off;
+    device const half *ur_h = up_raw + off;
+    device const float *gr_f = ((device const float *)gate_raw) + off;
+    device const float *ur_f = ((device const float *)up_raw) + off;
+
+    auto ld_act4 = [&](uint base) -> float4 {
+        float4 g4 = in_h16 ? float4(*(device const half4 *)(gr_h + base)) : *(device const float4 *)(gr_f + base);
+        float4 u4 = in_h16 ? float4(*(device const half4 *)(ur_h + base)) : *(device const float4 *)(ur_f + base);
+        return float4(exl3_nax_act_mul(g4.x, u4.x, p.act_kind),
+                      exl3_nax_act_mul(g4.y, u4.y, p.act_kind),
+                      exl3_nax_act_mul(g4.z, u4.z, p.act_kind),
+                      exl3_nax_act_mul(g4.w, u4.w, p.act_kind));
+    };
+
+    float local_max = 0.0f;
+    uint local_fin = 1u;
+    if (K <= 5120u) {
+        float4 c0 = float4(0.0f), c1 = float4(0.0f), c2 = float4(0.0f), c3 = float4(0.0f), c4 = float4(0.0f);
+        #define EXL3_MA_BLK(BI, DST) do { \
+            uint blk = (BI) * 8u + sg; \
+            if (blk < n_blks) { \
+                uint base = blk * 128u + lane * 4u; \
+                float4 xv = ld_act4(base); \
+                if (p.has_su != 0u) xv *= exl3_nax_load_side4(su, base, p.su_dtype, K); \
+                xv *= p.in_scale; \
+                local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w)); \
+                float4 hv = exl3_nax_fwht128_f4(xv, lane); \
+                local_fin &= uint(isfinite(hv.x) && isfinite(hv.y) && isfinite(hv.z) && isfinite(hv.w)); \
+                float4 ah = fabs(hv); \
+                local_max = max(local_max, max(max(ah.x, ah.y), max(ah.z, ah.w))); \
+                (DST) = hv; \
+            } \
+        } while (0)
+        EXL3_MA_BLK(0u, c0); EXL3_MA_BLK(1u, c1); EXL3_MA_BLK(2u, c2); EXL3_MA_BLK(3u, c3); EXL3_MA_BLK(4u, c4);
+        #undef EXL3_MA_BLK
+        float sm = local_max;
+        sm = max(sm, simd_shuffle_xor(sm, ushort(1))); sm = max(sm, simd_shuffle_xor(sm, ushort(2)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(4))); sm = max(sm, simd_shuffle_xor(sm, ushort(8)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(16)));
+        uint fu = local_fin;
+        fu &= simd_shuffle_xor(fu, ushort(1)); fu &= simd_shuffle_xor(fu, ushort(2));
+        fu &= simd_shuffle_xor(fu, ushort(4)); fu &= simd_shuffle_xor(fu, ushort(8));
+        fu &= simd_shuffle_xor(fu, ushort(16));
+        if (lane == 0u) { s_mx[sg] = sm; s_fin[sg] = fu; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float amax = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                         max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+        bool all_fin = (((s_fin[0] & s_fin[1] & s_fin[2] & s_fin[3] & s_fin[4] & s_fin[5] & s_fin[6] & s_fin[7]) != 0u) && isfinite(amax));
+        if (tid == 0u) xs[row] = !all_fin ? NAN : ((amax == 0.0f) ? 1.0f : (amax * (1.0f / 127.0f)));
+        if (!all_fin || amax == 0.0f) {
+            for (uint c4 = tid; c4 < K4; c4 += 256u) dst4[c4] = char4(0);
+            return;
+        }
+        float inv = 127.0f / amax;
+        #define EXL3_MA_ST(BI, SRC) do { \
+            uint blk = (BI) * 8u + sg; \
+            if (blk < n_blks) { \
+                uint base4 = (blk * 128u + lane * 4u) >> 2u; \
+                float4 qv = rint((SRC) * inv); \
+                dst4[base4] = char4(int8_t(clamp(int(qv.x), -127, 127)), int8_t(clamp(int(qv.y), -127, 127)), \
+                                    int8_t(clamp(int(qv.z), -127, 127)), int8_t(clamp(int(qv.w), -127, 127))); \
+            } \
+        } while (0)
+        EXL3_MA_ST(0u, c0); EXL3_MA_ST(1u, c1); EXL3_MA_ST(2u, c2); EXL3_MA_ST(3u, c3); EXL3_MA_ST(4u, c4);
+        #undef EXL3_MA_ST
+        return;
+    }
+
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    constexpr float kSqrt128    = 11.313708498984761f;
+    const bool use_tg = (p.use_tg_cache != 0u);
+    for (uint blk = sg; blk < n_blks; blk += 8u) {
+        uint base = blk * 128u + lane * 4u;
+        float4 xv = ld_act4(base);
+        if (p.has_su != 0u) xv *= exl3_nax_load_side4(su, base, p.su_dtype, K);
+        xv *= p.in_scale;
+        local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w));
+        float4 hv = exl3_nax_fwht128_f4(xv, lane) * kInvSqrt128;
+        local_fin &= uint(isfinite(hv.x) && isfinite(hv.y) && isfinite(hv.z) && isfinite(hv.w));
+        float4 ah = fabs(hv);
+        local_max = max(local_max, max(max(ah.x, ah.y), max(ah.z, ah.w)));
+        if (use_tg) *(threadgroup half4 *)(rot_tg + base) = half4(hv);
+    }
+    float sm = local_max;
+    sm = max(sm, simd_shuffle_xor(sm, ushort(1))); sm = max(sm, simd_shuffle_xor(sm, ushort(2)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(4))); sm = max(sm, simd_shuffle_xor(sm, ushort(8)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(16)));
+    uint fu = local_fin;
+    fu &= simd_shuffle_xor(fu, ushort(1)); fu &= simd_shuffle_xor(fu, ushort(2));
+    fu &= simd_shuffle_xor(fu, ushort(4)); fu &= simd_shuffle_xor(fu, ushort(8));
+    fu &= simd_shuffle_xor(fu, ushort(16));
+    if (lane == 0u) { s_mx[sg] = sm; s_fin[sg] = fu; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float amax = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                     max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+    bool all_fin = (((s_fin[0] & s_fin[1] & s_fin[2] & s_fin[3] & s_fin[4] & s_fin[5] & s_fin[6] & s_fin[7]) != 0u) && isfinite(amax));
+    if (tid == 0u) xs[row] = !all_fin ? NAN : ((amax == 0.0f) ? 1.0f : (amax * (kSqrt128 / 127.0f)));
+    if (!all_fin || amax == 0.0f) {
+        for (uint c4 = tid; c4 < K4; c4 += 256u) dst4[c4] = char4(0);
+        return;
+    }
+    float inv = 127.0f / amax;
+    if (use_tg && amax >= 1e-3f && amax <= 65000.0f) {
+        threadgroup const half4 *rot4 = (threadgroup const half4 *)rot_tg;
+        for (uint c4 = tid; c4 < K4; c4 += 256u) {
+            float4 qv = rint(float4(rot4[c4]) * inv);
+            dst4[c4] = char4(int8_t(clamp(int(qv.x), -127, 127)), int8_t(clamp(int(qv.y), -127, 127)),
+                             int8_t(clamp(int(qv.z), -127, 127)), int8_t(clamp(int(qv.w), -127, 127)));
+        }
+    } else {
+        for (uint blk = sg; blk < n_blks; blk += 8u) {
+            uint base = blk * 128u + lane * 4u;
+            float4 xv = ld_act4(base);
+            if (p.has_su != 0u) xv *= exl3_nax_load_side4(su, base, p.su_dtype, K);
+            float4 hv = exl3_nax_fwht128_f4(xv * p.in_scale, lane) * kInvSqrt128;
+            float4 qv = rint(hv * inv);
+            dst4[base >> 2u] = char4(int8_t(clamp(int(qv.x), -127, 127)), int8_t(clamp(int(qv.y), -127, 127)),
+                                     int8_t(clamp(int(qv.z), -127, 127)), int8_t(clamp(int(qv.w), -127, 127)));
+        }
+    }
 }
 
 /* Wave 29A NAX-2: Sorted MoE Fused su[expert] + H_128 + Per-Row INT8 Quantize (1-pass rot_tg <= 12288!) */
@@ -4778,9 +4993,9 @@ kernel void be_m5_exl3_rot_q8_sorted(
     device const uint8_t *su_e = su_base + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
     threadgroup float s_mx[8];
     threadgroup uint s_fin[8];
-    exl3_nax_rot_q8_row_core(x + ulong(src_row) * p.K, su_e, xq + ulong(row) * p.K, xs + row,
-                             rot_tg, s_mx, s_fin, p.K, p.has_su, p.su_dtype, p.in_scale,
-                             p.use_tg_cache != 0u, valid, sg, lane);
+    exl3_nax_rot_q8_row_core<false>(x + ulong(src_row) * p.K, su_e, xq + ulong(row) * p.K, xs + row,
+                                    rot_tg, s_mx, s_fin, p.K, p.has_su, p.su_dtype, p.in_scale,
+                                    p.use_tg_cache != 0u, valid, sg, lane);
 }
 
 /* ============================================================================
@@ -5792,6 +6007,8 @@ struct MetalExl3Engine {
     id<MTLComputePipelineState> p_deq_i8 = nil;
     id<MTLComputePipelineState> p_nax_i8 = nil;
     id<MTLComputePipelineState> p_nax_rot_q8 = nil;
+    id<MTLComputePipelineState> p_nax_rot_q8_h16 = nil;
+    id<MTLComputePipelineState> p_nax_mlp_act_rot_q8_h16 = nil;
     id<MTLComputePipelineState> p_nax_rot_q8_sorted = nil;
     id<MTLComputePipelineState> p_nax_prefill_bm64 = nil;
     id<MTLComputePipelineState> p_nax_prefill_bm128 = nil;
@@ -6167,6 +6384,8 @@ struct MetalExl3Engine {
                 };
                 p_nax_i8             = mk_fc_lib(lib_nax, "be_m5_qmm_exl3_i8_nax", 0u, 255u);
                 p_nax_rot_q8         = mk4("be_m5_exl3_rot_q8");
+                p_nax_rot_q8_h16     = mk4("be_m5_exl3_rot_q8_h16");
+                p_nax_mlp_act_rot_q8_h16 = mk4("be_m5_exl3_mlp_act_rot_q8_h16");
                 p_nax_rot_q8_sorted  = mk4("be_m5_exl3_rot_q8_sorted");
                 p_nax_prefill_bm64   = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm64", 0u, 255u);
                 p_nax_prefill_bm128  = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm128", 0u, 255u);
@@ -6658,6 +6877,63 @@ struct MetalExl3Engine {
         [enc setBuffer:xq offset:xq_off atIndex:2];
         [enc setBuffer:xs offset:xs_off atIndex:3];
         [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        [enc setThreadgroupMemoryLength:(use_tg ? (NSUInteger)(K * 2u) : 16u) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_rot_q8_h16(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su, NSUInteger su_off,
+        id<MTLBuffer> xq, NSUInteger xq_off,
+        id<MTLBuffer> xs, NSUInteger xs_off,
+        uint32_t M, uint32_t K,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        float in_scale = 1.0f) const
+    {
+        if (!enc || !p_nax_rot_q8_h16 || !x || !xq || !xs || M == 0u || (K & 127u) != 0u) return false;
+        const bool use_tg = (K > 5120u && K <= 12288u);
+        struct { uint32_t M, K, has_su, su_dtype; float in_scale; uint32_t use_tg_cache; } rp = {
+            M, K, su ? 1u : 0u, (uint32_t)su_dtype, in_scale, use_tg ? 1u : 0u
+        };
+        id<MTLBuffer> su_safe = su ? su : x;
+        [enc setComputePipelineState:p_nax_rot_q8_h16];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:su_safe offset:(su ? su_off : 0u) atIndex:1];
+        [enc setBuffer:xq offset:xq_off atIndex:2];
+        [enc setBuffer:xs offset:xs_off atIndex:3];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        [enc setThreadgroupMemoryLength:(use_tg ? (NSUInteger)(K * 2u) : 16u) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_mlp_act_rot_q8_h16(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> gate, NSUInteger gate_off,
+        id<MTLBuffer> up, NSUInteger up_off,
+        id<MTLBuffer> su, NSUInteger su_off,
+        id<MTLBuffer> xq, NSUInteger xq_off,
+        id<MTLBuffer> xs, NSUInteger xs_off,
+        uint32_t M, uint32_t K,
+        uint32_t act_kind, bool in_half,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        float in_scale = 1.0f) const
+    {
+        if (!enc || !p_nax_mlp_act_rot_q8_h16 || !gate || !up || !xq || !xs || M == 0u || (K & 127u) != 0u) return false;
+        const bool use_tg = (K > 5120u && K <= 12288u);
+        struct { uint32_t M, K, has_su, su_dtype; float in_scale; uint32_t use_tg_cache, act_kind, in_half; } rp = {
+            M, K, su ? 1u : 0u, (uint32_t)su_dtype, in_scale, use_tg ? 1u : 0u, act_kind, in_half ? 1u : 0u
+        };
+        id<MTLBuffer> su_safe = su ? su : gate;
+        [enc setComputePipelineState:p_nax_mlp_act_rot_q8_h16];
+        [enc setBuffer:gate offset:gate_off atIndex:0];
+        [enc setBuffer:up offset:up_off atIndex:1];
+        [enc setBuffer:su_safe offset:(su ? su_off : 0u) atIndex:2];
+        [enc setBuffer:xq offset:xq_off atIndex:3];
+        [enc setBuffer:xs offset:xs_off atIndex:4];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:5];
         [enc setThreadgroupMemoryLength:(use_tg ? (NSUInteger)(K * 2u) : 16u) atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return true;

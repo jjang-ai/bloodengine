@@ -1,0 +1,91 @@
+namespace bloodengine.hexagon
+
+/// C ABI layout matching `be_device_info_t` in `native/include/bloodengine_abi.h`.
+@repr(C)
+pub struct RawDeviceInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+/// Foreign C device discovery (`native/hexagon_bridge.c`). It only needs the phone's own NPU library.
+pub extern service HexagonSys {
+    fn probe(mut info: RawDeviceInfo) -> i32 = "be_hexagon_probe"
+}
+
+/// A Hexagon NPU that runs programs from apps.
+@derive(Copy)
+pub struct HexagonDeviceInfo {
+    pub version: u32,
+    pub vector_units: u32,
+    pub on_chip_bytes: u64,
+}
+
+/// What the probe found.
+@derive(Copy)
+pub enum HexagonProbe {
+    Found(HexagonDeviceInfo),
+    /// The phone has the NPU library, but this process can't load or use it.
+    OutOfReach,
+    Missing,
+}
+
+priv fn zero_raw() -> RawDeviceInfo {
+    RawDeviceInfo {
+        abi_version: 0u32,
+        backend_kind: 0u32,
+        available: 0u32,
+        device_count: 0u32,
+        compute_major: 0u32,
+        compute_minor: 0u32,
+        sm_or_core_count: 0u32,
+        unified_memory: 0u32,
+        has_nax: 0u32,
+        current_clock_mhz: 0u32,
+        vram_bytes: 0u64,
+        host_ram_bytes: 0u64,
+        feature_flags: 0u64,
+        name_len: 0u32,
+        arch_len: 0u32,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+}
+
+/// Ask the phone's NPU library about the NPU. Starts nothing on it.
+pub fn probe_device() -> HexagonProbe needs { HexagonSys } {
+    let raw = zero_raw()
+    let rc = HexagonSys.probe(mut raw)
+    if rc == 0i32 && raw.available == 1u32 {
+        return .Found(HexagonDeviceInfo {
+            version: raw.compute_major,
+            vector_units: raw.sm_or_core_count,
+            on_chip_bytes: raw.vram_bytes,
+        })
+    }
+    if raw.device_count > 0u32 { .OutOfReach } else { .Missing }
+}
+
+/// The line `discover` prints.
+pub fn discover_line(probe: HexagonProbe) -> str {
+    let what = match probe {
+        .Found(d) => "FOUND  | Hexagon v${d.version} NPU (${d.vector_units} vector units, ${d.on_chip_bytes / 1048576u64} MB on-chip memory). BloodEngine can't run models on it yet",
+        .OutOfReach => "found, but out of reach. In Termux, start with: LD_LIBRARY_PATH=/vendor/lib64",
+        .Missing => "unavailable on this host",
+    }
+    "[5] Hexagon NPU:           ${what}\n"
+}

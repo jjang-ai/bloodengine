@@ -1,0 +1,59 @@
+namespace bloodengine.core
+
+/// What `tokenizer.ggml.pre` in a GGUF file stands for. A GGUF carries the vocabulary and the merges
+/// but only the NAME of the rule that cuts text into words before the merges run, so the rule has to
+/// come from here. With the wrong one the model gets tokens it never saw in training: numbers in
+/// other groups, `):\n` in two pieces.
+pub struct GgufPreTokenizer {
+    /// `Split` regexes in order, as in the model's own tokenizer.json. Empty: GPT-2's rule, also for unknown names.
+    pub splits: Vec<str>,
+    /// A word that is a token as it stands is taken whole, without looking at the merges.
+    pub ignore_merges: bool,
+    /// What to do about the start token when the file has no `tokenizer.ggml.add_bos_token`.
+    pub add_bos: Option<bool>,
+}
+
+priv const GGUF_RX_DIGITS3: str = "\\p{N}{1,3}"
+priv const GGUF_RX_DIGIT1: str = "\\p{N}"
+priv const GGUF_RX_CJK: str = "[一-龥぀-ゟ゠-ヿ]+"
+priv const GGUF_RX_LLAMA3: str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_QWEN2: str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_QWEN35: str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_MINICPM5: str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_DEEPSEEK3: str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_GPT2: str = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_O200K: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_TEKKEN: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_TEKKEN_NUM3: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+priv const GGUF_RX_KIMI: str = "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+priv fn gguf_pre(move splits: Vec<str>, ignore_merges: bool, add_bos: Option<bool>) -> GgufPreTokenizer {
+    GgufPreTokenizer { splits: splits, ignore_merges: ignore_merges, add_bos: add_bos }
+}
+
+/// The rule behind a `tokenizer.ggml.pre` name. The names and what they mean are llama.cpp's.
+pub fn gguf_pre_tokenizer(pre: str) -> GgufPreTokenizer {
+    match std.text.ascii_lower_str(pre.trim()) {
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0" | "jina-v5-nano" | "lfm2"
+            => gguf_pre(move [GGUF_RX_LLAMA3], true, .Some(true)),
+        "dbrx" | "smaug-bpe" | "chatglm-bpe" => gguf_pre(move [GGUF_RX_LLAMA3], false, .None),
+        "glm4" | "glm5" => gguf_pre(move [GGUF_RX_LLAMA3], true, .None),
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "megrez" | "stablelm2" | "hunyuan"
+        | "solar-open" | "grok-2" | "bailingmoe" | "bailingmoe2" | "llada-moe"
+            => gguf_pre(move [GGUF_RX_QWEN2], false, .None),
+        "qwen35" => gguf_pre(move [GGUF_RX_QWEN35], false, .None),
+        "qwen4" => gguf_pre(move [GGUF_RX_QWEN35], true, .None),
+        "minicpm5" => gguf_pre(move [GGUF_RX_DIGITS3, GGUF_RX_MINICPM5], true, .None),
+        "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm"
+            => gguf_pre(move [GGUF_RX_DIGITS3, GGUF_RX_CJK, GGUF_RX_DEEPSEEK3], false, .None),
+        "gpt-4o" | "llama4" | "kanana2" | "talkie" | "minimax-m2" => gguf_pre(move [GGUF_RX_O200K], false, .None),
+        "inkling2" | "granite-embed-multi-97m" => gguf_pre(move [GGUF_RX_O200K], true, .None),
+        "kimi-k2" => gguf_pre(move [GGUF_RX_KIMI], false, .None),
+        "tekken" | "pixtral" | "nemotron-3.5-embed" => gguf_pre(move [GGUF_RX_TEKKEN], true, .Some(true)),
+        "tekken-num3" => gguf_pre(move [GGUF_RX_TEKKEN_NUM3], true, .Some(true)),
+        "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b" | "mellum2"
+            => gguf_pre(move [GGUF_RX_DIGIT1, GGUF_RX_GPT2], false, .None),
+        // gpt-2 and its many relatives, and names nobody here knows yet
+        _ => gguf_pre(move [], false, .None),
+    }
+}

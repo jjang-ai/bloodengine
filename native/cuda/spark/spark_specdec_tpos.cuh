@@ -443,7 +443,10 @@ __global__ __launch_bounds__(256, 4) void k_specdec_tpos_clear_hist_pdl(
 
 /* Kernel 4: Sequential K-step Leviathan accept/reject decision chain on GPU (1 CTA, K <= 16).
  *   - For T == 0 / top_k == 1: 0-ULP bit-identical greedy argmax check across i = 0..K-1 + bonus K.
- *   - For T > 0: exact min(1, p_i(d_i) / q_i(d_i)) using rank-invariant Philox-4x32-10 draw.
+ *   - For T > 0 with a one-word guess (no draft scores): draw the word as single steps do and keep the guess if it
+ *     is that word. It is kept just as often, p_i(d_i), and a seed gives the same words at every depth, whose choice
+ *     depends on measured times.
+ *   - For T > 0 with draft scores: exact min(1, p_i(d_i) / q_i(d_i)) using rank-invariant Philox-4x32-10 draw.
  *   - Writes accepted_count, emitted_count, first_reject_idx, bonus_emitted, & prng_fingerprint. */
 __global__ __launch_bounds__(256, 2) void k_specdec_tpos_verify_chain_pdl(
     const float*           __restrict__ d_p_work,    /* [K+1, V] */
@@ -468,7 +471,7 @@ __global__ __launch_bounds__(256, 2) void k_specdec_tpos_verify_chain_pdl(
 
         for (uint32_t i = 0u; i < K; ++i) {
             const int32_t d_tok = d_draft_ids[i];
-            if (greedy) {
+            if (greedy || !soft_q) {
                 const int32_t t_tok = d_p_meta[i].sampled_tok;
                 if (d_tok == t_tok) {
                     d_res->emitted_tokens[i] = d_tok;
@@ -890,20 +893,21 @@ struct SparkSpecDecTposWorkspace {
             d_draft_ids_in, d_fsm_mask, cfg, d_res);
         if (err != cudaSuccess) return err;
 
-        err = cert_launch_pdl(
-            stream, dim3(n_cta), dim3(256u), enable_pdl,
-            k_specdec_tpos_residual_part_pdl,
-            p_eff, soft_q ? q_eff : nullptr,
-            d_p_meta, soft_q ? d_q_meta : nullptr,
-            d_draft_ids_in, d_fsm_mask, cfg, d_res,
-            cs.d_cta_gumbel, cs.d_cta_gid);
-        if (err != cudaSuccess) return err;
+        if (soft_q) { /* without draft scores the chain has written the drawn word itself */
+            err = cert_launch_pdl(
+                stream, dim3(n_cta), dim3(256u), enable_pdl,
+                k_specdec_tpos_residual_part_pdl,
+                p_eff, q_eff, d_p_meta, d_q_meta,
+                d_draft_ids_in, d_fsm_mask, cfg, d_res,
+                cs.d_cta_gumbel, cs.d_cta_gid);
+            if (err != cudaSuccess) return err;
 
-        err = cert_launch_pdl(
-            stream, dim3(1u), dim3(256u), enable_pdl,
-            k_specdec_tpos_residual_reduce_pdl,
-            cs.d_cta_gumbel, cs.d_cta_gid, n_cta, d_p_meta, cfg, d_res);
-        if (err != cudaSuccess) return err;
+            err = cert_launch_pdl(
+                stream, dim3(1u), dim3(256u), enable_pdl,
+                k_specdec_tpos_residual_reduce_pdl,
+                cs.d_cta_gumbel, cs.d_cta_gid, n_cta, d_p_meta, cfg, d_res);
+            if (err != cudaSuccess) return err;
+        }
 
         return cudaMemcpyAsync(h_res_pin, d_res, sizeof(SpecDecTposResult),
                                cudaMemcpyDeviceToHost, stream);
@@ -1020,7 +1024,7 @@ inline SpecDecTposResult spark_specdec_tpos_verify_host_ref(
         const CertNucleusMeta pm = cert_compute_nucleus_fsm_host_ref(p_work.data(), row_fsm, p_cfg);
 
         const int32_t d_tok = draft_ids[i];
-        if (greedy) {
+        if (greedy || !soft_q) {
             const int32_t t_tok = pm.sampled_tok;
             if (d_tok == t_tok) {
                 res.emitted_tokens[i] = d_tok;

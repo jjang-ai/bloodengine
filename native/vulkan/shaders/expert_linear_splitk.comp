@@ -1,0 +1,137 @@
+#version 450
+// K-parallel coalesced 16-byte MoE expert linear shader.
+// 32 threads cooperate across K per output row (coalesced uvec4 weight reads) and 4 rows share a workgroup.
+// Supports BF16/FP16 (K % 8 == 0), 4-bit affine (gs % 32 == 0), and 8-bit affine (gs % 16 == 0).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { uvec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer InS { uint s_raw[]; };
+layout(set = 0, binding = 3) readonly buffer InB { uint b_raw[]; };
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+layout(set = 0, binding = 5) readonly buffer InIds { uint ids[]; };
+
+layout(push_constant) uniform Params {
+    uint M;    // rows times chosen experts
+    uint N;    // rows of W in this part
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint rows; // rows of one expert
+    uint row0;
+    uint chosen;
+    uint x_per_choice; // 1: x has a row for every choice, 0: a row's choices share one
+} p;
+
+shared float s_red[4][32];
+
+float half_word(uint word, uint i) {
+    if (p.sb_fmt == 0u) return uintBitsToFloat((i & 1u) == 0u ? word << 16u : word & 0xFFFF0000u);
+    if (p.sb_fmt == 1u) { vec2 two = unpackHalf2x16(word); return (i & 1u) == 0u ? two.x : two.y; }
+    return uintBitsToFloat(word);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ry  = gl_LocalInvocationID.y;
+    uint n   = gl_WorkGroupID.x * 4u + ry;
+    uint c   = gl_WorkGroupID.y;
+
+    bool active_row = false;
+    float acc = 0.0;
+    if (c < p.M && n < p.rows) {
+        uint w_abs = ids[c] * p.rows + n;
+        if (w_abs >= p.row0 && w_abs - p.row0 < p.N) {
+            active_row = true;
+            uint rn = w_abs - p.row0;
+            uint m = p.x_per_choice != 0u ? c : c / p.chosen;
+            uint xb = m * (p.K >> 2u);
+
+            if (p.fmt == 0u) {
+                // BF16: 8 weights per uvec4
+                uint v = p.K >> 3u;
+                uint row = rn * v;
+                vec4 sum = vec4(0.0);
+                for (uint i = tid; i < v; i += 32u) {
+                    uvec4 q = w[row + i];
+                    vec4 lo = uintBitsToFloat(q << 16u), hi = uintBitsToFloat(q & 0xFFFF0000u);
+                    sum = fma(x[xb + 2u * i], vec4(lo.x, hi.x, lo.y, hi.y), sum);
+                    sum = fma(x[xb + 2u * i + 1u], vec4(lo.z, hi.z, lo.w, hi.w), sum);
+                }
+                acc = dot(sum, vec4(1.0));
+            } else if (p.fmt == 1u) {
+                // FP16: 8 weights per uvec4
+                uint v = p.K >> 3u;
+                uint row = rn * v;
+                vec4 sum = vec4(0.0);
+                for (uint i = tid; i < v; i += 32u) {
+                    uvec4 q = w[row + i];
+                    vec2 a0 = unpackHalf2x16(q.x), a1 = unpackHalf2x16(q.y);
+                    vec2 a2 = unpackHalf2x16(q.z), a3 = unpackHalf2x16(q.w);
+                    sum = fma(x[xb + 2u * i], vec4(a0.x, a0.y, a1.x, a1.y), sum);
+                    sum = fma(x[xb + 2u * i + 1u], vec4(a2.x, a2.y, a3.x, a3.y), sum);
+                }
+                acc = dot(sum, vec4(1.0));
+            } else if (p.bits == 4u) {
+                // 4-bit affine: 32 weights per uvec4
+                uint v = p.gs >> 5u;
+                uint total_v = p.gpr * v;
+                uint row = rn * (p.wpr >> 2u);
+                for (uint i = tid; i < total_v; i += 32u) {
+                    uvec4 q = w[row + i];
+                    vec4 xq = vec4(0.0), xs = vec4(0.0);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        vec4 a = x[xb + 8u * i + 2u * j], b = x[xb + 8u * i + 2u * j + 1u];
+                        uint t = q[j];
+                        xq = fma(a, vec4((uvec4(t) >> uvec4(0u, 4u, 8u, 12u)) & 15u), xq);
+                        xq = fma(b, vec4((uvec4(t) >> uvec4(16u, 20u, 24u, 28u)) & 15u), xq);
+                        xs += a + b;
+                    }
+                    uint g = i / v;
+                    uint gi = rn * p.gpr + g;
+                    uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                    acc = fma(half_word(s_raw[wi], gi), dot(xq, vec4(1.0)), acc);
+                    acc = fma(half_word(b_raw[wi], gi), dot(xs, vec4(1.0)), acc);
+                }
+            } else {
+                // 8-bit affine: 16 weights per uvec4
+                uint v = p.gs >> 4u;
+                uint total_v = p.gpr * v;
+                uint row = rn * (p.wpr >> 2u);
+                for (uint i = tid; i < total_v; i += 32u) {
+                    uvec4 q = w[row + i];
+                    vec4 xq = vec4(0.0), xs = vec4(0.0);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        vec4 a = x[xb + 4u * i + j];
+                        uint t = q[j];
+                        xq = fma(a, vec4((uvec4(t) >> uvec4(0u, 8u, 16u, 24u)) & 255u), xq);
+                        xs += a;
+                    }
+                    uint g = i / v;
+                    uint gi = rn * p.gpr + g;
+                    uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                    acc = fma(half_word(s_raw[wi], gi), dot(xq, vec4(1.0)), acc);
+                    acc = fma(half_word(b_raw[wi], gi), dot(xs, vec4(1.0)), acc);
+                }
+            }
+        }
+    }
+
+    s_red[ry][tid] = acc;
+    barrier();
+    if (tid < 16u) s_red[ry][tid] += s_red[ry][tid + 16u];
+    barrier();
+    if (tid < 8u)  s_red[ry][tid] += s_red[ry][tid + 8u];
+    barrier();
+    if (tid < 4u)  s_red[ry][tid] += s_red[ry][tid + 4u];
+    barrier();
+    if (tid < 2u)  s_red[ry][tid] += s_red[ry][tid + 2u];
+    barrier();
+    if (tid == 0u && active_row) {
+        y[c * p.rows + n] = s_red[ry][0] + s_red[ry][1];
+    }
+}

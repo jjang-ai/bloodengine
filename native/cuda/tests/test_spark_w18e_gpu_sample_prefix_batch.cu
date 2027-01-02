@@ -863,12 +863,19 @@ static void test_live_v2_token0_and_prefix_cache() {
             std::fclose(fp);
 
             uint64_t pay_len = 0ULL;
+            uint32_t hdr_flags = 0u;
             std::memcpy(&pay_len, raw.data() + 16u, sizeof(pay_len));
-            /* Inject BF16 quiet NaN into payload[0..1] and recompute FNV-1a + mix64 checksums at offsets 48, 56 */
+            std::memcpy(&hdr_flags, raw.data() + 84u, sizeof(hdr_flags));
+            /* Inject BF16 quiet NaN into payload[0..1] and recompute valid header checksums at offsets 48, 56 */
             const uint16_t qnan = 0x7FC0u;
             std::memcpy(raw.data() + 4096u, &qnan, sizeof(qnan));
-            const uint64_t c1 = be_ssd_fnv1a_64(raw.data() + 4096u, static_cast<size_t>(pay_len));
-            const uint64_t c2 = be_ssd_mix_64(raw.data() + 4096u, static_cast<size_t>(pay_len));
+            uint64_t c1 = 0ULL, c2 = 0ULL;
+            if ((hdr_flags & 2u) != 0u) {
+                be_ssd_sum_128(raw.data() + 4096u, static_cast<size_t>(pay_len), &c1, &c2);
+            } else {
+                c1 = be_ssd_fnv1a_64(raw.data() + 4096u, static_cast<size_t>(pay_len));
+                c2 = be_ssd_mix_64(raw.data() + 4096u, static_cast<size_t>(pay_len));
+            }
             std::memcpy(raw.data() + 48u, &c1, sizeof(c1));
             std::memcpy(raw.data() + 56u, &c2, sizeof(c2));
 

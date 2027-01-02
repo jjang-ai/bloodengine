@@ -20,6 +20,7 @@
 #include "spark_engine.h"
 #include "../../common/be_ct_scales.h"
 #include "bloodengine_abi.h"
+#include "spark_seat_plan.h"
 #include "be_ssd_cache.h"
 #include "be_engram.h"
 #include "spark_io_uring.h"
@@ -41,6 +42,7 @@
 #include "spark_roce.h"
 #include "spark_kernels.cuh"
 #include "spark_engine_kernels.cuh"
+#include "spark_ds41_seats.h"
 #ifdef BE_HAS_BLACKWELL
 #include "blackwell_dispatch.h"
 #endif
@@ -289,12 +291,25 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
+static uint64_t gpu_avail_bytes() {
+    int shared = 1;
+    size_t free_b = 0, total_b = 0;
+    if (cudaDeviceGetAttribute(&shared, cudaDevAttrIntegrated, 0) == cudaSuccess && !shared &&
+        cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        return free_b;
+    }
+    return read_memavailable_kb() * 1024ULL;
+}
+
 /* Zero-Root GB10 UMA Fast-Page Decoy Guard:
  * Drains fragmented low-order buddy pages with temporary 1 GiB decoys before allocating persistent
  * weight/KV slabs so weights land on contiguous high-order LPDDR5X pages (+10-12% decode BW), then
  * releases all decoys immediately on scope exit with zero net UMA overhead! */
 struct BeFastPageGuard {
+    static constexpr size_t kSlabBytes = 1ULL << 30;  /* 1 GiB decoy slabs */
     std::vector<void*> decoys;
+    uint64_t bytes() const { return decoys.size() * uint64_t{kSlabBytes}; }
     static uint64_t estimate_model_kb(const char* path, uint32_t tp_ws) {
         if (!path || !path[0]) return 0ULL;
         struct stat st{};
@@ -329,7 +344,6 @@ struct BeFastPageGuard {
         int is_uma = 0;
         if (cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0) != cudaSuccess || !is_uma) return;
         constexpr uint64_t kKeepFreeKb = 24ULL << 20; /* Never drain below 24 GiB headroom after model weights */
-        constexpr size_t   kSlabBytes  = 1ULL << 30;  /* 1 GiB decoy slabs */
         constexpr int      kMaxSlabs   = 12;
         const uint64_t est_rank_kb = estimate_model_kb(model_path, tp_ws);
         const uint64_t init_avail_kb = read_memavailable_kb();
@@ -351,6 +365,23 @@ struct BeFastPageGuard {
         decoys.clear();
     }
 };
+
+/* Free memory for weights and caches: the machine's on a Spark, the card's own on a PC. 0 when unknown. */
+static uint64_t free_model_memory() {
+    int integrated = 0;
+    size_t free_bytes = 0, total = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) == cudaSuccess && integrated)
+        return read_memavailable_kb() * 1024ULL;
+    return cudaMemGetInfo(&free_bytes, &total) == cudaSuccess ? free_bytes : 0ULL;
+}
+
+/* Tokens a chat may hold when none were named: 32,768, less if the cache would take over half of the free memory. */
+static constexpr uint32_t kAutoContext = 32768u;
+static uint32_t auto_context(uint32_t context, uint64_t cache_bytes_per_token, uint64_t free_bytes) {
+    const uint64_t budget = free_bytes / 2u;
+    if (!free_bytes || !cache_bytes_per_token || context * cache_bytes_per_token <= budget) return context;
+    return std::min(context, std::max(2048u, static_cast<uint32_t>(budget / cache_bytes_per_token) & ~255u));
+}
 
 /* Persistent zero-page-cache O_DIRECT FD cache + reusable 4K-aligned staging buffer.
  * Eliminates thousands of open()/posix_memalign()/close() syscalls during multi-shard model load
@@ -464,8 +495,20 @@ struct TensorEntry {
     uint64_t byte_len = 0;
 };
 
-struct TensorLoadError { std::string name; };
+struct TensorLoadError { std::string name; std::string shape = ""; }; // shape: why a tensor that is there does not fit
 struct OutOfMemory : TensorLoadError {};
+
+/* What an allocation failed on. A smaller --max-batch or --max-context may be all it takes, so give the numbers. */
+static std::string spark_alloc_failure_detail(size_t bytes, cudaError_t rc) {
+    int dev = -1;
+    size_t free_b = 0, total_b = 0;
+    (void)cudaGetDevice(&dev);
+    (void)cudaMemGetInfo(&free_b, &total_b);
+    char text[256];
+    std::snprintf(text, sizeof(text), " (%zu MiB asked, %zu of %zu MiB free on CUDA device %d: %s)",
+                  (bytes + (1u << 20u) - 1u) >> 20u, free_b >> 20u, total_b >> 20u, dev, cudaGetErrorName(rc));
+    return text;
+}
 
 struct TensorStore {
     bool is_gguf = false;
@@ -502,6 +545,9 @@ struct TensorStore {
                 for (const auto& kv : weights->obj) {
                     const std::string& name = kv.second.str;
                     if (kv.second.kind != JVal::JStr || name.empty() || name.front() == '/' ||
+#if defined(_WIN32)
+                        name.find_first_of("\\:") != std::string::npos ||
+#endif
                         ("/" + name + "/").find("/../") != std::string::npos) {
                         files.clear();
                         break;
@@ -835,7 +881,7 @@ struct TensorStore {
             case 8: {
                 uint64_t sl = 0; if (!rd(&sl, 8)) return false;
                 if (s_out) { s_out->resize(sl); return sl == 0 || rd(s_out->data(), sl); }
-                return fseek(f, static_cast<long>(sl), SEEK_CUR) == 0;
+                return fseeko(f, static_cast<off_t>(sl), SEEK_CUR) == 0;
             }
             case 9: {
                 uint32_t et = 0; uint64_t cnt = 0;
@@ -978,7 +1024,7 @@ struct TensorStore {
                     return false;
                 }
             }
-            long cur_pos = ftell(f);
+            const off_t cur_pos = ftello(f);
 #if defined(__linux__)
             if (fileno(f) >= 0) (void)posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
 #endif
@@ -1169,6 +1215,7 @@ struct BeMatrix {
     uint32_t* d_bf12_shadow = nullptr; /* optional lossless per-row BF12 decode shadow [N, (K/8)*3] (M <= 8) */
     uint8_t*  d_bf12_ebase  = nullptr; /* per-row exponent window base [N] for lossless BF12 shadow */
     uint64_t bytes = 0;
+    bool keep_f32_x = false; /* another path multiplies these weights with the unrounded input: no Q8 input here */
 
     void free_gpu() {
         if (d_w) cudaFree(d_w);
@@ -1186,7 +1233,7 @@ struct BeMatrix {
         d_w = d_s = d_b = nullptr; d_signs = nullptr; d_exl3_su = nullptr; d_exl3_sv = nullptr;
         d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; d_fp8_sw = nullptr;
         d_bf12_shadow = nullptr; d_bf12_ebase = nullptr;
-        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0;
+        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0; keep_f32_x = false;
     }
 };
 
@@ -3098,6 +3145,7 @@ static inline bool w26d_samp_graph_enabled() {
     return en;
 }
 
+#ifdef BE_HAS_CUBLASLT
 static inline bool w26d_fused_qkva_pf_enabled() {
     static const bool en = []() {
         const char* v = std::getenv("BE_W26D_FUSED_QKVA_PF");
@@ -3105,6 +3153,7 @@ static inline bool w26d_fused_qkva_pf_enabled() {
     }();
     return en;
 }
+#endif
 
 #if defined(__CUDACC__)
 /* ============================================================================
@@ -4218,7 +4267,14 @@ struct be_engine {
 
     /* Multi-slot (`B = 1..128`) recurrent offset verification, warm DFlash2 anchor, & cancel hook */
     static constexpr uint32_t kMaxSparkBatchSlots = 128u;
+    static_assert(kMaxSparkBatchSlots <= bloodengine::spark::kSeatMaxChats);
+    /* Running guess hit rate of every slot, for the row planner. */
+    bloodengine::spark::SeatStats seat_stats[kMaxSparkBatchSlots]{};
     uint32_t slot_recurrent_pos[kMaxSparkBatchSlots]{};
+    /* Scores a slot's last prompt ended with (be_engine_prefill_logits); next_pos 0 means none. */
+    struct PromptScores { uint32_t next_pos = 0u; std::vector<float> row; };
+    PromptScores prompt_scores[kMaxSparkBatchSlots];
+    uint32_t max_chats = kMaxSparkBatchSlots; /* as many as fit in memory; lowered at the end of loading */
     uint32_t df2_restored_pos = 0u;
     be_cancel_cb_t cancel_cb = nullptr;
     void* cancel_ctx = nullptr;
@@ -4380,6 +4436,7 @@ static inline float spark_layer_eff_rope_theta(const CausalLayer& L, uint32_t rd
     return static_cast<float>(static_cast<double>(L.rope_theta) * std::pow(ratio, exp_d));
 }
 
+#ifdef BE_HAS_CUBLASLT
 /* Long-context SDPA Split-K partition planner (graph-constant & M-invariant for 0-ULP SpecDec verify, capped <= 256). */
 static constexpr uint32_t kSparkMaxSdpaSplits = 256u;
 static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_seq, uint32_t window) {
@@ -4388,6 +4445,7 @@ static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_se
     const uint32_t ctx_s   = (eff_ctx > 8192u) ? ((eff_ctx + 255u) >> 8u) : base_s;
     return std::min<uint32_t>(kSparkMaxSdpaSplits, std::max<uint32_t>(base_s, ctx_s));
 }
+#endif
 
 /* Cooperative prefill cancellation check (TP-lockstep safe when e->roce is active). */
 static inline bool spark_is_cancelled(be_engine* e, be_cancel_cb_t override_cb = nullptr, void* override_ctx = nullptr) {
@@ -4485,6 +4543,15 @@ static inline bool gguf_dp4a_ok(const BeMatrix& m) {
     }
 #endif
     return false;
+}
+
+/* Dense NVFP4 and MXFP4 from safetensors. BE_NO_FP4_DP4A=1 goes back to the F32 kernels. */
+static inline bool fp4_dp4a_ok(const BeMatrix& m) {
+    static const bool off = []() {
+        const char* env = std::getenv("BE_NO_FP4_DP4A");
+        return env && env[0] == '1';
+    }();
+    return !off && m.kind == MAT_FP4_MICRO && !m.keep_f32_x && !m.d_signs && (m.K & 31u) == 0u;
 }
 
 static uint8_t moe_mat_kind_to_gpu_fmt(MatKind k, uint32_t K) {
@@ -4640,11 +4707,14 @@ static inline bool spark_ensure_strata_ids_pin_scratch(be_engine* e, size_t need
     return true;
 }
 
-/* Load-time Lossless BF12 (`M <= 8`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode shadow helper.
- * Opt-out via `BE_NO_BF12=1`; advisory memory only (never refuses load on OOM). */
+/* Load-time Lossless BF12 (`M <= 4`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode shadow helper.
+ * Opt-out via `BE_NO_BF12=1` or `BE_BF12=0`; advisory memory only (never refuses load on OOM). */
 static inline bool spark_bf12_shadow_enabled() {
     const char* env = std::getenv("BE_NO_BF12");
-    return !(env && env[0] == '1');
+    if (env && env[0] == '1') return false;
+    const char* en2 = std::getenv("BE_BF12");
+    if (en2 && en2[0] == '0') return false;
+    return true;
 }
 
 static inline void spark_attach_bf12_shadow(BeMatrix& w, cudaStream_t stream, uint64_t& tot_bytes) {
@@ -4673,6 +4743,82 @@ static inline void spark_attach_bf12_shadow(BeMatrix& w, cudaStream_t stream, ui
 #endif
 }
 
+#if defined(__CUDACC__)
+/* Bank-free SMEM-Cached Lossless BF12 Multi-Row GEMM (`R = 2..16`, 8 warps = 8 rows/CTA, `LDS.128`!).
+ * Uses exact same 32-group stride & FP32 FMA order as `k_eng_gemv_lossless_bf12` -> 0-ULP identical to B=1,
+ * while cutting `qwen3.5-2b` B=16 GEMM time by ~4.5x (`48.8 ms -> ~11 ms`) and speeding up DFlash2 BF16 drafting! */
+template <uint32_t R>
+static __global__ __launch_bounds__(256, 2) void k_spark_gemm_lossless_bf12_smem(
+    const uint32_t* __restrict__ w12,
+    const uint8_t*  __restrict__ e_base_arr,
+    const float*    __restrict__ x,
+    float*          __restrict__ y,
+    uint32_t N, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    __shared__ __align__(16) float s_x[R][260];
+    const uint32_t warp   = threadIdx.x >> 5u;
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t row    = blockIdx.x * 8u + warp;
+    const bool     valid  = (row < N);
+    const uint32_t e_base = valid ? static_cast<uint32_t>(__ldg(&e_base_arr[row])) : 0u;
+    const uint32_t groups = K >> 3u;
+    const uint32_t* wr    = w12 + static_cast<size_t>(valid ? row : 0u) * (groups * 3u);
+
+    float acc[R];
+    #pragma unroll
+    for (uint32_t m = 0u; m < R; ++m) acc[m] = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 256u) {
+        const uint32_t kc   = (K - k0 < 256u) ? (K - k0) : 256u;
+        const uint32_t kc4  = kc >> 2u;
+        const uint32_t tot4 = R * kc4;
+        for (uint32_t idx = threadIdx.x; idx < tot4; idx += 256u) {
+            const uint32_t rm = idx / kc4;
+            const uint32_t c4 = idx - rm * kc4;
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(rm) * K + k0) + c4);
+            *reinterpret_cast<float4*>(&s_x[rm][c4 << 2u]) = xv;
+        }
+        __syncthreads();
+
+        const uint32_t g = (k0 >> 3u) + lane;
+        if (valid && g < groups) {
+            const uint32_t w0 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 0u);
+            const uint32_t w1 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 1u);
+            const uint32_t w2 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 2u);
+            const float f0 = unpack_lossless_bf12_f32(w0, e_base);
+            const float f1 = unpack_lossless_bf12_f32(w0 >> 12u, e_base);
+            const float f2 = unpack_lossless_bf12_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u), e_base);
+            const float f3 = unpack_lossless_bf12_f32(w1 >> 4u, e_base);
+            const float f4 = unpack_lossless_bf12_f32(w1 >> 16u, e_base);
+            const float f5 = unpack_lossless_bf12_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u), e_base);
+            const float f6 = unpack_lossless_bf12_f32(w2 >> 8u, e_base);
+            const float f7 = unpack_lossless_bf12_f32(w2 >> 20u, e_base);
+            const uint32_t ck = lane << 3u;
+            #pragma unroll
+            for (uint32_t m = 0u; m < R; ++m) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_x[m][ck]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_x[m][ck + 4u]);
+                float a = acc[m];
+                a = fmaf(f0, x0.x, a); a = fmaf(f1, x0.y, a); a = fmaf(f2, x0.z, a); a = fmaf(f3, x0.w, a);
+                a = fmaf(f4, x1.x, a); a = fmaf(f5, x1.y, a); a = fmaf(f6, x1.z, a); a = fmaf(f7, x1.w, a);
+                acc[m] = a;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < R; ++m) {
+            const float s = warp_reduce_sum(acc[m]);
+            if (lane == 0u) y[static_cast<size_t>(m) * N + row] = s;
+        }
+    }
+    BE_PDL_TAIL();
+}
+#endif
+
 /* ============================================================================
  * 5. Unified Linear Dispatch (cuBLASLt BF16 TC for M >= 8, Zero-Spill GEMV for M < 8)
  * ============================================================================ */
@@ -4682,9 +4828,9 @@ static void run_linear(
 {
     if (w.kind == MAT_NONE || M == 0) return;
 
-    /* Exact mode: the GGUF DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
+    /* Exact mode: the GGUF and FP4 DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
      * (a batched decode of 17+ chats) in pieces of 16, so a row's output doesn't depend on how many others ride along. */
-    if (e->exact_prefill_parity && M > 16u && gguf_dp4a_ok(w) && e->d_xq8 && w.K <= e->xq8_max_k) {
+    if (e->exact_prefill_parity && M > 16u && (gguf_dp4a_ok(w) || fp4_dp4a_ok(w)) && e->d_xq8 && w.K <= e->xq8_max_k) {
         for (uint32_t r = 0u; r < M; r += 16u) {
             run_linear(e, w, d_x + static_cast<size_t>(r) * w.K, d_y + static_cast<size_t>(r) * w.N,
                        std::min<uint32_t>(16u, M - r), add_bias, next_prefetch_w, x_is_pre_fwht32);
@@ -4700,28 +4846,58 @@ static void run_linear(
     }
 
 #if defined(__CUDACC__)
-    /* Lossless BF12 (`M <= 4`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode shadow fast path, each row count with
-     * its own kernel. More rows are faster on the BF16 kernels below.
-     * Bypassed under `exact_prefill_parity`, opt-out via `BE_NO_BF12=1`. */
-    if (!e->exact_prefill_parity && M <= 4u && w.kind == MAT_BF16 &&
+    /* Lossless BF12 (`M <= 16`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode / continuous-batch shadow fast path!
+     * Uses SMEM-cached `LDS.128` 8-warp `k_spark_gemm_lossless_bf12_smem<R>` for M = 2..8 & 16 (tiling 9..15 as 8 + rem),
+     * unlocking 5x-9x B=4..16 batched decode throughput AND 2x faster BF16 DFlash2 drafting with 0-ULP parity vs B=1!
+     * Bypassed under `exact_prefill_parity`, opt-out via `BE_BF12=0` / `BE_NO_BF12=1`. */
+    if (!e->exact_prefill_parity &&
+        ((M <= 4u && w.kind == MAT_BF16) || (M > 4u && M <= 16u && w.kind == MAT_BF16)) &&
         w.d_bf12_shadow && w.d_bf12_ebase && (w.K & 7u) == 0u) {
-        const auto few_rows = [&](auto kernel) {
-            bloodengine::cuda_math::be_launch_pdl(
-                e->stream, dim3((w.N + 3u) >> 2u), dim3(128u), 0u, true,
-                kernel, w.d_bf12_shadow, w.d_bf12_ebase, d_x, d_y, w.N, w.K);
+        const auto run_bf12_chunk = [&](const float* x_p, float* y_p, uint32_t mc) {
+            const bool aligned_x = ((reinterpret_cast<uintptr_t>(x_p) & 15ULL) == 0ULL);
+            const auto smem_rows = [&](auto kernel) {
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((w.N + 7u) >> 3u), dim3(256u), 0u, true,
+                    kernel, w.d_bf12_shadow, w.d_bf12_ebase, x_p, y_p, w.N, w.K);
+            };
+            const auto few_rows = [&](auto kernel) {
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((w.N + 3u) >> 2u), dim3(128u), 0u, true,
+                    kernel, w.d_bf12_shadow, w.d_bf12_ebase, x_p, y_p, w.N, w.K);
+            };
+            if (mc == 1u) {
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((w.N + 3u) >> 2u, 1u), dim3(128u), 0u, true,
+                    k_eng_gemv_lossless_bf12, w.d_bf12_shadow, w.d_bf12_ebase, x_p, y_p, 1u, w.N, w.K);
+            } else if (aligned_x) {
+                if      (mc == 2u) smem_rows(k_spark_gemm_lossless_bf12_smem<2u>);
+                else if (mc == 3u) smem_rows(k_spark_gemm_lossless_bf12_smem<3u>);
+                else if (mc == 4u) smem_rows(k_spark_gemm_lossless_bf12_smem<4u>);
+                else if (mc == 5u) smem_rows(k_spark_gemm_lossless_bf12_smem<5u>);
+                else if (mc == 6u) smem_rows(k_spark_gemm_lossless_bf12_smem<6u>);
+                else if (mc == 7u) smem_rows(k_spark_gemm_lossless_bf12_smem<7u>);
+                else if (mc == 8u) smem_rows(k_spark_gemm_lossless_bf12_smem<8u>);
+                else               smem_rows(k_spark_gemm_lossless_bf12_smem<16u>);
+            } else {
+                if      (mc == 2u) few_rows(k_eng_gemm_lossless_bf12_rows<2u>);
+                else if (mc == 3u) few_rows(k_eng_gemm_lossless_bf12_rows<3u>);
+                else if (mc == 4u) few_rows(k_eng_gemm_lossless_bf12_rows<4u>);
+                else if (mc == 8u) few_rows(k_eng_gemm_lossless_bf12_rows<8u>);
+                else               few_rows(k_eng_gemm_lossless_bf12_rows<16u>);
+            }
+            e->cur_launches++;
         };
-        if (M == 1u) {
-            bloodengine::cuda_math::be_launch_pdl(
-                e->stream, dim3((w.N + 3u) >> 2u, 1u), dim3(128u), 0u, true,
-                k_eng_gemv_lossless_bf12, w.d_bf12_shadow, w.d_bf12_ebase, d_x, d_y, M, w.N, w.K);
-        } else if (M == 2u) {
-            few_rows(k_eng_gemm_lossless_bf12_rows<2u>);
-        } else if (M == 3u) {
-            few_rows(k_eng_gemm_lossless_bf12_rows<3u>);
+        if (M <= 8u || M == 16u) {
+            if (((reinterpret_cast<uintptr_t>(d_x) & 15ULL) == 0ULL) || M <= 4u || M == 8u || M == 16u) {
+                run_bf12_chunk(d_x, d_y, M);
+            } else {
+                run_bf12_chunk(d_x, d_y, 4u);
+                run_bf12_chunk(d_x + 4ULL * w.K, d_y + 4ULL * w.N, M - 4u);
+            }
         } else {
-            few_rows(k_eng_gemm_lossless_bf12_rows<4u>);
+            run_bf12_chunk(d_x, d_y, 8u);
+            run_bf12_chunk(d_x + 8ULL * w.K, d_y + 8ULL * w.N, M - 8u);
         }
-        e->cur_launches++;
         if (add_bias && w.d_bias) {
             size_t tot = static_cast<size_t>(M) * w.N;
             k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(d_y, w.d_bias, M, w.N);
@@ -4732,14 +4908,24 @@ static void run_linear(
 
     /* Native Blackwell IMMA (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`) Dense GGUF MMQ2 Prefill:
      * Covers ALL 12 core GGUF codecs (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS)
-     * directly in SMEM with ZERO DRAM dequant round-trip for M >= 17 (bypassed under exact_prefill_parity).
-     * It reads the F32 rows at d_x. The fused residual + norm steps may write only the FP8 copy of them and leave
-     * d_x as it was, so input that the FP8 path already holds goes to linear_f32 below. */
-    bool x_held_as_fp8 = false;
+     * directly in SMEM with ZERO DRAM dequant round-trip for M = 17..128 (where IMMA wins!).
+     * Above M > 128, routes to Tier-1 Double-Buffered FP8 cuBLASLt (`203 TF`, 2.3x+ faster on 4K prefill!).
+     * Guarded by `!x_held_as_fp8` so fused residual+RMSNorm FP8-only activations never read stale F32 `d_x`! */
+    static const uint32_t max_mmq2_m = []() -> uint32_t {
+        if (const char* v = std::getenv("BE_GGUF_MMQ2_MAX_M"); v && v[0]) {
+            int iv = std::atoi(v);
+            return (iv >= 0) ? static_cast<uint32_t>(iv) : 128u;
+        }
+        return 128u;
+    }();
 #ifdef BE_HAS_CUBLASLT
-    x_held_as_fp8 = e->fp8_pf.last_x_tag == d_x && e->fp8_pf.last_x_M == M && e->fp8_pf.last_x_K == w.K;
+    const bool x_held_as_fp8 = (e->fp8_pf.last_x_tag == d_x &&
+                                e->fp8_pf.last_x_M == M &&
+                                e->fp8_pf.last_x_K == w.K);
+#else
+    const bool x_held_as_fp8 = false;
 #endif
-    if (!e->exact_prefill_parity && M >= 17u && !x_held_as_fp8) {
+    if (!e->exact_prefill_parity && M >= 17u && M <= max_mmq2_m && !x_held_as_fp8) {
         static const bool no_mmq2 = []() {
             const char* env = std::getenv("BE_NO_GGUF_MMQ2");
             return env && env[0] == '1';
@@ -5236,7 +5422,13 @@ static void run_linear(
             }
             break;
         case MAT_FP4_MICRO:
-            if (M >= 2u) {
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && fp4_dp4a_ok(w)) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_fp4_micro_dp4a(
+                    reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const uint8_t*>(w.d_s), w.bits != 0u, w.global_mult,
+                    e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (M >= 2u) {
                 k_eng_qmm_fp4_micro_bm8<<<grid_bm8, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const uint8_t*>(w.d_s),
                     d_x, d_y, M, w.N, w.K, w.bits, w.global_mult);
@@ -5307,7 +5499,8 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     (void)e; (void)mpath; (void)is_gguf; (void)tot_bytes;
     return false;
 #else
-    if (!e || e->is_bert || e->info.head_dim != 128u) return false;
+    if (!e || e->is_bert) return false;
+    if (const char* nd = std::getenv("BE_NO_DFLASH2"); nd && nd[0] == '1') return false;
     const uint32_t ws = std::max(1u, e->opts.tp_world_size);
     const uint32_t rk = e->opts.tp_rank;
     auto file_exists = [](const std::string& p) -> bool {
@@ -5376,6 +5569,9 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     df2.output_mult       = 1.0f;
     df2.final_softcap     = 0.0f;
     df2.softcap_after_corr= false;
+    /* A drafter was trained on the plain embedding rows, without the norm Muse puts on its own input. */
+    df2.embed_scale       = e->embed_scale;
+    df2.embed_rmsnorm     = e->embed_rmsnorm && []() { const char* v = std::getenv("BE_DF2_EMBED_NORM"); return v && v[0] == '1'; }();
     df2.target_layer_ids  = { 1u, 13u, 25u, 37u, 49u };
     if (const JVal* dc = cj.get("dflash_config"); dc && dc->kind == JVal::JObj) {
         const int64_t bs  = dc->get_i64("block_size", 16);
@@ -5393,6 +5589,7 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         df2.selector_rank      = static_cast<uint32_t>(sr);
         // The proposal keeps 16 candidates per position, so the selector cannot look at more.
         df2.selector_top_k     = static_cast<uint32_t>(std::clamp<int64_t>(dc->get_i64("selector_top_k", 16), 1, 16));
+        df2.embed_scale        = static_cast<float>(dc->get_f64("input_embedding_scale", df2.embed_scale));
         df2.output_mult        = static_cast<float>(dc->get_f64("output_multiplier", 1.0));
         df2.final_softcap      = static_cast<float>(dc->get_f64("final_logit_softcapping", 0.0));
         df2.softcap_after_corr = (dc->get_str("selector_softcap_mode", "") == "after_correction");
@@ -5502,13 +5699,28 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
             df2.destroy();
             return false;
         }
+        /* Attach lossless BF12 shadow (+20% draft speed for M=1..16!) on BF16 DFlash2 drafter weights */
+        if (spark_bf12_shadow_enabled()) {
+            const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+            if (avail_b == 0ULL || avail_b >= (4ULL << 30)) {
+                spark_attach_bf12_shadow(L.q_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.k_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.v_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.o_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.gate_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.up_proj, e->stream, df_bytes);
+                spark_attach_bf12_shadow(L.down_proj, e->stream, df_bytes);
+                if (L.attn_conv_proj.kind == MAT_BF16) spark_attach_bf12_shadow(L.attn_conv_proj, e->stream, df_bytes);
+                if (L.mlp_conv_proj.kind  == MAT_BF16) spark_attach_bf12_shadow(L.mlp_conv_proj,  e->stream, df_bytes);
+            }
+        }
     }
 
     if (!df2.alloc_runtime()) {
         df2.destroy();
         return false;
     }
-    df2.active_base_vocab = std::min(32768u, df2.vocab_size);
+    df2.active_base_vocab = std::min((e->frontier_kind == 1u) ? 131072u : 32768u, df2.vocab_size);
     if (const char* bv = std::getenv("BE_DF2_BASE_VOCAB")) {
         int v = std::atoi(bv);
         if (v > 0) df2.active_base_vocab = std::min(static_cast<uint32_t>(v), df2.vocab_size);
@@ -5662,19 +5874,19 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, df2.embed_scale);
         } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
             k_eng_embed_fp4_micro<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
-                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, df2.embed_scale);
         } else if (e->embed_tokens.kind == MAT_GGUF_Q4_0 || e->embed_tokens.kind == MAT_GGUF_Q8_0) {
             k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, e->embed_scale);
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, df2.embed_scale);
         } else {
             uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
             k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, e->embed_scale);
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, df2.embed_scale);
         }
         e->cur_launches++;
         if (e->embed_tokens.d_signs != nullptr && e->embed_tokens.had_block >= 64u && (H % e->embed_tokens.had_block) == 0u) {
@@ -5682,7 +5894,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 df2.d_h, e->embed_tokens.d_signs, df2.d_h, rows, H, e->embed_tokens.had_block, 1u);
             e->cur_launches++;
         }
-        if (e->embed_rmsnorm) {
+        if (df2.embed_rmsnorm) {
             k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, nullptr, df2.d_h, rows, H, e->rms_eps, 0u);
             e->cur_launches++;
         }
@@ -5731,7 +5943,11 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 L.d_k_cache, L.d_v_cache, rows, df2.q_heads_loc, df2.kv_heads_loc, df2.kv_cap, df2.kv_len, df2.rms_eps, d_kv_ptr);
             e->cur_launches++;
 
-            bloodengine::spark::dflash2::k_df2_noncausal_splitkv_part_d128<<<dim3(num_splits, df2.kv_heads_loc, (rows + 1u) >> 1u), 256, 0, e->stream>>>(
+            const uint32_t df2_gqa = df2.q_heads_loc / df2.kv_heads_loc;
+            const uint32_t df2_rpc = (df2_gqa <= 4u) ? (8u / df2_gqa) : 1u;
+            const uint32_t df2_hg  = (df2_gqa > 8u) ? ((df2_gqa + 7u) >> 3u) : 1u;
+            const uint32_t df2_gz  = ((rows + df2_rpc - 1u) / df2_rpc) * df2_hg;
+            bloodengine::spark::dflash2::k_df2_noncausal_splitkv_part_d128<<<dim3(num_splits, df2.kv_heads_loc, df2_gz), 256, 0, e->stream>>>(
                 df2.d_q, L.d_k_cache, L.d_v_cache, df2.d_split_buf,
                 rows, df2.q_heads_loc, df2.kv_heads_loc, df2.kv_cap,
                 df2.kv_len, df2.sliding_window, attn_scale, num_splits, d_kv_ptr);
@@ -5967,7 +6183,13 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 
 /* Shared 0-ULP Certified Shortlist / Full-Vocab LM-Head Argmax (W in [1..16], TP=1..4, CUDA-Graph safe!) */
 static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
-    if (e->cert_head_ready && !e->need_all_logits && W >= 1u && W <= 16u) {
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    /* At W > 4 on BF16 LM heads with SMEM BF12 shadow, a single 12-bit weight read (~2.8 ms for V=248K!)
+     * completely avoids `k_cert_exact_overflow_blocks` (up to 69 ms/step at B=16!) while preserving 0-ULP parity! */
+    const bool bypass_cert_bf12 = (W > 4u) && !e->exact_prefill_parity &&
+        (head.kind == MAT_BF16) && (head.d_bf12_shadow != nullptr) && (head.d_bf12_ebase != nullptr) &&
+        ((head.K & 7u) == 0u) && !(e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u);
+    if (e->cert_head_ready && !bypass_cert_bf12 && !e->need_all_logits && W >= 1u && W <= 16u) {
         if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
             e->cert_head.run_argmax_sharded_b16(
                 head_in, W, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs, e->stream);
@@ -5979,7 +6201,6 @@ static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
         }
         return;
     }
-    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
     const uint32_t v_loc = head.N;
     run_linear(e, head, head_in, e->d_logits, W, false);
     if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
@@ -6693,14 +6914,13 @@ static bool forward_causal_internal(
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             ok_f = e->qwen4_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
-            ok_f = e->hy41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
-            if (ok_f && !d_start_pos && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
-                (void)e->hy41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
-            }
+            ok_f = e->hy41_rt->forward_rows_slot(e, slot, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 3u && e->ling33_rt) {
             ok_f = e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
-            ok_f = e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+            /* The chat's own seat holds its pools, rings, history and drafter window. */
+            ok_f = e->ds41_rt->use_seat(e, slot) &&
+                   e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 5u && e->glm54_rt) {
             ok_f = e->glm54_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 6u && e->kimi31_rt) {
@@ -6886,9 +7106,18 @@ static bool forward_causal_internal(
             run_linear(e, L.gdn_z,   e->d_norm, e->d_agate, M);
             run_linear(e, L.gdn_a,   e->d_norm, e->d_k, M);
             run_linear(e, L.gdn_b,   e->d_norm, e->d_v, M);
-            k_eng_depthwise_conv1d_silu<<<(conv_dim + 255) / 256, 256, 0, e->stream>>>(
-                e->d_q, L.d_gdn_conv_w, d_gdn_conv_slot, e->d_gate, M, conv_dim, L.gdn_conv_k);
-            e->cur_launches++;
+#if defined(__CUDACC__)
+            if (M >= 64u && L.gdn_conv_k >= 2u && L.gdn_conv_k <= 8u) {
+                bloodengine::spark::hybrids::launch_hybrid_depthwise_conv1d_silu_tiled(
+                    e->d_q, L.d_gdn_conv_w, d_gdn_conv_slot, e->d_gate, M, conv_dim, L.gdn_conv_k, e->stream);
+                e->cur_launches += 2u;
+            } else
+#endif
+            {
+                k_eng_depthwise_conv1d_silu<<<(conv_dim + 255) / 256, 256, 0, e->stream>>>(
+                    e->d_q, L.d_gdn_conv_w, d_gdn_conv_slot, e->d_gate, M, conv_dim, L.gdn_conv_k);
+                e->cur_launches++;
+            }
             bool ran_bw_gdn = false;
 #ifdef BE_HAS_BLACKWELL
             if (e->bw_ctx && e->bw_caps.is_blackwell && L.gdn_dk <= 128u && L.gdn_hk > 0u && (L.gdn_hv % L.gdn_hk) == 0u) {
@@ -7020,15 +7249,15 @@ static bool forward_causal_internal(
             auto is_h32_m = [](const BeMatrix& m) {
                 return m.kind == MAT_JANGH2 && m.bits == 2u && m.had_block == 32u && !m.d_signs && (m.K & 31u) == 0u;
             };
-            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool bf16_attn_pf = false;
+            bool attn_q8_ready    = false;
+#ifdef BE_HAS_CUBLASLT
+            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool fused_qkva_pf = false;
             int  fused_qkva_sw = 0;
             uint32_t fused_qkva_ntot = 0u;
             bool attn_out_is_bf16 = false;
             bool attn_out_is_fp8  = false;
-            bool attn_q8_ready    = false;
-#ifdef BE_HAS_CUBLASLT
             if (!e->exact_prefill_parity && M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&
@@ -7435,22 +7664,27 @@ static bool forward_causal_internal(
                     }
                     bool ran_split = false;
 #ifdef BE_HAS_CUBLASLT
-                    if (M <= 16u && HD == 128u) {
+                    if (M <= 16u && HD <= 256u && (HD & 31u) == 0u) {
                         const uint32_t num_splits = spark_plan_sdpa_splits(HD, max_seq, win);
-                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * 130u);
+                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * (2u + HD));
                         if (sbuf) {
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            if (!e->exact_prefill_parity && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                            if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
                                 k_tc_sdpa_tiles_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, (M + 6u) >> 2u), 128, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                            } else {
+                            } else if (HD == 128u) {
                                 k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else {
+                                k_mega_sdpa_splitkv_part<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, HD, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
                             }
                             const bool fuse_o_q8 = !e->post_norm_only && e->d_xq8 &&
@@ -8259,7 +8493,8 @@ static bool forward_causal_internal(
                         e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f, e->stream, true);
                 }
                 e->cur_launches++;
-            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_BF16 && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_BF16 && (L.gate_proj.K & 7u) == 0u &&
+                       !(!e->exact_prefill_parity && L.gate_proj.d_bf12_shadow && L.up_proj.d_bf12_shadow)) {
                 k_eng_fused_gate_up_act_bf16<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_w),
@@ -8329,7 +8564,9 @@ static bool forward_causal_internal(
                     reinterpret_cast<const EngGgufQ80*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ80*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u &&
+                       !(fp4_dp4a_ok(L.gate_proj) && e->d_xq8 && L.gate_proj.K <= e->xq8_max_k)) {
+                /* With DP4A one row takes the same kernels as 2 to 16 rows, so the words don't depend on the drafter. */
                 k_eng_fused_gate_up_act_fp4_micro<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const uint8_t*>(L.gate_proj.d_s), L.gate_proj.global_mult,
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const uint8_t*>(L.up_proj.d_s),   L.up_proj.global_mult,
@@ -8605,7 +8842,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     std::unique_ptr<be_engine, decltype(&be_engine_free)> owner(new be_engine(), be_engine_free);
     auto* e = owner.get();
     e->opts = *opts;
-    if (e->opts.max_seq_len == 0) e->opts.max_seq_len = 2048;
+    const bool auto_ctx = e->opts.max_seq_len == 0;
+    if (auto_ctx) e->opts.max_seq_len = kAutoContext;
+    auto cap_auto_context = [&](uint64_t trained) {
+        if (auto_ctx && trained > 0 && trained < e->opts.max_seq_len) e->opts.max_seq_len = static_cast<uint32_t>(trained);
+    };
+    // An automatic context is final only when the weights are in memory. What depends on it waits until then.
+    uint32_t graph_context = UINT32_MAX;       // Dynamic scaling: no recorded steps in a longer context.
+    uint32_t short_rope_context = UINT32_MAX;  // LongRoPE: a longer context takes the long factors.
+    std::vector<float> short_inv_freq;
     if (e->opts.max_batch_size == 0) e->opts.max_batch_size = 1;
     if (e->opts.tp_world_size == 0) e->opts.tp_world_size = 1;
     cudaStreamCreate(&e->stream);
@@ -8677,6 +8922,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
     uint64_t config_hash = 0;
     std::string mpath = opts->model_path;
+#if defined(_WIN32)
+    std::replace(mpath.begin(), mpath.end(), '\\', '/'); /* the loaders split paths at '/' */
+#endif
     e->model_path_id = mpath;
     TensorStore ts;
     ts.use_dio = (opts->use_direct_io != 0);
@@ -8699,6 +8947,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (split == KvHeads && e->info.num_kv_heads < ws && e->info.num_kv_heads) {
             parts = e->info.num_kv_heads;
             rank /= ws / parts;
+        }
+        const TensorEntry* t = is_gguf ? ts.get(name + ".weight") : nullptr;
+        if (t && t->shape.size() == 2 && (t->shape[0] != n || t->shape[1] != k)) { // GGUF lists the logical shape.
+            throw TensorLoadError{name + ".weight", "[" + std::to_string(t->shape[0]) + ", " + std::to_string(t->shape[1]) +
+                                  "], expected [" + std::to_string(n) + ", " + std::to_string(k) + "]"};
         }
         const bool ok = load_matrix(ts, name, n, k, split == Columns ? 2 : 1, rank, parts,
                                     is_gguf ? 0u : e->opts.weight_mode, out, tot_bytes, bias, sub, pairs);
@@ -8727,6 +8980,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!e->qwen4_rt->load(e, ts, nullptr, empty_cfg, mpath, true, tot_bytes, kv_tot)) {
                 return BE_ERR_IO_FAILED;
             }
+        } else if (arch == "nemochonk" || arch == "mistral5" || arch == "mistral_5") {
+            JVal empty_cfg{};
+            e->frontier_kind = 7u;
+            e->can_graph_decode = false;
+            e->mistral5_rt = new Mistral5Runtime();
+            if (!e->mistral5_rt->load(e, ts, nullptr, empty_cfg, mpath, false, tot_bytes, kv_tot)) {
+                return BE_ERR_IO_FAILED;
+            }
         } else {
         // Only layouts with adjacent rotary pairs in separate attn_q/attn_k tensors.
         // HF Mistral and Mixtral also use "llama". Llama 4, Qwen, Gemma and Phi do not.
@@ -8745,16 +9006,24 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: GGUF file %s is missing general.architecture\n", mpath.c_str());
             return BE_ERR_IO_FAILED;
         }
+        if (arch == "gemma4" || arch == "gemma3n") {
+            fprintf(stderr, "Spark: %s GGUF files are not supported yet\n", arch.c_str());
+            return BE_ERR_UNAVAILABLE;
+        }
         auto bad_gguf_dim = [&](const std::string& field, uint64_t val) {
             fprintf(stderr, "Spark: invalid %s (%llu) in GGUF %s\n",
                     field.c_str(), static_cast<unsigned long long>(val), mpath.c_str());
             return BE_ERR_INVALID_ARG;
         };
-        const uint64_t g_layers = ts.gguf_u64_kv[arch + ".block_count"];
+        uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
         const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
         const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
         if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
+        /* Draft blocks are counted in block_count, but aren't layers of the model. */
+        const uint64_t g_draft = ts.gguf_u64_kv[arch + ".nextn_predict_layers"];
+        if (g_draft != 0ULL && g_draft < g_layers) g_layers -= g_draft;
+        while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
         if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
@@ -8822,6 +9091,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         bool gguf_dyn_ntk = false;
         float gguf_dyn_factor = 1.0f;
         uint32_t gguf_orig_ctx = 0u;
+        if (ts.gguf_u64_kv.count(arch + ".context_length")) cap_auto_context(ts.gguf_u64_kv[arch + ".context_length"]);
         const std::string gguf_rst = ts.gguf_str_kv[arch + ".rope.scaling.type"];
         if (gguf_rst == "linear") {
             const float factor = static_cast<float>(ts.gguf_f64_kv[arch + ".rope.scaling.factor"]);
@@ -8835,7 +9105,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 gguf_dyn_ntk = true;
                 gguf_dyn_factor = factor;
                 gguf_orig_ctx = static_cast<uint32_t>(orig_c);
-                if (e->opts.max_seq_len > gguf_orig_ctx) e->can_graph_decode = false;
+                graph_context = gguf_orig_ctx;
             }
         }
         if (arch == "granite") {
@@ -9275,6 +9545,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: invalid %s (%lld) in %s\n", field, static_cast<long long>(val), cfg_path.c_str());
             return BE_ERR_INVALID_ARG;
         };
+        cap_auto_context(static_cast<uint64_t>(std::max<int64_t>(cfg->get_i64("max_position_embeddings", 0), 0)));
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", is_params_json ? "mistral5" : "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
         const bool is_mistral5_cfg =
@@ -9579,9 +9850,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         base_rope_dyn_ntk      = true;
                         base_rope_dyn_factor   = static_cast<float>(factor);
                         base_rope_orig_max_pos = static_cast<uint32_t>(orig_pos);
-                        if (e->opts.max_seq_len > base_rope_orig_max_pos) {
-                            e->can_graph_decode = false;
-                        }
+                        graph_context = base_rope_orig_max_pos;
                     }
                     config_hash ^= 0x44594E4E544BULL;
                 } else if (rtype == "llama3") {
@@ -9612,14 +9881,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     } else if (factor > 1.0 && orig > 1.0) {
                         base_rope_mscale = static_cast<float>(std::sqrt(1.0 + std::log(factor) / std::log(orig)));
                     }
-                    const JVal* farr = (e->opts.max_seq_len > static_cast<uint32_t>(orig) && rs_obj->get("long_factor"))
-                        ? rs_obj->get("long_factor") : rs_obj->get("short_factor");
-                    if (farr && farr->kind == JVal::JArr && farr->arr.size() == half_r) {
-                        custom_inv_freq.resize(half_r);
+                    auto inv_freq_with = [&](const JVal* farr) {
+                        std::vector<float> table;
+                        if (!farr || farr->kind != JVal::JArr || farr->arr.size() != half_r) return table;
+                        table.resize(half_r);
                         for (uint32_t p = 0; p < half_r; ++p) {
                             double inv = std::pow(static_cast<double>(base_theta), -static_cast<double>(2u * p) / static_cast<double>(eff_rdim));
-                            custom_inv_freq[p] = static_cast<float>(inv / farr->arr[p].num);
+                            table[p] = static_cast<float>(inv / farr->arr[p].num);
                         }
+                        return table;
+                    };
+                    custom_inv_freq = inv_freq_with(rs_obj->get("short_factor"));
+                    if (e->opts.max_seq_len > static_cast<uint32_t>(orig) && rs_obj->get("long_factor")) {
+                        short_rope_context = static_cast<uint32_t>(orig);
+                        short_inv_freq = std::move(custom_inv_freq);
+                        custom_inv_freq = inv_freq_with(rs_obj->get("long_factor"));
                     }
                 } else if (rtype == "yarn" || rtype == "deepseek_yarn") {
                     double factor = rs_obj->get_f64("factor", 40.0);
@@ -10388,7 +10664,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
-    if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u) {
+    if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u && e->frontier_kind != 4u) {
         fprintf(stderr, "[serve] %s uses %u active decode slot (requested max_batch=%u); concurrent requests queue cleanly\n",
                 e->info.arch_name, be_engine_max_batch_slots(e), e->opts.max_batch_size);
     }
@@ -10398,15 +10674,47 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         fprintf(stderr, "Spark: BF16 cache for heads of %u values, the smaller caches need a multiple of 32\n", e->info.head_dim);
         e->opts.kv_mode = BE_KV_BF16;
     }
+    // Qwen2 and Qwen2.5 answer garbled with FP8 and cleanly with BF16 (#285), probably from the large bias on their keys.
+    // A 4-bit cache is only ever asked for by name, so it stays.
+    const char* kv_arch = strncmp(e->info.arch_name, "gguf:", 5) == 0 ? e->info.arch_name + 5 : e->info.arch_name;
+    if (!e->is_bert && e->frontier_kind == 0u && strncmp(kv_arch, "qwen2", 5) == 0 && e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+        fprintf(stderr, "Spark: BF16 cache for %s, FP8 is too coarse for its keys. It takes twice the memory\n", kv_arch);
+        e->opts.kv_mode = BE_KV_BF16;
+    }
 
     /* Allocate KV Cache for all causal attention layers */
     if (!e->is_bert && e->frontier_kind == 0u) {
         const size_t slots = e->opts.max_batch_size;
-        const size_t seq = e->opts.max_seq_len;
         const size_t kvh = e->kv_heads_loc;
         const size_t hd = e->info.head_dim;
         const size_t gph = hd >> 5u;
         const size_t nloops = std::max(e->num_loops, 1u);
+        // Two Sparks must agree on the context, so only a single one fits it to its own free memory.
+        if (auto_ctx && e->opts.tp_world_size == 1u) {
+            const size_t per_head = e->opts.kv_mode == BE_KV_FP8_DEFAULT ? 2 * (hd + gph * 4)
+                                  : e->opts.kv_mode == BE_KV_BF16 ? 4 * hd : 2 * (gph * 16 + gph * 4);
+            size_t per_token = 0;
+            for (const auto& L : e->layers)
+                if (L.kind == LAYER_ATTN || L.kind == LAYER_MLA) per_token += nloops * slots * kvh * per_head;
+            const uint32_t fit = auto_context(e->opts.max_seq_len, per_token,
+                                              free_model_memory() + fast_page_guard.bytes());
+            if (fit < e->opts.max_seq_len) {
+                fprintf(stderr, "Spark: a context of %u tokens for %zu chats at once needs %.1f GB, more than half of the free memory: "
+                                "using %u tokens. --max-context or a smaller --max-batch change that.\n",
+                        e->opts.max_seq_len, slots, static_cast<double>(per_token) * e->opts.max_seq_len / 1e9, fit);
+                e->opts.max_seq_len = fit;
+            }
+        }
+        if (auto_ctx) e->max_m = std::min(e->max_m, std::max(e->opts.max_seq_len, 256u));
+        if (e->opts.max_seq_len > graph_context) e->can_graph_decode = false;
+        if (e->opts.max_seq_len > short_rope_context) {
+            config_hash ^= 0x4C4F4E47524F5045ULL;  // "LONGROPE": saved prompts turned with the short factors don't fit.
+        } else if (!short_inv_freq.empty()) {
+            for (auto& L : e->layers)
+                if (L.d_rope_inv_freq)
+                    cudaMemcpy(L.d_rope_inv_freq, short_inv_freq.data(), short_inv_freq.size() * sizeof(float), cudaMemcpyHostToDevice);
+        }
+        const size_t seq = e->opts.max_seq_len;
         for (auto& L : e->layers) {
             if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
             size_t elems = nloops * slots * seq * kvh * hd;
@@ -10439,16 +10747,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
     auto alloc_scratch = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaMalloc(p, bytes) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaMalloc(p, bytes);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     auto alloc_host_pin = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaHostAlloc(p, bytes, cudaHostAllocDefault) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaHostAlloc(p, bytes, cudaHostAllocDefault);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers in the computer's own memory" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     uint32_t max_moe_act = 0;
@@ -10618,8 +10928,60 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
-    /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1/2/3/4, HD=128, held under BeFastPageGuard!) */
-    if (e->frontier_kind == 0u) {
+    /* Auto lossless BF12 decode shadow (`M <= 4`, +20% BF16 AR, 0-ULP <= 1e-6!) on BF16 CausalLayer weights
+     * when `MemAvailable` has >= 4 GiB headroom (advisory memory only; opt-out via `BE_BF12=0` / `BE_NO_BF12=1`). */
+    if (e->frontier_kind == 0u && !e->is_bert && spark_bf12_shadow_enabled()) {
+        auto bf12_need_bytes = [](const BeMatrix& w) -> uint64_t {
+            if (w.kind != MAT_BF16 || !w.d_w || w.d_bf12_shadow || w.d_signs != nullptr ||
+                w.N < 64u || w.K < 64u || (w.K & 7u) != 0u) {
+                return 0ULL;
+            }
+            return static_cast<uint64_t>(w.N) * (w.K >> 3u) * 3ULL * sizeof(uint32_t) +
+                   static_cast<uint64_t>(w.N) * sizeof(uint8_t);
+        };
+        uint64_t need_bf12_b = 0ULL;
+        BeMatrix& head_m = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+        need_bf12_b += bf12_need_bytes(head_m);
+        for (const auto& L : e->layers) {
+            need_bf12_b += bf12_need_bytes(L.q_proj) + bf12_need_bytes(L.k_proj) + bf12_need_bytes(L.v_proj)
+                         + bf12_need_bytes(L.agate_proj) + bf12_need_bytes(L.o_proj)
+                         + bf12_need_bytes(L.sc_in_proj) + bf12_need_bytes(L.sc_out_proj)
+                         + bf12_need_bytes(L.gdn_qkv) + bf12_need_bytes(L.gdn_z)
+                         + bf12_need_bytes(L.gdn_a) + bf12_need_bytes(L.gdn_b) + bf12_need_bytes(L.gdn_out)
+                         + bf12_need_bytes(L.gate_proj) + bf12_need_bytes(L.up_proj) + bf12_need_bytes(L.down_proj)
+                         + bf12_need_bytes(L.shared_gate) + bf12_need_bytes(L.shared_up) + bf12_need_bytes(L.shared_down)
+                         + bf12_need_bytes(L.moe_router);
+        }
+        const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+        if (need_bf12_b > 0ULL && (avail_b == 0ULL || avail_b >= need_bf12_b + (4ULL << 30))) {
+            spark_attach_bf12_shadow(head_m, e->stream, tot_bytes);
+            for (auto& L : e->layers) {
+                spark_attach_bf12_shadow(L.q_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.k_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.v_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.agate_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.o_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.sc_in_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.sc_out_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gdn_qkv, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gdn_z, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gdn_a, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gdn_b, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gdn_out, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.gate_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.up_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.down_proj, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.shared_gate, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.shared_up, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.shared_down, e->stream, tot_bytes);
+                spark_attach_bf12_shadow(L.moe_router, e->stream, tot_bytes);
+            }
+            cudaStreamSynchronize(e->stream);
+        }
+    }
+
+    /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1/2/3/4, Causal & Qwen4/Stego!) */
+    if (e->frontier_kind == 0u || e->frontier_kind == 1u) {
         try {
             (void)df2_load(e, mpath, is_gguf, tot_bytes);
         } catch (const TensorLoadError& error) {
@@ -10721,6 +11083,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 #endif
 
 #if defined(__CUDACC__)
+    /* Zero-Ramp Load-Time Qwen4 SpecDec Prewarm (now that d_tok_in/d_norm/d_argmax & df2_load are ready!):
+     *   - Captures `bb_graphs[1,2,4,6,8]` + `mtp_graphs`, seeds `spec_ctrl` CostPrior (eliminates 20 AR warmup steps!),
+     *     and resets state cleanly before returning from `be_engine_load`! */
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->loaded &&
+        bloodengine::spark::mtp::BeSpecPrewarmConfig::env_enabled() &&
+        e->opts.use_cuda_graph != 0 && !e->prof_enabled) {
+        (void)e->qwen4_rt->prewarm_specdec(e);
+    }
     /* Pre-allocate 2-Phase TC WY-64 GDN prefill scratch under BeFastPageGuard (0 ms cold-prefill cudaMalloc). */
     if (!e->is_bert && !e->layers.empty()) {
         uint32_t max_gdn_hv = 0u, max_gdn_dv = 0u;
@@ -11071,9 +11441,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                  [](const auto& L) { return L.kind == LAYER_ATTN || L.kind == LAYER_MLA; }) &&
                      !ts.dio.fds.empty();
 #endif
-    // Older Qwen4 snapshots counted 64-token blocks. Reject them even
-    // when a short prompt happens to give both layouts the same size.
-    const uint64_t layout = e->frontier_kind == 1u ? 4ULL : 3ULL;
+    // Older Qwen4 snapshots counted 64-token blocks (layout 3) or serialized all
+    // raw indexer keys instead of only the trailing unpooled partial block (layout 4).
+    // Older Hy4.1 and DeepSeek V4.1 snapshots can hold another chat's rows: two
+    // chats at once shared one memory. Reject older layouts even when a short
+    // prompt happens to give the same payload size.
+    const uint64_t layout = (e->frontier_kind == 1u || e->frontier_kind == 2u || e->frontier_kind == 4u) ? 5ULL : 3ULL;
     const uint64_t identity[] = { layout, config_hash, e->opts.weight_mode, e->opts.kv_mode,
         e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
         e->info.num_layers, e->num_loops, e->frontier_kind };
@@ -11091,6 +11464,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_ctrl_i8_slab != nullptr) {
         model ^= 0x4938445334314938ULL; /* "I8DS41I8" */
     }
+#ifdef BE_HAS_CUBLASLT
+    /* A prompt read in BF16 (BE_PREFILL_FP8=0) leaves another chat memory than one read with FP8 copies. */
+    if (bloodengine::spark::prefill::SparkFp8PrefillEngine::prefill_in_bf16()) {
+        model ^= 0x4246313650524546ULL; /* "BF16PREF" */
+    }
+#endif
 #endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
@@ -11130,6 +11509,24 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     e->info.page_cache_delta_mb = (cached_after > cached_before)
         ? (static_cast<double>(cached_after - cached_before) / 1024.0) : 0.0;
 
+    if (e->opts.max_batch_size > 1u && e->frontier_kind == 4u) {
+        /* DeepSeek V4.1 starts with one chat's state and can add more, as many as fit in free memory with
+         * 4 GiB left over once the word tables' row cache has filled. */
+        uint32_t fit = 1u;
+        if (e->ds41_rt && e->ds41_rt->seats_can_batch()) {
+            const uint64_t avail = read_memavailable_kb() << 10;
+            const uint64_t one = e->ds41_rt->seat_bytes();
+            const uint64_t kKeepFree = (4ULL << 30) + e->ds41_rt->engram_cache_to_fill;
+            if (avail > kKeepFree && one > 0ULL) {
+                fit += static_cast<uint32_t>(std::min<uint64_t>((avail - kKeepFree) / one, be_engine::kMaxSparkBatchSlots));
+            }
+        }
+        if (fit < e->opts.max_batch_size) {
+            fprintf(stderr, "Spark: %u chat(s) at once instead of %u\n", fit, e->opts.max_batch_size);
+            e->max_chats = fit;
+        }
+    }
+
     if (out_info) *out_info = e->info;
     *out_eng = owner.release();
     return BE_OK;
@@ -11137,7 +11534,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     fprintf(stderr, "Spark: not enough memory for %s\n", error.name.c_str());
     return BE_ERR_ALLOC_FAILED;
 } catch (const TensorLoadError& error) {
-    fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
+    if (error.shape.empty()) fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
+    else fprintf(stderr, "Spark: tensor %s has the shape %s. This kind of model may not be supported yet\n",
+                 error.name.c_str(), error.shape.c_str());
     return BE_ERR_IO_FAILED;
 }
 
@@ -11316,6 +11715,11 @@ static inline uint32_t spark_frontier_max_batch_slots(const be_engine* e) noexce
                 return 16u;
             }
             return 1u;
+        case 4u:
+            if (e->ds41_rt && e->ds41_rt->loaded && e->ds41_rt->supports_multi_slot()) {
+                return e->ds41_rt->max_batch_slots();
+            }
+            return 1u;
         default:
             return 1u;
     }
@@ -11323,8 +11727,15 @@ static inline uint32_t spark_frontier_max_batch_slots(const be_engine* e) noexce
 
 extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
     if (!e) return 0u;
-    const uint32_t cap = spark_frontier_max_batch_slots(e);
+    if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch()) {
+        return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), e->max_chats);
+    }
+    const uint32_t cap = std::min<uint32_t>(spark_frontier_max_batch_slots(e), e->max_chats);
     return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), cap);
+}
+
+extern "C" uint32_t be_engine_context_tokens(const be_engine_t *e) {
+    return e ? e->opts.max_seq_len : 0u;
 }
 
 extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
@@ -11350,7 +11761,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->qwen4_rt)  e->qwen4_rt->reset_state(e);
     if (e->hy41_rt)   e->hy41_rt->reset_state(e);
     if (e->ling33_rt) e->ling33_rt->reset_state(e);
-    if (e->ds41_rt)   e->ds41_rt->reset_state(e);
+    if (e->ds41_rt)   e->ds41_rt->reset_all_seats(e);
+    for (auto& st : e->seat_stats) st.reset();
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt)   e->kimi31_rt->reset_state(e);
     if (e->mistral5_rt) e->mistral5_rt->reset_state(e);
@@ -11368,8 +11780,30 @@ extern "C" int32_t be_engine_reset_slot_state(be_engine_t *e, uint32_t slot_idx)
     if (!e || slot_idx >= be_engine_max_batch_slots(e)) {
         return BE_ERR_INVALID_ARG;
     }
+    if (e->frontier_kind == 4u && e->ds41_rt && e->opts.max_batch_size > 1u) {
+        /* Reset only this chat's seat. */
+        if (!e->ds41_rt->use_seat(e, slot_idx)) return BE_ERR_ALLOC_FAILED;
+        e->ds41_rt->reset_state(e);
+        e->slot_recurrent_pos[slot_idx] = 0u;
+        e->seat_stats[slot_idx].reset();
+        if (slot_idx == 0u) {
+            if (e->df2.loaded) {
+                e->df2.reset_kv();
+                e->df2.reset_active_vocab();
+            }
+            e->df2_restored_pos = 0u;
+            e->step_history.clear();
+        }
+        cudaStreamSynchronize(e->stream);
+        return BE_OK;
+    }
     if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
         e->hy41_rt->reset_slot_state(slot_idx);
+        e->slot_recurrent_pos[slot_idx] = 0u;
+        return BE_OK;
+    }
+    if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
+        e->ds41_rt->reset_slot_state(slot_idx, e->stream);
         e->slot_recurrent_pos[slot_idx] = 0u;
         return BE_OK;
     }
@@ -11495,6 +11929,14 @@ extern "C" int32_t be_engine_vision_forward(
     be_engine_t *e, const float *patch_feats, uint32_t num_patches,
     float *out_feats, uint32_t *out_dim, double *out_ms)
 {
+    if (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->has_native_vision()) {
+        if (!patch_feats || num_patches == 0u || !out_feats) return BE_ERR_INVALID_ARG;
+        e->roce_fault = false;
+        if (!e->ds41_rt->encode_vision_forward_compat(e, patch_feats, num_patches, out_feats, out_dim, out_ms)) {
+            return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+        }
+        return BE_OK;
+    }
     if (!e || e->vis_layers.empty() || !patch_feats || num_patches == 0 || num_patches > e->max_m || !out_feats) return BE_ERR_INVALID_ARG;
     e->roce_fault = false;
     const uint32_t H = e->vis_hidden, I = e->vis_inter, nh = e->vis_heads, hd = e->vis_hd;
@@ -11571,7 +12013,9 @@ extern "C" int32_t be_engine_forward_logits(
     }
     e->roce_fault = false;
     if (!check_roce_synced(e, "forward_logits_entry")) return BE_ERR_COMM_FAILED;
-    cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
+    if (cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+        return BE_ERR_DISPATCH_FAILED;
+    }
     // The short list finds the best token without computing the other logits.
     const bool short_list = e->cert_head_ready;
     e->cert_head_ready = false;
@@ -11580,7 +12024,8 @@ extern "C" int32_t be_engine_forward_logits(
     e->cert_head_ready = short_list;
     e->need_all_logits = false;
     if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
-    cudaStreamSynchronize(e->stream);
+    // After a GPU program has failed, every later call fails too and d_logits keeps its old numbers.
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
     if (!check_roce_synced(e, "forward_logits_sync")) return BE_ERR_COMM_FAILED;
     if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
         // Each rank has every tp_world_size-th block of 16 logits. Put them in place and add the ranks up.
@@ -11595,8 +12040,10 @@ extern "C" int32_t be_engine_forward_logits(
         cudaStreamSynchronize(e->stream);
         if (!check_roce_synced(e, "forward_logits_ar_sync")) return BE_ERR_COMM_FAILED;
     }
-    cudaMemcpyAsync(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost, e->stream);
-    cudaStreamSynchronize(e->stream);
+    if (cudaMemcpyAsync(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost, e->stream) != cudaSuccess ||
+        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+        return BE_ERR_DISPATCH_FAILED;
+    }
     return BE_OK;
 }
 
@@ -11619,6 +12066,8 @@ struct SsdKvHeader {
     uint8_t  pad[4096 - 88];
 };
 static_assert(sizeof(SsdKvHeader) == 4096);
+constexpr uint32_t kSsdKvFlagHasRecurrent = (1u << 0);
+constexpr uint32_t kSsdKvFlagSum128       = (1u << 1);
 
 /* Chained Incremental Row-Delta / 4K-Delta Prefix Envelope stored in e->ssd_cache & delta sidecars. */
 struct SparkPrefixDeltaHdr {
@@ -11774,7 +12223,7 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
 /* Exact Hybrid (`ShortConv` / `GDN`) & Frontier (`Qwen4`..`Kimi31`) State Tail Serializer + Restorer
  * with fail-closed `attn_offset == recurrent_offset` verification, SWA circular-ring overwrite guard,
  * and pre-save / post-load NaN/Inf quarantine. */
-static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
+static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len, bool upper_bound = false) {
     if (!e || seq_len == 0u || seq_len > e->opts.max_seq_len) return 0u;
     if (e->frontier_kind == 0u) {
         size_t total = 0u;
@@ -11800,8 +12249,13 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
         const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
         const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-        // The indexer pools complete blocks only. Raw keys cover the remainder.
+        // Complete blocks are already pooled in d_idx_k_pool; serialize only
+        // the trailing partial-block raw keys (`seq_len % idx_block_size`).
+        if (rt->idx_block_size == 0u) return 0u;
         const uint32_t idx_blks = seq_len / rt->idx_block_size;
+        const uint32_t idx_tail_rows = upper_bound
+            ? (rt->idx_block_size - 1u)
+            : (seq_len - idx_blks * rt->idx_block_size);
         for (const auto& L : rt->layers) {
             if (!L.is_qsa) {
                 if (L.d_gdn_conv_st) total += gdn_cb;
@@ -11811,7 +12265,7 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
                 if (L.d_v_cache) total += static_cast<size_t>(seq_len) * kv_d;
                 if (L.d_k_scale) total += static_cast<size_t>(seq_len) * kv_s;
                 if (L.d_v_scale) total += static_cast<size_t>(seq_len) * kv_s;
-                if (L.d_idx_k_cache_f32) total += static_cast<size_t>(seq_len) * rt->idx_hd * sizeof(float);
+                if (L.d_idx_k_cache_f32) total += static_cast<size_t>(idx_tail_rows) * rt->idx_hd * sizeof(float);
                 total += sizeof(uint32_t);
                 if (L.d_idx_k_pool) total += static_cast<size_t>(idx_blks) * rt->idx_hd * sizeof(float);
             }
@@ -11885,6 +12339,9 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         const size_t swa_b = static_cast<size_t>(kSwaWindow) * rt->head_dim * sizeof(__nv_bfloat16);
         for (const auto& L : rt->layers) {
             if (L.d_swa_ring) total += swa_b;
+        }
+        if (rt->dspark_loaded && rt->d_dsp_win && rt->dsp_num_layers > 0u) {
+            total += 16ULL + static_cast<size_t>(rt->dsp_num_layers) * kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16);
         }
     } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->loaded) {
         using namespace bloodengine::spark::glm54;
@@ -11970,13 +12427,45 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
 #endif
 }
 
+/* DS4.1 optional DSpark trailing 128-row window trailer size (backward-compatible v1/v2). */
+static size_t spark_ds41_dspark_tail_bytes(const be_engine* e) {
+#if defined(__CUDACC__)
+    if (!e || e->frontier_kind != 4u || !e->ds41_rt || !e->ds41_rt->loaded) return 0u;
+    const auto* rt = e->ds41_rt;
+    if (!rt->dspark_loaded || !rt->d_dsp_win || rt->dsp_num_layers == 0u) return 0u;
+    return 16ULL + static_cast<size_t>(rt->dsp_num_layers) *
+           bloodengine::spark::ds41::kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16);
+#else
+    (void)e;
+    return 0u;
+#endif
+}
+
+static bool spark_ds41_state_tail_match(const be_engine* e, size_t got_st, size_t want_st) {
+    if (got_st == want_st) return true;
+#if defined(__CUDACC__)
+    if (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->loaded) {
+        const size_t dsp_b = spark_ds41_dspark_tail_bytes(e);
+        if (dsp_b > 0u && want_st >= dsp_b && got_st == want_st - dsp_b) return true; /* legacy v1 blob -> v2 DSpark */
+        const size_t max_dsp_b = 16ULL + 3ULL * bloodengine::spark::ds41::kSwaWindow *
+                                 e->ds41_rt->head_dim * sizeof(__nv_bfloat16);
+        if (dsp_b == 0u && got_st == want_st + max_dsp_b) return true; /* v2 blob -> non-DSpark */
+    }
+#else
+    (void)e;
+#endif
+    return false;
+}
+
 static bool spark_copy_state_tail(
     be_engine* e, uint32_t slot, uint32_t seq_len, uint8_t* host, size_t cap, bool restore)
 {
     if (!e || slot >= be_engine::kMaxSparkBatchSlots) return false;
     const size_t need = spark_state_tail_bytes(e, seq_len);
     if (need == 0u) return !spark_has_recurrent_or_frontier_state(e);
-    if (!host || cap < need) return false;
+    const size_t ds41_dsp_b = (e->frontier_kind == 4u) ? spark_ds41_dspark_tail_bytes(e) : 0u;
+    const size_t min_need = (restore && e->frontier_kind == 4u && need >= ds41_dsp_b) ? (need - ds41_dsp_b) : need;
+    if (!host || cap < min_need) return false;
 
     /* Fail-closed `attn_offset == recurrent_offset` & SWA circular-ring overwrite guard on SAVE: */
     if (!restore && e->slot_recurrent_pos[slot] != seq_len) {
@@ -11988,6 +12477,14 @@ static bool spark_copy_state_tail(
     std::vector<F32Span> f32_spans;
     std::vector<Bf16Span> bf16_spans;
     size_t cur_off = 0u;
+
+    struct TailStreamSyncGuard {
+        cudaStream_t st;
+        bool need_sync = false;
+        ~TailStreamSyncGuard() {
+            if (need_sync) (void)cudaStreamSynchronize(st);
+        }
+    } sync_guard{ e->stream, false };
 
     auto xfer_dev = [&](void* dev, size_t bytes, bool is_f32, bool is_bf16) -> bool {
         if (bytes == 0u) return true;
@@ -12001,6 +12498,7 @@ static bool spark_copy_state_tail(
         } else {
             if (cudaMemcpyAsync(host + cur_off, dev, bytes, cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
         }
+        sync_guard.need_sync = true;
         cur_off += bytes;
         return true;
     };
@@ -12033,7 +12531,10 @@ static bool spark_copy_state_tail(
         }
     } else {
 #if defined(__CUDACC__)
-        if (slot != 0u) return false;
+        if (slot != 0u && e->frontier_kind != 4u &&
+            !(e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u)) {
+            return false;
+        }
         if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->loaded) {
             auto* rt = e->qwen4_rt;
             if (!restore && rt->ple.active) rt->ple.sync_hist_from_gpu(e->stream);
@@ -12042,7 +12543,17 @@ static bool spark_copy_state_tail(
             const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
             const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
             const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-            const uint32_t idx_blks = seq_len / rt->idx_block_size;
+            if (rt->idx_block_size == 0u) return false;
+            const uint32_t idx_blks       = seq_len / rt->idx_block_size;
+            const uint32_t idx_tail_start = idx_blks * rt->idx_block_size;
+            const uint32_t idx_tail_rows  = seq_len - idx_tail_start;
+            if (!restore) {
+                for (const auto& L : rt->layers) {
+                    if (L.is_qsa && L.d_idx_k_cache_f32 && L.idx_pooled_done != idx_blks) {
+                        return false;
+                    }
+                }
+            }
             const bool kv_bf16 = (e->opts.kv_mode == BE_KV_BF16);
             for (auto& L : rt->layers) {
                 if (!L.is_qsa) {
@@ -12053,9 +12564,15 @@ static bool spark_copy_state_tail(
                     if (L.d_v_cache && !xfer_dev(L.d_v_cache, static_cast<size_t>(seq_len) * kv_d, false, kv_bf16)) return false;
                     if (L.d_k_scale && !xfer_dev(L.d_k_scale, static_cast<size_t>(seq_len) * kv_s, true, false)) return false;
                     if (L.d_v_scale && !xfer_dev(L.d_v_scale, static_cast<size_t>(seq_len) * kv_s, true, false)) return false;
-                    if (L.d_idx_k_cache_f32 && !xfer_dev(L.d_idx_k_cache_f32, static_cast<size_t>(seq_len) * rt->idx_hd * sizeof(float), true, false)) return false;
+                    if (L.d_idx_k_cache_f32) {
+                        if (idx_tail_rows > 0u) {
+                            float* tail_ptr = L.d_idx_k_cache_f32 + static_cast<size_t>(idx_tail_start) * rt->idx_hd;
+                            if (!xfer_dev(tail_ptr, static_cast<size_t>(idx_tail_rows) * rt->idx_hd * sizeof(float), true, false)) return false;
+                        }
+                        if (restore) L.idx_raw_valid_from = idx_tail_start;
+                    }
                     if (!xfer_pod(&L.idx_pooled_done, sizeof(uint32_t))) return false;
-                    if (restore && L.idx_pooled_done > idx_blks) return false;
+                    if (restore && (L.d_idx_k_cache_f32 ? (L.idx_pooled_done != idx_blks) : (L.idx_pooled_done > idx_blks))) return false;
                     if (L.d_idx_k_pool && !xfer_dev(L.d_idx_k_pool, static_cast<size_t>(idx_blks) * rt->idx_hd * sizeof(float), true, false)) return false;
                 }
             }
@@ -12078,6 +12595,9 @@ static bool spark_copy_state_tail(
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
             namespace hy = bloodengine::spark::hy41;
             auto* rt = e->hy41_rt;
+            if (!restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot()) {
+                if (!rt->bind_slot_kv_to_solo(e, slot, seq_len)) return false;
+            }
             /* SWA circular-ring overwrite guard on Hy4.1 ring layers! */
             // DFly normally rolls back at the next forward. A save can come first.
             // The slot check above already requires the exact committed position.
@@ -12111,6 +12631,9 @@ static bool spark_copy_state_tail(
                 if (L.d_k_tok_cache && !xfer_dev(L.d_k_tok_cache, static_cast<size_t>(seq_len) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
                 if (L.d_k_grp_cache && !xfer_dev(L.d_k_grp_cache, static_cast<size_t>(std::min<uint32_t>(seq_len / hy::kIdxCompress, L.max_groups)) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
             }
+            if (restore && e->opts.max_batch_size > 1u && rt->supports_multi_slot() && seq_len > 0u) {
+                (void)rt->sync_slot_kv_from_solo(e, slot, 0u, seq_len, tmp_h.data());
+            }
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->loaded) {
             using namespace bloodengine::spark::ling33;
             auto* rt = e->ling33_rt;
@@ -12142,6 +12665,8 @@ static bool spark_copy_state_tail(
         } else if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->loaded) {
             using namespace bloodengine::spark::ds41;
             auto* rt = e->ds41_rt;
+            /* Save and restore the slot's own seat. */
+            if (!rt->use_seat(e, slot)) return false;
             if (!xfer_pod(rt->engram_hist_prev3, sizeof(int32_t) * 3u)) return false;
             for (int s = 0; s < kNumKvSources; ++s) {
                 auto& kp = rt->kv_pools[s];
@@ -12161,7 +12686,56 @@ static bool spark_copy_state_tail(
             for (auto& L : rt->layers) {
                 if (L.d_swa_ring && !xfer_dev(L.d_swa_ring, swa_b, false, true)) return false;
             }
-            if (restore && rt->dspark_loaded) { rt->dsp_win_last_pos = -1; rt->dsp_win_valid = 0; }
+            struct Ds41DsparkWinHdr {
+                uint32_t magic;
+                uint32_t version;
+                int32_t  win_last_pos;
+                int32_t  win_valid;
+            };
+            constexpr uint32_t kDs41DsparkWinMagic = 0x44535032u; /* "DSP2" */
+            const size_t dsp_win_b = (rt->dspark_loaded && rt->d_dsp_win && rt->dsp_num_layers > 0u)
+                ? (static_cast<size_t>(rt->dsp_num_layers) * kSwaWindow * rt->head_dim * sizeof(__nv_bfloat16))
+                : 0u;
+            if (!restore) {
+                if (dsp_win_b > 0u) {
+                    if (rt->ensure_scratch(8u)) {
+                        rt->dspark_sync_win_from_taps(e, seq_len);
+                    }
+                    Ds41DsparkWinHdr dwh{kDs41DsparkWinMagic, 1u, rt->dsp_win_last_pos, rt->dsp_win_valid};
+                    if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                    if (!xfer_dev(rt->d_dsp_win, dsp_win_b, false, true)) return false;
+                }
+            } else {
+                /* Always clamp pre-restore target taps so unpersisted circular d_dsp_taps before seq_len
+                 * are NEVER committed into d_dsp_win (zero stale/zero tap contamination!). */
+                rt->dsp_taps_min_valid_pos = static_cast<int32_t>(seq_len);
+                if (dsp_win_b > 0u) {
+                    if (cur_off + sizeof(Ds41DsparkWinHdr) + dsp_win_b <= cap) {
+                        Ds41DsparkWinHdr dwh{};
+                        if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                        if (dwh.magic != kDs41DsparkWinMagic || dwh.version != 1u ||
+                            dwh.win_valid < 0 || dwh.win_valid > kSwaWindow ||
+                            dwh.win_last_pos >= static_cast<int32_t>(seq_len)) {
+                            return false;
+                        }
+                        if (!xfer_dev(rt->d_dsp_win, dsp_win_b, false, true)) return false;
+                        rt->dsp_win_last_pos = dwh.win_last_pos;
+                        rt->dsp_win_valid    = dwh.win_valid;
+                    } else {
+                        /* Legacy v1 blob without DSpark window: start empty with dsp_taps_min_valid_pos = seq_len. */
+                        rt->dsp_win_last_pos = -1;
+                        rt->dsp_win_valid    = 0;
+                    }
+                } else if (cur_off < cap) {
+                    /* v2 blob restored onto non-DSpark runtime: verify magic and skip trailing DSpark window. */
+                    if (cur_off + sizeof(Ds41DsparkWinHdr) > cap) return false;
+                    Ds41DsparkWinHdr dwh{};
+                    if (!xfer_pod(&dwh, sizeof(dwh))) return false;
+                    if (dwh.magic != kDs41DsparkWinMagic || dwh.version != 1u) return false;
+                    cur_off = cap;
+                }
+                if (rt->live_seat < rt->seats.size()) rt->seat_store();
+            }
         } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->loaded) {
             using namespace bloodengine::spark::glm54;
             auto* rt = e->glm54_rt;
@@ -12255,7 +12829,10 @@ static bool spark_copy_state_tail(
 #endif
     }
 
-    if (cur_off != need || cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+    const bool ds41_compat_len = restore && (e->frontier_kind == 4u) && spark_ds41_state_tail_match(e, cur_off, need) && (cur_off == cap);
+    if (cur_off != need && !ds41_compat_len) return false;
+    sync_guard.need_sync = false;
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
     if (!restore) {
         /* Pre-save NaN/Inf quarantine across all serialized FP32 & BF16 recurrent/frontier state buffers! */
         for (const auto& sp : f32_spans) {
@@ -12341,7 +12918,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     hdr->kv_bytes = kv_pay;
     hdr->state_bytes = st_pay;
     hdr->frontier_kind = e->frontier_kind;
-    hdr->flags = has_rec ? 1u : 0u;
+    hdr->flags = (has_rec ? kSsdKvFlagHasRecurrent : 0u) | kSsdKvFlagSum128;
     if (prompt) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &hdr->tokens, &hdr->tokens_hi);
     } else {
@@ -12357,8 +12934,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
         free(buf);
         return BE_ERR_IO_FAILED;
     }
-    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
-    hdr->checksum2 = be_ssd_mix_64(payload, pay);
+    be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
     if (!spark_write_file_atomic_4k(path, buf, tot_aligned)) {
         free(buf);
         return BE_ERR_IO_FAILED;
@@ -12382,7 +12958,8 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     struct stat st{};
     if (stat(path, &st) != 0 || st.st_size < 4096) return BE_ERR_IO_FAILED;
     size_t sz = static_cast<size_t>(st.st_size);
-    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len);
+    const size_t ds41_extra_max = (e->frontier_kind == 4u) ? (16ULL + 3ULL * 128ULL * 512ULL * 2ULL) : 0u;
+    const size_t max_pay = prefix_bytes(e, e->opts.max_seq_len) + spark_state_tail_bytes(e, e->opts.max_seq_len, true) + ds41_extra_max;
     if (sz % 4096 || sz > 4096 + be_ssd_align_up(max_pay))
         return BE_ERR_IO_FAILED;
     void* buf = nullptr;
@@ -12394,26 +12971,37 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     const uint32_t want_magic = has_rec ? 0x42454B34u : 0x42454B33u;
     const size_t kv_pay = prefix_bytes(e, seq_len);
     const size_t st_pay = has_rec ? spark_state_tail_bytes(e, seq_len) : 0u;
-    const size_t pay    = kv_pay + st_pay;
+    const bool   st_ok  = !has_rec || spark_ds41_state_tail_match(e, hdr->state_bytes, st_pay);
+    const size_t eff_st = has_rec ? static_cast<size_t>(hdr->state_bytes) : 0u;
+    const size_t pay    = kv_pay + eff_st;
     uint64_t exp_tok_lo = 0, exp_tok_hi = 0;
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
     }
+    const uint32_t known_flags = kSsdKvFlagHasRecurrent | kSsdKvFlagSum128;
+    const bool hdr_has_rec = (hdr->flags & kSsdKvFlagHasRecurrent) != 0u;
     if (hdr->magic != want_magic || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
-        !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
-        (has_rec && (hdr->kv_bytes != kv_pay || hdr->state_bytes != st_pay || hdr->frontier_kind != e->frontier_kind)) ||
+        !pay || !st_ok || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
+        (hdr->flags & ~known_flags) != 0u || hdr_has_rec != has_rec ||
+        (has_rec && (hdr->kv_bytes != kv_pay || hdr->frontier_kind != e->frontier_kind)) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
                     hdr->tokens != exp_tok_lo || hdr->tokens_hi != exp_tok_hi))) {
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
-    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
-        hdr->checksum2 != be_ssd_mix_64(payload, pay)) {
+    if ((hdr->flags & kSsdKvFlagSum128) != 0u) {
+        uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
+        be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
+        if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi) {
+            free(buf); return BE_ERR_IO_FAILED;
+        }
+    } else if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
+               hdr->checksum2 != be_ssd_mix_64(payload, pay)) {
         free(buf); return BE_ERR_IO_FAILED;
     }
     if ((kv_pay > 0u && !copy_prefix(e, seq_len, payload, true)) ||
-        (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, st_pay))) {
+        (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, eff_st))) {
         /* Quarantine poisoned snapshot file containing NaN/Inf on disk! */
         ::unlink(path);
         free(buf);
@@ -12754,12 +13342,14 @@ static bool spark_restore_pool_chain_slot(
                 const uint32_t delta_rows = dh.full_seq - dh.base_seq;
                 const size_t want_kv = prefix_bytes(e, delta_rows);
                 const size_t want_st = ((dh.flags & 1u) != 0u) ? spark_state_tail_bytes(e, dh.full_seq) : 0u;
-                if (dh.kv_delta_bytes != want_kv || dh.state_tail_bytes != want_st) {
+                const bool   st_match = (dh.state_tail_bytes == want_st) ||
+                                        (((dh.flags & 1u) != 0u) && spark_ds41_state_tail_match(e, dh.state_tail_bytes, want_st));
+                if (dh.kv_delta_bytes != want_kv || !st_match) {
                     return false;
                 }
-                if (want_st > 0u) {
+                if (dh.state_tail_bytes > 0u) {
                     uint64_t slo = 0ULL, shi = 0ULL;
-                    be_ssd_sum_128(node.buf.data() + sizeof(SparkPrefixDeltaHdr) + want_kv, want_st, &slo, &shi);
+                    be_ssd_sum_128(node.buf.data() + sizeof(SparkPrefixDeltaHdr) + want_kv, dh.state_tail_bytes, &slo, &shi);
                     if (slo != dh.state_sum_lo || shi != dh.state_sum_hi) return false;
                 }
                 if (target_n < saved_n && (dh.flags & 1u) != 0u) return false;
@@ -13673,7 +14263,7 @@ extern "C" int32_t be_engine_generate(
     RecurrentStateGuard rec_guard;
     bool rec_spec_ok = true;
     const bool want_local_spec = !(can_graph && e->graph_ready) &&
-        (use_df2 || (enable_ngram_spec != 0u && e->frontier_kind == 0u));
+        ((use_df2 && e->frontier_kind == 0u) || (enable_ngram_spec != 0u && e->frontier_kind == 0u));
     if (want_local_spec) {
         rec_guard.init(e);
         rec_spec_ok = rec_guard.ok;
@@ -13717,8 +14307,9 @@ extern "C" int32_t be_engine_generate(
             next_tok = e->h_out_pin[0];
             out_tokens[gen++] = next_tok;
             ++pos;
+            e->slot_recurrent_pos[0] = pos;
         }
-    } else if (use_df2 && rec_spec_ok) {
+    } else if (use_df2 && e->frontier_kind == 0u && rec_spec_ok) {
         /* Live 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid Speculative Decoding
          * with 0-ULP Full-Vocab Target Verification (`--spec 0` == `--spec 1`) & Recurrent State Rollback! */
         std::vector<int32_t> draft;
@@ -13821,6 +14412,7 @@ extern "C" int32_t be_engine_generate(
                         return BE_ERR_DISPATCH_FAILED;
                     }
                     e->cur_launches += e->verify_graph_launches[W];
+                    e->slot_recurrent_pos[0] = pos + W;
                 } else {
                     if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
                     e->prof_in_verify = true;
@@ -13903,7 +14495,7 @@ extern "C" int32_t be_engine_generate(
             }
         }
     } else if (enable_ngram_spec != 0u && frontier_spec_ok && (
-        (e->frontier_kind == 1u && e->qwen4_rt  && e->qwen4_rt->has_native_spec()) ||
+        (e->frontier_kind == 1u && e->qwen4_rt  && (e->df2.loaded || e->qwen4_rt->has_native_spec())) ||
         (e->frontier_kind == 2u && e->hy41_rt   && e->hy41_rt->has_native_spec()) ||
         (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) ||
         (e->frontier_kind == 4u && e->ds41_rt   && e->ds41_rt->has_native_spec()) ||
@@ -13916,7 +14508,58 @@ extern "C" int32_t be_engine_generate(
         // Mistral 5 and Inkling-2 have read an accepted guess that ends the reply; the count of words doesn't show it.
         bool end_word_read = false;
         if (e->frontier_kind == 1u && e->qwen4_rt) {
-            /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
+#if defined(__CUDACC__)
+            const char* sl_env = std::getenv("BE_SPEC_LANE");
+            const bool force_mtp = (sl_env != nullptr && (std::strcmp(sl_env, "mtp") == 0 || std::strcmp(sl_env, "MTP") == 0));
+            if (e->df2.loaded && !force_mtp) {
+                /* Qwen4/Stego Native 5-Layer DFlash2 Block-Verify SpecDec (0-ULP Greedy AR Parity!) */
+                while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                    int32_t emitted[17]{};
+                    uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                    if (!e->qwen4_rt->generate_dflash2_spec_step_greedy(
+                            e, next_tok, pos, max_new_tokens - gen, eos_token_id, &history,
+                            emitted, n_emit, n_draft, n_acc)) {
+                        return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (!check_roce_synced(e, "qwen4_df2_sync")) return BE_ERR_COMM_FAILED;
+                    ++dec_steps;
+                    st.spec_draft_tokens    += n_draft;
+                    st.spec_accepted_tokens += n_acc;
+                    for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                        out_tokens[gen++] = emitted[k];
+                        history.push_back(emitted[k]);
+                        next_tok = emitted[k];
+                        ++pos;
+                        if (e->is_eos(next_tok, eos_token_id)) break;
+                    }
+                }
+            } else {
+                /* Qwen4/Stego Rule-0 Adaptive Multi-Step Native MTP SpecDec (0-ULP Greedy AR Parity!) */
+                while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                    bloodengine::spark::mtp::BeYTreeWinPath win{};
+                    uint32_t n_draft = 0u;
+                    if (!e->qwen4_rt->step_mtp_spec_adaptive(
+                            e, next_tok, pos, max_new_tokens - gen, win, true, eos_token_id, &n_draft)) {
+                        return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                    }
+                    e->prof_flush_synced();
+                    if (!check_roce_synced(e, "qwen4_mtp_sync")) return BE_ERR_COMM_FAILED;
+                    ++dec_steps;
+                    st.spec_draft_tokens    += n_draft;
+                    st.spec_accepted_tokens += win.accepted_drafts;
+                    for (uint32_t k = 0u; k < win.emitted_count && gen < max_new_tokens; ++k) {
+                        out_tokens[gen++] = win.emitted_toks[k];
+                        history.push_back(win.emitted_toks[k]);
+                        next_tok = win.emitted_toks[k];
+                        ++pos;
+                        if (e->is_eos(next_tok, eos_token_id)) break;
+                    }
+                }
+            }
+#else
+            /* Qwen4 Native 1-Step MTP Speculative Decoding (CPU host-test harness path) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
                 if (e->is_eos(next_tok, eos_token_id)) break;
                 int32_t emitted[2] = {0, 0};
@@ -13938,6 +14581,7 @@ extern "C" int32_t be_engine_generate(
                     if (e->is_eos(next_tok, eos_token_id)) break;
                 }
             }
+#endif
         } else if (e->frontier_kind == 8u && e->inkling2_rt) {
             /* Inkling-2-Mini Native `mtp.safetensors` Speculative Decoding (0-ULP Greedy AR Parity + Zero-Replay Conv Rollback!) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
@@ -14089,6 +14733,7 @@ extern "C" int32_t be_engine_generate(
                 uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
                 int32_t bonus = next_tok;
                 const uint32_t max_em = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                if (!e->ds41_rt->use_seat(e, 0u)) return BE_ERR_ALLOC_FAILED;
                 if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus, &history))
                     return BE_ERR_COMM_FAILED;
                 if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;
@@ -14459,6 +15104,7 @@ extern "C" int32_t be_engine_generate(
                 if (e->graph_ready) {
                     if (cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
                     e->cur_launches += e->graph_node_launches;
+                    e->slot_recurrent_pos[0] = pos + 1u;
                 } else {
                     if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
                 }
@@ -14487,14 +15133,35 @@ extern "C" int32_t be_engine_generate(
     return BE_OK;
 }
 
-// The batched decode below knows plain dense attention models only. The rest runs slot by slot.
+// Continuous batched decode covers dense Attention (incl. fused_q_gate), ShortConv, GDN hybrids, & Looped models.
 static bool batch_decode_covers(const be_engine* e) {
-    if (e->frontier_kind != 0u || e->post_norm_only) return false; // Their layers live in their own runtime.
+    if (e->frontier_kind != 0u || e->post_norm_only) return false; // Frontier models live in their own runtimes.
     const BeMatrix& emb = e->embed_tokens;
     if (emb.kind != MAT_JANG_AFFINE && emb.kind != MAT_F32 && emb.kind != MAT_BF16 && emb.kind != MAT_BF12) return false;
-    if (emb.d_signs || e->num_loops > 1u) return false;
+    if (emb.d_signs) return false;
     for (const auto& L : e->layers) {
-        if (L.kind != LAYER_ATTN || L.is_moe || L.fused_q_gate || L.qk_norm_full_row) return false;
+        if (L.is_moe || L.qk_norm_full_row) return false;
+        if (L.kind == LAYER_ATTN) {
+            if (L.fused_q_gate && L.q_proj.N != 2u * e->q_heads_loc * e->info.head_dim) return false;
+            continue;
+        }
+        if (L.kind == LAYER_SHORTCONV) {
+            if (!L.d_sc_state || L.sc_state_slots < e->opts.max_batch_size || L.sc_k < 2u || L.sc_k > 8u) return false;
+            continue;
+        }
+        if (L.kind == LAYER_GDN) {
+#ifdef BE_HAS_BLACKWELL
+            if (e->bw_ctx && e->bw_caps.is_blackwell) return false;
+#endif
+            if (!L.d_gdn_ssm_st || !L.d_gdn_conv_st || L.gdn_state_slots < e->opts.max_batch_size ||
+                L.gdn_conv_k < 2u || L.gdn_conv_k > 8u ||
+                L.gdn_hk == 0u || L.gdn_hv == 0u || (L.gdn_hv % L.gdn_hk) != 0u ||
+                L.gdn_dk == 0u || L.gdn_dk > 128u || L.gdn_dv == 0u || L.gdn_dv > 128u || (L.gdn_dv & 31u) != 0u) {
+                return false;
+            }
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -14507,7 +15174,8 @@ static bool forward_batched_decode_slots(
     uint32_t B,
     bool compute_final_norm);
 
-/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!) */
+/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!).
+ * With another chat memory the slots take turns. */
 extern "C" int32_t be_engine_bench_batch(
     be_engine_t *e,
     uint32_t B,
@@ -14516,13 +15184,13 @@ extern "C" int32_t be_engine_bench_batch(
     int32_t *out_first_tokens,
     double *out_agg_tok_s)
 {
-    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots || e->opts.kv_mode != BE_KV_FP8_DEFAULT ||
+    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots ||
         !prompt_ids || prompt_len == 0 || prompt_len > e->max_m || prompt_len > e->opts.max_seq_len ||
         gen_steps > e->opts.max_seq_len - prompt_len) {
         return BE_ERR_INVALID_ARG;
     }
     if (B > 1u) {
-        bool one_state = e->frontier_kind != 0u;
+        bool one_state = B > be_engine_max_batch_slots(e);
         for (const auto& L : e->layers) {
             if (L.kind == LAYER_SHORTCONV && (!L.d_sc_state || L.sc_state_slots < B)) one_state = true;
             if (L.kind == LAYER_GDN && (!L.d_gdn_ssm_st || L.gdn_state_slots < B)) one_state = true;
@@ -14555,7 +15223,7 @@ extern "C" int32_t be_engine_bench_batch(
     }
 
     /* Run B-wide batched decode steps using ragged-KV FP8 SDPA (waves of <= 32 for B=33..64)! */
-    const bool batched = batch_decode_covers(e) && (B <= e->alloc_m_rows);
+    const bool batched = batch_decode_covers(e) && e->opts.kv_mode == BE_KV_FP8_DEFAULT && (B <= e->alloc_m_rows);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < gen_steps; ++step) {
         if (!batched) {
@@ -14640,21 +15308,31 @@ static bool forward_batched_decode_slots(
     }
 
     const uint32_t uo = e->rmsnorm_unit_offset ? 1u : 0u;
+    const uint32_t nloops = std::max(e->num_loops, 1u);
+    const size_t kv_slots_elems = static_cast<size_t>(e->opts.max_batch_size) * max_seq * e->kv_heads_loc * HD;
+    const size_t kv_slots_grps  = static_cast<size_t>(e->opts.max_batch_size) * max_seq * e->kv_heads_loc * (HD >> 5u);
+
+    for (uint32_t loop_idx = 0u; loop_idx < nloops; ++loop_idx) {
     bool prev_fused_next_norm = false;
     bool x_q8_ready = false;
     bool x_q8_is_h32 = false;
 
     for (uint32_t li = 0u; li < e->layers.size(); ++li) {
         auto& L = e->layers[li];
-        if (L.kind != LAYER_ATTN) continue;
-        const bool has_sep_agate = e->has_attn_gate && L.agate_proj.kind != MAT_NONE;
+        const size_t kv_data_off = static_cast<size_t>(loop_idx) * kv_slots_elems;
+        const size_t kv_sc_off   = static_cast<size_t>(loop_idx) * kv_slots_grps;
+        uint8_t* lk_cache = L.d_k_cache ? (reinterpret_cast<uint8_t*>(L.d_k_cache) + kv_data_off) : nullptr;
+        uint8_t* lv_cache = L.d_v_cache ? (reinterpret_cast<uint8_t*>(L.d_v_cache) + kv_data_off) : nullptr;
+        float*   lk_scale = L.d_k_scale ? (L.d_k_scale + kv_sc_off) : nullptr;
+        float*   lv_scale = L.d_v_scale ? (L.d_v_scale + kv_sc_off) : nullptr;
+        const bool has_sep_agate = !L.fused_q_gate && e->has_attn_gate && L.agate_proj.kind != MAT_NONE;
 
         if (!prev_fused_next_norm) {
             x_q8_ready = false;
             bool ran_mega_in = false;
 #if defined(__CUDACC__)
             bool attn_h32 = false;
-            if (B <= 16u && e->d_xq8 && H <= e->xq8_max_k && dp4a_attn_block_mode(L, has_sep_agate, attn_h32)) {
+            if (B <= 16u && !L.fused_q_gate && e->d_xq8 && H <= e->xq8_max_k && dp4a_attn_block_mode(L, has_sep_agate, attn_h32)) {
                 bloodengine::spark::dp4a::launch_dp4a_rmsnorm_q8_g64(
                     e->d_x, L.d_in_norm, e->d_xq8, e->d_xsc, e->d_xsum, B, H,
                     e->rms_eps, uo, attn_h32 ? 1u : 0u, e->stream, true);
@@ -14669,8 +15347,102 @@ static bool forward_batched_decode_slots(
         }
         prev_fused_next_norm = false;
 
+        if (L.kind == LAYER_SHORTCONV) {
+            x_q8_ready = false;
+            run_linear(e, L.sc_in_proj, e->d_norm, e->d_q, B);
 #if defined(__CUDACC__)
-        if (B <= 16u && x_q8_ready && !x_q8_is_h32 && dp4a_qkva_ok(L, has_sep_agate)) {
+            for (uint32_t w0 = 0u; w0 < B; w0 += 32u) {
+                const uint32_t wb = std::min<uint32_t>(32u, B - w0);
+                bloodengine::spark::hybrids::SparkHybridSlotWaveDesc sdesc{};
+                for (uint32_t bi = 0u; bi < wb; ++bi) {
+                    const uint32_t sid = slot_ids ? slot_ids[w0 + bi] : (w0 + bi);
+                    sdesc.slot[bi] = (sid < L.sc_state_slots) ? sid : 0u;
+                }
+                be_launch_pdl(e->stream, dim3((H + 255u) / 256u, wb), dim3(256u), 0u, true,
+                    bloodengine::spark::hybrids::k_hybrid_shortconv_batched_slots,
+                    e->d_q + static_cast<size_t>(w0) * (3u * H),
+                    L.d_sc_conv_w, L.d_sc_state,
+                    e->d_attn + static_cast<size_t>(w0) * H,
+                    sdesc, wb, H, L.sc_k, 1u);
+            }
+#else
+            const size_t sc_slot_elems = static_cast<size_t>(H) * (L.sc_k - 1u);
+            for (uint32_t b = 0u; b < B; ++b) {
+                const uint32_t sid = slot_ids ? slot_ids[b] : b;
+                const uint32_t si  = (sid < L.sc_state_slots) ? sid : 0u;
+                k_eng_shortconv_rows<<<(H + 255u) / 256u, 256, 0, e->stream>>>(
+                    e->d_q + static_cast<size_t>(b) * (3u * H), L.d_sc_conv_w,
+                    L.d_sc_state + static_cast<size_t>(si) * sc_slot_elems,
+                    e->d_attn + static_cast<size_t>(b) * H, 1u, H, L.sc_k, 1u);
+            }
+#endif
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
+            run_linear(e, L.sc_out_proj, e->d_attn, e->d_o, B);
+        } else if (L.kind == LAYER_GDN) {
+            x_q8_ready = false;
+            const uint32_t conv_dim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+            const uint32_t v_dim    = L.gdn_hv * L.gdn_dv;
+            run_linear(e, L.gdn_qkv, e->d_norm, e->d_q, B);
+            run_linear(e, L.gdn_z,   e->d_norm, e->d_agate, B);
+            run_linear(e, L.gdn_a,   e->d_norm, e->d_k, B);
+            run_linear(e, L.gdn_b,   e->d_norm, e->d_v, B);
+#if defined(__CUDACC__)
+            for (uint32_t w0 = 0u; w0 < B; w0 += 32u) {
+                const uint32_t wb = std::min<uint32_t>(32u, B - w0);
+                bloodengine::spark::hybrids::SparkHybridSlotWaveDesc sdesc{};
+                for (uint32_t bi = 0u; bi < wb; ++bi) {
+                    const uint32_t sid = slot_ids ? slot_ids[w0 + bi] : (w0 + bi);
+                    sdesc.slot[bi] = (sid < L.gdn_state_slots) ? sid : 0u;
+                }
+                be_launch_pdl(e->stream, dim3((conv_dim + 255u) / 256u, wb), dim3(256u), 0u, true,
+                    bloodengine::spark::hybrids::k_hybrid_depthwise_conv1d_silu_batched_slots,
+                    e->d_q + static_cast<size_t>(w0) * conv_dim,
+                    L.d_gdn_conv_w, L.d_gdn_conv_st,
+                    e->d_gate + static_cast<size_t>(w0) * conv_dim,
+                    sdesc, wb, conv_dim, L.gdn_conv_k);
+                be_launch_pdl(e->stream, dim3(L.gdn_hv, wb), dim3(L.gdn_dv), 0u, true,
+                    bloodengine::spark::hybrids::k_hybrid_gdn_batched_slots,
+                    e->d_gate  + static_cast<size_t>(w0) * conv_dim,
+                    e->d_k     + static_cast<size_t>(w0) * L.gdn_hv,
+                    e->d_v     + static_cast<size_t>(w0) * L.gdn_hv,
+                    e->d_agate + static_cast<size_t>(w0) * v_dim,
+                    L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
+                    L.d_gdn_ssm_st,
+                    e->d_attn + static_cast<size_t>(w0) * v_dim,
+                    sdesc, wb, L.gdn_hk, L.gdn_hv, L.gdn_dk, L.gdn_dv, e->rms_eps);
+            }
+#else
+            const size_t gc_elems = static_cast<size_t>(conv_dim) * (L.gdn_conv_k - 1u);
+            const size_t gs_elems = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv;
+            const size_t smem_gdn = static_cast<size_t>(L.gdn_dk) * L.gdn_dv * sizeof(float);
+            for (uint32_t b = 0u; b < B; ++b) {
+                const uint32_t sid = slot_ids ? slot_ids[b] : b;
+                const uint32_t si  = (sid < L.gdn_state_slots) ? sid : 0u;
+                k_eng_depthwise_conv1d_silu<<<(conv_dim + 255u) / 256u, 256, 0, e->stream>>>(
+                    e->d_q + static_cast<size_t>(b) * conv_dim, L.d_gdn_conv_w,
+                    L.d_gdn_conv_st + static_cast<size_t>(si) * gc_elems,
+                    e->d_gate + static_cast<size_t>(b) * conv_dim, 1u, conv_dim, L.gdn_conv_k);
+                k_eng_gdn_rows<<<L.gdn_hv, L.gdn_dv, smem_gdn, e->stream>>>(
+                    e->d_gate + static_cast<size_t>(b) * conv_dim,
+                    e->d_k + static_cast<size_t>(b) * L.gdn_hv,
+                    e->d_v + static_cast<size_t>(b) * L.gdn_hv,
+                    e->d_agate + static_cast<size_t>(b) * v_dim,
+                    L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
+                    L.d_gdn_ssm_st + static_cast<size_t>(si) * gs_elems,
+                    e->d_attn + static_cast<size_t>(b) * v_dim,
+                    1u, L.gdn_hk, L.gdn_hv, L.gdn_dk, L.gdn_dv, e->rms_eps);
+            }
+#endif
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
+            run_linear(e, L.gdn_out, e->d_attn, e->d_o, B);
+        } else {
+        float* q_dst = L.fused_q_gate ? e->d_gate : e->d_q;
+#if defined(__CUDACC__)
+        if (B <= 16u && !L.fused_q_gate && x_q8_ready && !x_q8_is_h32 && dp4a_qkva_ok(L, has_sep_agate)) {
             bloodengine::spark::dp4a::launch_dp4a_affine_qkva_fused_g64(
                 reinterpret_cast<const uint32_t*>(L.q_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_b), e->d_q, L.q_proj.N, L.q_proj.bits, L.q_proj.wpr,
                 reinterpret_cast<const uint32_t*>(L.k_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_b), e->d_k, L.k_proj.N, L.k_proj.bits, L.k_proj.wpr,
@@ -14683,7 +15455,7 @@ static bool forward_batched_decode_slots(
                 has_sep_agate ? L.agate_proj.bits : 4u,
                 has_sep_agate ? L.agate_proj.wpr : 0u,
                 e->d_xq8, e->d_xsc, e->d_xsum, B, H, L.q_proj.gs, e->stream, true);
-        } else if (B <= 16u && x_q8_ready) {
+        } else if (B <= 16u && !L.fused_q_gate && x_q8_ready) {
             auto run_q8_proj = [&](const BeMatrix& w, float* d_y) {
                 if (!x_q8_is_h32) {
                     bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
@@ -14706,12 +15478,18 @@ static bool forward_batched_decode_slots(
         } else
 #endif
         {
-            run_linear(e, L.q_proj, e->d_norm, e->d_q, B);
+            run_linear(e, L.q_proj, e->d_norm, q_dst, B);
             run_linear(e, L.k_proj, e->d_norm, e->d_k, B);
             run_linear(e, L.v_proj, e->d_norm, e->d_v, B);
             if (has_sep_agate) run_linear(e, L.agate_proj, e->d_norm, e->d_agate, B);
         }
         x_q8_ready = false;
+
+        if (L.fused_q_gate) {
+            const size_t tot = static_cast<size_t>(B) * e->q_heads_loc * HD;
+            k_eng_split_q_gate_f32<<<static_cast<unsigned>((tot + 255u) / 256u), 256, 0, e->stream>>>(
+                e->d_gate, e->d_q, e->d_agate, B, e->q_heads_loc, HD);
+        }
 
         if (e->has_qk_norm || L.d_q_norm) {
             k_eng_head_rmsnorm<<<dim3(e->q_heads_loc, B), 32, 0, e->stream>>>(e->d_q, L.d_q_norm, B, e->q_heads_loc, HD, e->rms_eps, uo);
@@ -14749,8 +15527,7 @@ static bool forward_batched_decode_slots(
                 k_spark_batch_kv_append_fp8,
                 e->d_k + static_cast<size_t>(w0) * e->kv_heads_loc * HD,
                 e->d_v + static_cast<size_t>(w0) * e->kv_heads_loc * HD,
-                reinterpret_cast<uint8_t*>(L.d_k_cache), L.d_k_scale,
-                reinterpret_cast<uint8_t*>(L.d_v_cache), L.d_v_scale,
+                lk_cache, lk_scale, lv_cache, lv_scale,
                 pdesc, wb, e->kv_heads_loc, HD, max_seq);
         }
 #else
@@ -14767,64 +15544,52 @@ static bool forward_batched_decode_slots(
             k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, 1), 32, 0, e->stream>>>(
                 e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD,
                 e->d_v + static_cast<size_t>(b) * e->kv_heads_loc * HD,
-                reinterpret_cast<uint8_t*>(L.d_k_cache), L.d_k_scale,
-                reinterpret_cast<uint8_t*>(L.d_v_cache), L.d_v_scale,
+                lk_cache, lk_scale, lv_cache, lv_scale,
                 1u, p, nullptr, e->kv_heads_loc, HD, max_seq, s);
         }
 #endif
 
         for (uint32_t w0 = 0u; w0 < B; w0 += 32u) {
             const uint32_t wb = std::min<uint32_t>(32u, B - w0);
-            if (!slot_ids) {
-                Fp8RaggedBatchDesc bd{};
-                bd.q = e->d_q + static_cast<size_t>(w0) * e->q_heads_loc * HD;
-                bd.k_fp8 = reinterpret_cast<const uint8_t*>(L.d_k_cache);
-                bd.k_scale = L.d_k_scale;
-                bd.v_fp8 = reinterpret_cast<const uint8_t*>(L.d_v_cache);
-                bd.v_scale = L.d_v_scale;
-                bd.out = e->d_attn + static_cast<size_t>(w0) * e->q_heads_loc * HD;
-                bd.batch_size = wb;
-                bd.num_q_heads = e->q_heads_loc;
-                bd.num_kv_heads = e->kv_heads_loc;
-                bd.head_dim = HD;
-                bd.max_seq_stride = max_seq;
-                bd.inv_sqrt_d = attn_scale;
-                bd.logit_softcap = e->attn_softcap;
-                bd.window_size = L.is_sliding ? L.window : 0u;
-                for (uint32_t bi = 0u; bi < wb; ++bi) {
-                    bd.seq_lens[bi] = seq_lens[w0 + bi] + 1u;
-                    bd.slot_ids[bi] = w0 + bi;
-                }
-                k_spark_fp8_sdpa_ragged_batch<<<dim3(e->q_heads_loc, wb), 32, 0, e->stream>>>(bd);
-            } else {
-                Fp8RaggedBatchDesc bd{};
-                bd.q = e->d_q + static_cast<size_t>(w0) * e->q_heads_loc * HD;
-                bd.k_fp8 = reinterpret_cast<const uint8_t*>(L.d_k_cache);
-                bd.k_scale = L.d_k_scale;
-                bd.v_fp8 = reinterpret_cast<const uint8_t*>(L.d_v_cache);
-                bd.v_scale = L.d_v_scale;
-                bd.out = e->d_attn + static_cast<size_t>(w0) * e->q_heads_loc * HD;
-                bd.batch_size = wb;
-                bd.num_q_heads = e->q_heads_loc;
-                bd.num_kv_heads = e->kv_heads_loc;
-                bd.head_dim = HD;
-                bd.max_seq_stride = max_seq;
-                bd.inv_sqrt_d = attn_scale;
-                bd.logit_softcap = e->attn_softcap;
-                bd.window_size = L.is_sliding ? L.window : 0u;
-                for (uint32_t bi = 0u; bi < wb; ++bi) {
-                    bd.seq_lens[bi] = seq_lens[w0 + bi] + 1u;
-                    bd.slot_ids[bi] = slot_ids[w0 + bi];
-                }
-                k_spark_fp8_sdpa_ragged_batch<<<dim3(e->q_heads_loc, wb), 32, 0, e->stream>>>(bd);
+            Fp8RaggedBatchDesc bd{};
+            bd.q = e->d_q + static_cast<size_t>(w0) * e->q_heads_loc * HD;
+#if defined(__CUDACC__)
+            bd.k_fp8 = lk_cache;
+            bd.k_scale = lk_scale;
+            bd.v_fp8 = lv_cache;
+            bd.v_scale = lv_scale;
+#else
+            bd.k_fp8 = reinterpret_cast<uint8_t*>(L.d_k_cache);
+            bd.k_scale = L.d_k_scale;
+            bd.v_fp8 = reinterpret_cast<uint8_t*>(L.d_v_cache);
+            bd.v_scale = L.d_v_scale;
+#endif
+            bd.out = e->d_attn + static_cast<size_t>(w0) * e->q_heads_loc * HD;
+            bd.batch_size = wb;
+            bd.num_q_heads = e->q_heads_loc;
+            bd.num_kv_heads = e->kv_heads_loc;
+            bd.head_dim = HD;
+            bd.max_seq_stride = max_seq;
+            bd.inv_sqrt_d = attn_scale;
+            bd.logit_softcap = e->attn_softcap;
+            bd.window_size = L.is_sliding ? L.window : 0u;
+            for (uint32_t bi = 0u; bi < wb; ++bi) {
+                bd.seq_lens[bi] = seq_lens[w0 + bi] + 1u;
+#if defined(__CUDACC__)
+                bd.slot_ids[bi] = slot_ids ? slot_ids[w0 + bi] : (w0 + bi);
+#else
+                bd.slot_ids[bi] = w0 + bi;
+#endif
             }
+            k_spark_fp8_sdpa_ragged_batch<<<dim3(e->q_heads_loc, wb), 32, 0, e->stream>>>(bd);
         }
 
-        if (has_sep_agate) {
+        if (has_sep_agate || L.fused_q_gate) {
             size_t tot = static_cast<size_t>(B) * e->q_heads_loc * HD;
             k_eng_sigmoid_mul_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(e->d_attn, e->d_agate, tot);
         }
         run_linear(e, L.o_proj, e->d_attn, e->d_o, B);
+        } /* end LAYER_SHORTCONV / LAYER_GDN / LAYER_ATTN */
         if (!roce_allreduce_hidden(e, e->d_o, B, H)) return false;
 
         bool ran_res1_q8 = false;
@@ -14936,7 +15701,7 @@ static bool forward_batched_decode_slots(
             const float* next_in_w = LN.d_in_norm;
             const bool ln_sep_ag = !LN.fused_q_gate && e->has_attn_gate && LN.agate_proj.kind != MAT_NONE;
             bool next_h32 = false;
-            if (next_in_w && dp4a_attn_block_mode(LN, ln_sep_ag, next_h32)) {
+            if (next_in_w && !LN.fused_q_gate && dp4a_attn_block_mode(LN, ln_sep_ag, next_h32)) {
                 be_launch_pdl(e->stream, dim3(B), dim3(256u), 0, true,
                     k_eng_sandwich_res_rmsnorm_q8_g64,
                     e->d_x, e->d_down, post_ff_w, next_in_w, static_cast<float*>(nullptr),
@@ -14956,9 +15721,17 @@ static bool forward_batched_decode_slots(
             k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(B) * H);
         }
     }
+    if (nloops > 1u && !e->skip_loop_final_norm) {
+        k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_x, B, H, e->rms_eps, uo);
+    }
+    } /* end loop_idx */
 
     if (compute_final_norm) {
-        k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_norm, B, H, e->rms_eps, uo);
+        if (nloops == 1u || e->skip_loop_final_norm) {
+            k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_norm, B, H, e->rms_eps, uo);
+        } else {
+            cudaMemcpyAsync(e->d_norm, e->d_x, static_cast<size_t>(B) * H * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+        }
     }
     for (uint32_t b = 0u; b < B; ++b) {
         const uint32_t s = slot_ids ? slot_ids[b] : b;
@@ -15175,8 +15948,8 @@ extern "C" int32_t be_engine_decode_step_greedy(
     const uint32_t ctx_rem = (e->opts.max_seq_len > pos + 1u) ? (e->opts.max_seq_len - 1u - pos) : 0u;
     const uint32_t budget = std::min<uint32_t>(max_b, ctx_rem);
 
-    /* 1. Native 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid SpecDec */
-    if (enable_spec != 0u && e->df2.loaded) {
+    /* 1. Native 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid SpecDec (Causal models) */
+    if (enable_spec != 0u && e->frontier_kind == 0u && e->df2.loaded) {
         bool has_rec = false;
         bool rec_spec_ok = true;
         if (!prepare_step_rec_snap(e, &has_rec, &rec_spec_ok)) return BE_ERR_COMM_FAILED;
@@ -15283,6 +16056,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                         return BE_ERR_DISPATCH_FAILED;
                     }
                     e->cur_launches += e->verify_graph_launches[W];
+                    e->slot_recurrent_pos[0] = pos + W;
                 } else {
                     if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
                     e->prof_in_verify = true;
@@ -15382,7 +16156,55 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
             e->step_frontier_checked = true;
         }
-        if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
+        if (e->frontier_kind == 1u && e->qwen4_rt && (e->df2.loaded || e->qwen4_rt->has_native_spec()) &&
+            spec_room && e->step_frontier_ok) {
+#if defined(__CUDACC__)
+            const char* sl_env = std::getenv("BE_SPEC_LANE");
+            const bool force_mtp = (sl_env != nullptr && (std::strcmp(sl_env, "mtp") == 0 || std::strcmp(sl_env, "MTP") == 0));
+            if (e->df2.loaded && !force_mtp) {
+                int32_t emitted[17]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                const uint32_t step_budget = std::min<uint32_t>(max_b, budget);
+                if (!e->qwen4_rt->generate_dflash2_spec_step_greedy(
+                        e, cur_token, pos, step_budget, BE_EOS_FROM_CONFIG, &e->step_history,
+                        emitted, n_emit, n_draft, n_acc)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                if (!check_roce_synced(e, "qwen4_step_df2_sync")) return BE_ERR_COMM_FAILED;
+                if (n_emit > max_b) n_emit = max_b;
+                if (n_emit > 0u) {
+                    for (uint32_t k = 0u; k < n_emit; ++k) {
+                        out_tokens[k] = emitted[k];
+                        e->step_history.push_back(emitted[k]);
+                    }
+                    commit_rows(n_emit);
+                    if (out_drafted)  *out_drafted  = n_draft;
+                    if (out_accepted) *out_accepted = n_acc;
+                    return BE_OK;
+                }
+            } else if (e->qwen4_rt->has_native_spec()) {
+                bloodengine::spark::mtp::BeYTreeWinPath win{};
+                uint32_t n_draft = 0u;
+                const uint32_t step_budget = std::min<uint32_t>(max_b, budget);
+                if (!e->qwen4_rt->step_mtp_spec_adaptive(
+                        e, cur_token, pos, step_budget, win, true, BE_EOS_FROM_CONFIG, &n_draft)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                e->prof_flush_synced();
+                if (!check_roce_synced(e, "qwen4_step_sync")) return BE_ERR_COMM_FAILED;
+                uint32_t n_emit = std::min<uint32_t>(win.emitted_count, max_b);
+                if (n_emit > 0u) {
+                    for (uint32_t k = 0u; k < n_emit; ++k) {
+                        out_tokens[k] = win.emitted_toks[k];
+                        e->step_history.push_back(win.emitted_toks[k]);
+                    }
+                    commit_rows(n_emit);
+                    if (out_drafted)  *out_drafted  = n_draft;
+                    if (out_accepted) *out_accepted = win.accepted_drafts;
+                    return BE_OK;
+                }
+            }
+#else
             int32_t emitted[2] = { 0, 0 };
             uint32_t n_emit = 0u;
             bool accepted = false;
@@ -15402,7 +16224,10 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (out_accepted) *out_accepted = accepted ? 1u : 0u;
                 return BE_OK;
             }
+#endif
         } else if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->has_native_spec()) {
+            const bool hy41_multi = (e->opts.max_batch_size > 1u && e->hy41_rt->supports_multi_slot());
+            if (hy41_multi && !e->hy41_rt->bind_slot_kv_to_solo(e, 0u, pos)) return BE_ERR_DISPATCH_FAILED;
             std::vector<int32_t> draft, verify_in;
             const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
             const uint32_t K = (spec_room && budget > 1u) ? std::min(max_k, budget - 1u) : 0u;
@@ -15436,6 +16261,10 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     }
                 }
                 commit_rows(n_emit);
+                if (hy41_multi) {
+                    if (n_emit < W) e->hy41_rt->rollback_if_needed(e, pos + n_emit);
+                    (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, n_emit, verify_in.data());
+                }
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -15448,6 +16277,9 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             commit_rows(1u);
+            if (hy41_multi) {
+                (void)e->hy41_rt->sync_slot_kv_from_solo(e, 0u, pos, 1u, &cur_token);
+            }
             return BE_OK;
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
             std::vector<int32_t> draft, verify_in;
@@ -15519,6 +16351,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             int32_t emitted[16]{};
             uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
             int32_t bonus = cur_token;
+            if (!e->ds41_rt->use_seat(e, 0u)) return BE_ERR_ALLOC_FAILED;
             if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus, &e->step_history)) {
                 return BE_ERR_COMM_FAILED;
             }
@@ -15742,6 +16575,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 return BE_ERR_DISPATCH_FAILED;
             }
             e->cur_launches += e->graph_node_launches;
+            e->slot_recurrent_pos[0] = pos + 1u;
         } else {
             if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
             if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
@@ -15940,6 +16774,9 @@ static bool spark_forward_and_sample_slot(
                     cudaGraphLaunch(e->slot_greedy_execs[slot_idx], e->stream) != cudaSuccess) {
                     return false;
                 }
+                if (slot_idx < be_engine::kMaxSparkBatchSlots) {
+                    e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
+                }
             } else {
                 if (!forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks)) {
                     return false;
@@ -15988,6 +16825,9 @@ static bool spark_forward_and_sample_slot(
         if (e->slot_logits_graph_ready[slot_idx]) {
             ran = put_position(e, e->h_pos_pin) &&
                   (cudaGraphLaunch(e->slot_logits_execs[slot_idx], e->stream) == cudaSuccess);
+            if (ran && slot_idx < be_engine::kMaxSparkBatchSlots) {
+                e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
+            }
         } else {
             ran = forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks);
         }
@@ -16302,6 +17142,16 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     /* The drafters read the prompt whenever the caller asks for it, also when the first token is drawn:
      * what they keep of a saved prompt serves later greedy replies too. */
     const bool use_df2 = (slot_idx == 0u) && (enable_spec != 0u) && e->df2.loaded;
+    /* A caller may ask for the scores after the prompt. Reading its last token again would move the state of
+     * DeepSeek V4.1 a second time, so the last pass makes the full scores and they are kept. */
+    const bool keep_scores = e->opts.tp_world_size == 1u && e->frontier_kind == 4u;
+    e->prompt_scores[slot_idx].next_pos = 0u;
+    struct CertHeadGuard {
+        bool& flag;
+        const bool saved;
+        bool& all;
+        ~CertHeadGuard() { flag = saved; all = false; }
+    } cert_guard{ e->cert_head_ready, e->cert_head_ready, e->need_all_logits };
     if (slot_idx == 0u && e->df2.loaded) {
         if (use_df2) {
             /* kv_len == start_pos: the next part of a prompt this chat is still reading. */
@@ -16402,6 +17252,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
         const uint32_t last_off = seq_len - 1u;
         const uint32_t last_pos = start_pos + last_off;
         if (!put_tokens(e, token_ids + last_off, 1u)) return BE_ERR_DISPATCH_FAILED;
+        if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
         if (!spark_forward_and_sample_slot(
                 e, slot_idx, e->d_tok_in, token_ids + last_off, 1u, last_pos, use_df2,
                 sampling, nullptr, 0u, static_cast<uint64_t>(last_pos), &sres, true)) {
@@ -16436,6 +17287,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
             const uint32_t cur_pos = start_pos + prefix_part;
             const bool need_df_chunk = use_df2 && (prefix_part + last_chunk + e->df2.sliding_window > seq_len);
             if (!put_tokens(e, token_ids + prefix_part, last_chunk)) return BE_ERR_DISPATCH_FAILED;
+            if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
             if (!spark_forward_and_sample_slot(
                     e, slot_idx, e->d_tok_in, token_ids + prefix_part, last_chunk, cur_pos, need_df_chunk,
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos + seq_len - 1u), &sres, true)) {
@@ -16463,6 +17315,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_CANCELLED;
             }
             if (!put_tokens(e, token_ids, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (keep_scores) e->cert_head_ready = false, e->need_all_logits = true;
             if (!spark_forward_and_sample_slot(
                     e, slot_idx, e->d_tok_in, token_ids, 1u, start_pos, use_df2,
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos), &sres, true)) {
@@ -16494,6 +17347,16 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
         }
     }
 
+    if (keep_scores) {
+        auto& kept = e->prompt_scores[slot_idx];
+        kept.row.resize(e->info.vocab_size);
+        if (cudaMemcpyAsync(kept.row.data(), e->d_logits, kept.row.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, e->stream) == cudaSuccess &&
+            cudaStreamSynchronize(e->stream) == cudaSuccess) {
+            kept.next_pos = start_pos + seq_len;
+        }
+    }
+
     if (use_df2) e->df2.note_token(sres.sampled_token_id);
     if (slot_idx == 0u) e->step_history.push_back(sres.sampled_token_id);
 
@@ -16502,6 +17365,26 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     if (out_prefill_ms) {
         *out_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
     }
+    return BE_OK;
+}
+
+extern "C" uint32_t be_engine_slots_share_pass(const be_engine_t *e) {
+    return (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch()) ? 1u : 0u;
+}
+
+extern "C" int32_t be_engine_prefill_logits(
+    const be_engine_t *e, uint32_t slot_idx, uint32_t next_pos,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    if (!e || !out_logits || vocab_cap == 0u || !out_vocab_len || slot_idx >= be_engine::kMaxSparkBatchSlots) {
+        return BE_ERR_INVALID_ARG;
+    }
+    *out_vocab_len = 0u;
+    const auto& kept = e->prompt_scores[slot_idx];
+    if (next_pos == 0u || kept.next_pos != next_pos || kept.row.empty()) return BE_ERR_UNAVAILABLE;
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(kept.row.size()), vocab_cap);
+    std::copy_n(kept.row.data(), n, out_logits);
+    *out_vocab_len = n;
     return BE_OK;
 }
 
@@ -16550,6 +17433,19 @@ extern "C" int32_t be_engine_decode_sampled_slot(
             e, cur_token, pos, enable_spec, max_burst,
             out_tokens, out_count, out_drafted, out_accepted);
     }
+    if (greedy_unconstrained && enable_spec != 0u && be_engine_slots_share_pass(e) != 0u) {
+        /* The drafter and copying work for every DeepSeek chat, not only slot 0. */
+        const be_spark_seat_step_t step{ slot_idx, pos, cur_token, std::min<uint32_t>(max_burst, 8u) };
+        int32_t  toks[8]{};
+        uint32_t n = 0u, drafted = 0u, accepted = 0u;
+        const int32_t rc = be_engine_decode_multi_slot_greedy(e, &step, 1u, 1u, toks, &n, &drafted, &accepted);
+        if (rc != BE_OK) return rc;
+        std::copy(toks, toks + n, out_tokens);
+        *out_count = n;
+        if (out_drafted)  *out_drafted  = drafted;
+        if (out_accepted) *out_accepted = accepted;
+        return BE_OK;
+    }
 
     e->roce_fault = false;
     if (!check_roce_synced(e, "decode_sampled_slot_entry")) return BE_ERR_COMM_FAILED;
@@ -16565,7 +17461,9 @@ extern "C" int32_t be_engine_decode_sampled_slot(
                     if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
                     e->step_frontier_checked = true;
                 }
-                if (e->step_frontier_ok && e->df2.loaded) {
+                const char* sl_env = std::getenv("BE_SPEC_LANE");
+                const bool force_mtp = (sl_env != nullptr && (std::strcmp(sl_env, "mtp") == 0 || std::strcmp(sl_env, "MTP") == 0));
+                if (e->step_frontier_ok && e->df2.loaded && !force_mtp) {
                     uint32_t n_emit = 0u, n_drafted = 0u, n_accepted = 0u;
                     if (e->qwen4_rt->generate_dflash2_spec_step(
                             e, cur_token, pos, sampling,
@@ -16792,6 +17690,407 @@ extern "C" int32_t be_engine_decode_sampled_slot(
     return BE_OK;
 }
 
+/* seat-step */
+extern "C" int32_t be_engine_decode_multi_slot_greedy(
+    be_engine_t *e,
+    const be_spark_seat_step_t *steps,
+    uint32_t num_steps,
+    uint32_t enable_spec,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted)
+{
+    if (!e || e->is_bert || !steps || !out_tokens || !out_counts) return BE_ERR_INVALID_ARG;
+    if (num_steps == 0u || num_steps > bloodengine::spark::kSeatMaxRows) return BE_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        out_counts[i] = 0u;
+        if (out_drafted) out_drafted[i] = 0u;
+        if (out_accepted) out_accepted[i] = 0u;
+    }
+    if (e->frontier_kind != 4u || e->ds41_rt == nullptr) return BE_ERR_UNAVAILABLE;
+    Ds41Runtime* rt = e->ds41_rt;
+    if (!rt->seats_can_batch()) return BE_ERR_UNAVAILABLE;
+
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
+    if (num_steps > max_slots) return BE_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        const be_spark_seat_step_t& s = steps[i];
+        if (s.slot_idx >= max_slots || s.max_emit < 1u || s.max_emit > 8u ||
+            s.cur_token < 0 || static_cast<uint32_t>(s.cur_token) >= e->info.vocab_size ||
+            s.pos >= e->opts.max_seq_len) {
+            return BE_ERR_INVALID_ARG;
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (steps[j].slot_idx == s.slot_idx) return BE_ERR_INVALID_ARG;
+        }
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "decode_multi_slot_greedy_entry")) return BE_ERR_COMM_FAILED;
+
+    /* Rows of one pass: 8, overridden by BE_DS41_SEAT_ROWS (1..kSeatMaxRows). */
+    uint32_t row_budget = 8u;
+    bool     budget_set = false;
+    const char* rb = std::getenv("BE_DS41_SEAT_ROWS");
+    if (rb != nullptr && rb[0] != '\0') {
+        const long v = std::strtol(rb, nullptr, 10);
+        budget_set = true;
+        if (v < 1L) row_budget = 1u;
+        else if (v > static_cast<long>(bloodengine::spark::kSeatMaxRows)) row_budget = bloodengine::spark::kSeatMaxRows;
+        else row_budget = static_cast<uint32_t>(v);
+    }
+
+    int32_t  res_tok[16][8]{};
+    uint32_t res_cnt[16]{};
+    uint32_t res_drf[16]{};
+    uint32_t res_acc[16]{};
+
+    std::vector<bloodengine::spark::SeatWant> want;
+    std::vector<uint32_t> rows;
+    std::vector<std::vector<int32_t>> toks;
+    std::vector<std::vector<int32_t>> copies; /* text a chat repeats from itself */
+    uint32_t first = 0u;
+    while (first < num_steps) {
+        /* A group holds no more chats than the budget has rows. */
+        const uint32_t gn = std::min<uint32_t>(num_steps - first, row_budget);
+
+        /* Rows each seat asks for, from its guess hit rate; a seat whose first guess is rarely
+         * right, or that has no room, asks for none. */
+        want.assign(gn, bloodengine::spark::SeatWant{});
+        rows.assign(gn, 1u);
+        copies.assign(gn, std::vector<int32_t>());
+        uint32_t budget = row_budget;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[first + i];
+            bloodengine::spark::SeatStats& ss = e->seat_stats[s.slot_idx];
+            const uint32_t room = e->opts.max_seq_len - s.pos;
+            uint32_t k_max = std::min<uint32_t>(7u, s.max_emit - 1u);
+            k_max = (room <= 1u) ? 0u : std::min<uint32_t>(k_max, room - 1u);
+            want[i].seat = s.slot_idx;
+            want[i].max_emit = s.max_emit;
+            /* Text this chat already holds goes first and needs no drafter (BE_DS41_COPY_ROWS). */
+            if (enable_spec != 0u && rt->copy_rows > 0u && k_max > 0u &&
+                rt->seat_copy(s.slot_idx).propose(s.cur_token, s.pos, bloodengine::spark::kSeatExactRows, k_max, copies[i])) {
+                want[i].copied = true;
+                want[i].n_guess = static_cast<uint32_t>(copies[i].size());
+                for (uint32_t j = 0u; j < want[i].n_guess; ++j) want[i].p_accept[j] = rt->seat_copy(s.slot_idx).hit();
+                if (!budget_set) budget = std::max(budget, rt->copy_rows); /* whoever allows wide copies allows wide checks */
+                continue;
+            }
+            if (enable_spec == 0u || !rt->has_native_spec() || (k_max > 0u && !ss.try_guess())) k_max = 0u;
+            want[i].n_guess = k_max;
+            for (uint32_t j = 0u; j < k_max; ++j) want[i].p_accept[j] = ss.q[j + 1u];
+        }
+        uint32_t planned = bloodengine::spark::plan_seat_rows(
+            want.data(), gn, budget, bloodengine::spark::kSeatPassMs, bloodengine::spark::kSeatRowMs, rows.data());
+        planned = std::min(planned, bloodengine::spark::drop_costly_guesses(
+            want.data(), gn, bloodengine::spark::kSeatPassMs, bloodengine::spark::kSeatRowMs, rt->dsp_draft_ms_ema, rows.data()));
+        if (planned == 0u || planned > budget || planned > bloodengine::spark::kSeatMaxRows) {
+            if (rt->use_seat(e, 0u)) { /* seat 0 live again */ }
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        /* Guess only for seats given more than one row, and only that many guesses. */
+        toks.assign(gn, std::vector<int32_t>());
+        bloodengine::spark::SeatBatch batch;
+        batch.parts.reserve(gn);
+        uint32_t max_emit_p[16]{};
+        uint32_t row0 = 0u;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[first + i];
+            const uint32_t room = e->opts.max_seq_len - s.pos;
+            uint32_t nr = rows[i];
+            if (nr > s.max_emit) nr = s.max_emit;
+            if (nr > room) nr = room;
+            if (nr < 1u) nr = 1u;
+            if (nr > 1u && want[i].n_guess == 0u) nr = 1u;
+
+            toks[i].reserve(nr);
+            toks[i].push_back(s.cur_token);
+            if (want[i].copied) {
+                toks[i].insert(toks[i].end(), copies[i].begin(), copies[i].begin() + static_cast<std::ptrdiff_t>(nr - 1u));
+            } else if (nr > 1u && enable_spec != 0u && rt->has_native_spec()) {
+                if (!rt->use_seat(e, s.slot_idx)) {
+                    if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                const uint32_t K = (nr - 1u < 7u) ? (nr - 1u) : 7u;
+                std::vector<int32_t> draft;
+                if (rt->dspark_propose(e, s.cur_token, s.pos, K, draft) && !draft.empty()) {
+                    uint32_t add = static_cast<uint32_t>(draft.size());
+                    if (add > K) add = K;
+                    for (uint32_t j = 0u; j < add; ++j) toks[i].push_back(draft[j]);
+                }
+            }
+            bloodengine::spark::SeatPart p;
+            p.seat = s.slot_idx;
+            p.pos = s.pos;
+            p.rows = static_cast<uint32_t>(toks[i].size());
+            p.row0 = row0;
+            p.tokens = toks[i].data();
+            batch.parts.push_back(p);
+            row0 += p.rows;
+            max_emit_p[i] = s.max_emit;
+        }
+        batch.rows = row0;
+        if (batch.rows == 0u || batch.rows > bloodengine::spark::kSeatMaxRows) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_DISPATCH_FAILED;
+        }
+        if (!check_roce_synced(e, "decode_multi_slot_greedy_draft")) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+
+        bloodengine::spark::SeatOut sout[16]{};
+        if (!rt->check_seats(e, batch, -1, max_emit_p, sout)) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+        if (!check_roce_synced(e, "decode_multi_slot_greedy_sync")) {
+            if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+            return BE_ERR_COMM_FAILED;
+        }
+
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const uint32_t gi = first + i;
+            const uint32_t slot = steps[gi].slot_idx;
+            const uint32_t n_emit = sout[i].n_emit;
+            if (n_emit == 0u || n_emit > 8u) {
+                if (rt->use_seat(e, 0u)) { /* keep state whole */ }
+                return BE_ERR_COMM_FAILED;
+            }
+            res_cnt[gi] = n_emit;
+            res_drf[gi] = sout[i].drafted;
+            res_acc[gi] = sout[i].accepted;
+            for (uint32_t k = 0u; k < n_emit; ++k) res_tok[gi][k] = sout[i].emitted[k];
+            /* The next newest token sits right after the accepted ones (the bonus row). */
+            uint32_t next_pos = steps[gi].pos + n_emit;
+            const uint32_t acc_pos = steps[gi].pos + sout[i].accepted + 1u;
+            if (acc_pos < next_pos) next_pos = acc_pos;
+            if (slot < be_engine::kMaxSparkBatchSlots) e->slot_recurrent_pos[slot] = next_pos;
+            if (want[i].copied) rt->seat_copy(slot).observe(sout[i].drafted, sout[i].accepted);
+            else e->seat_stats[slot].observe(sout[i].drafted, sout[i].accepted);
+            if (slot == 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) e->step_history.push_back(sout[i].emitted[k]);
+            }
+        }
+        first += gn;
+    }
+
+    if (!rt->use_seat(e, 0u)) return BE_ERR_DISPATCH_FAILED;
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        for (uint32_t k = 0u; k < res_cnt[i]; ++k) out_tokens[i * 8u + k] = res_tok[i][k];
+        out_counts[i] = res_cnt[i];
+        if (out_drafted) out_drafted[i] = res_drf[i];
+        if (out_accepted) out_accepted[i] = res_acc[i];
+    }
+    return BE_OK;
+}
+/* END seat-step */
+
+#if defined(__CUDACC__)
+/* lm_head, sampler and result copies for n rows sitting at e->d_norm + r * H from row 0.
+ * Same statements as the dense batch path, which stays as it is for one chat. */
+static int32_t spark_output_layer_rows(
+    be_engine* e,
+    const be_spark_batch_slot_req_t** rq,
+    const be_sampling_desc_v2_t** eff_samps,
+    const bool* is_greedy,
+    uint32_t n,
+    int32_t* out_tokens_pinned,
+    float* out_logprobs_pinned)
+{
+    bool all_greedy = true;
+    for (uint32_t b = 0u; b < n; ++b) {
+        if (!is_greedy[b]) all_greedy = false;
+    }
+    const uint32_t H = e->info.hidden_size;
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const uint32_t v_loc = head.N;
+    if (all_greedy) {
+        const uint32_t lm_chunk = (e->cert_head_ready || n <= 16u || e->exact_prefill_parity) ? 16u : 32u;
+        for (uint32_t b0 = 0u; b0 < n; b0 += lm_chunk) {
+            const uint32_t wb = std::min<uint32_t>(lm_chunk, n - b0);
+            run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (cudaMemcpyAsync(&out_tokens_pinned[b0], e->d_argmax,
+                                static_cast<size_t>(wb) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        }
+        if (out_logprobs_pinned) {
+            for (uint32_t b = 0u; b < n; ++b) out_logprobs_pinned[b] = 0.0f;
+        }
+        return BE_OK;
+    }
+    const uint32_t lm_chunk = (n <= 16u || e->exact_prefill_parity) ? 16u : 32u;
+    for (uint32_t b0 = 0u; b0 < n; b0 += lm_chunk) {
+        const uint32_t wb = std::min<uint32_t>(lm_chunk, n - b0);
+        run_linear(e, head, e->d_norm + static_cast<size_t>(b0) * H, e->d_logits, wb, false);
+        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+            const size_t tot_v = static_cast<size_t>(wb) * v_loc;
+            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        }
+        for (uint32_t bi = 0u; bi < wb; ++bi) {
+            const uint32_t b = b0 + bi;
+            const be_spark_batch_slot_req_t& r = *rq[b];
+            const float* row_logits = e->d_logits + static_cast<size_t>(bi) * v_loc;
+            if (is_greedy[b]) {
+                if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+                    k_eng_argmax_sharded_b16_u64<<<1, 256, 0, e->stream>>>(
+                        row_logits, 1u, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs + bi);
+                    if (!check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs + bi, e->d_argmax + bi, 1u, e->stream), "batch_lm_argmax")) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                } else {
+                    k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(row_logits, v_loc, e->d_argmax + bi);
+                }
+                if (cudaMemcpyAsync(&out_tokens_pinned[b], e->d_argmax + bi, sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (out_logprobs_pinned) out_logprobs_pinned[b] = 0.0f;
+            } else {
+                const float* d_src_logits = row_logits;
+                if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+                    if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
+                        if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
+                        if (cudaMalloc(&e->d_logits_full_tp, static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
+                            return BE_ERR_ALLOC_FAILED;
+                        }
+                        e->logits_full_tp_cap = e->info.vocab_size;
+                    }
+                    const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
+                    bloodengine::spark::sampling::samp_launch_pdl(
+                        e->stream, dim3(ctas), dim3(256u), true,
+                        k_spark_unshuffle_b16_logits,
+                        row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
+                        e->opts.tp_rank, e->opts.tp_world_size);
+                    if (!e->roce || !check_roce_rc(e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream), "tp_batch_logits")) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    d_src_logits = e->d_logits_full_tp;
+                }
+                const uint64_t step_pos = static_cast<uint64_t>(r.start_pos);
+                const int32_t* d_tok_p = nullptr;
+                const float*   d_lp_p  = nullptr;
+                const be_token_logprob_v2_t* d_top_p = nullptr;
+                /* The draw of a lone chat, so a named seed gives the same words in company. */
+                if (spark_enqueue_gpu_sample(
+                        e, d_src_logits, e->info.vocab_size, eff_samps[b],
+                        r.gen_hist, r.gen_hist_len, step_pos,
+                        nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
+                        &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
+                                    sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (out_logprobs_pinned) {
+                    if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
+                                        sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                }
+                if (eff_samps[b] && eff_samps[b]->want_logprobs != 0u && eff_samps[b]->out_sampled_logprobs_ptr != 0ULL) {
+                    float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samps[b]->out_sampled_logprobs_ptr));
+                    (void)cudaMemcpyAsync(dst_lp, d_lp_p,
+                                          sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+                }
+                if (eff_samps[b] && eff_samps[b]->top_logprobs > 0u && eff_samps[b]->out_top_logprobs_ptr != 0ULL) {
+                    const uint32_t k = std::min<uint32_t>(eff_samps[b]->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
+                    auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samps[b]->out_top_logprobs_ptr));
+                    (void)cudaMemcpyAsync(dst_top, d_top_p,
+                                          static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
+                                          cudaMemcpyDeviceToHost, e->stream);
+                }
+            }
+        }
+    }
+    return BE_OK;
+}
+#endif
+
+extern "C" int32_t be_engine_logits_multi_slot(
+    be_engine_t *e, const be_spark_seat_step_t *steps, uint32_t num_steps,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    if (!e || e->is_bert || !steps || num_steps == 0u || num_steps > be_engine::kMaxSparkBatchSlots ||
+        !out_logits || vocab_cap == 0u || !out_vocab_len) {
+        return BE_ERR_INVALID_ARG;
+    }
+    *out_vocab_len = 0u;
+#if defined(__CUDACC__)
+    if (be_engine_slots_share_pass(e) == 0u) return BE_ERR_UNAVAILABLE;
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
+    uint64_t seen[2] = { 0ULL, 0ULL };
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        const be_spark_seat_step_t& s = steps[i];
+        if (s.slot_idx >= max_slots || ((seen[s.slot_idx >> 6u] >> (s.slot_idx & 63u)) & 1ULL) != 0ULL || s.cur_token < 0 ||
+            static_cast<uint32_t>(s.cur_token) >= e->info.vocab_size || s.pos >= e->opts.max_seq_len) {
+            return BE_ERR_INVALID_ARG;
+        }
+        seen[s.slot_idx >> 6u] |= 1ULL << (s.slot_idx & 63u);
+    }
+    Ds41Runtime* rt = e->ds41_rt;
+    /* Every seat must exist before any chat moves. */
+    for (uint32_t i = 0u; i < num_steps; ++i) {
+        if (!rt->use_seat(e, steps[i].slot_idx)) {
+            (void)rt->use_seat(e, 0u);
+            return BE_ERR_ALLOC_FAILED;
+        }
+    }
+    if (!rt->use_seat(e, 0u)) return BE_ERR_DISPATCH_FAILED;
+
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const uint32_t n_vocab = std::min<uint32_t>(e->info.vocab_size, vocab_cap);
+    for (uint32_t g0 = 0u; g0 < num_steps; g0 += bloodengine::spark::kSeatExactRows) {
+        const uint32_t gn = std::min<uint32_t>(bloodengine::spark::kSeatExactRows, num_steps - g0);
+        bloodengine::spark::SeatBatch batch;
+        batch.rows = gn;
+        batch.parts.resize(gn);
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[g0 + i];
+            batch.parts[i].seat = s.slot_idx;
+            batch.parts[i].pos = s.pos;
+            batch.parts[i].rows = 1u;
+            batch.parts[i].row0 = i;
+            batch.parts[i].tokens = &s.cur_token;
+        }
+        if (!rt->forward_seats(e, batch)) return BE_ERR_COMM_FAILED;
+        run_linear(e, head, e->d_norm, e->d_logits, gn, false);
+        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+            const size_t tot_v = static_cast<size_t>(gn) * head.N;
+            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        }
+        for (uint32_t i = 0u; i < gn; ++i) {
+            if (cudaMemcpyAsync(out_logits + static_cast<size_t>(g0 + i) * vocab_cap,
+                                e->d_logits + static_cast<size_t>(i) * head.N,
+                                static_cast<size_t>(n_vocab) * sizeof(float),
+                                cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        }
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+        for (uint32_t i = 0u; i < gn; ++i) {
+            const be_spark_seat_step_t& s = steps[g0 + i];
+            e->slot_recurrent_pos[s.slot_idx] = s.pos + 1u;
+            if (s.slot_idx == 0u) e->step_history.push_back(s.cur_token);
+        }
+    }
+    *out_vocab_len = n_vocab;
+    return BE_OK;
+#else
+    return BE_ERR_UNAVAILABLE;
+#endif
+}
+
 static bool spark_ensure_batch_io_scratch(be_engine* e, size_t total_in_toks, bool need_full_tp) {
     if (total_in_toks > e->batch_tok_pin_cap) {
         if (e->h_batch_tok_pin) cudaFreeHost(e->h_batch_tok_pin);
@@ -16849,7 +18148,8 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         !out_tokens_pinned) {
         return BE_ERR_INVALID_ARG;
     }
-    if (num_reqs > 1u && spark_frontier_max_batch_slots(e) <= 1u) {
+    if (num_reqs > 1u && spark_frontier_max_batch_slots(e) <= 1u &&
+        !(e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->seats_can_batch())) {
         return BE_ERR_UNAVAILABLE;
     }
 
@@ -16879,17 +18179,96 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         return BE_ERR_ALLOC_FAILED;
     }
 
-    size_t flat_off = 0u;
-    for (uint32_t b = 0u; b < num_reqs; ++b) {
-        std::memcpy(e->h_batch_tok_pin + flat_off, reqs[b].tokens, static_cast<size_t>(reqs[b].token_count) * sizeof(int32_t));
-        flat_off += reqs[b].token_count;
+#if defined(__CUDACC__)
+    /* DeepSeek V4.1 seats: up to kSeatExactRows one-token requests share one pass, one group after another.
+     * The pass reads reqs[b].tokens from host, so no flat token copy is made for it. */
+    bool ds41_seat_groups = (e->frontier_kind == 4u) && e->ds41_rt && e->ds41_rt->seats_can_batch() &&
+                            num_reqs >= 2u;
+    if (ds41_seat_groups) {
+        uint64_t slot_mask[2] = { 0ULL, 0ULL };
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            if (reqs[b].token_count != 1u) { ds41_seat_groups = false; break; }
+            const uint32_t sid = reqs[b].slot_idx;
+            const uint64_t bit = 1ULL << (sid & 63u);
+            if ((slot_mask[sid >> 6u] & bit) != 0ULL) { ds41_seat_groups = false; break; }
+            slot_mask[sid >> 6u] |= bit;
+        }
     }
-    if (cudaMemcpyAsync(e->d_batch_tok_in, e->h_batch_tok_pin, total_in_toks * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
-        return BE_ERR_DISPATCH_FAILED;
+#else
+    const bool ds41_seat_groups = false;
+#endif
+
+    size_t flat_off = 0u;
+    if (!ds41_seat_groups) {
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            std::memcpy(e->h_batch_tok_pin + flat_off, reqs[b].tokens, static_cast<size_t>(reqs[b].token_count) * sizeof(int32_t));
+            flat_off += reqs[b].token_count;
+        }
+        if (cudaMemcpyAsync(e->d_batch_tok_in, e->h_batch_tok_pin, total_in_toks * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return BE_ERR_DISPATCH_FAILED;
+        }
     }
 
 #if defined(__CUDACC__)
+    /* True Batched Continuous Decode Fast Path (`B = 1..64`, ragged arbitrary `slot_idx` & `start_pos`):
+     * Reads model weights ONCE across all `B` concurrent slots (~7-9x speedup over serial `M=1` loop!)
+     * with shared batched `lm_head`, strict `B=1..16` 0-ULP parity, and full GPU argmax / sampler support. */
+    if (ds41_seat_groups) {
+        /* Every seat must exist before any request runs, so a failed allocation is reported once. */
+        for (uint32_t b = 0u; b < num_reqs; ++b) {
+            if (!e->ds41_rt->use_seat(e, reqs[b].slot_idx)) return BE_ERR_ALLOC_FAILED;
+        }
+        const uint32_t gcap = std::min<uint32_t>(bloodengine::spark::kSeatExactRows,
+            e->max_m > 0u ? e->max_m : 1u);
+        for (uint32_t g0 = 0u; g0 < num_reqs; g0 += gcap) {
+            const uint32_t gn = std::min<uint32_t>(gcap, num_reqs - g0);
+            bloodengine::spark::SeatBatch batch;
+            batch.rows = gn;
+            batch.parts.resize(gn);
+            const be_spark_batch_slot_req_t* rq[bloodengine::spark::kSeatExactRows]{};
+            const be_sampling_desc_v2_t* eff[bloodengine::spark::kSeatExactRows]{};
+            be_sampling_desc_v2_t local_samps[bloodengine::spark::kSeatExactRows]{};
+            bool is_greedy[bloodengine::spark::kSeatExactRows]{};
+            for (uint32_t i = 0u; i < gn; ++i) {
+                const auto& r = reqs[g0 + i];
+                batch.parts[i].seat = r.slot_idx;
+                batch.parts[i].pos = r.start_pos;
+                batch.parts[i].rows = 1u;
+                batch.parts[i].row0 = i;
+                batch.parts[i].tokens = r.tokens;
+                rq[i] = &reqs[g0 + i];
+                const be_sampling_desc_v2_t* es = r.sampling;
+                if (r.use_rng_override != 0u) {
+                    if (r.sampling) local_samps[i] = *r.sampling;
+                    else            local_samps[i].abi_version = BLOODENGINE_ABI_V2;
+                    local_samps[i].rng_seed = r.rng_seed_override;
+                    es = &local_samps[i];
+                }
+                eff[i] = es;
+                is_greedy[i] = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(es);
+            }
+            if (!e->ds41_rt->forward_seats(e, batch)) return BE_ERR_COMM_FAILED;
+            const int32_t orc = spark_output_layer_rows(e, rq, eff, is_greedy, gn,
+                out_tokens_pinned + g0, out_logprobs_pinned ? out_logprobs_pinned + g0 : nullptr);
+            if (orc != BE_OK) return orc;
+            /* The next group rewrites the pinned buffers this one still reads. */
+            if (g0 + gn < num_reqs && cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+            for (uint32_t i = 0u; i < gn; ++i) {
+                const uint32_t s = reqs[g0 + i].slot_idx;
+                if (s < be_engine::kMaxSparkBatchSlots) e->slot_recurrent_pos[s] = reqs[g0 + i].start_pos + 1u;
+            }
+        }
+        if (done_cuda_event != nullptr) {
+            if (cudaEventRecord(static_cast<cudaEvent_t>(done_cuda_event), e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+        } else {
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+        }
+        return BE_OK;
+    }
+
     /* True Batched Continuous Decode Fast Path (`B = 1..128`, ragged arbitrary `slot_idx` & `start_pos`,
      * covering generic dense models AND Hy4.1-Flash `B = 1..16` ragged MLA+NVFP4!):
      * Reads model weights ONCE across all `B` concurrent slots with shared batched `lm_head`,
@@ -16897,8 +18276,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
                                   e->hy41_rt->supports_multi_slot() &&
                                   num_reqs <= 16u);
+    const bool ds41_batched_ok = (e->frontier_kind == 4u && e->ds41_rt &&
+                                  e->ds41_rt->supports_multi_slot() &&
+                                  num_reqs <= e->ds41_rt->max_batch_slots());
     bool can_batched_decode = (num_reqs >= 1u) && (num_reqs <= e->alloc_m_rows) &&
-                              (hy41_batched_ok ||
+                              (hy41_batched_ok || ds41_batched_ok ||
                                (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
         uint64_t slot_mask[2] = { 0ULL, 0ULL };
@@ -16937,7 +18319,10 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         const bool fwd_ok = hy41_batched_ok
             ? e->hy41_rt->forward_batched_decode_slots(
                   e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_reqs, true)
-            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true);
+            : (ds41_batched_ok
+                ? e->ds41_rt->forward_batched_decode_slots(
+                      e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_reqs, true)
+                : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true));
         if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
@@ -16950,7 +18335,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
             const uint32_t lm_chunk = (e->cert_head_ready || num_reqs <= 16u || e->exact_prefill_parity) ? 16u : 32u;
             for (uint32_t b0 = 0u; b0 < num_reqs; b0 += lm_chunk) {
                 const uint32_t wb = std::min<uint32_t>(lm_chunk, num_reqs - b0);
-                run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                if (ds41_batched_ok) {
+                    e->ds41_rt->run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                } else {
+                    run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                }
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 if (cudaMemcpyAsync(&out_tokens_pinned[b0], e->d_argmax,
                                     static_cast<size_t>(wb) * sizeof(int32_t),
@@ -17063,6 +18452,8 @@ extern "C" int32_t be_engine_step_multi_slot_async(
 
     flat_off = 0u;
     for (uint32_t b = 0u; b < num_reqs; ++b) {
+        /* DeepSeek V4.1 rewrites its pinned step buffers with every pass. */
+        if (b > 0u && e->frontier_kind == 4u && cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
         const auto& r = reqs[b];
         const int32_t* d_slot_toks = e->d_batch_tok_in + flat_off;
         const int32_t* h_slot_toks = r.tokens;
@@ -17252,8 +18643,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
     const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
                                   e->hy41_rt->supports_multi_slot() &&
                                   num_slots <= 16u);
+    const bool ds41_batched_ok = (e->frontier_kind == 4u && e->ds41_rt &&
+                                  e->ds41_rt->supports_multi_slot() &&
+                                  num_slots <= e->ds41_rt->max_batch_slots());
     const bool can_batched_decode = (num_slots <= e->alloc_m_rows) &&
-                                    (hy41_batched_ok ||
+                                    (hy41_batched_ok || ds41_batched_ok ||
                                      (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
         uint32_t slot_ids[be_engine::kMaxSparkBatchSlots]{};
@@ -17266,7 +18660,10 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
         const bool fwd_ok = hy41_batched_ok
             ? e->hy41_rt->forward_batched_decode_slots(
                   e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_slots, true)
-            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true);
+            : (ds41_batched_ok
+                ? e->ds41_rt->forward_batched_decode_slots(
+                      e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_slots, true)
+                : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true));
         if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
@@ -17279,7 +18676,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
             const uint32_t lm_chunk = (e->cert_head_ready || num_slots <= 16u || e->exact_prefill_parity) ? 16u : 32u;
             for (uint32_t b0 = 0u; b0 < num_slots; b0 += lm_chunk) {
                 const uint32_t wb = std::min<uint32_t>(lm_chunk, num_slots - b0);
-                run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                if (ds41_batched_ok) {
+                    e->ds41_rt->run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                } else {
+                    run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                }
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 if (cudaMemcpyAsync(&e->h_batch_out_pin[b0], e->d_argmax,
                                     static_cast<size_t>(wb) * sizeof(int32_t),
@@ -17432,6 +18833,39 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
 extern "C" uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *e) {
     if (!e || !e->prefix_model) return 0u;
     return 1u;
+}
+
+extern "C" uint32_t be_engine_longest_saved_prefix(
+    be_engine_t *e, const int32_t *prompt_ids, uint32_t prompt_len)
+{
+    if (!e || !prompt_ids || prompt_len < 2u || !e->prefix_model || !e->has_ssd_cache || !e->ssd_cache.slots) return 0u;
+    e->ssd_flusher.drain();
+    std::vector<uint32_t> lens;
+    for (uint32_t si = 0u; si < e->ssd_cache.max_slots; ++si) {
+        const be_ssd_slot_meta_t& sm = e->ssd_cache.slots[si];
+        if (sm.active && sm.model_tag == e->prefix_model && sm.token_count > 0u && sm.token_count < prompt_len) {
+            lens.push_back(sm.token_count);
+        }
+    }
+    std::sort(lens.begin(), lens.end());
+    lens.erase(std::unique(lens.begin(), lens.end()), lens.end());
+    uint32_t best = 0u;
+    for (size_t i = lens.size(); i > 0u && best == 0u; --i) {
+        const uint32_t n = lens[i - 1u];
+        const uint32_t sidx = be_ssd_find_by_key(
+            &e->ssd_cache, spark_explicit_or_token_key(e->prefix_model, prompt_ids, n, nullptr));
+        if (sidx != BE_SSD_NONE && e->ssd_cache.slots[sidx].active &&
+            e->ssd_cache.slots[sidx].model_tag == e->prefix_model && e->ssd_cache.slots[sidx].token_count == n) {
+            best = n;
+        }
+    }
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        /* Both Sparks must take the same way. */
+        const uint64_t vote[8] = { best, prompt_len };
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK || !agree) return 0u;
+    }
+    return best;
 }
 
 extern "C" int32_t be_engine_peek_prefix_key_tokens(

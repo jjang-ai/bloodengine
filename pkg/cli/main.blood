@@ -12,13 +12,14 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
-/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, and Vulkan devices).
+/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, and the Hexagon NPU).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
     bloodengine.metal.MlxCSys,
     bloodengine.cuda.spark.SparkSys,
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
+    bloodengine.hexagon.HexagonSys,
 } {
     let m = bloodengine.metal.probe_device()
     let mlxc = bloodengine.metal.probe_mlxc()
@@ -74,6 +75,8 @@ pub fn format_discover_report() -> str needs {
         }
         out.push("[4] Vulkan [dev${dev.device_index}]:         FOUND  | ${dev.name} (${what}, Vulkan ${dev.api_major}.${dev.api_minor}, mem=${gib_text(dev.memory_bytes)})\n")
     }
+
+    out.push(bloodengine.hexagon.discover_line(bloodengine.hexagon.probe_device()))
 
     out
 }
@@ -131,8 +134,18 @@ pub fn format_roofline_table() -> str {
     out
 }
 
-/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig.
-pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
+/// Reject config.json files that lack both a model_type and hidden layers
+/// (for example CTranslate2 Whisper configs) so `inspect` does not emit a zeroed plan with exit 0.
+pub fn inspect_config_problem(cfg: bloodengine.core.ModelConfig) -> Option<str> {
+    if cfg.model_type.is_empty() && cfg.num_hidden_layers == 0u32 {
+        return .Some("missing model_type and 0 hidden layers (not a supported model config)")
+    }
+    .None
+}
+
+/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig,
+/// preserving an optional checkpoint identity hint (`_name_or_path` / file path) for family and reasoning detection.
+pub fn format_model_plan(cfg: bloodengine.core.ModelConfig, model_id: str) -> str {
     let single = bloodengine.core.ParallelPlan.single()
     let tp4_dcp4 = bloodengine.core.ParallelPlan {
         tp_size: 4,
@@ -152,16 +165,21 @@ pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
     out.push("KV Plan [Metal]:          ${kv_metal.precision} (${kv_metal.reason})\n")
     out.push("KV Plan [CUDA Spark]:     ${kv_spark.precision} (${kv_spark.reason})\n")
     out.push("KV Plan [CUDA Blackwell]: ${kv_bw.precision} (${kv_bw.reason})\n")
+    out.push("KV Plan [Vulkan]:         FP32 (VulkanDefaultFp32; optional FP16 via BE_VULKAN_KV_FP16=1)\n")
 
     if cfg.is_moe() && cfg.moe_intermediate_size > 0 {
         let sh = bloodengine.cuda.blackwell.plan_h128_moe_sharding(cfg.moe_intermediate_size, cfg.num_routed_experts, 4, false)
         out.push("TP=4 H128 Sharding:       ${sh.strategy} (h128_aligned=${sh.h128_aligned})\n")
     }
+    let id_hint = if model_id.is_empty() { cfg.model_type.clone() } else { model_id }
     let head_mode = bloodengine.runtime.select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, cfg.vocab_size)
-    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, cfg.model_type)
-    let reason_syn = bloodengine.serve.auto_detect_reasoning_syntax(cfg.model_type, cfg.model_type)
+    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, id_hint)
+    let reason_str = match bloodengine.serve.auto_detect_reasoning_syntax_opt(cfg.model_type, id_hint) {
+        .Some(syn) => "${syn}",
+        .None => "none",
+    }
     let m5_tile = bloodengine.runtime.plan_roofline_prefill(.AppleM5Max, .Affine { bits: 4, group_size: 64 }, 4096u32, cfg.hidden_size, cfg.intermediate_size)
-    out.push("Frontier / Reasoning:     family=${frontier_fam}, reasoning=${reason_syn}, m5_prefill=${m5_tile.compute_mode} (chunk=${m5_tile.slc_or_l2_chunk_tokens})\n")
+    out.push("Frontier / Reasoning:     family=${frontier_fam}, reasoning=${reason_str}, m5_prefill=${m5_tile.compute_mode} (chunk=${m5_tile.slc_or_l2_chunk_tokens})\n")
     out.push("SpecDec Verify Head:      ${head_mode} (Rule-0 Adaptive, zero hard depth caps)\n")
     out
 }
@@ -525,7 +543,7 @@ priv fn run_selftest() -> u8 needs {
 
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
-        let cfg = bloodengine.formats.read_model_config_file(path) catch {
+        let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
             bloodengine.formats.FormatError.InvalidJson { msg } => {
                 write_line("Failed to parse config JSON '${path}': ${msg}")?
                 return 1u8
@@ -535,7 +553,13 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
                 return 1u8
             },
         }
-        write_line(format_model_plan(cfg))?
+        let cfg = detailed.core
+        if inspect_config_problem(cfg) is .Some(reason) {
+            write_line("Unsupported model config '${path}': ${reason}")?
+            return 1u8
+        }
+        let id_hint = if !detailed.model_id_hint.is_empty() { "${detailed.model_id_hint} ${path}" } else { path }
+        write_line(format_model_plan(cfg, id_hint))?
         return 0u8
     }
     if path.ends_with(".gguf") {
@@ -650,6 +674,7 @@ pub struct CliRunConfig {
     pub draft_k: u32,
     pub spec_parity: bool,
     pub max_batch: u32,
+    pub max_batch_explicit: bool,
     pub tp: u32,
     pub dcp: u32,
     pub rank: u32,
@@ -816,6 +841,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         draft_k: 0u32,
         spec_parity: false,
         max_batch: if is_serve { 16u32 } else { 1u32 },
+        max_batch_explicit: false,
         tp: 1u32,
         dcp: 1u32,
         rank: 0u32,
@@ -914,7 +940,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--vision" => {
                 if has_next && !args[i + 1u64].starts_with("--") {
                     i += 1u64
-                    cfg.vision = args[i].clone()
+                    let vv = args[i]
+                    if vv != "auto" && vv != "on" && vv != "off" {
+                        return .Err("invalid value '${vv}' for --vision (expected auto|on|off)")
+                    }
+                    cfg.vision = vv.clone()
                 } else {
                     cfg.vision = "on"
                 }
@@ -1051,7 +1081,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--ple" => {
                 if !has_next { return .Err("missing value for --ple") }
                 i += 1u64
-                cfg.ple = args[i].clone()
+                let pv = args[i]
+                if pv != "auto" && pv != "ssd" && pv != "vram" {
+                    return .Err("invalid value '${pv}' for --ple (expected auto|vram|ssd)")
+                }
+                cfg.ple = pv.clone()
             },
             "--ple-vram" => {
                 cfg.ple = "vram"
@@ -1089,6 +1123,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 let b = parse_u32_or(args[i], 1u32)
                 cfg.max_batch = if b == 0u32 { 1u32 } else { b }
+                cfg.max_batch_explicit = true
             },
             "--tp" => {
                 if !has_next { return .Err("missing value for --tp") }
@@ -1173,7 +1208,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--backend" => {
                 if !has_next { return .Err("missing value for --backend") }
                 i += 1u64
-                cfg.backend = args[i].clone()
+                let wanted = args[i].lower()
+                match wanted {
+                    "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "cpu" => { cfg.backend = wanted.clone() },
+                    _ => { return .Err("unknown --backend '${args[i]}'. Use auto, metal, spark, cuda, blackwell, vulkan or cpu") },
+                }
             },
             "--fast-pages" => {
                 if !has_next { return .Err("missing value for --fast-pages") }
@@ -1357,8 +1396,10 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.metal_aot { flags = flags | bloodengine.metal.BE_CFG_FLAG_METAL_AOT }
     if cfg.emulate_no_nax { flags = flags | bloodengine.metal.BE_CFG_FLAG_EMULATE_NO_NAX }
     if cfg.vision == "on" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_ON }
+    if cfg.vision == "off" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_OFF }
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
+    if cfg.max_batch_explicit { flags = flags | bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT }
     if !cfg.ssd_async { flags = flags | CLI_CFG_FLAG_SSD_SYNC_FLUSH }
     if cfg.expert_lookahead && cfg.expert_lookahead_depth >= 2u32 {
         flags = flags | CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2
@@ -1398,7 +1439,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64; 3],
+        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
@@ -1712,7 +1753,7 @@ priv fn run_metal_v2_generate(
             cfg.temperature.to_f32(),
             cfg.top_p.to_f32(),
             cfg.top_k,
-            base_seed + step_idx,
+            base_seed,
             mut step_buf,
         )
         step_idx += 1u64
@@ -1901,7 +1942,8 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     if cfg.backend == "vulkan" {
         if load_vulkan_engine(cfg) { return run_metal_v2_generate(cfg, prompt, max_toks, tok_loaded)? }
-        write_line("Error: could not load libbloodengine_vulkan.so (build native/vulkan or pass --engine-lib / BLOODENGINE_VULKAN_LIB)")?
+        let vulkan_name = if std.os.target() is .Windows { "bloodengine_vulkan.dll" } else { "libbloodengine_vulkan.so" }
+        write_line("Error: could not load ${vulkan_name} (build native/vulkan or pass --engine-lib / BLOODENGINE_VULKAN_LIB)")?
         return 1u8
     }
     if try_v2_bridge {
@@ -2502,9 +2544,66 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params } => {
+        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params, max_out, vocab_cap } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             let n = session_ids.len()
+            let stride = bloodengine.metal.STEP_BATCH_MAX_TOKENS
+            let want_scores = vocab_cap > 0u32
+            let step_toks: Vec<i32> = if want_scores { [] } else { Vec.filled(n * stride, 0i32) }
+            let step_counts: Vec<u32> = if want_scores { [] } else { Vec.filled(n, 0u32) }
+            let scores: Vec<f32> = if want_scores { Vec.filled(n * vocab_cap.to_u64(), 0.0f32) } else { [] }
+            if slot_params.is_empty() {
+                match try h.step_batch(session_ids, last_tokens, max_out, mut step_toks, mut step_counts, mut scores) {
+                    .Ok(.Some((vlen, st))) => {
+                        let toks: Vec<i32> = []
+                        let b: u64 = 0u64
+                        while b < step_counts.len() {
+                            let k: u64 = 0u64
+                            while k < step_counts[b].to_u64() && k < stride {
+                                toks.push(step_toks[b * stride + k])
+                                k += 1u64
+                            }
+                            b += 1u64
+                        }
+                        return .DecodeBatch {
+                            res: bloodengine.serve.LiveDecodeBatchResult {
+                                supported: true,
+                                ok: true,
+                                tokens: toks,
+                                counts: step_counts,
+                                logits: scores,
+                                vocab_len: vlen,
+                                stats: bloodengine.serve.LiveStepTelemetry {
+                                    emitted_count: st.emitted_count,
+                                    specdec_accepted: st.specdec_accepted,
+                                    prefix_hit_tokens: st.prefix_hit_tokens,
+                                    status_code: st.status_code,
+                                    ttft_or_step_us: st.ttft_or_step_us,
+                                    phys_footprint_bytes: st.phys_footprint_bytes,
+                                    kv_bytes_resident: st.kv_bytes_resident,
+                                    ssd_read_bytes: st.ssd_read_bytes,
+                                    ssd_write_bytes: st.ssd_write_bytes,
+                                    total_tokens_in_ctx: st.total_tokens_in_ctx,
+                                },
+                            },
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(_) => {
+                        return .DecodeBatch {
+                            res: bloodengine.serve.LiveDecodeBatchResult {
+                                supported: true,
+                                ok: false,
+                                tokens: [],
+                                stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                            },
+                        }
+                    },
+                }
+            }
+            if want_scores {
+                return .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() }
+            }
             let out_toks: Vec<i32> = Vec.filled(n, 0i32)
             if !slot_params.is_empty() && slot_params.len() == n {
                 let c_params: Vec<bloodengine.metal.BeSampleParams> = Vec.with_capacity(n)
@@ -2684,13 +2783,14 @@ priv fn missing_engine_problem(engine_lib: str, gpu: EngineGpu) -> str {
         return "the engine library '${engine_lib}' can't be loaded. Check that the file exists and was built for this system. The path comes from --engine-lib or one of these settings: ${names}. Without any of them, the default one is used."
     }
     let cmake = "Build it in the BloodEngine folder:\n  cmake -S native/cuda -B native/cuda/build"
-    let cuda_lib = "the engine library libbloodengine_cuda_spark.so wasn't found."
+    let cuda_name = if std.os.target() is .Windows { "bloodengine_cuda_spark.dll" } else { "libbloodengine_cuda_spark.so" }
+    let cuda_lib = "the engine library ${cuda_name} wasn't found."
     match gpu {
         .Metal => "the engine library libbloodengine_metal.dylib wasn't found. Build it in the BloodEngine folder:\n  mkdir -p native/metal/build && clang++ -std=c++17 -O3 -fobjc-arc -DBLOODENGINE_METAL_LIB -dynamiclib -framework Metal -framework Foundation -framework Accelerate native/metal/metal_engine.mm -o native/metal/build/libbloodengine_metal.dylib",
         .Spark => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF && cmake --build native/cuda/build -j",
         .DesktopCard => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a && cmake --build native/cuda/build -j",
         .OtherCuda => "${cuda_lib} Build it for this card as described in docs/CUDA-BLACKWELL.md.",
-        .Vulkan => "the engine library libbloodengine_vulkan.so wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nOr name it with --engine-lib or BLOODENGINE_VULKAN_LIB. See docs/VULKAN.md.",
+        .Vulkan => "the engine library ${if std.os.target() is .Windows { "bloodengine_vulkan.dll" } else { "libbloodengine_vulkan.so" }} wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nOr name it with --engine-lib or BLOODENGINE_VULKAN_LIB. See docs/VULKAN.md.",
         .NoGpu => "no engine library was found, and no supported GPU either. See \"Find your machine\" in docs/ROADMAP.md for what runs on this one, and check the GPU driver with: bloodengine discover",
     }
 }
@@ -2702,9 +2802,9 @@ priv fn chat_off_notice(problem: str) -> str {
 
 /// Auto-discover a native media runner binary:
 /// 1) explicit path if non-empty and exists on disk,
-/// 2) candidate binary names across `./build`, `./native/metal/build`, `./native/cuda/build`, `/usr/local/bin`,
+/// 2) candidate binary names in the program's folder and its build folders, then in `/usr/local/bin`,
 /// 3) `""` when no binary is found (causing graceful `.Unavailable` fallback).
-pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sys.Fs } {
+pub fn resolve_media_bin(explicit: str, candidates: [str], program_dir: str = "") -> str needs { std.sys.Fs } {
     let exp = explicit.trim()
     if exp == "off" || exp == "none" {
         return ""
@@ -2712,12 +2812,15 @@ pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sy
     if !exp.is_empty() && path_is_file(exp) {
         return exp.clone()
     }
-    let search_dirs: [str] = [
-        "./build",
-        "./native/metal/build",
-        "./native/cuda/build",
-        "/usr/local/bin",
-    ]
+    // Only fixed places, not the folder the program is started from.
+    let search_dirs: Vec<str> = []
+    if !program_dir.is_empty() {
+        search_dirs.push(program_dir.clone())
+        for sub in ["build", "native/metal/build", "native/cuda/build"] {
+            search_dirs.push(std.path.join(program_dir, sub))
+        }
+    }
+    search_dirs.push("/usr/local/bin")
     for name in candidates {
         for dir in search_dirs {
             let cand = std.path.join(dir, name)
@@ -2738,12 +2841,12 @@ pub struct ResolvedMediaRunners {
 }
 
 /// Resolve all four native media runner binaries (diffusion, audio/STT, TTS, decision) across macOS Metal & CUDA builds.
-pub fn resolve_all_media_runners(cfg: CliRunConfig) -> ResolvedMediaRunners needs { std.sys.Fs } {
+pub fn resolve_all_media_runners(cfg: CliRunConfig, program_dir: str) -> ResolvedMediaRunners needs { std.sys.Fs } {
     ResolvedMediaRunners {
-        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"]),
-        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"]),
-        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"]),
-        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"]),
+        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"], program_dir),
+        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"], program_dir),
+        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"], program_dir),
+        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"], program_dir),
     }
 }
 
@@ -2911,6 +3014,23 @@ priv fn format_native_decision_stdout_json(
     }
     out.push("]}")
     out
+}
+
+/// Validates that `bytes` begins with an ISO BMFF `ftyp` MP4/MOV box header so
+/// raw float32 frame dumps can never be silently served as an `.mp4` container.
+pub fn is_valid_mp4_container(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 {
+        return false
+    }
+    if bytes[4u64] != 102u8 || bytes[5u64] != 116u8 || bytes[6u64] != 121u8 || bytes[7u64] != 112u8 {
+        return false
+    }
+    let box_sz: u64 =
+        (bytes[0u64].to_u64() << 24u64) |
+        (bytes[1u64].to_u64() << 16u64) |
+        (bytes[2u64].to_u64() << 8u64) |
+        bytes[3u64].to_u64()
+    box_sz == 0u64 || (box_sz >= 12u64 && box_sz <= bytes.len())
 }
 
 /// Dispatch a `MediaExecCmd` directly to a native BloodEngine media binary via `std.sys.Process.run`
@@ -3136,6 +3256,13 @@ pub fn dispatch_native_media_cmd(
                     e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read video output: ${e}" } },
                 }
                 if !bytes.is_empty() {
+                    if !is_valid_mp4_container(bytes) {
+                        return .Error {
+                            status: 500u16,
+                            code: "media_invalid_mp4_container",
+                            message: "video diffusion binary '${bin}' wrote non-MP4 payload into out.mp4 (missing ISO BMFF ftyp header; refusing to serve raw float32 bytes as MP4)",
+                        }
+                    }
                     let b64 = std.enc.base64_str(bytes, .Standard)
                     let body = "{\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(eff_m)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}"
                     return .OkJson { json: body }
@@ -3486,7 +3613,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             return 2u8
         },
     }
-    let media_runners = resolve_all_media_runners(cfg)
+    let media_runners = resolve_all_media_runners(cfg, bloodengine.metal.program_dir())
     cfg.diffusion_bin = media_runners.diffusion.clone()
     cfg.audio_bin = media_runners.audio.clone()
     cfg.tts_bin = media_runners.tts.clone()
@@ -3767,7 +3894,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
     write_line("Usage:")?
-    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, and Vulkan")?
+    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, Vulkan, and the Hexagon NPU")?
     write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
     write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
     write_line("  bloodengine serve [--port 8080] [--smoke] Start 5-door HTTP/1.1+SSE server (OpenAI/Responses/Anthropic/Ollama)")?
@@ -3827,6 +3954,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
+        bloodengine.hexagon.HexagonSys,
     } {
         let args = std.os.args()
         if args.is_empty() {

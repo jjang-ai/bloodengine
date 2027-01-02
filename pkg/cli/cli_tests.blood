@@ -7,9 +7,11 @@ test "discover roofline and model plan reports render cleanly" {
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
+        bloodengine.hexagon.HexagonSys,
     } {
         let disc = format_discover_report()
         assert disc.contains("[4] Vulkan")
+        assert disc.contains("[5] Hexagon NPU")
         assert disc.contains("Metal Engine")
         assert disc.contains("CUDA Spark (GB10)")
         assert disc.contains("CUDA Blackwell")
@@ -41,7 +43,7 @@ test "discover roofline and model plan reports render cleanly" {
             tie_word_embeddings: false,
             native_kv_hint: .CompressedMlaFp4,
         }
-        let plan = format_model_plan(ds_cfg)
+        let plan = format_model_plan(ds_cfg, "")
         assert plan.contains("FP4Paged")
         assert plan.contains("UnevenH128Tp")
         assert plan.contains("PlanarExactRescore")
@@ -77,7 +79,7 @@ test "cli model plan formats frontier hybrid kda and loop sparse families" {
         tie_word_embeddings: false,
         native_kv_hint: .None,
     }
-    let plan = format_model_plan(kimi_cfg)
+    let plan = format_model_plan(kimi_cfg, "")
     assert plan.contains("HybridKda")
     assert plan.contains("ssm=true")
     assert plan.contains("mla=true")
@@ -128,6 +130,7 @@ test "standardized cross-backend CLI flags and legacy aliases parse cleanly" {
             assert c.weights == "bf12"
             assert c.vision == "on"
             assert c.prefill_chunk == 2048u32
+            assert build_metal_runtime_config(c).reserved_ptrs == [0u64, 2048u64, 0u64]
             assert c.expert_offload == "ssd"
             assert c.expert_ram_gb == 24.5
             assert c.expert_ssd_dir == "/nvme/exp"
@@ -343,6 +346,13 @@ priv fn write_test_exec_script(path: str, script_body: str) needs { std.sys.Fs }
     std.sys.AtomicFile.commit(move af)?
 }
 
+test "the program's own folder is known" {
+    provide { std.sys.Host, bloodengine.metal.MetalV2Sys } {
+        let dir = bloodengine.metal.program_dir()
+        assert !dir.is_empty() && std.sys.Fs.exists(dir)?
+    }
+}
+
 test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailable when binaries absent" {
     provide { std.sys.Host } {
         let absent = resolve_media_bin("/nonexistent/bloodengine/no_such_bin", ["no_such_metal_bin", "no_such_spark_bin"])
@@ -357,6 +367,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
         let mock_file = td.join("be_mock_runner")?
         write_test_exec_script(mock_file, "#!/bin/sh\nexit 0\n")?
         assert resolve_media_bin(mock_file, ["no_such_metal_bin"]) == mock_file
+        // Without a path, the program's own folder is searched, and no folder when it isn't known.
+        assert resolve_media_bin("", ["be_mock_runner"], td.path()) == mock_file
+        assert resolve_media_bin("", ["be_mock_runner"]) == ""
 
         let banner_off = format_media_runners_banner(ResolvedMediaRunners {
             diffusion: "",
@@ -481,6 +494,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
     }
 }
 
+// Not on Windows: the stand-in programs are #!/bin/sh scripts, which Windows cannot start, and the
+// image, audio and decision programs they stand in for are not built there yet.
+@target(os: "linux", os: "macos")
 test "wave14i3: live mock media runners execute safely with zero shell injection and zero temp leaks" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-w14i3-mocks-")?
@@ -989,6 +1005,38 @@ test "serve: a named context stays the limit when the engine holds more, and shr
     assert context_to_serve(0u32, 0u32) == 0u32
 }
 
+test "issue293: serve distinguishes implicit default max_batch from explicit --max-batch flag" {
+    provide { std.sys.Host } {
+        assert bloodengine.metal.BE_CFG_FLAG_VISION_OFF == 512u32
+        assert bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT == 1024u32
+        assert (bloodengine.metal.BE_CFG_FLAG_VISION_OFF & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+
+        let r_impl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off"],
+            true,
+        )
+        assert r_impl.is_ok()
+        if r_impl is .Ok(c_impl) {
+            assert c_impl.max_batch == 16u32 && !c_impl.max_batch_explicit
+            let rt_impl = build_metal_runtime_config(c_impl)
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+        }
+
+        let r_expl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off", "--max-batch", "4"],
+            true,
+        )
+        assert r_expl.is_ok()
+        if r_expl is .Ok(c_expl) {
+            assert c_expl.max_batch == 4u32 && c_expl.max_batch_explicit
+            let rt_expl = build_metal_runtime_config(c_expl)
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) != 0u32
+        }
+    }
+}
+
 test "servers that share a model keep one seed, however the node count was given" {
     assert default_request_seed(1u32, "") is .None
     assert default_request_seed(1u32, "0") is .None && default_request_seed(1u32, "1") is .None
@@ -1069,7 +1117,7 @@ test "serve: a folder that holds a GGUF file points at that file" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-a6-nested-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
-        let f = td.join("small.gguf")?
+        let f = std.path.join(td.path(), "small.gguf")
         std.sys.Fs.write(f, gguf_header_bytes())?
         assert problem_with(td.path()).contains("--model '${f}'")
     }
@@ -1079,7 +1127,8 @@ test "serve: a missing engine library gives the build command for this machine" 
     let mac = missing_engine_problem("", .Metal)
     assert mac.contains("libbloodengine_metal.dylib") && mac.contains("clang++") && !mac.contains("cuda")
     let spark = missing_engine_problem("", .Spark)
-    assert spark.contains("libbloodengine_cuda_spark.so") && spark.contains("-DBE_SPARK_ARCHS=121a")
+    let cuda_name = if std.os.target() is .Windows { "bloodengine_cuda_spark.dll" } else { "libbloodengine_cuda_spark.so" }
+    assert spark.contains(cuda_name) && spark.contains("-DBE_SPARK_ARCHS=121a")
     let desktop = missing_engine_problem("", .DesktopCard)
     assert desktop.contains("-DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a")
     assert missing_engine_problem("", .OtherCuda).contains("docs/CUDA-BLACKWELL.md")
@@ -1123,5 +1172,180 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
         std.sys.write_text(td.join("config.json")?, "{}")?
         std.sys.write_text(td.join("rank0.ds41j")?, "x")?
         assert model_path_problem(td.path()) is .None
+    }
+}
+
+test "--backend takes any spelling of its names and refuses others" {
+    provide { std.sys.Host } {
+        let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
+        assert upper is .Ok(u) && u.backend == "metal"
+        // No engine, for trying the server alone.
+        assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
+        let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+    }
+}
+
+test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupported values" {
+    provide { std.sys.Host } {
+        let r_voff = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "off"], false)
+        assert r_voff.is_ok()
+        if r_voff is .Ok(c_voff) {
+            assert c_voff.vision == "off"
+            let rt_voff = build_metal_runtime_config(c_voff)
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+        }
+
+        let r_von = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "on"], false)
+        assert r_von.is_ok()
+        if r_von is .Ok(c_von) {
+            let rt_von = build_metal_runtime_config(c_von)
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) != 0u32
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vauto = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "auto"], false)
+        assert r_vauto.is_ok()
+        if r_vauto is .Ok(c_vauto) {
+            let rt_vauto = build_metal_runtime_config(c_vauto)
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vbad = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "bogus"], false)
+        assert r_vbad.is_err()
+
+        let r_poff = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "off"], false)
+        assert r_poff.is_err()
+
+        let r_pssd = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "ssd"], false)
+        assert r_pssd.is_ok()
+        if r_pssd is .Ok(c_pssd) {
+            let rt_pssd = build_metal_runtime_config(c_pssd)
+            assert rt_pssd.ple_mode == bloodengine.metal.BE_PLE_MODE_SSD
+        }
+    }
+}
+
+test "inspect: rejects non-model config without model_type and 0 layers (faster-whisper)" {
+    let whisper_json = "{\"alignment_heads\":[[6,6],[7,0]],\"suppress_ids\":[1,2]}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(whisper_json))?
+    assert cfg.model_type.is_empty()
+    assert cfg.num_hidden_layers == 0u32
+    assert inspect_config_problem(cfg) is .Some(_)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-t9-whisper-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let p = td.join("config.json")?
+        std.sys.write_text(p, whisper_json)?
+        assert run_inspect(p)? == 1u8
+    }
+}
+
+test "inspect: bge bert encoder prints reasoning=none and includes Vulkan KV plan" {
+    let bge_json = "{\"architectures\":[\"BertModel\"],\"model_type\":\"bert\",\"num_hidden_layers\":12,\"hidden_size\":384,\"vocab_size\":30522}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(bge_json))?
+    assert inspect_config_problem(cfg) is .None
+    let plan = format_model_plan(cfg, "")
+    assert plan.contains("type=bert")
+    assert plan.contains("family=ArchFamily.EncoderBidirectional")
+    assert plan.contains("reasoning=none")
+    assert !plan.contains("DeepSeekThink")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: qwen3_tts reads talker_config dimensions and includes Vulkan KV plan" {
+    let tts_json = "{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"],\"model_type\":\"qwen3_tts\",\"talker_config\":{\"model_type\":\"qwen3_tts_talker\",\"num_hidden_layers\":28,\"hidden_size\":2048,\"vocab_size\":3072}}"
+    let cfg = bloodengine.formats.parse_model_config_json(std.bytes.of_str(tts_json))?
+    assert inspect_config_problem(cfg) is .None
+    assert cfg.num_hidden_layers == 28u32
+    assert cfg.hidden_size == 2048u32
+    assert cfg.vocab_size == 3072u32
+    let plan = format_model_plan(cfg, "")
+    assert plan.contains("type=qwen3_tts")
+    assert plan.contains("layers=28, hidden=2048, vocab=3072")
+    assert plan.contains("KV Plan [Vulkan]:")
+}
+
+test "inspect: preserves _name_or_path identity for DeepSeek-R1 reasoning detection" {
+    let r1_json = "{\"_name_or_path\":\"deepseek-ai/DeepSeek-R1\",\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"
+    let detailed = bloodengine.formats.read_model_config_bytes(std.bytes.of_str(r1_json))?
+    assert detailed.model_id_hint == "deepseek-ai/DeepSeek-R1"
+    let plan = format_model_plan(detailed.core, detailed.model_id_hint)
+    assert plan.contains("reasoning=ReasoningSyntax.DeepSeekThink")
+
+    let plain_v3 = bloodengine.formats.read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"deepseek_v3\",\"num_hidden_layers\":61,\"hidden_size\":7168,\"vocab_size\":129280}"))?
+    let plain_plan = format_model_plan(plain_v3.core, plain_v3.model_id_hint)
+    assert plain_plan.contains("reasoning=none")
+}
+
+test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 bytes written into out.mp4" {
+    provide { std.sys.Host } {
+        // Valid 20-byte ISO BMFF ftyp box ("....ftypisom....isom")
+        let valid_mp4: Vec<u8> = [
+            0u8, 0u8, 0u8, 20u8,
+            102u8, 116u8, 121u8, 112u8,
+            105u8, 115u8, 111u8, 109u8,
+            0u8, 0u8, 2u8, 0u8,
+            105u8, 115u8, 111u8, 109u8,
+        ]
+        assert is_valid_mp4_container(valid_mp4)
+
+        // Raw IEEE-754 float32 pixels (0.5f = 0x3F000000) must be rejected
+        let raw_f32: Vec<u8> = [
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+            0u8, 0u8, 0u8, 63u8,
+        ]
+        assert !is_valid_mp4_container(raw_f32)
+        assert !is_valid_mp4_container([0u8, 0u8, 0u8, 12u8, 102u8, 116u8, 121u8])
+
+        // End-to-end mock diffusion binary writing raw float32 into --out out.mp4 must fail closed
+        let td = std.r#test.TempDir.with_prefix("bloodengine_vid_p0_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bad_script = td.join("bad_raw_f32_diff.sh")?
+        let body = "#!/bin/sh\n"
+        body.push("OUT=\"\"\n")
+        body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        body.push("  case \"$$1\" in\n")
+        body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        body.push("    *) shift ;;\n")
+        body.push("  esac\n")
+        body.push("done\n")
+        body.push("printf '\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077\\000\\000\\000\\077' > \"$$OUT\"\n")
+        write_test_exec_script(bad_script, body)?
+
+        let .Ok(cfg) = parse_run_config(
+            ["serve", "--model", "/models/wan22", "--diffusion-bin", bad_script],
+            true,
+        ) else {
+            assert false
+            return
+        }
+        let rep = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "wan22",
+            prompt: "mountain sunrise",
+            negative_prompt: "",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 5u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 42u64,
+            tiled_vae: true,
+        })
+        match rep {
+            .Error { status, code, message } => {
+                assert status == 500u16
+                assert code == "media_invalid_mp4_container"
+                assert message.contains("ftyp")
+            },
+            _ => { assert false },
+        }
     }
 }

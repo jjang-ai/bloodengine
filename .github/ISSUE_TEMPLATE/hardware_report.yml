@@ -1,0 +1,70 @@
+name: Hardware Verification / Benchmark Report
+description: Report test results, Vulkan checks, or benchmarks from your GPU or system (failed runs count too!)
+title: "[Job ID]: <GPU / Chip>, <OS>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Hardware reports from real machines are just as valuable as code PRs, and verified reports are automatically credited on [bloodengine.ai/contributors](https://bloodengine.ai/contributors/).
+        Tip: Run `python3 scripts/contribute.py` to auto-fill most fields below with privacy-sanitized output.
+  - type: dropdown
+    id: hardware_category
+    attributes:
+      label: Hardware Category
+      options:
+        - Apple M5 (Metal 4 NAX)
+        - Apple M4 (Metal 3)
+        - Apple M1 / M2 / M3 (Metal 3)
+        - NVIDIA DGX Spark (GB10)
+        - NVIDIA Blackwell (RTX 50 / RTX PRO 6000 / GB300 / B200 / B300)
+        - Older NVIDIA (RTX 20/30/40, RTX A, Quadro RTX — Vulkan)
+        - AMD Radeon / Instinct (Vulkan)
+        - Intel Arc (Vulkan)
+        - Android Phone / Tablet (Vulkan / Termux)
+        - Windows 11 (Native / WSL2)
+        - CPU Only / No Supported GPU
+    validations:
+      required: true
+  - type: input
+    id: job_id
+    attributes:
+      label: Roadmap Job ID
+      description: From docs/ROADMAP.md (e.g. V9, V6, A4, T6, T8, T9, N3)
+      placeholder: "V9"
+  - type: input
+    id: machine
+    attributes:
+      label: Exact Machine & GPU
+      placeholder: "AMD RX 9060 XT 16 GB, 32 GB RAM"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: OS, Driver & CUDA/Vulkan Version
+      placeholder: "Ubuntu 24.04, Mesa 25.1 / CUDA 13.2"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit SHA or Release Tag
+      placeholder: "v0.1.0-beta.1 or git rev-parse --short HEAD"
+  - type: input
+    id: model
+    attributes:
+      label: Model File & Source
+      placeholder: "Qwen3-1.7B-Q8_0.gguf (Qwen/Qwen3-1.7B-GGUF)"
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands Run
+      render: shell
+  - type: textarea
+    id: output
+    attributes:
+      label: Full Output (remove any private paths or keys)
+      render: text
+    validations:
+      required: true

@@ -796,6 +796,132 @@ test "DeepSeek-V4.1 split rules keep the space on its word and cut like HF" {
     assert pretokenize_chunks(tok.pre_tokenizer, "\r\nwindows\r\nlines") == ["\r\n", "windows", "\r\n", "lines"]
 }
 
+priv fn cut_by_regex(rx: str, text: str) -> Vec<str> {
+    let step: TokenizerPreTokenizerKind = .Split { pattern: classify_hf_split_regex(rx), behavior: .Isolated, invert: false }
+    pretokenize_chunks(step, text)
+}
+
+/// The wanted chunks are from HF `tokenizers` 0.23.3 with the same regexes. `\p{L}+` ends a word at every vowel
+/// sign of Hindi or Thai; that is what the models were trained on, so it has to be copied.
+test "word regexes cut marks, capitals of every script and digits like HF" {
+    let llama3 = bloodengine.core.gguf_pre_tokenizer("llama-bpe").splits[0]
+    assert cut_by_regex(llama3, "नमस्ते ❤\u{FE0F} x") == ["नमस", "\u{94D}त", "\u{947}", " ❤\u{FE0F}", " x"]
+    assert cut_by_regex(llama3, "a\u{301} 'S !\u{301}") == ["a", "\u{301}", " '", "S", " !\u{301}"]
+    assert cut_by_regex(llama3, "f(x):\n\n48213") == ["f", "(x", "):\n\n", "482", "13"]
+    // the same rule with the line breaks written as such
+    assert classify_hf_split_regex(llama3.replace("\\r\\n", "\r\n")) == .Cl100kLlama3
+
+    let qwen35 = bloodengine.core.gguf_pre_tokenizer("qwen4").splits[0]
+    assert cut_by_regex(qwen35, "नमस्ते ❤\u{FE0F} 48") == ["नमस्ते", " ❤", "\u{FE0F}", " ", "4", "8"]
+
+    let minicpm5 = bloodengine.core.gguf_pre_tokenizer("minicpm5").splits
+    assert minicpm5.len() == 2u64
+    assert cut_by_regex(minicpm5[0], "a48213") == ["a", "482", "13"]
+    assert cut_by_regex(minicpm5[1], "48213 f(x):\n") == ["48213", " f", "(x", "):\n"]
+
+    let o200k = bloodengine.core.gguf_pre_tokenizer("gpt-4o").splits[0]
+    assert classify_hf_split_regex(o200k) == .O200k
+    assert cut_by_regex(o200k, "Tiếng ΑΘΉΝΑ Ёлка") == ["Tiếng", " ΑΘΉΝΑ", " Ёлка"]
+    assert cut_by_regex(o200k, "Ab日本AB") == ["Ab日本", "AB"]
+    assert cut_by_regex(o200k, "1234 we'LL a//\n/b") == ["123", "4", " we'LL", " a", "//\n/", "b"]
+
+    let tekken = bloodengine.core.gguf_pre_tokenizer("tekken").splits[0]
+    assert cut_by_regex(tekken, "it's 12 a/\n") == ["it", "'s", " ", "1", "2", " a", "/\n"]
+    let tekken_num3 = bloodengine.core.gguf_pre_tokenizer("tekken-num3").splits[0]
+    assert cut_by_regex(tekken_num3, "1234567 12 1234") == ["1", "234", "567", " ", "12", " ", "1", "234"]
+    assert cut_by_regex(tekken_num3, "$123456789 12345678٣.5") == ["$", "123", "456", "789", " ", "123", "456", "78٣", ".", "5"]
+
+    let kimi = bloodengine.core.gguf_pre_tokenizer("kimi-k2").splits[0]
+    assert cut_by_regex(kimi, "混在ABC漢字Ab日 a/\nb") == ["混在", "ABC", "漢字", "Ab", "日", " a", "/\n", "b"]
+
+    let kimi_cfg = "{\"auto_map\":{\"AutoTokenizer\":[\"tokenization_kimi.TikTokenTokenizer\",null]}}"
+    assert infer_tiktoken_split_pattern_from_config(std.bytes.of_str(kimi_cfg)) == classify_hf_split_regex(kimi)
+
+    let gpt2 = bloodengine.core.gguf_pre_tokenizer("smollm").splits[1]
+    assert cut_by_regex(gpt2, "त\u{947} 48213 I'M") == ["त", "\u{947}", " 48213", " I", "'", "M"]
+}
+
+test "unicode classes follow the Unicode tables" {
+    // ế ß ж ǆ, then Ế Ё Ή ǅ, 日 ʰ ª ก, combining marks, ½ Ⅷ ٣ 〇, 。 € 🙂 ¡, and scalars in no class
+    for cp in [0x1EBFu32, 0x00DFu32, 0x0436u32, 0x01C6u32] {
+        assert is_unicode_lower_letter(cp) && !is_unicode_upper_letter(cp)
+    }
+    for cp in [0x1EBEu32, 0x0401u32, 0x0389u32, 0x01C5u32] {
+        assert is_unicode_upper_letter(cp) && is_unicode_letter(cp)
+    }
+    for cp in [0x65E5u32, 0x02B0u32, 0x00AAu32, 0x0E01u32] {
+        assert is_unicode_letter(cp) && !is_unicode_lower_letter(cp) && !is_unicode_upper_letter(cp)
+    }
+    for cp in [0x0301u32, 0x0E31u32, 0x093Fu32, 0xFE0Fu32] {
+        assert is_unicode_mark(cp) && !is_unicode_letter(cp)
+    }
+    for cp in [0x00BDu32, 0x2167u32, 0x0663u32, 0x3007u32] {
+        assert is_unicode_number(cp)
+    }
+    for cp in [0x3002u32, 0x20ACu32, 0x1F642u32, 0x00A1u32] {
+        assert is_unicode_punct_or_symbol(cp)
+    }
+    for cp in [0x200Du32, 0xE000u32, 0x0378u32, 0x10FFFFu32] {
+        assert unicode_class(cp) == 0u32
+    }
+    // ASCII fast path agrees with the table across all 128 ASCII scalars.
+    let acp: u32 = 0u32
+    while acp <= 0x7Fu32 {
+        assert unicode_class(acp) == unicode_class_non_ascii(acp)
+        acp += 1u32
+    }
+}
+
+/// Qwen2, Qwen3 and others write their text in NFC; a Mac's file names come apart.
+test "NFC joins letters and marks of every script" {
+    for (apart, joined) in [
+        ("cafe\u{301}", "café"),
+        ("Tie\u{302}\u{301}ng Vie\u{323}\u{302}t", "Tiếng Việt"),
+        // marks in the other order, and one that has to stay outside
+        ("e\u{302}\u{323}", "ệ"),
+        ("s\u{307}\u{323}", "\u{1E69}"),
+        ("a\u{315}\u{301}", "á\u{315}"),
+        ("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}", "한글"),
+        ("か\u{3099}", "が"),
+        ("\u{212B}", "\u{C5}"),
+        // never joined, and already in order
+        ("\u{958}", "\u{915}\u{93C}"),
+        ("日本語 Zürich", "日本語 Zürich"),
+    ] {
+        assert normalize_nfc_fast(apart, false) == joined
+    }
+    // Marks in the wrong order, 100,000 of them: one step per mark, not one per pair.
+    let low = "\u{300}".repeat(50000u64)
+    let high = "\u{315}".repeat(50000u64)
+    let many = "a"
+    many.push(high)
+    many.push(low)
+    let begun = std.perf.now_ns()
+    let done = normalize_nfc_fast(many, false)
+    assert std.perf.now_ns() - begun < 5_000_000_000u64
+    let want = "à"
+    want.push("\u{300}".repeat(49999u64))
+    want.push(high)
+    assert done == want
+    // Runs of 32 marks (swapped) and 33 (counted), one after the other, with equal marks that must keep their order.
+    for length in [2u64, 32u64, 33u64, 34u64] {
+        let text = ""
+        let sorted = ""
+        for _ in 0u64..3u64 {
+            text.push("x")
+            text.push("\u{315}\u{301}".repeat(length / 2u64))
+            sorted.push("x")
+            sorted.push("\u{301}".repeat(length / 2u64))
+            if length % 2u64 == 1u64 {
+                text.push("\u{300}")
+                sorted.push("\u{300}")
+            }
+            sorted.push("\u{315}".repeat(length / 2u64))
+        }
+        assert normalize_nfc_fast(text, false) == sorted
+    }
+}
+
 test "a split rule nobody knows leaves the text whole" {
     assert classify_hf_split_regex("[a-c]+") == .ScalarRanges { ranges: [(97u32, 99u32)] }
     assert classify_hf_split_regex("[a-z&&b-y]+") == .Literal { needle: "" }

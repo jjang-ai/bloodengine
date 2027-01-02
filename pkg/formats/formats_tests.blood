@@ -127,6 +127,28 @@ test "model config loader parses moe mla and calibrated fp8 kv metadata" {
     }
 }
 
+test "model config loader reads the talker of Qwen3-TTS but not the one of Qwen-Omni" {
+    // Values of Qwen/Qwen3-TTS-12Hz-1.7B-Base; the nested code predictor must not be mistaken for the talker
+    let tts = read_model_config_bytes(std.bytes.of_str("{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"],\"model_type\":\"qwen3_tts\",\"speaker_encoder_config\":{\"enc_dim\":2048},\"talker_config\":{\"code_predictor_config\":{\"hidden_size\":1024,\"num_hidden_layers\":5,\"vocab_size\":2048},\"hidden_size\":2048,\"intermediate_size\":6144,\"model_type\":\"qwen3_tts_talker\",\"num_attention_heads\":16,\"num_hidden_layers\":28,\"num_key_value_heads\":8,\"vocab_size\":3072}}"))?
+    assert tts.core.model_type == "qwen3_tts"
+    assert tts.core.num_hidden_layers == 28u32
+    assert tts.core.hidden_size == 2048u32
+    assert tts.core.intermediate_size == 6144u32
+    assert tts.core.vocab_size == 3072u32
+
+    // Qwen-Omni: the talker stands next to the LLM (`thinker_config`), so its size isn't reported as the model's
+    let omni = read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"qwen2_5_omni\",\"thinker_config\":{\"text_config\":{\"num_hidden_layers\":36}},\"talker_config\":{\"num_hidden_layers\":24}}"))?
+    assert omni.core.num_hidden_layers == 0u32
+
+    // `text_config` comes first, null counts as missing, anything else than an object is refused
+    let both = read_model_config_bytes(std.bytes.of_str("{\"text_config\":{\"num_hidden_layers\":7},\"talker_config\":{\"num_hidden_layers\":24}}"))?
+    assert both.core.num_hidden_layers == 7u32
+    let null_talker = read_model_config_bytes(std.bytes.of_str("{\"num_hidden_layers\":9,\"talker_config\":null}"))?
+    assert null_talker.core.num_hidden_layers == 9u32
+    let bad: Result<DetailedModelConfig, FormatError> = try read_model_config_bytes(std.bytes.of_str("{\"talker_config\":3}"))
+    assert bad.err() == .Some(.InvalidJson { msg: "talker_config must be a JSON object" })
+}
+
 test "detects gptq awq compressed-tensors w8a16 per-channel fp8 jangh2 and switch_mlp" {
     let hdr = "{\"q.qweight\":{\"dtype\":\"I32\",\"shape\":[112,896],\"data_offsets\":[0,4]},\"q.qzeros\":{\"dtype\":\"I32\",\"shape\":[7,112],\"data_offsets\":[4,8]},\"q.scales\":{\"dtype\":\"F16\",\"shape\":[7,896],\"data_offsets\":[8,12]},\"k.weight_packed\":{\"dtype\":\"I32\",\"shape\":[896,224],\"data_offsets\":[12,16]},\"k.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[896,1],\"data_offsets\":[16,18]},\"k.weight_shape\":{\"dtype\":\"I64\",\"shape\":[2],\"data_offsets\":[18,34]},\"v.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2048,2048],\"data_offsets\":[34,36]},\"v.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[2048,1],\"data_offsets\":[36,38]},\"o.tq2_packed\":{\"dtype\":\"U32\",\"shape\":[2048,128],\"data_offsets\":[38,42]},\"o.tq2_scales\":{\"dtype\":\"F16\",\"shape\":[2048],\"data_offsets\":[42,44]},\"ff.switch_mlp.gate_proj.weight\":{\"dtype\":\"U32\",\"shape\":[32,1792,256],\"data_offsets\":[44,48]},\"ff.switch_mlp.gate_proj.scales\":{\"dtype\":\"F32\",\"shape\":[32,1792,32],\"data_offsets\":[48,52]},\"ff.switch_mlp.gate_proj.biases\":{\"dtype\":\"F32\",\"shape\":[32,1792,32],\"data_offsets\":[52,56]}}"
     let raw = build_test_safetensors(hdr, 64)
@@ -527,6 +549,15 @@ test "corrupt gguf safetensors and config fail closed without panicking or unbou
     let st_zdim_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_zdim)
     assert st_zdim_res.err() == .Some(.InvalidTensorOffset { name: "w.weight" })
 
+    // An empty tensor without data is valid (ComfyUI fp8_scaled files carry a `scaled_fp8` marker of shape [0])
+    let st_empty = build_test_safetensors("{\"w.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"scaled_fp8\":{\"dtype\":\"F8_E4M3\",\"shape\":[0],\"data_offsets\":[8,8]},\"e.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[0,3,0],\"data_offsets\":[8,8]}}", 8u64)
+    let st_empty_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_empty)
+    assert st_empty_res.is_ok()
+    if st_empty_res is .Ok(st_empty_hdr) {
+        assert st_empty_hdr.tensors.len() == 3u64
+        assert st_empty_hdr.total_tensor_bytes == 8u64
+    }
+
     let st_dup = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}", 32u64)
     let dup_opt: Option<SafetensorsHeader> = try parse_safetensors_header(st_dup)
     assert dup_opt.is_none()
@@ -694,6 +725,17 @@ test "wave20c: nemochonk mistral5 mistral_large4 deepseek_v41 gguf arch bg4_v3 a
     assert bg4_sum.detected && bg4_sum.has_hi_tier && bg4_sum.has_lo_tier && bg4_sum.has_hadamard_signs && bg4_sum.module_count == 1u32
     let bg4_schemes = detect_module_schemes(bg4_entries)
     assert bg4_schemes.len() == 1u64 && bg4_schemes[0].scheme == .JangHT { avg_bits_x10: 30u16 }
+
+    // Weight normalization: one module per `weight_g` / `weight_v` pair, none for the Snake `alpha` of the same file
+    let wn_entries: Vec<SafetensorEntry> = [
+        SafetensorEntry { name: "decoder.layers.0.bias", dtype_tag: "BF16", shape: [137u64], data_start: 0u64, data_end: 274u64, file_offset: 64u64 },
+        SafetensorEntry { name: "decoder.layers.0.weight_g", dtype_tag: "BF16", shape: [137u64, 1u64, 1u64], data_start: 274u64, data_end: 548u64, file_offset: 338u64 },
+        SafetensorEntry { name: "decoder.layers.0.weight_v", dtype_tag: "BF16", shape: [137u64, 3u64, 7u64], data_start: 548u64, data_end: 6302u64, file_offset: 612u64 },
+        SafetensorEntry { name: "decoder.layers.1.layers.0.alpha", dtype_tag: "BF16", shape: [137u64], data_start: 6302u64, data_end: 6576u64, file_offset: 6366u64 },
+    ]
+    let wn_schemes = detect_module_schemes(wn_entries)
+    assert wn_schemes.len() == 1u64
+    assert wn_schemes[0].module_prefix == "decoder.layers.0" && wn_schemes[0].scheme == .DenseBF16
 
     let tq2_v2_entries: Vec<SafetensorEntry> = [
         SafetensorEntry { name: "model.layers.3.mlp.experts.gate_proj.tq2_packed", dtype_tag: "U32", shape: [512u64, 1024u64], data_start: 0u64, data_end: 64u64, file_offset: 64u64 },

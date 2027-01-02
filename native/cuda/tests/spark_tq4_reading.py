@@ -124,6 +124,8 @@ static void attention(uint32_t total, uint32_t prefix, uint32_t win) {
 int main() {
     for (uint32_t win : {0u, 128u}) {
         attention(137, 0, win); attention(317, 137, win); attention(1025, 317, win); attention(1025, 1008, win);
+        attention(2317, 2051, win);   /* past the length from which Qwen4 picks blocks */
+        attention(1025, 1024, win);   /* a full hit: only the last word is read again */
     }
     for (uint32_t HD : {64u, 128u, 256u}) {
         const uint32_t KVH = 3, MAX = 29, SLOT = 1, M = 23, AT = 4, T0 = 7, gph = HD / 32;
