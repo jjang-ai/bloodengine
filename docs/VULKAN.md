@@ -2,7 +2,7 @@
 
 The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in through the same C ABI v2 (`be_engine_v2_*`) as the CUDA engines.
 
-**Status:** every shader and model check passes on real hardware: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 on Linux, and an RX 7900 XTX on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178)). Qwen2-0.5B gives the reference's words on the three Linux machines, and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Intel cards haven't been tried, and no speed work has been done.
+**Status:** every shader and model check passes on real hardware: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 on Linux, and an RX 7900 XTX and a Quadro RTX 4000 on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198)). Qwen2-0.5B gives the reference's words on the three Linux machines, and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Intel cards haven't been tried, and no speed work has been done.
 
 ## What runs
 
@@ -66,7 +66,7 @@ The plain CPU build of torch is enough: it only works out the reference. The out
 
 ### On Windows
 
-Testers have run all of this on Windows 11 with an RX 7900 XTX: once built with Visual Studio 2026 by the steps below, once with LLVM-MinGW.
+Testers have run all of this on Windows 11: with an RX 7900 XTX, once built with Visual Studio 2026 by the steps below and once with LLVM-MinGW, and with a Quadro RTX 4000, built with Visual Studio 2022.
 
 Install these first, all 64-bit:
 

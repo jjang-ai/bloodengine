@@ -159,7 +159,7 @@ Inside Ubuntu, run `sudo apt update && sudo apt install -y git curl clang cmake`
 
 ### AMD, Intel and older NVIDIA cards
 
-These cards use the Vulkan engine. Testers have passed its checks on an AMD BC-250 and an RTX A4500 with Linux ([157](https://github.com/jjang-ai/bloodengine/issues/157)) and on an RX 7900 XTX with Windows 11 ([178](https://github.com/jjang-ai/bloodengine/issues/178)), and small published models gave the reference's words there. Nobody has reported an Intel card. No speed work has been done yet, so don't judge it by speed.
+These cards use the Vulkan engine. Testers have passed its checks on an AMD BC-250 and an RTX A4500 with Linux ([157](https://github.com/jjang-ai/bloodengine/issues/157)) and on an RX 7900 XTX ([178](https://github.com/jjang-ai/bloodengine/issues/178)) and a Quadro RTX 4000 ([198](https://github.com/jjang-ai/bloodengine/issues/198)) with Windows 11. Small published models gave the reference's words on the first three. Nobody has reported an Intel card. No speed work has been done yet, so don't judge it by speed.
 
 1. **Test your card (`V3`).** On Linux, in your clone:
 
@@ -251,11 +251,11 @@ Vulkan opens BloodEngine to AMD, Intel and older NVIDIA cards. The engine is in 
 
 | # | Job | Needs | Status | Done when |
 |---|---|---|---|---|
-| V3 | **Real cards.** Run the checks on AMD, Intel and older NVIDIA cards, and report driver, limits and results ([steps](#amd-intel-and-older-nvidia-cards)). Here so far: NVIDIA on Linux, AMD on Linux and Windows ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178)). Missing: Intel. | vk | part | One passing report per vendor |
+| V3 | **Real cards.** Run the checks on AMD, Intel and older NVIDIA cards, and report driver, limits and results ([steps](#amd-intel-and-older-nvidia-cards)). Here so far: NVIDIA and AMD, each on Linux and Windows ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198)). Missing: Intel. | vk | part | One passing report per vendor |
 | V4 | **Formats people already have:** GGUF `Q8_0` first, then `Q4_K_M`. Plan: [175](https://github.com/jjang-ai/bloodengine/issues/175). | vk | busy | A public GGUF gives the same words as the other engines |
 | V5 | **Speed:** cooperative matrices, 8-bit dot products and 16-bit floats where the card has them, with a plain path where it doesn't. | vk | open; agree on the plan in an issue first | Before and after figures per vendor, same words |
 | V6 | **`run`, `serve` and `--backend vulkan`** with the same flags as the other engines. They work on Linux. Missing: the apps people use, tried on an AMD card, and the program on Windows (`X3`). | vk | part | The `A4` app checks pass on an AMD card |
-| V7 | **Expert models and split memory.** Qwen3 expert models that fit on the card run. Missing: other families, and part of the model in system RAM for 8 to 16 GB cards. | vk | part | A model larger than the card's memory answers correctly |
+| V7 | **Expert models and split memory.** Qwen3 expert models that fit on the card run. Qwen4 is being worked on ([192](https://github.com/jjang-ai/bloodengine/issues/192)). Missing: other families, and part of the model in system RAM for 8 to 16 GB cards. | vk | part | A model larger than the card's memory answers correctly |
 | V8 | **Vulkan in CI** on a software driver. | any | open | Every pull request runs the shader and model checks |
 | V9 | **Cards and targets.** The `vulkaninfo` file of your card, and how fast it runs models today in llama.cpp or LM Studio. [Steps](#amd-intel-and-older-nvidia-cards). | vk | open | One report per card; the list of supported cards and the speed to beat follow from them |
 
