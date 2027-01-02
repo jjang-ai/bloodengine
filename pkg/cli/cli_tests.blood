@@ -481,6 +481,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
     }
 }
 
+// Not on Windows: the stand-in programs are #!/bin/sh scripts, which Windows cannot start, and the
+// image, audio and decision programs they stand in for are not built there yet.
+@target(os: "linux", os: "macos")
 test "wave14i3: live mock media runners execute safely with zero shell injection and zero temp leaks" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-w14i3-mocks-")?
