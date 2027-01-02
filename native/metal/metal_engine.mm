@@ -27322,7 +27322,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
         }
         BeMtpDepthBySpeed mtp_depth_ctrl;
-        mtp_depth_ctrl.reset(3u, 5u);
+        // Qwen4's third draft is expensive on short runs. Start with two and
+        // keep both the bundle hint and the full adaptive ladder available.
+        const bool qwen4_mtp = mtp.loaded && mtp.is_mhc && mt == "gguf:qwen4exp" && nax_eng.has_m5_nax;
+        mtp_depth_ctrl.reset(qwen4_mtp ? 2u : 3u, 5u);
+        bool verify_qwen4_rows = false;
         (void)mtp_depth_ctrl.load_tuning_hint(model_dir);
         BeDualDrafterCoordinator dual_drafter;
         const bool dual_drafter_active = df2.loaded && mtp.loaded;
@@ -27984,7 +27988,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             be_metal_imp_sync(&hot_imp, enc);
             if (M == 0u || w.N == 0u || w.K == 0u || w.kind == 0u || w.w == nil) return;
             bool bias_done = false;
-            const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+            const bool strict_m1_parity = (spec_parity || batch_parity || verify_qwen4_rows) && M <= 32u;
             const bool bonsai_fused_h_ok = (w.kind == 25u && w.signs != nil && !strict_m1_parity && M >= 8u &&
                                             ff_ctx.has_nax && ff_ctx.p_bonsai_h1024_qrow_i8 != nil &&
                                             ff_ctx.p_t26_gemm_i8_nax != nil &&
@@ -28011,17 +28015,20 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             const int cr_m1_mode = getenv("BE_CR_M1_MODE") ? atoi(getenv("BE_CR_M1_MODE")) : 2;
             /* Sprint 39A / 40B: Dense BF16 & FP16 M=1 SOL aligned-uint4 GEMV (+ small-N router saturation) & M>=32 NAX */
             if (allow_cr_bf16 && (w.kind == 2u || w.kind == 3u) && !w.signs) {
-                if (M == 1u && !strict_m1_parity && cr_m1_mode >= 2 && (w.K & 7u) == 0u) {
+                const bool small_bf16_sk4 = w.kind == 2u && w.N <= 256u && w.K >= 512u &&
+                    cr_eng.p_gemv_bf16_smalln_sk4 != nil;
+                const bool verify_sk4 = verify_qwen4_rows && !spec_parity && !batch_parity && small_bf16_sk4;
+                if (((M == 1u && !strict_m1_parity) || verify_sk4) && cr_m1_mode >= 2 && (w.K & 7u) == 0u) {
                     struct { uint32_t M, N, K, hb; } bp = { M, w.N, w.K, w.bias ? 1u : 0u };
                     if (w.kind == 2u) {
-                        if (w.N <= 256u && !strict_m1_parity && w.K >= 512u && cr_eng.p_gemv_bf16_smalln_sk4 != nil) {
+                        if (small_bf16_sk4) {
                             BE_ENC_PSO(&hot_imp, cr_eng.p_gemv_bf16_smalln_sk4);
                             BE_ENC_BUF(&hot_imp, w.w, w.w_off, 0);
                             BE_ENC_BUF(&hot_imp, x, x_off, 1);
                             BE_ENC_BUF(&hot_imp, (w.bias ? w.bias : b_dummy), 0, 2);
                             BE_ENC_BUF(&hot_imp, y, y_off, 3);
                             BE_ENC_BYTES(&hot_imp, &bp, sizeof(bp), 4);
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(w.N, 1, 1), MTLSizeMake(128, 1, 1));
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(w.N, M, 1), MTLSizeMake(128, 1, 1));
                             inv_i8(y);
                             return;
                         }
@@ -28095,7 +28102,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 x, x_off, y, y_off, M, strict_m1_parity, allow_row_i8, &bias_done, /*allow_x_cache=*/true, w.w_off, is_hy41_model) ||
                     gf_eng.try_dispatch_gguf_linear_v29e(enc, g_use_conc, (uint32_t)w.kind, w.bits, w.N, w.K,
                                                          w.w, b_iq_grids, w.bias, x, x_off, y, y_off,
-                                                         M, strict_m1_parity, allow_row_i8, &bias_done, w.w_off)) {
+                                                         M, strict_m1_parity, allow_row_i8, &bias_done, w.w_off,
+                                                         verify_qwen4_rows && !spec_parity && !batch_parity)) {
                     if (w.bias && !bias_done) {
                         conc_barrier(enc);
                         struct { uint32_t M, N; } bp = { M, w.N };
@@ -29846,7 +29854,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 nax_eng.p_silu_qi8_g64 && nax_eng.p_nax_hc_up_col_aff8;
             const bool u_bf16 = will_fused_up_bf16 && (nax_eng.p_mega_hc_prep != nil) &&
                 (M == 1u || prev_y != nil || prep_mode != 0u || prep_bf16);
-            const bool strict_m1_parity_hc = (spec_parity || batch_parity) && M <= 32u;
+            const bool strict_m1_parity_hc = (spec_parity || batch_parity || verify_qwen4_rows) && M <= 32u;
             const bool will_nax_bm16_hc = nax_eng.has_m5_nax && !strict_m1_parity_hc && M >= 2u && M <= 63u &&
                 (getenv("BE_NO_NAX_BM16") == nullptr || atoi(getenv("BE_NO_NAX_BM16")) == 0) &&
                 (getenv("BE_NO_SG32") == nullptr || atoi(getenv("BE_NO_SG32")) == 0) &&
@@ -29868,12 +29876,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 (!do_inject_proj || (hcb.inject.kind == 4u && hcb.inject.bits == 8u && hcb.inject.gs == hcb.down.gs && !hcb.inject.bias && !hcb.inject.signs)) &&
                 hcb.up.kind == 4u && hcb.up.bits == 8u && hcb.up.gs >= 16u && !hcb.up.bias && !hcb.up.signs && hc_lowrank <= 512u &&
                 nax_eng.p_mhc_mega_down_aff8 != nil && nax_eng.p_mhc_mega_up_col_aff8 != nil;
+            // The batched mHC kernels split the dot products between SIMD groups.
+            // For verification give each row its own single-token reduction instead.
+            const bool row_hc = verify_qwen4_rows &&
+                ((use_mhc_mega_bf16 && nax_eng.p_hc_m1_down_bf16 && nax_eng.p_hc_m1_up_col_bf16) ||
+                 (use_mhc_mega_aff8 && nax_eng.p_hc_m1_down_aff8 && nax_eng.p_hc_m1_up_col_aff8));
             const bool will_mhc_mega = use_mhc_mega_bf16 || use_mhc_mega_aff8;
-            const bool will_m1_dn_bf16 = (M == 1u) && (hcb.down.kind == 2u && !hcb.down.bias && !hcb.down.signs && (hc_k & 7u) == 0u &&
+            const bool will_m1_dn_bf16 = (M == 1u || row_hc) && (hcb.down.kind == 2u && !hcb.down.bias && !hcb.down.signs && (hc_k & 7u) == 0u &&
                 (hc_lowrank & 3u) == 0u &&
                 (!do_inject_proj || (hcb.inject.kind == 2u && !hcb.inject.bias && !hcb.inject.signs)) &&
                 nax_eng.p_hc_m1_down_bf16 != nil);
-            const bool will_m1_dn_aff8 = (M == 1u) && !will_m1_dn_bf16 && (hcb.down.kind == 4u && hcb.down.bits == 8u && hcb.down.gs >= 16u &&
+            const bool will_m1_dn_aff8 = (M == 1u || row_hc) && !will_m1_dn_bf16 && (hcb.down.kind == 4u && hcb.down.bits == 8u && hcb.down.gs >= 16u &&
                 !hcb.down.bias && !hcb.down.signs && (hc_k & 15u) == 0u && (hc_lowrank & 3u) == 0u &&
                 (!do_inject_proj || (hcb.inject.kind == 4u && hcb.inject.bits == 8u && hcb.inject.gs == hcb.down.gs &&
                  !hcb.inject.bias && !hcb.inject.signs)) &&
@@ -29885,7 +29898,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                      (hcb.down.kind == 2u || (hcb.inject.bits == 8u && hcb.inject.gs == hcb.down.gs))));
             if (nax_eng.p_mega_hc_prep && (M == 1u || prev_y != nil || prep_mode != 0u || prep_bf16 || will_mhc_mega || will_nax_bm16_skip_ub)) {
                 const bool do_skip_ub = (will_mhc_mega || will_m1_skip_ub || will_nax_bm16_skip_ub) && prep_mode == 0u && !prep_bf16 && !u_bf16 && ((H & 3u) == 0u);
-                const bool hc4_1tg = do_skip_ub && (hc_count == 4u) && (M >= 4u);
+                const bool hc4_1tg = do_skip_ub && (hc_count == 4u) && (M >= 4u) && !row_hc;
                 uint32_t wi8_f = (prep_bf16 ? 2u : ((prep_mode != 0u) ? 1u : 0u)) | (u_bf16 ? 8u : 0u) | (do_skip_ub ? 16u : 0u) | (hc4_1tg ? 32u : 0u);
                 struct { uint32_t M, H, hc; float eps; uint32_t uo, hpi, wi8, ug64; } mp = {
                     M, H, hc_count, eps, unit_off, (prev_y != nil) ? 1u : 0u,
@@ -29921,7 +29934,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
 
             /* Streaming 0-ULP Bit-Exact M=1..16 Fused mHC Megakernels (3 launches total, 0 b_hc_ub, 0 b_sk_part, 0 b_hc_m!) */
-            if (use_mhc_mega_bf16) {
+            if (use_mhc_mega_bf16 && !row_hc) {
                 uint32_t tot_r = hc_lowrank + (do_inject_proj ? hc_count : 0u);
                 struct { uint32_t M, lr, hc, K, di, wpr, gsh; float scale_x; } dp = {
                     M, hc_lowrank, hc_count, hc_k, do_inject_proj ? 1u : 0u, 0u, 6u, 1.0f / (float)hc_count
@@ -29951,7 +29964,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 disp += 1u;
                 return disp;
             }
-            if (use_mhc_mega_aff8) {
+            if (use_mhc_mega_aff8 && !row_hc) {
                 uint32_t tot_r = hc_lowrank + (do_inject_proj ? hc_count : 0u);
                 uint32_t gsh_d = ctz_gs(hcb.down.gs);
                 struct { uint32_t M, lr, hc, K, di, wpr, gsh; float scale_x; } dp = {
@@ -29987,7 +30000,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
 
             /* Wave 7A M=1 Ultra-Fused 3-Launch 128-Bit mHC (kills inject, p_silu_ip, and b_hc_m DRAM traffic!) */
-            if (M == 1u) {
+            if (M == 1u || row_hc) {
                 bool did_silu = false;
                 const bool m1_dn_bf16 = (hcb.down.kind == 2u && !hcb.down.bias && !hcb.down.signs && (hc_k & 7u) == 0u &&
                     (hc_lowrank & 3u) == 0u &&
@@ -30009,7 +30022,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_BUF(&hot_imp, b_hc_low, 0, 3);
                     BE_ENC_BUF(&hot_imp, b_hc_alp, 0, 4);
                     BE_ENC_BYTES(&hot_imp, &dp, sizeof(dp), 5);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake((tot_r + 1u) / 2u, 1, 1), MTLSizeMake(64, 1, 1));
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((tot_r + 1u) / 2u, M, 1), MTLSizeMake(64, 1, 1));
                     conc_barrier(enc);
                     inv_i8(b_hc_low);
                     did_silu = true; disp += 1u;
@@ -30027,7 +30040,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_BUF(&hot_imp, b_hc_low, 0, 7);
                     BE_ENC_BUF(&hot_imp, b_hc_alp, 0, 8);
                     BE_ENC_BYTES(&hot_imp, &dp, sizeof(dp), 9);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake((tot_r + 1u) / 2u, 1, 1), MTLSizeMake(64, 1, 1));
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((tot_r + 1u) / 2u, M, 1), MTLSizeMake(64, 1, 1));
                     conc_barrier(enc);
                     inv_i8(b_hc_low);
                     did_silu = true; disp += 1u;
@@ -30059,7 +30072,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_BUF(&hot_imp, b_hc_u, 0, 2);
                     BE_ENC_BUF(&hot_imp, x_dst, 0, 3);
                     BE_ENC_BYTES(&hot_imp, &up, sizeof(up), 4);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake((H + 15u) / 16u, 1, 1), MTLSizeMake(128, 1, 1));
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((H + 15u) / 16u, M, 1), MTLSizeMake(128, 1, 1));
                     conc_barrier(enc);
                     inv_i8(x_dst);
                     disp += 1u;
@@ -30074,7 +30087,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_BUF(&hot_imp, b_hc_u, 0, 4);
                     BE_ENC_BUF(&hot_imp, x_dst, 0, 5);
                     BE_ENC_BYTES(&hot_imp, &up, sizeof(up), 6);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake((H + 15u) / 16u, 1, 1), MTLSizeMake(128, 1, 1));
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((H + 15u) / 16u, M, 1), MTLSizeMake(128, 1, 1));
                     conc_barrier(enc);
                     inv_i8(x_dst);
                     disp += 1u;
@@ -30091,7 +30104,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 return disp;
             }
             /* Wave 8D: M5 NAX BM=16 BN=64 BK=64 mHC Down (0.41ms/81) + mHC Up (0.30ms/81) for M=2..63! */
-            const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+            const bool strict_m1_parity = (spec_parity || batch_parity || verify_qwen4_rows) && M <= 32u;
             const bool allow_nax_bm16 = nax_eng.has_m5_nax && !strict_m1_parity &&
                 (getenv("BE_NO_NAX_BM16") == nullptr || atoi(getenv("BE_NO_NAX_BM16")) == 0) &&
                 (getenv("BE_NO_SG32") == nullptr || atoi(getenv("BE_NO_SG32")) == 0);
@@ -30932,7 +30945,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     }
                 };
                 (void)enc_shared_act; (void)enc_dense_act;
-                const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+                const bool strict_m1_parity = (spec_parity || batch_parity || verify_qwen4_rows) && M <= 32u;
                 /* Sprint 34A: Universal EXL3 FP16-Activation Prefill Gate (M >= 128, M5 NAX, zero FP32 round-trips!) */
                 const bool exl3_h16_act =
                     (M >= 128u && !strict_m1_parity && !is_batch && !is_tree && nax_eng.has_m5_nax &&
@@ -33035,6 +33048,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const uint32_t qsa_gqa = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
                     const bool qsa_read = qsa_ready && !is_batch && !is_tree && M >= 17u && (fa_ok || kv_cache_mode == BE_KV_INT8);
                     const bool qsa_rows = l_hd <= 256u && (l_hd & 31u) == 0u && nax_eng.p_sdpa_q8_qsa_rows != nil;
+                    // Loading a draft head must not change the target's QSA rounding,
+                    // including the last prefill row before any drafts are offered.
+                    const uint32_t qsa_round_flags = mtp.loaded && !qwen4_mtp ? 2u : 0u;
                     const bool use_qsa_sparse = qsa_ready && !qsa_read && (kv_cache_mode == BE_KV_INT8) && (M <= sdpa_max_m);
                     const bool can_tier_a_fa = !use_qsa_sparse && (fa_ok || qsa_read);
                     const bool has_ag = ly.fused_q_gate || (ly.agate.kind != 0 && ly.gate_mode != 2u);
@@ -33100,7 +33116,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             } else {
                                 struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, comp, bud, flg; } qap = {
                                     r.n, r.pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk,
-                                    ly.qsa_comp, b_blks, mtp.loaded ? 2u : 0u
+                                    ly.qsa_comp, b_blks, qsa_round_flags
                                 };
                                 BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_q8_qsa_sparse);
                                 BE_ENC_BUF(&hot_imp, b_q, row_f, 0);
@@ -33117,7 +33133,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         if (qsa_split) {
                             conc_barrier(enc);
                             struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } msp = {
-                                M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, qsa_nsp, has_sk, 0u, mtp.loaded ? 2u : 0u, be_swa::kLinearRingMask
+                                M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, qsa_nsp, has_sk, 0u, qsa_round_flags, be_swa::kLinearRingMask
                             };
                             BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_split_merge);
                             BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 0);
@@ -33273,7 +33289,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 } else {
                                     struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, comp, bud, flg; } qap = {
                                         n, start_pos + m0, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, 0u, has_ag ? 1u : 0u, has_sk,
-                                        ly.qsa_comp, qsa_b_blks, mtp.loaded ? 2u : 0u
+                                        ly.qsa_comp, qsa_b_blks, qsa_round_flags
                                     };
                                     BE_ENC_PSO(&hot_imp, (qsa_rows ? nax_eng.p_sdpa_q8_qsa_rows : nax_eng.p_sdpa_q8_qsa_sparse));
                                     BE_ENC_BUF(&hot_imp, b_q, row_f, 0);
@@ -33592,7 +33608,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                          *   without the 2-barrier/16-tok stall of TG-staged 8q4sg_d128.
                          * - For D=256, TG-staged 8q4sg_d256 / 4q4sg_d256 engage at >=16K where KV DRAM savings dominate
                          *   the inner-loop barrier cost (zero short-context 4K regression). */
-                        const uint32_t gate_span = strict_m1_parity ? start_pos : eff_span;
+                        // Use the same split plan as the first row would have alone.
+                        const bool row_plan = verify_qwen4_rows && !spec_parity && !batch_parity;
+                        const uint32_t gate_span = row_plan ? std::min(start_pos + 1u, eff_span) :
+                                                   (strict_m1_parity ? start_pos : eff_span);
+                        const uint32_t plan_span = row_plan ? gate_span : eff_span;
+                        const bool fixed_split = strict_m1_parity && !row_plan;
                         const uint32_t gate_m = strict_m1_parity ? 1u : M;
                         const uint32_t min_tgs_coop = std::max<uint32_t>(64u, dev_gpu_cores * 2u);
                         id<MTLComputePipelineState> p_8q4sg =
@@ -33617,12 +33638,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                    gqa >= 2u && gqa <= 16u && (QH == gqa * l_kvh);
                         uint32_t bs = 0u;
                         if (!use_verify4 && p_8q4sg != nil) {
-                            bs = choose_gqa_split_bs(eff_span, (QH / 8u) * M, strict_m1_parity);
+                            bs = choose_gqa_split_bs(plan_span, (QH / 8u) * gate_m, fixed_split);
                         } else if (!use_verify4 && p_4q4sg != nil) {
-                            bs = choose_gqa_split_bs(eff_span, (QH / 4u) * M, strict_m1_parity);
+                            bs = choose_gqa_split_bs(plan_span, (QH / 4u) * gate_m, fixed_split);
                         } else {
-                            bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
+                            bs = choose_sdpa_split_bs(plan_span, fixed_split);
                         }
+                        if (row_plan && bs * uint64_t(sdpa_max_splits) < eff_span)
+                            bs = choose_sdpa_split_bs(eff_span, false);
                         uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
                         struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags, mask; } ssp = {
                             M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u, ly.kv_ring_mask
@@ -41441,8 +41464,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                            const std::vector<std::pair<id<MTLBuffer>, id<MTLBuffer>>>* pre_blits = nullptr,
                                            id<MTLBuffer> draft_logits_buf = nil,
                                            uint32_t top_k_samp = 0u) {
+            // Keep the target's reduction order independent of how many drafts
+            // it verifies. Apply this only during greedy target verification.
+            verify_qwen4_rows = qwen4_mtp && cap_mtp && !cap_df2 && sample_temp <= 1e-6f &&
+                                k_draft >= 1u && k_draft <= 5u;
             step_multi(btoks, 1u + k_draft, start_pos, true, out_picks, true, nullptr, nil, 0, nil, 0, false,
                        cap_df2, save_rep, cap_mtp, pre_blits);
+            verify_qwen4_rows = false;
             if (sample_temp > 1e-6f && exact_spec_sampler.ready && b_spec_draft_ids != nil &&
                 k_draft > 0u && (k_draft + 1u) <= exact_spec_sampler.max_rows) {
                 memcpy([b_spec_draft_ids contents], btoks + 1u, (size_t)k_draft * sizeof(int32_t));

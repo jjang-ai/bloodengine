@@ -9509,12 +9509,15 @@ kernel void be_m_hc_m1_down_silu_inj_bf16(
     device float *low_out [[buffer(3)]],
     device float *alp_out [[buffer(4)]],
     constant HcM1DownP &p [[buffer(5)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    ubar += ulong(tgid.y) * p.K;
+    low_out += ulong(tgid.y) * p.lowrank;
+    if (p.do_inj & 1u) alp_out += ulong(tgid.y) * p.hc_count;
     uint tot_r = p.lowrank + ((p.do_inj & 1u) != 0u ? p.hc_count : 0u);
-    uint r = tgid * 2u + sg;
+    uint r = tgid.x * 2u + sg;
     if (r >= tot_r) return;
     bool is_inj = (r >= p.lowrank);
     uint loc = is_inj ? (r - p.lowrank) : r;
@@ -9542,12 +9545,15 @@ kernel void be_m_hc_m1_down_silu_inj_aff8(
     device float *low_out [[buffer(7)]],
     device float *alp_out [[buffer(8)]],
     constant HcM1DownP &p [[buffer(9)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    ubar += ulong(tgid.y) * p.K;
+    low_out += ulong(tgid.y) * p.lowrank;
+    if (p.do_inj & 1u) alp_out += ulong(tgid.y) * p.hc_count;
     uint tot_r = p.lowrank + ((p.do_inj & 1u) != 0u ? p.hc_count : 0u);
-    uint r = tgid * 2u + sg;
+    uint r = tgid.x * 2u + sg;
     if (r >= tot_r) return;
     bool is_inj = (r >= p.lowrank);
     uint loc = is_inj ? (r - p.lowrank) : r;
@@ -10542,11 +10548,14 @@ kernel void be_m_hc_m1_up_collapse_bf16(
     device const float *u_in [[buffer(2)]],
     device float *x_out [[buffer(3)]],
     constant HcM1UpColP &p [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    uint d0 = (tgid * 4u + sg) * 4u;
+    low_in += ulong(tgid.y) * p.lowrank;
+    u_in += ulong(tgid.y) * p.H * p.hc_count;
+    x_out += ulong(tgid.y) * p.H;
+    uint d0 = (tgid.x * 4u + sg) * 4u;
     if (d0 >= p.H) return;
     uint last = min(3u, p.H - 1u - d0);
     uint o1 = min(1u, last), o2 = min(2u, last), o3 = last;
@@ -10615,11 +10624,14 @@ kernel void be_m_hc_m1_up_collapse_aff8(
     device const float *u_in [[buffer(4)]],
     device float *x_out [[buffer(5)]],
     constant HcM1UpColP &p [[buffer(6)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    uint d0 = (tgid * 4u + sg) * 4u;
+    low_in += ulong(tgid.y) * p.lowrank;
+    u_in += ulong(tgid.y) * p.H * p.hc_count;
+    x_out += ulong(tgid.y) * p.H;
+    uint d0 = (tgid.x * 4u + sg) * 4u;
     if (d0 >= p.H) return;
     uint last = min(3u, p.H - 1u - d0);
     uint o1 = min(1u, last), o2 = min(2u, last), o3 = last;
