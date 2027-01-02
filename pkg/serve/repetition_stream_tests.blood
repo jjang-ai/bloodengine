@@ -1,0 +1,178 @@
+namespace bloodengine.serve
+
+/// Exercise actual ConcurrentBatchServerLoop and a real nonblocking SSE client.
+/// The mock makes prompt-aware vs generated-only repetition penalties differ
+/// on the first token. Check output during decoding, not just serialized frames
+/// after the full reply, which was the original #159 regression.
+test "repetition-only CPU fallback streams before its final EvalLogits step" {
+    provide { std.sys.Net.Live } {
+        for path in ["/v1/completions", "/v1/chat/completions"] {
+            for include_prompt in [true, false] {
+                let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":1,\"B\":2},\"merges\":[]},\"added_tokens\":[],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+                let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+                let st = HttpServerState.new(HttpServerConfig {
+                    host: "127.0.0.1",
+                    port: 0u16,
+                    model_id: "repetition-regression",
+                    model_arch: "qwen2",
+                    prefix_cache_mode: "off",
+                    metal_backend_name: "NVIDIA GeForce RTX 5060 Ti",
+                    max_batch_slots: 2u32,
+                    engine_batch_slots: 2u32,
+                })
+                st.attach_tokenizer(move tok)
+                st.attach_live_engine(159u64)
+                let body = "{\"model\":\"repetition-regression\",\"prompt\":\"AAA\",\"temperature\":0,\"repetition_penalty\":2.0,\"repetition_penalty_prompt\":${include_prompt},\"max_tokens\":4,\"stream\":true,\"enable_thinking\":false,\"stream_options\":{\"include_usage\":true}}"
+                let wire = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+                let srv = ConcurrentBatchServerLoop.bind(st.config)?
+                let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                    e => { srv.close(); fail e }
+                }
+                let _ = try std.sys.Net.set_nonblocking(c, true)
+                let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+                let rx = std.bytes.Bytes.with_capacity(8192u64)
+                let evals: u32 = 0u32
+                let forbidden_decodes: u32 = 0u32
+                let first_content_before_done = false
+                let content_key = if path == "/v1/completions" { "text" } else { "content" }
+                let expected_first = if include_prompt { "\"${content_key}\":\"B\"" } else { "\"${content_key}\":\"A\"" }
+                let until = std.perf.now_ns() + 10_000_000_000u64
+                while std.perf.now_ns() < until {
+                    let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                        .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 159u64 },
+                        .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+                        .EvalLogits { .. } => {
+                            evals += 1u32
+                            let lg: Vec<f32> = Vec.filled(3u64, -10.0f32)
+                            lg[1] = 5.0f32
+                            lg[2] = 4.5f32
+                            let stats = LiveStepTelemetry.zero()
+                            stats.ttft_or_step_us = 1000.0
+                            .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: stats } }
+                        },
+                        .Decode { .. } => {
+                            forbidden_decodes += 1u32
+                            .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } }
+                        },
+                        .DecodeBatch { .. } => {
+                            forbidden_decodes += 1u32
+                            .DecodeBatch { res: LiveDecodeBatchResult.unsupported() }
+                        },
+                        .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                        .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                        .ResetSession { .. } => .Reset { code: 0i32 },
+                        .PhysFootprint => .Footprint { bytes: 0u64 },
+                    }, |_| .Unavailable)
+                    let _ = w21e_recv_nb(c, mut rx)
+                    let txt = std.text.from_utf8_lossy(rx.view_of())
+                    if evals < 4u32 && txt.contains(expected_first) && !txt.contains("data: [DONE]") {
+                        first_content_before_done = true
+                    }
+                    if txt.contains("data: [DONE]") { break }
+                }
+                std.sys.Net.close_quiet(move c)
+                srv.close()
+                let text = std.text.from_utf8_lossy(rx.view_of())
+                assert text.contains("200 OK") && text.contains("data: [DONE]")
+                assert first_content_before_done
+                assert evals == 4u32 && forbidden_decodes == 0u32
+                let said = ""
+                for piece in text.split("\"${content_key}\":\"") {
+                    if !piece.starts_with("HTTP") {
+                        let end = piece.find("\"") ?? 0u64
+                        said.push(piece[0u64..end])
+                    }
+                }
+                assert said == (if include_prompt { "BAAA" } else { "ABAA" })
+                if path == "/v1/chat/completions" {
+                    // First token is not part of decode; 3 subsequent logits calls, 1ms each.
+                    assert text.contains("\"predicted_ms\":3")
+                }
+            }
+        }
+    }
+}
+
+/// A CUDA-labelled backend may support sampled grouping, but its batch
+/// runtime still chooses EvalLogits for repetition. A mixed batch must not
+/// pull that CPU slot into the single-crossing GPU-sampled decode.
+test "repetition CPU slot remains separate from CUDA sampled group" {
+    provide { std.sys.Net.Live } {
+        let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":1,\"B\":2},\"merges\":[]},\"added_tokens\":[],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+        let st = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "repetition-regression",
+            model_arch: "qwen2",
+            prefix_cache_mode: "off",
+            metal_backend_name: "CUDA Spark V2",
+            max_batch_slots: 4u32,
+            engine_batch_slots: 4u32,
+        })
+        st.attach_tokenizer(move tok)
+        st.attach_live_engine(159u64)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let client_fds = Vec.new_linear<std.os.Fd>()
+        let client_rx: Vec<std.bytes.Bytes> = []
+        for penalty in [2u32, 1u32, 1u32] {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                e => {
+                    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                    srv.close()
+                    fail e
+                }
+            }
+            let _ = try std.sys.Net.set_nonblocking(c, true)
+            let body = "{\"model\":\"repetition-regression\",\"prompt\":\"AAA\",\"temperature\":0,\"repetition_penalty\":${penalty},\"repetition_penalty_prompt\":true,\"max_tokens\":4,\"stream\":true,\"enable_thinking\":false}"
+            let wire = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+            std.Vec.push_linear(mut client_fds, move c)
+            client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+        }
+        let cpu_session: u64 = 0u64
+        let evals: u32 = 0u32
+        let groups: u32 = 0u32
+        let wrong_groups: u32 = 0u32
+        let done: u32 = 0u32
+        let until = std.perf.now_ns() + 10_000_000_000u64
+        while done < 3u32 && std.perf.now_ns() < until {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 159u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { session_id, .. } => {
+                    cpu_session = session_id
+                    evals += 1u32
+                    let lg: Vec<f32> = Vec.filled(3u64, -10.0f32)
+                    lg[1] = 5.0f32
+                    lg[2] = 4.5f32
+                    .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { session_ids, .. } => {
+                    groups += 1u32
+                    if session_ids.contains(cpu_session) { wrong_groups += 1u32 }
+                    let toks: Vec<i32> = []
+                    for sid in session_ids { toks.push(1i32) }
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, sampled_supported: true, tokens: toks, stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }, |_| .Unavailable)
+            done = 0u32
+            let ci: u64 = 0u64
+            while ci < client_fds.len() {
+                let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+                let txt = std.text.from_utf8_lossy(client_rx[ci].view_of())
+                if txt.contains("data: [DONE]") { done += 1u32 }
+                ci += 1u64
+            }
+        }
+        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert done == 3u32 && groups > 0u32 && wrong_groups == 0u32
+        assert evals == 4u32
+    }
+}

@@ -4701,6 +4701,26 @@ priv fn batch_slot_requires_cpu_eval_logits(parsed: ParsedInferenceRequest) -> b
         || !vs.suppress_tokens.is_empty()
 }
 
+/// A repetition-only request can use the existing per-slot EvalLogits sampler
+/// incrementally. Keep other CPU-only sampling features on the existing path.
+priv fn repetition_only_cpu_stream(parsed: ParsedInferenceRequest) -> bool {
+    let vs = parsed.validated_sampling
+    vs.repetition_penalty != 1.0f32
+        && parsed.compiled_schema.is_none()
+        && !parsed.logprobs
+        && parsed.top_logprobs == 0u32
+        && parsed.completion_logprobs == 0u32
+        && parsed.best_of <= parsed.n
+        && vs.dry_multiplier <= 0.0f32
+        && vs.xtc_probability <= 0.0
+        && vs.tfs_z >= 1.0
+        && vs.typical_p >= 1.0
+        && vs.presence_penalty == 0.0f32
+        && vs.frequency_penalty == 0.0f32
+        && vs.logit_bias.is_empty()
+        && vs.suppress_tokens.is_empty()
+}
+
 priv fn backend_supports_gpu_decode_sampled(cfg: HttpServerConfig) -> bool {
     let low = std.text.ascii_lower_str(cfg.metal_backend_name)
     low.contains("spark") || low.contains("gb10") || low.contains("cuda")
@@ -14431,7 +14451,9 @@ priv fn try_admit_streaming_request_into_batch(
     let can_fused_lp = wants_logprobs
         && can_use_fused_decode_logprobs(parsed, want_top_k)
         && backend_supports_fused_decode_logprobs(state.config)
-    if parsed.compiled_schema.is_some() || (!can_fused_lp && batch_slot_requires_cpu_eval_logits_for_cfg(parsed, state.config)) {
+    if parsed.compiled_schema.is_some() || (!can_fused_lp
+        && batch_slot_requires_cpu_eval_logits_for_cfg(parsed, state.config)
+        && !repetition_only_cpu_stream(parsed)) {
         return false
     }
     if parsed.simulate_empty_tool || parsed.simulate_no_tool {
@@ -15403,7 +15425,9 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         greedy_sids.push(rt.session_id)
                         greedy_last_toks.push(rt.last_tok)
                     }
-                    if !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
+                    // A slot using EvalLogits must not silently join a GPU-sampled
+                    // group: CPU repetition sampling may include the prompt history.
+                    if !rt.try_logits_hook && !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
                         let has_pen_i = rt.parsed.presence_penalty != 0.0
                             || rt.parsed.frequency_penalty != 0.0
                             || (rt.parsed.repetition_penalty != 0.0 && rt.parsed.repetition_penalty != 1.0)
@@ -15549,6 +15573,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             did_logits = true
                             srv.peers[didx].stream_opt[0].logits_supported = true
                             srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
+                            srv.peers[didx].stream_opt[0].decode_us = srv.peers[didx].stream_opt[0].decode_us + res.stats.ttft_or_step_us
+                            if res.stats.kv_bytes_resident > 0u64 {
+                                srv.peers[didx].stream_opt[0].kv_bytes = res.stats.kv_bytes_resident
+                            }
+                            if res.stats.phys_footprint_bytes > 0u64 {
+                                state.last_phys_footprint_bytes = res.stats.phys_footprint_bytes
+                            }
                             let (chosen, lp_o) = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[didx].stream_opt[0])
                             if chosen >= 0i32 {
                                 step_toks.push(chosen)
