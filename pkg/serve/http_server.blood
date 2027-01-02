@@ -13795,6 +13795,7 @@ pub linear struct ConcurrentBatchServerLoop {
     steps_since_part: u32,
     pub batch_to_solo_collapses: u64,
     pub disconnect_cancellations: u64,
+    idle_waits: u64,  // times the loop slept instead of looking at the sockets again
 }
 
 /// Construct a `ConcurrentBatchServerLoop` over an already-bound listening socket (switches it non-blocking).
@@ -13845,6 +13846,7 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         steps_since_part: WRITE_STEPS_PER_PROMPT_PART,
         batch_to_solo_collapses: 0u64,
         disconnect_cancellations: 0u64,
+        idle_waits: 0u64,
     }
 }
 
@@ -16335,18 +16337,38 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
     work
 }
 
-/// Bind a live concurrent HTTP/1.1 Keep-Alive + Continuous Batching (`C = 1..16`) TCP listener
-/// via `std.sys.Net` wired to BOTH native LLM engine and media-runner callbacks, serving
-/// `max_connections` requests (`0` = serve indefinitely).
-pub fn run_http_server_loop_full(
+/// Sleep until a client sends something, a waiting answer can go on, or 100 ms have passed.
+priv fn wait_for_client_io(srv: ConcurrentBatchServerLoop) needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { kind: _, path: _ } => { return },
+    }
+    // A socket that can't be watched is looked at again after the 100 ms. So is the listener while no place is free.
+    if srv.peers.len() < srv.max_tcp_peers.to_u64() {
+        let _ = try std.sys.Poll.register_fd(
+            mut poll, srv.listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))
+    }
+    let i: u64 = 0u64
+    while i < srv.peers.len() {
+        let writes = srv.peers[i].tx_offset < srv.peers[i].tx_buf.len()
+        let want = if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let _ = try std.sys.Poll.register_fd(
+            mut poll, srv.peer_fds.view_linear()[i].borrow(), std.sys.Token { raw: i + 1u64 }, want)
+        i += 1u64
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let _ = try std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000u64))
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Serve on an already bound listener until `max_connections` requests are done (`0` = serve indefinitely).
+priv fn serve_loop(
+    mut srv: ConcurrentBatchServerLoop,
     mut state: HttpServerState,
     max_connections: u64,
     on_engine: LiveEngineCmd -> LiveEngineReply,
     on_media: MediaExecCmd -> MediaExecReply,
-) -> u16 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
-    let srv = ConcurrentBatchServerLoop.bind(state.config)?
-    let bound_port = srv.bound_port
-
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let quiet: u32 = 0u32  // passes in a row with nothing to do
     while max_connections == 0u64
         || srv.total_completed_requests < max_connections
         || srv.active_connections() > 0u32
@@ -16357,7 +16379,6 @@ pub fn run_http_server_loop_full(
             }
             std.sys.Net.set_nonblocking(srv.listener, false) catch {
                 e => {
-                    srv.close()
                     fail e
                 },
             }
@@ -16368,7 +16389,6 @@ pub fn run_http_server_loop_full(
                         .Ok(peer) => std.sys.Net.close_quiet(move peer),
                         .Err(_) => {},
                     }
-                    srv.close()
                     fail e
                 },
             }
@@ -16384,17 +16404,40 @@ pub fn run_http_server_loop_full(
                     }
                 },
                 .Err(e) => {
-                    srv.close()
                     fail e
                 },
             }
         }
-        let _ = accept_pending_with_peer_inspection(mut srv)
-        let _ = srv.poll_and_step(mut state, on_engine, on_media)
+        let accepted = accept_pending_with_peer_inspection(mut srv)
+        let work = srv.poll_and_step(mut state, on_engine, on_media)
+        if accepted > 0u32 || work > 0u32 || srv.scheduler.active_count() > 0u32 {
+            quiet = 0u32
+        } else if quiet < 8u32 {
+            quiet += 1u32
+        } else if srv.active_connections() > 0u32 {
+            srv.idle_waits += 1u64
+            wait_for_client_io(srv)
+        }
     }
+}
 
+/// Bind a live concurrent HTTP/1.1 Keep-Alive + Continuous Batching (`C = 1..16`) TCP listener
+/// via `std.sys.Net` wired to BOTH native LLM engine and media-runner callbacks, serving
+/// `max_connections` requests (`0` = serve indefinitely).
+pub fn run_http_server_loop_full(
+    mut state: HttpServerState,
+    max_connections: u64,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let srv = ConcurrentBatchServerLoop.bind(state.config)?
+    let bound_port = srv.bound_port
+    let res = try serve_loop(mut srv, mut state, max_connections, on_engine, on_media)
     srv.close()
-    bound_port
+    match res {
+        .Ok(_) => bound_port,
+        .Err(e) => fail e,
+    }
 }
 
 /// Bind a live HTTP/1.1 + SSE TCP listener via `std.sys.Net` wired to a native engine callback
@@ -16403,7 +16446,7 @@ pub fn run_http_server_loop_with(
     mut state: HttpServerState,
     max_connections: u64,
     on_engine: LiveEngineCmd -> LiveEngineReply,
-) -> u16 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
     run_http_server_loop_full(mut state, max_connections, on_engine) { mcmd => default_media_runner(mcmd) }?
 }
 
@@ -16411,7 +16454,7 @@ pub fn run_http_server_loop_with(
 pub fn run_http_server_loop_live(
     mut state: HttpServerState,
     max_connections: u64,
-) -> u16 needs { std.sys.Net, std.sys.Fs, LiveInferenceEngine } fails { std.sys.IoError } {
+) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, LiveInferenceEngine } fails { std.sys.IoError } {
     run_http_server_loop_with(mut state, max_connections) { cmd => service_bridge_cmd(cmd) }?
 }
 
@@ -16419,7 +16462,7 @@ pub fn run_http_server_loop_live(
 pub fn run_http_server_loop(
     mut state: HttpServerState,
     max_connections: u64,
-) -> u16 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
     provide { LiveInferenceEngine.Disabled } {
         run_http_server_loop_live(mut state, max_connections)?
     }
