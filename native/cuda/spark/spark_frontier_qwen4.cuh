@@ -5343,24 +5343,35 @@ struct Qwen4Runtime {
         if (is_gguf && ws == 1u && !e->roce && ep_start == 0u && ep_count == E && E <= 512u) {
             const char* mode = std::getenv("BE_EXPERT_OFFLOAD");
             const std::string m = mode ? mode : "auto";
-            uint64_t file_bytes = 0u;
-            bool has_experts = false;
+            uint64_t file_bytes = 0u, expert_bytes = 0u;
             for (const auto& kv : ts.map) {
                 if (kv.first.find("per_layer_token_embd") != std::string::npos ||
                     kv.first.find("ple_ngram") != std::string::npos) continue;
                 file_bytes += kv.second.byte_len;
-                has_experts = has_experts || kv.first.find("_exps.weight") != std::string::npos;
+                if (kv.first.find("_exps.weight") != std::string::npos) expert_bytes += kv.second.byte_len;
             }
             int dev = 0, integrated = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
             const bool too_big = !integrated && file_bytes + (1ull << 30) > free_at_start;
-            if (has_experts && (m == "ram" || (m != "off" && m != "ssd" && too_big))) {
-                if (!expert_cache.init(L_num + 8u, E))
-                    fprintf(stderr, "[qwen4] no memory for the expert cache: loading every expert onto the card\n");
+            if (expert_bytes != 0u && (m == "ram" || (m != "off" && m != "ssd" && too_big))) {
+                const uint64_t avail = host_avail_bytes();
+                if (!experts_fit_in_ram(expert_bytes, avail)) {
+                    fprintf(stderr, "[qwen4] keeping this model's experts in normal memory takes %.1f GB plus %.1f GB to spare; %.1f GB is free\n",
+                            static_cast<double>(expert_bytes) / 1e9, static_cast<double>(kExpertRamSpare) / 1e9, static_cast<double>(avail) / 1e9);
+                    if (m != "ram") {
+                        fprintf(stderr, "[qwen4] close other programs or use a smaller version of the model; --expert-offload ram tries it anyway\n");
+                        return false;
+                    }
+                }
+                if (!expert_cache.init(L_num + 8u, E)) {
+                    fprintf(stderr, "[qwen4] no memory for the expert cache's tables\n");
+                    return false;
+                }
             }
         }
-        /* Puts one layer's experts in the cache. False: load them the usual way. */
+        bool expert_ram_ok = true;
+        /* Puts one layer's experts in the cache. False: load them the usual way, unless expert_ram_ok is false. */
         auto cache_layer_experts = [&](const TensorStore& m_ts, const std::string& lp, uint32_t ci, Layer& ly) -> bool {
             using namespace bloodengine::spark::gguf_moe;
             if (!expert_cache.active()) return false;
@@ -5378,7 +5389,13 @@ struct Qwen4Runtime {
                 if (te[p]->byte_len != bytes[p] * E) return false;
             }
             uint8_t* host[3] = {};
-            if (!expert_cache.alloc_layer(ci, bytes, host)) return false;
+            if (!expert_cache.alloc_layer(ci, bytes, host)) {
+                fprintf(stderr, "[qwen4] the computer gave no more pinned memory for experts after %.1f GB: %s\n",
+                        static_cast<double>(expert_cache.host_bytes()) / 1e9,
+                        ci >= L_num ? "drafting stays off" : "the model can't be loaded");
+                expert_ram_ok = false;
+                return false;
+            }
             for (uint32_t p = 0u; p < 3u; ++p) {
                 m_ts.read_named(lp + names[p], 0u, host[p], te[p]->byte_len);
                 *proj[p] = GgufMoeProj{ nullptr, bytes[p], E, rows[p], cols[p], codec[p], expert_cache.table(ci, p) };
@@ -5662,6 +5679,7 @@ struct Qwen4Runtime {
                 const char* gm3 = getenv("BE_Q4_GGUF_MOE3D");
                 if (!(gm3 && gm3[0] == '0') && ep_count > 0u && ep_count <= 512u &&
                     !cache_layer_experts(m_ts, lp, is_mtp_ly ? L_num + li : li, ly)) {
+                    if (!expert_ram_ok) return false;
                     uint64_t g3d_bytes = 0u;
                     if (load_matrix(m_ts, lp + ".ffn_gate_exps", ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_gate_all, g3d_bytes, false, ep_start * moe_inter) &&
                         load_matrix(m_ts, lp + ".ffn_up_exps",   ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_up_all,   g3d_bytes, false, ep_start * moe_inter) &&

@@ -291,6 +291,16 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Memory that new allocations can use without swapping. 0: unknown. */
+static uint64_t host_avail_bytes() {
+    if (const uint64_t kb = read_memavailable_kb()) return kb * 1024ULL;
+#ifdef _WIN32
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page);
+#endif
+    return 0;
+}
+
 /* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
 static uint64_t gpu_avail_bytes() {
     int shared = 1;

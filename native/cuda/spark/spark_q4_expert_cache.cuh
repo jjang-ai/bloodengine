@@ -23,6 +23,10 @@
 
 namespace bloodengine::spark::qwen4 {
 
+/* Pinned memory can't be swapped out. Without this much left over, Linux may freeze or stop programs. */
+inline constexpr uint64_t kExpertRamSpare = 2ull << 30;
+inline bool experts_fit_in_ram(uint64_t experts, uint64_t avail) { return avail == 0u || experts + kExpertRamSpare <= avail; }
+
 /* Counts how often each expert of a layer was picked. */
 __global__ __launch_bounds__(256, 4) void k_q4_expert_count(
     const int32_t* __restrict__ ids, uint32_t n, uint32_t E, uint32_t* __restrict__ hist)

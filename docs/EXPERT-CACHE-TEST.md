@@ -23,7 +23,7 @@ Exit codes: 0 = passed, 1 = failed, 2 = wrong arguments. The comparison has host
 
 `--expert-offload auto` (the default) uses the cache when the model is larger than the free card memory. `ram` always uses it, `off` never does.
 
-It needs as much free normal memory as the experts are large, about 17 GB for a 4-bit file. Without that the model doesn't load. Cards that share memory with the processor, such as in a DGX Spark, never use it on their own.
+It needs as much free normal memory as the experts are large, about 17 GB for a 4-bit file, and 2 GB to spare. With less, `auto` stops with a message that says how much is needed and how much is free. `ram` warns and tries it anyway, which on Linux can freeze the computer. Cards that share memory with the processor, such as in a DGX Spark, never use it on their own.
 
 | Setting | Meaning |
 |---|---|

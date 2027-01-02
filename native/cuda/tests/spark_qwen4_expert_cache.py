@@ -49,9 +49,9 @@ struct Stream { std::deque<std::function<void()>> q; uint64_t given = 0, done = 
 using cudaStream_t = Stream*;
 struct Event { Stream* s = nullptr; uint64_t at = 0; };
 using cudaEvent_t = Event*;
-inline size_t g_free = 0;
+inline size_t g_free = 0, g_ram = SIZE_MAX; /* what the card and the computer have left */
 template <class T> cudaError_t cudaMalloc(T** p, size_t n) { *p = static_cast<T*>(std::malloc(n)); return cudaSuccess; }
-template <class T> cudaError_t cudaHostAlloc(T** p, size_t n, int) { *p = static_cast<T*>(std::malloc(n)); return cudaSuccess; }
+template <class T> cudaError_t cudaHostAlloc(T** p, size_t n, int) { if (n > g_ram) return cudaErrorMemoryAllocation; g_ram -= n; *p = static_cast<T*>(std::malloc(n)); return cudaSuccess; }
 inline cudaError_t cudaFree(const void* p) { std::free(const_cast<void*>(p)); return cudaSuccess; }
 inline cudaError_t cudaFreeHost(const void* p) { return cudaFree(p); }
 inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
@@ -93,7 +93,24 @@ static bool right(const uint8_t* a, uint32_t li, uint32_t p, uint32_t e) {
     for (size_t i = 0; i < size_of(li, p); ++i) if (a[i] != byte_of(li, p, e, i)) return false;
     return true;
 }
+/* The computer runs out of memory at the third layer. */
+static bool stops_cleanly() {
+    Stream st; Q4ExpertCache c;
+    if (!c.init(LAYERS, E)) return false;
+    size_t b[3] = {64, 64, 128}; uint8_t* h[3]; const size_t layer = E * 256u;
+    g_ram = 2u * layer + 1u;
+    const bool ok = c.alloc_layer(0u, b, h) && c.alloc_layer(1u, b, h) && !c.alloc_layer(2u, b, h) && c.host_bytes() == 2u * layer;
+    c.close(); g_ram = SIZE_MAX;
+    return ok && !c.active() && c.init(LAYERS, E);
+}
+static bool looks_at_free_ram() {
+    const uint64_t gb = 1ull << 30;
+    return experts_fit_in_ram(17u * gb, 19u * gb) && !experts_fit_in_ram(17u * gb, 19u * gb - 1u) && !experts_fit_in_ram(17u * gb, 11u * gb) &&
+           experts_fit_in_ram(17u * gb, 0u); /* 0: this system doesn't say */
+}
 int main(int argc, char** argv) {
+    if (!looks_at_free_ram()) { std::printf("wrong answer about free memory\n"); return 1; }
+    if (!stops_cleanly()) { std::printf("running out of memory isn't handled\n"); return 1; }
     const uint32_t slots = static_cast<uint32_t>(atoi(argv[1])), passes = static_cast<uint32_t>(atoi(argv[2]));
     Stream st; Q4ExpertCache c; std::mt19937 rng(slots + 1u);
     if (!c.init(LAYERS + 1u, E)) return 2; /* one layer is never filled, like a draft layer that isn't there */
