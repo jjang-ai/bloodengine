@@ -169,6 +169,15 @@ int main() {
         CHECK(be_engine_v2_prefill_ids(h, 7u, r.data(), 9600u, &first, &so) == BE_OK);
         CHECK(g.read == 9600u && g.misplaced == 0u && first == expected(r, 1u)[0]);
 
+        /* Above temperature 0 a guessing step writes no more words than asked for: the state stays at the chat's end. */
+        int32_t last = first;
+        for (const uint32_t room : {1u, 2u, 3u, 16u}) {
+            g.read = 0u;
+            CHECK(be_engine_v2_decode_next(h, 7u, last, 0.7f, 0.95f, 0u, 11u, out, room, &so) == BE_OK);
+            CHECK(so.emitted_count >= 1u && so.emitted_count <= room && g.read == so.emitted_count && g.misplaced == 0u);
+            last = out[so.emitted_count - 1u];
+        }
+
         /* And so does one whose last part was cancelled half way. */
         g.cancel = true;
         CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), 2048u, &first, &so) == BE_ERR_CANCELLED);

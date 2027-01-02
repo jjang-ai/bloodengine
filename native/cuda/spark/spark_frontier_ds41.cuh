@@ -20234,12 +20234,15 @@ struct Ds41Runtime {
         invalidate_fp8_x_cache(e);
         ensure_ds41_cert_head(e);
         e->prof_mark(be_engine::PB_LM_HEAD);
-        run_lm_head_argmax(e, head_in, W);
-
         int32_t preds[kVerifyMaxRows]{};
-        cudaMemcpyAsync(preds, e->d_argmax, static_cast<size_t>(W) * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (e->step_sampling) {
+            if (!spark_draw_rows(e, head_in, W, pos, preds)) return false;
+        } else {
+            run_lm_head_argmax(e, head_in, W);
+            cudaMemcpyAsync(preds, e->d_argmax, static_cast<size_t>(W) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, e->stream);
+            cudaStreamSynchronize(e->stream);
+        }
         if (!check_roce_synced(e, "ds41_dspark_verify_sync")) return false;
 
         /* 4. Exact greedy acceptance check */
@@ -20616,13 +20619,17 @@ struct Ds41Runtime {
 
         /* Clean 1-token AR fallback when K == 0 or near context/max_tokens boundary */
         auto t1 = std::chrono::steady_clock::now();
-        cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, /*compute_logits=*/true)) {
-            return false;
-        }
         int32_t nxt = 0;
-        cudaMemcpyAsync(&nxt, e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (e->step_sampling) {
+            if (!spark_draw_one(e, anchor_tok, pos, &nxt)) return false;
+        } else {
+            cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, /*compute_logits=*/true)) {
+                return false;
+            }
+            cudaMemcpyAsync(&nxt, e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            cudaStreamSynchronize(e->stream);
+        }
         if (!check_roce_synced(e, "ds41_dspark_ar_sync")) return false;
         const float ar_ms = static_cast<float>(
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());

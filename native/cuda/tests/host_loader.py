@@ -321,6 +321,7 @@ def forward_source(launch="(void)0;"):
     return desc + r"""
 #define run_linear(...) ((void)0)
 #define run_lm_head_argmax(...) ((void)0)
+#define run_lm_head_logits(...) ((void)0)
 #define be_launch_pdl(...) ((void)0)
 static constexpr int k_eng_sandwich_res_rmsnorm_q8_g64 = 0;
 #define be_roce_allreduce_f32_bf16wire_resnorm_q8(comm,d,x,pw,nw,on,q8,qs,qm,M,H,rm,pe,ne,uo,h32,st) sum((M >= 17u && e->d_bf16_x) ? static_cast<void*>(e->d_bf16_x) : static_cast<void*>(d), size_t(M)*H)

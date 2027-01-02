@@ -4380,6 +4380,9 @@ struct be_engine {
     bool cert_head_ready = false;
     /* Set while a caller reads d_logits: a runtime with its own short-list head must then fill them all. */
     bool need_all_logits = false;
+    /* Set while one chat above temperature 0 takes a guessing step of Hy4.1, Ling 3.3 or DeepSeek V4.1:
+     * its words are then drawn with these settings instead of taking the best one. */
+    const be_sampling_desc_v2_t* step_sampling = nullptr;
     /* Total prefill prompt end position (enables exact 0-ULP DS4.1 Causal Decoder Pyramid when > 0). */
     uint32_t prefill_total_len = 0u;
 
@@ -6346,6 +6349,17 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 }
 
 /* Shared 0-ULP Certified Shortlist / Full-Vocab LM-Head Argmax (W in [1..16], TP=1..4, CUDA-Graph safe!) */
+static void run_lm_head_logits(be_engine* e, const float* head_in, uint32_t W) {
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    run_linear(e, head, head_in, e->d_logits, W, false);
+    if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+        const size_t tot_v = static_cast<size_t>(W) * head.N;
+        k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+            e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        e->cur_launches++;
+    }
+}
+
 static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
     const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
     /* At W > 4 on BF16 LM heads with SMEM BF12 shadow, a single 12-bit weight read (~2.8 ms for V=248K!)
@@ -6366,13 +6380,7 @@ static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
         return;
     }
     const uint32_t v_loc = head.N;
-    run_linear(e, head, head_in, e->d_logits, W, false);
-    if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
-        const size_t tot_v = static_cast<size_t>(W) * v_loc;
-        k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-            e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
-        e->cur_launches++;
-    }
+    run_lm_head_logits(e, head_in, W);
     if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
         k_eng_argmax_sharded_b16_u64<<<W, 256, 0, e->stream>>>(
             e->d_logits, W, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs);
@@ -6693,6 +6701,39 @@ static inline bool launch_gguf_dp4a_linear(
 }
 
 /* Frontier 6-Family Modular Runtime Headers (Qwen4-35B, Hy4.1-Flash, Ling-3.3-Flash, DeepSeek-V4.1-1214, GLM-5.4, Kimi-K3.1) */
+/* Guessing above temperature 0 (Hy4.1, Ling 3.3, DeepSeek V4.1; one Spark). Every row is drawn as the one-word step
+ * would draw it: same settings, same seed, the row's own position. A guess is kept when it is the word drawn, so the
+ * reply is the one the seed gives without guessing, and a guess is kept as often as its probability says. */
+static bool spark_draw_rows(be_engine* e, const float* head_in, uint32_t W, uint32_t pos, int32_t* out) {
+    const be_sampling_desc_v2_t* s = e->step_sampling;
+    if (!s || W == 0u || W > 17u) return false;
+    const uint32_t V = e->info.vocab_size;
+    run_lm_head_logits(e, head_in, W);
+#if defined(__CUDACC__)
+    for (uint32_t j = 0u; j < W; ++j) {
+        const int32_t* d_tok = nullptr;
+        if (spark_enqueue_gpu_sample(e, e->d_logits + static_cast<size_t>(j) * V, V, s, nullptr, 0u,
+                                     static_cast<uint64_t>(pos) + j, nullptr, false, true, &d_tok) != cudaSuccess ||
+            cudaMemcpyAsync(&e->h_out_pin[j], d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+    for (uint32_t j = 0u; j < W; ++j) out[j] = e->h_out_pin[j];
+#else
+    for (uint32_t j = 0u; j < W; ++j) {
+        bloodengine::spark::sampling::SparkGpuSampleResult r{};
+        bloodengine::spark::sampling::spark_sample_logits_host(
+            e->d_logits + static_cast<size_t>(j) * V, V, s, nullptr, 0u, static_cast<uint64_t>(pos) + j, &r);
+        out[j] = r.sampled_token_id;
+    }
+#endif
+    return true;
+}
+
+/* The step without a guess, drawn with e->step_sampling. */
+static bool spark_draw_one(be_engine* e, int32_t tok, uint32_t pos, int32_t* out);
+
 #include "spark_frontier_common.cuh"
 #include "spark_frontier_qwen4.cuh"
 #include "spark_frontier_hy41.cuh"
@@ -17768,10 +17809,14 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
                     return BE_ERR_COMM_FAILED;
                 }
-                run_lm_head_argmax(e, e->d_x, W);
-                if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 int32_t preds[17]{};
-                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                if (e->step_sampling) {
+                    if (!spark_draw_rows(e, e->d_x, W, pos, preds)) return BE_ERR_DISPATCH_FAILED;
+                } else {
+                    run_lm_head_argmax(e, e->d_x, W);
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                }
                 if (!check_roce_synced(e, "hy41_step_verify_sync")) return BE_ERR_COMM_FAILED;
                 uint32_t acc = 0u;
                 uint32_t n_emit = 0u;
@@ -17796,10 +17841,14 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
             }
-            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
-            if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
             int32_t next_tok = 0;
-            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (e->step_sampling) {
+                if (!spark_draw_one(e, cur_token, pos, &next_tok)) return BE_ERR_COMM_FAILED;
+            } else {
+                if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            }
             if (!check_roce_synced(e, "hy41_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
@@ -17828,12 +17877,20 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
                 if (!e->ling33_rt->save_recurrent_state(e, W)) return BE_ERR_DISPATCH_FAILED;
                 if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
-                if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) {
+                const bool drawn = e->step_sampling != nullptr;
+                if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/!drawn)) {
                     return BE_ERR_COMM_FAILED;
                 }
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 int32_t preds[17]{};
-                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                if (drawn) {
+                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                        e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
+                    e->cur_launches++;
+                    if (!spark_draw_rows(e, e->d_norm, W, pos, preds)) return BE_ERR_DISPATCH_FAILED;
+                } else if (!get_tokens(e, preds, W)) {
+                    return BE_ERR_DISPATCH_FAILED;
+                }
                 if (!check_roce_synced(e, "l33_step_verify_sync")) return BE_ERR_COMM_FAILED;
                 uint32_t acc = 0u;
                 uint32_t n_emit = 0u;
@@ -17864,11 +17921,16 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 return BE_OK;
             }
             if (e->roce_fault) return BE_ERR_COMM_FAILED;
-            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
-            if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
-            e->ling33_rt->dspark_commit_taps(e, pos, 1u);
             int32_t next_tok = 0;
-            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (e->step_sampling) {
+                if (!spark_draw_one(e, cur_token, pos, &next_tok)) return BE_ERR_COMM_FAILED;
+                e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+            } else {
+                if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+                if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            }
             if (!check_roce_synced(e, "l33_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
@@ -18411,6 +18473,35 @@ static bool spark_forward_and_sample_slot(
     }
     return true;
 #endif
+}
+
+static bool spark_draw_one(be_engine* e, int32_t tok, uint32_t pos, int32_t* out) {
+    bloodengine::spark::sampling::SparkGpuSampleResult r{};
+    if (!put_tokens(e, &tok, 1u) ||
+        !spark_forward_and_sample_slot(e, 0u, e->d_tok_in, &tok, 1u, pos, false, e->step_sampling, nullptr, 0u,
+                                       static_cast<uint64_t>(pos), &r, true)) {
+        return false;
+    }
+    *out = r.sampled_token_id;
+    return true;
+}
+
+/* Penalties look back at the words before, a JSON mask changes with every word and logprobs need the one-word step:
+ * those replies, and two or more Sparks, go on word by word. So does Hy4.1 with places for several chats, which keeps
+ * a copy of its memory per place that guessing doesn't write. */
+static bool spark_frontier_draws_guesses(const be_engine* e, const be_sampling_desc_v2_t* s) {
+    namespace sm = bloodengine::spark::sampling;
+    if (!spark_sampled_mtp_eligible(s) || e->roce || e->opts.tp_world_size > 1u || e->lm_head_sharded_b16) return false;
+    if ((sm::samp_is_finite_f32(s->repetition_penalty) && s->repetition_penalty > 0.0f && s->repetition_penalty != 1.0f) ||
+        (sm::samp_is_finite_f32(s->frequency_penalty) && s->frequency_penalty != 0.0f) ||
+        (sm::samp_is_finite_f32(s->presence_penalty) && s->presence_penalty != 0.0f)) return false;
+    switch (e->frontier_kind) {
+        case 2u: return e->hy41_rt && e->hy41_rt->has_native_spec() &&
+                        !(e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u);
+        case 3u: return e->ling33_rt && e->ling33_rt->has_native_spec();
+        case 4u: return e->ds41_rt && e->ds41_rt->has_native_spec();
+        default: return false;
+    }
 }
 
 extern "C" int32_t be_engine_match_and_restore_prefix_slot(
@@ -19007,6 +19098,15 @@ extern "C" int32_t be_engine_decode_sampled_slot(
         if (out_drafted)  *out_drafted  = drafted;
         if (out_accepted) *out_accepted = accepted;
         return BE_OK;
+    }
+
+    if (slot_idx == 0u && enable_spec != 0u && max_burst >= 2u && pos + 2u < e->opts.max_seq_len &&
+        spark_frontier_draws_guesses(e, sampling)) {
+        e->step_sampling = sampling;
+        const int32_t rc = be_engine_decode_step_greedy(
+            e, cur_token, pos, enable_spec, max_burst, out_tokens, out_count, out_drafted, out_accepted);
+        e->step_sampling = nullptr;
+        return rc;
     }
 
     e->roce_fault = false;

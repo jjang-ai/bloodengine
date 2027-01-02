@@ -798,6 +798,9 @@ struct be_engine_v2_s {
     bool has_verified_pool = false;
     bool is_recurrent_arch = false;
     bool is_qwen4 = false;
+    /* Draws its guesses one by one above temperature 0: a step then writes no more words than were asked for. Words
+     * kept back would leave its state ahead of the chat, which can't be saved then, and miss a changed setting. */
+    bool draws_guesses = false;
     uint64_t req_media_digest = 0ULL;
     uint32_t bypass_cache_read = 0u;
     bool worker_loop_active = false;
@@ -1566,7 +1569,7 @@ static int32_t decode_session_locked(
                                  (eff_samp->fsm_bitmask_words > 0u) &&
                                  (eff_samp->fsm_bitmask_ptr != 0ULL);
             const uint32_t use_spec = (sampled_mtp_ok && !single_q4 && ctx_rem >= 2u) ? 1u : 0u;
-            const uint32_t burst_lim = has_fsm
+            const uint32_t burst_lim = (has_fsm || engine->draws_guesses)
                 ? std::min<uint32_t>(kSparkMaxSpecBurst, max_out_tokens)
                 : kSparkMaxSpecBurst;
             const uint32_t req_burst = use_spec ? std::min<uint32_t>(burst_lim, ctx_rem) : 1u;
@@ -1911,6 +1914,9 @@ int32_t be_engine_v2_create_configured(
     st->has_verified_pool = (be_engine_has_verified_prefix_pool(st->eng) != 0u);
     st->is_recurrent_arch = is_recurrent_arch_name(st->info.arch_name);
     st->is_qwen4 = std::strstr(st->info.arch_name, "qwen4") != nullptr;
+    for (const char *family : {"hy_v4_flash", "bailing_moe_v3", "bailing_hybrid", "deepseek_v41"}) {
+        if (std::strstr(st->info.arch_name, family) != nullptr) st->draws_guesses = true;
+    }
 
     *out_engine = st.release();
     return BE_OK;

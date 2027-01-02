@@ -36,7 +36,7 @@ def main():
     # Extract real `spark_forward_and_sample_slot` verbatim
     slot_fn_hdr = "static bool spark_forward_and_sample_slot("
     slot_fn_i = src.index(slot_fn_hdr)
-    slot_fn_end = src.index("\nextern \"C\" int32_t be_engine_match_and_restore_prefix_slot(", slot_fn_i)
+    slot_fn_end = src.index("\n}\n", slot_fn_i) + 3
     slot_fn = src[slot_fn_i:slot_fn_end]
 
     # Extract real `be_engine_decode_step_greedy` AR decode_exec launch block verbatim
@@ -50,7 +50,7 @@ def main():
     save_check = extract_between(
         src[save_fn_i:],
         "    const bool has_rec = spark_has_recurrent_or_frontier_state(e);",
-        "    const uint64_t tok_key =",
+        "    /* Canonical owner-rank SSD dedup",
     )
 
     cpp = f'''
