@@ -152,6 +152,26 @@ pub fn silicon_profile(target: HardwareTarget) -> SiliconProfile {
             l2_or_slc_mib: 128,
             dispatch_barrier_us: 2.0,
         },
+        // AMD Radeon AI PRO R9700 (gfx1201, RDNA4, wave32, 64 CUs / 32 WGP pairs, 32 GB GDDR6 ECC @ 640 GB/s,
+        // 64 MiB Infinity Cache). Measured on an ASRock Creator card: STREAM copy median 560.33 GB/s of 640
+        // (87.5%), empty kernel launch 3.12 us (median of 3 runs, 1000 launches each), 64 KiB LDS per workgroup.
+        // Matrix figures are AMD's published dense values (FP16 191 / FP8 383 TFLOPS). RDNA4 has no native FP4.
+        .Rdna4R9700 => SiliconProfile {
+            target: .Rdna4R9700,
+            backend: .Hip,
+            compute_units: 64,
+            unified_memory: false,
+            vram_gib: 32.0,
+            host_ram_gib: 128.0,
+            peak_bw_gb_s: 640.0,
+            eff_bw_gb_s: 560.3,
+            bf16_tflops: 191.0,
+            fp8_tflops: 383.0,
+            fp4_tflops: 0.0,
+            smem_or_tg_kib: 64,
+            l2_or_slc_mib: 64,
+            dispatch_barrier_us: 3.12,
+        },
     }
 }
 

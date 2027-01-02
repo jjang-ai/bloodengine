@@ -63,3 +63,17 @@ test "architecture family detection covers frontier families" {
     assert arch_from_model_type("hy4_1") == .HybridLatentMoe
     assert arch_from_model_type("future_arch_v9") == .Unknown
 }
+
+test "r9700 profile keeps its roofline inside the measured bandwidth ceiling" {
+    let r9700 = silicon_profile(.Rdna4R9700)
+    assert r9700.backend == .Hip
+    assert !r9700.unified_memory
+    assert r9700.vram_gib == 32.0
+    assert r9700.eff_bw_gb_s < r9700.peak_bw_gb_s
+    assert r9700.fp4_tflops == 0.0
+
+    let decode = price_step_floor(r9700, 1, 3_000_000_000.0, .DenseBF16, 1, 120, .Bf16)
+    assert decode.bw_floor_ms > decode.compute_floor_ms
+    let two_cards = price_step_floor(r9700, 2, 3_000_000_000.0, .DenseBF16, 1, 120, .Bf16)
+    assert two_cards.bw_floor_ms < decode.bw_floor_ms
+}

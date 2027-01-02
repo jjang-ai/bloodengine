@@ -12,6 +12,8 @@ pub enum ColdPrefillGemmPath {
     Metal4NaxInt8Mpp,
     /// Apple M1-M4 Metal 3 `simdgroup_half8x8 -> float8x8` tiled SRAM (`<= 16 KiB`) quantized GEMM.
     Metal3SimdgroupHalf8x8,
+    /// AMD RDNA4 `gfx1201` wave32 `v_wmma_f32_16x16x16` tiled LDS (64 KiB) quantized GEMM.
+    Rdna4Wave32Wmma,
 }
 
 /// Hardware-specific roofline prefill compute kernel regime with SLC/L2 cache tiling.
@@ -29,6 +31,8 @@ pub enum PrefillComputeMode {
     Metal3Simd64x64,
     /// Datacenter Blackwell (`sm_100a` B200 / `sm_103a` B300 & GB300) `tcgen05.mma` TMEM UMMA GEMM.
     BlackwellTcgen05,
+    /// AMD RDNA4 `gfx1201` wave32 `v_wmma_f32_16x16x16` GEMM, 64 MiB Infinity Cache tiling.
+    Rdna4WmmaWave32,
 }
 
 /// Zero-allocation SLC/L2 cache-resident prefill tile plan computed by `plan_roofline_prefill`.
@@ -112,6 +116,7 @@ pub fn plan_cold_prefill(
                 _ => .CudaTiledSmemUnpackMma,
             }
         },
+        .Rdna4R9700 => .Rdna4Wave32Wmma,
     }
 
     let recurrent_path: RecurrentPrefillPath = if !traits.has_recurrent_ssm {
@@ -139,7 +144,7 @@ pub fn plan_cold_prefill(
     let chunk_size: u32 = match target {
         .NvidiaB300 | .NvidiaB200 | .DgxStationGb300 => 8192,
         .RtxPro6000Blackwell => 4096,
-        .DgxSparkGb10 | .AppleM5Max | .AppleM5Ultra => 2048,
+        .DgxSparkGb10 | .AppleM5Max | .AppleM5Ultra | .Rdna4R9700 => 2048,
         .AppleMetal3 => 1024,
     }
 
@@ -192,23 +197,24 @@ pub fn plan_roofline_prefill(
                 _ => .Fp8RowScaledCublasLt,
             }
         },
+        .Rdna4R9700 => .Rdna4WmmaWave32,
     }
 
     let tile_m: u32 = match compute_mode {
         .BlackwellTcgen05 | .Nvfp4BlockScaledMma | .Fp8RowScaledCublasLt => 128u32,
-        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 => 64u32,
+        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 | .Rdna4WmmaWave32 => 64u32,
     }
     let tile_n: u32 = match compute_mode {
         .BlackwellTcgen05 => 256u32,
         .Nvfp4BlockScaledMma | .Fp8RowScaledCublasLt => 128u32,
-        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 => 64u32,
+        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 | .Rdna4WmmaWave32 => 64u32,
     }
     let tile_k: u32 = match compute_mode {
         .M5NaxInt8FullK => eff_k,
         .M5NaxBf16SlcChunked => if eff_k < 256u32 { eff_k } else { 256u32 },
         .Metal3Simd64x64 => 32u32,
         .BlackwellTcgen05 | .Nvfp4BlockScaledMma => 128u32,
-        .Fp8RowScaledCublasLt => 64u32,
+        .Fp8RowScaledCublasLt | .Rdna4WmmaWave32 => 64u32,
     }
 
     let l2_slc_mib: u64 = match target {
@@ -217,6 +223,7 @@ pub fn plan_roofline_prefill(
         .AppleM5Max => 64u64,
         .NvidiaB200 => 126u64,
         .AppleM5Ultra | .DgxStationGb300 | .NvidiaB300 | .RtxPro6000Blackwell => 128u64,
+        .Rdna4R9700 => 64u64,
     }
     // Budget 75% of physical SLC/L2 so input/output BF16 activations + weight tiles stay cache-resident.
     let cache_budget_bytes = (l2_slc_mib * 1_048_576u64 * 3u64) / 4u64
