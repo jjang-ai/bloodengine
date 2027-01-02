@@ -470,8 +470,16 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
         const Slot& s = slots_[g[i].slot];
         const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{
             g[i].rows, g[i].row0, Hq_, Hkv_, Hd_, l.window, attn_scale_};
-        if (parts) ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_PARTS, {q, &s.k[li], &s.v[li], &parts_, &rows_}, &pc, sizeof(pc), Hq_, ctx_.sdpa_parts);
-        else ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA, {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_, g[i].rows);
+        static const bool tiled_sdpa = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_TILED_SDPA", 1) != 0;
+        const bool tiled = tiled_sdpa && !kv_fp16_ && Hd_ <= 128u && (Hd_ % 8u) == 0u;
+        if (parts) {
+            ctx_.dispatch(cb, pool, tiled ? PIPE_SDPA_TILED_PARTS : (kv_fp16_ ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_PARTS),
+                          {q, &s.k[li], &s.v[li], &parts_, &rows_}, &pc, sizeof(pc), Hq_, ctx_.sdpa_parts);
+        } else {
+            ctx_.dispatch(cb, pool, tiled ? PIPE_SDPA_TILED : (kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA),
+                          {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_,
+                          tiled ? (g[i].rows + 15u) / 16u : g[i].rows);
+        }
     }
     ctx_.compute_barrier(cb);
     if (parts) {

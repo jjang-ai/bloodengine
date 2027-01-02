@@ -223,6 +223,86 @@ static void attention(Bench& t, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t
     t.clear();
 }
 
+/* Tiled FP32 attention against FP64: awkward row counts, head dims, GQA, windows and positions past 1,024. */
+static void attention_tiled(Bench& t, uint32_t M, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t start, uint32_t window) {
+    const uint32_t seq = start + M;
+    const auto q = noise(size_t(M) * Hq * Hd, 2.0), kc = noise(size_t(seq) * Hkv * Hd, 2.0), vc = noise(size_t(seq) * Hkv * Hd);
+    std::vector<uint32_t> rows;
+    for (uint32_t m = 0; m < M; ++m) rows.insert(rows.end(), {0u, start + m, 0u, 0u});
+    const Buf bq = t.in(q), bkc = t.in(kc), bvc = t.in(vc), br = t.in(rows), by = t.out(q.size() * 4);
+    const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{M, 0, Hq, Hkv, Hd, window, float(1.0 / std::sqrt(double(Hd)))};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_SDPA_TILED, {&bq, &bkc, &bvc, &by, &br}, &pc, sizeof(pc), Hq, (M + 15u) / 16u); });
+    std::vector<double> want;
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t pos = start + m;
+        const uint32_t from = window && pos + 1 > window ? pos + 1 - window : 0;
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const uint32_t g = h / (Hq / Hkv);
+            std::vector<double> w, y(Hd, 0.0);
+            double mx = -1e300, sum = 0.0;
+            for (uint32_t p = from; p <= pos; ++p) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < Hd; ++d) dot += double(q[(m * Hq + h) * Hd + d]) * kc[(size_t(p) * Hkv + g) * Hd + d];
+                w.push_back(dot / std::sqrt(double(Hd)));
+                mx = std::max(mx, w.back());
+            }
+            for (double& a : w) sum += a = std::exp(a - mx);
+            for (uint32_t p = from; p <= pos; ++p) for (uint32_t d = 0; d < Hd; ++d)
+                y[d] += w[p - from] / sum * vc[(size_t(p) * Hkv + g) * Hd + d];
+            want.insert(want.end(), y.begin(), y.end());
+        }
+    }
+    check("attention tiled rows " + std::to_string(M) + " heads " + std::to_string(Hq) + "/" + std::to_string(Hkv) +
+          "x" + std::to_string(Hd) + " pos " + std::to_string(start) + " window " + std::to_string(window),
+          t.read(by, want.size()), want, 1e-5);
+    t.clear();
+}
+
+/* Tiled attention pieces + sdpa_join against FP64: single-prompt pieces, odd positions and a mid-context window. */
+static void attention_tiled_parts(Bench& t, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t pos0, uint32_t pos1, uint32_t window) {
+    if (!t.ctx.sdpa_parts) return;
+    const uint32_t pos[2] = {pos0, pos1};
+    const auto q = noise(2 * Hq * Hd, 2.0);
+    const std::vector<uint32_t> rows = {0u, pos0, 0u, 0u, 0u, pos1, 0u, 0u};
+    std::vector<double> kc[2], vc[2];
+    Buf bk[2], bv[2];
+    for (int s = 0; s < 2; ++s) {
+        const size_t n = size_t(pos[s] + 1) * Hkv * Hd;
+        const auto kw = noise(n, 2.0), vw = noise(n);
+        kc[s].assign(kw.begin(), kw.end()); vc[s].assign(vw.begin(), vw.end());
+        bk[s] = t.in(kw); bv[s] = t.in(vw);
+    }
+    const Buf bq = t.in(q), br = t.in(rows), by = t.out(q.size() * 4), bp = t.out(size_t(2) * Hq * t.ctx.sdpa_parts * (Hd + 2) * 4);
+    const float scale = float(1.0 / std::sqrt(double(Hd)));
+    t.run([&](auto cb, auto pool) {
+        for (uint32_t s = 0; s < 2; ++s) {
+            const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{1, s, Hq, Hkv, Hd, window, scale};
+            t.ctx.dispatch(cb, pool, PIPE_SDPA_TILED_PARTS, {&bq, &bk[s], &bv[s], &bp, &br}, &pc, sizeof(pc), Hq, t.ctx.sdpa_parts);
+        }
+        t.ctx.compute_barrier(cb);
+        const uint32_t pc[3] = {2, Hq, Hd};
+        t.ctx.dispatch(cb, pool, PIPE_SDPA_JOIN, {&bp, &by}, pc, sizeof(pc), Hq, 2);
+    });
+    std::vector<double> want;
+    for (uint32_t s = 0; s < 2; ++s) for (uint32_t h = 0; h < Hq; ++h) {
+        const uint32_t g = h / (Hq / Hkv), from = window && pos[s] + 1 > window ? pos[s] + 1 - window : 0;
+        std::vector<double> w, y(Hd, 0.0);
+        double mx = -1e300, sum = 0.0;
+        for (uint32_t p = from; p <= pos[s]; ++p) {
+            double dot = 0.0;
+            for (uint32_t d = 0; d < Hd; ++d) dot += q[(s * Hq + h) * Hd + d] * kc[s][(size_t(p) * Hkv + g) * Hd + d];
+            w.push_back(dot * scale);
+            mx = std::max(mx, w.back());
+        }
+        for (double& a : w) sum += a = std::exp(a - mx);
+        for (uint32_t p = from; p <= pos[s]; ++p) for (uint32_t d = 0; d < Hd; ++d) y[d] += w[p - from] / sum * vc[s][(size_t(p) * Hkv + g) * Hd + d];
+        want.insert(want.end(), y.begin(), y.end());
+    }
+    check("attention tiled pieces pos " + std::to_string(pos0) + "+" + std::to_string(pos1) + " window " + std::to_string(window),
+          t.read(by, want.size()), want, 1e-5);
+    t.clear();
+}
+
 static double from_fp16(uint32_t h) {
     const int e = int(h >> 10) & 31;
     const double f = h & 1023u, v = e == 0 ? std::ldexp(f, -24) : std::ldexp(1024.0 + f, e - 25);
@@ -670,6 +750,18 @@ int main() {
             attention_parts(t, 2, 2, 128, 63, 4096, 0, fp16);
             attention_parts(t, 2, 1, 32, 2100, 700, 1025, fp16);
         }
+        attention_tiled(t, 1, 4, 2, 64, 3, 0);
+        attention_tiled(t, 15, 4, 2, 64, 16, 0);
+        attention_tiled(t, 16, 4, 1, 64, 32, 0);
+        attention_tiled(t, 17, 4, 2, 64, 48, 0);
+        attention_tiled(t, 16, 4, 2, 8, 5, 0);
+        attention_tiled(t, 16, 4, 2, 40, 1100, 0);
+        attention_tiled(t, 16, 4, 1, 128, 1024, 37);
+        attention_tiled(t, 16, 4, 2, 64, 1200, 40);
+        attention_tiled_parts(t, 4, 2, 16, 0, 136, 0);
+        attention_tiled_parts(t, 3, 1, 64, 316, 1024, 0);
+        attention_tiled_parts(t, 2, 2, 128, 63, 4096, 0);
+        attention_tiled_parts(t, 2, 1, 32, 2100, 700, 1025);
         fp16_memory(t);
         if (t.ctx.coopmat_ready) {
             std::printf("coopmat: %ux%ux%u sg=%u\n", t.ctx.cm_m, t.ctx.cm_n, t.ctx.cm_k, t.ctx.cm_sg);
