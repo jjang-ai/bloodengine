@@ -233,6 +233,7 @@ TARGET_FILES = {
     "diffusion": [
         ("diffusion", "metal_diffusion.mm"),
         ("diffusion_mflux", "metal_diffusion_mflux.h"),
+        ("diffusion_magi2", "metal_diffusion_magi2.h"),
     ],
     "engine": [
         ("engine", "metal_engine.mm"),

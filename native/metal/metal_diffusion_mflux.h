@@ -23,9 +23,22 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
         dir_has_safetensors(dit_path + "/../transformer_2") ||
         dir_has_safetensors(dit_path + "/../low_noise_model");
     bool midx_has_wan22 = false;
+    bool midx_has_magi2 = false;
+    bool midx_magi2_preview = false;
+    bool midx_has_hunyuan = false;
+    bool midx_hunyuan_15 = false;
     if (has_midx) {
         std::string mcls = midx.get_str("_class_name");
         if (mcls.find("MiniMaxH3") != std::string::npos || mcls.find("MinimaxH3") != std::string::npos) return "minimax_h3";
+        if (mcls.find("Magi2") != std::string::npos || mcls.find("MAGI2") != std::string::npos ||
+            mcls.find("Magi-2") != std::string::npos || mcls.find("MAGI-2") != std::string::npos) {
+            midx_has_magi2 = true;
+            if (mcls.find("Preview") != std::string::npos || mcls.find("preview") != std::string::npos) midx_magi2_preview = true;
+        }
+        if (mcls.find("HunyuanVideo") != std::string::npos) {
+            midx_has_hunyuan = true;
+            if (mcls.find("15") != std::string::npos || mcls.find("1.5") != std::string::npos) midx_hunyuan_15 = true;
+        }
         if (mcls.find("Wan22") != std::string::npos || mcls.find("Wan2.2") != std::string::npos) midx_has_wan22 = true;
         if (const JVal* br = midx.get("boundary_ratio")) {
             if (br->kind == JVal::Num && br->num > 0.0) midx_has_wan22 = true;
@@ -39,6 +52,32 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
     JVal cfg;
     if (read_json_file(dit_path + "/config.json", cfg)) {
         std::string cls = cfg.get_str("_class_name");
+        const JVal* moe_eph = cfg.get("moe_experts_per_head");
+        const JVal* moe_nh  = cfg.get("moe_num_heads");
+        const JVal* mhc_s   = cfg.get("mhc_streams");
+        const JVal* hsz     = cfg.get("hidden_size");
+        const JVal* nly     = cfg.get("num_layers");
+        const bool cfg_is_magi2 = midx_has_magi2 ||
+            cls.find("Magi2") != std::string::npos || cls.find("MAGI2") != std::string::npos ||
+            cls.find("Magi-2") != std::string::npos || cls.find("MAGI-2") != std::string::npos ||
+            (moe_eph && moe_eph->kind == JVal::Num && moe_eph->num >= 128.0 && moe_nh && moe_nh->kind == JVal::Num && moe_nh->num >= 8.0) ||
+            (mhc_s && mhc_s->kind == JVal::Num && mhc_s->num >= 4.0 && moe_nh && moe_nh->kind == JVal::Num);
+        if (cfg_is_magi2) {
+            const bool is_prev = midx_magi2_preview ||
+                cls.find("Preview") != std::string::npos || cls.find("preview") != std::string::npos ||
+                (hsz && hsz->kind == JVal::Num && hsz->num > 0.0 && hsz->num <= 4096.0) ||
+                (nly && nly->kind == JVal::Num && nly->num > 0.0 && nly->num <= 32.0);
+            return is_prev ? "magi2_preview" : "magi2";
+        }
+        if (midx_has_hunyuan || cls.find("HunyuanVideo") != std::string::npos) {
+            const JVal* mm_d = cfg.get("mm_double_blocks_depth");
+            const JVal* outc = cfg.get("out_channels");
+            const bool is_v15 = midx_hunyuan_15 ||
+                cls.find("15") != std::string::npos || cls.find("1.5") != std::string::npos ||
+                (mm_d && mm_d->kind == JVal::Num && static_cast<uint32_t>(mm_d->num) == 54u) ||
+                (outc && outc->kind == JVal::Num && static_cast<uint32_t>(outc->num) == 32u);
+            return is_v15 ? "hunyuan_video_15" : "hunyuan_video";
+        }
         if (cls.find("Flux3") != std::string::npos) return "flux3";
         if (cls.find("ZImage") != std::string::npos) return "zimage";
         if (cls.find("Ideogram") != std::string::npos) return "ideogram4";
@@ -61,8 +100,27 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
         if (cls.find("MiniMaxH3") != std::string::npos || cls.find("MinimaxH3") != std::string::npos ||
             cls.find("MiniMax-H3") != std::string::npos) return "minimax_h3";
     }
+    if (midx_has_magi2) return midx_magi2_preview ? "magi2_preview" : "magi2";
+    if (midx_has_hunyuan) return midx_hunyuan_15 ? "hunyuan_video_15" : "hunyuan_video";
     SafetensorStore st;
     if (!st.index_path(dit_path)) return "flux2";
+    if (st.has("blocks.2.mhl_moe.router.weight") || st.has("layers.2.moe.split_linear.weight") ||
+        st.has("blocks.2.moe.split_linear.weight") || st.has("layers.0.mhc_h_res.weight") ||
+        st.has("blocks.0.mhc_h_res.weight")) {
+        const TensorEntry* tsp = st.get("layers.2.moe.split_linear.weight");
+        if (!tsp) tsp = st.get("blocks.2.moe.split_linear.weight");
+        if (tsp && !tsp->shape.empty() && tsp->shape[0] <= 4096u) return "magi2_preview";
+        return "magi2";
+    }
+    if (st.has("double_blocks.0.img_attn_qkv.weight") || st.has("double_blocks.0.img_attn_qkv.jh_packed") ||
+        st.has("double_blocks.0.img_attn_qkv.scales")) {
+        if (st.has("double_blocks.53.img_attn_qkv.weight") || st.has("double_blocks.53.img_attn_qkv.scales")) {
+            return "hunyuan_video_15";
+        }
+        if (st.has("single_blocks.0.linear1.weight") || st.has("single_blocks.0.linear1.scales")) {
+            return "hunyuan_video";
+        }
+    }
     if (st.has("all_x_embedder.2-1.weight") || st.has("noise_refiner.0.attention.to_q.weight")) return "zimage";
     if (st.has("early_stream_modulations.image.linear.weight") || st.has("mode_blocks.image.0.attn.to_q.weight")) return "flux3";
     if (st.has("llm_cond_proj.weight") || st.has("embed_image_indicator.weight")) return "ideogram4";

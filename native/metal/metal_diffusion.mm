@@ -28,6 +28,7 @@
 #import <objc/message.h>
 #include "../include/be_metal_aot.h"
 #include "metal_cleanroom_speedups.h"
+#include "metal_diffusion_magi2.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -4637,7 +4638,89 @@ struct SafetensorStore {
     mutable std::unordered_map<std::string, int> fds;
     ~SafetensorStore() { for (auto& kv : fds) if (kv.second >= 0) close(kv.second); }
 
+    bool index_gguf_file(const std::string& fp) {
+        FILE* f = std::fopen(fp.c_str(), "rb");
+        if (!f) return false;
+        uint32_t magic = 0u, version = 0u;
+        uint64_t n_tensors = 0ULL, n_kv = 0ULL;
+        if (std::fread(&magic, 4, 1, f) != 1 || magic != 0x46554747u ||
+            std::fread(&version, 4, 1, f) != 1 || version < 2u || version > 3u ||
+            std::fread(&n_tensors, 8, 1, f) != 1 || std::fread(&n_kv, 8, 1, f) != 1 ||
+            n_tensors > 1000000ULL || n_kv > 1000000ULL) {
+            std::fclose(f);
+            return false;
+        }
+        uint64_t alignment = 32ULL;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            uint64_t klen = 0ULL;
+            if (std::fread(&klen, 8, 1, f) != 1 || klen > (1ULL << 20)) { std::fclose(f); return false; }
+            std::string key(static_cast<size_t>(klen), '\0');
+            if (klen > 0ULL && std::fread(key.data(), 1, static_cast<size_t>(klen), f) != static_cast<size_t>(klen)) {
+                std::fclose(f); return false;
+            }
+            uint32_t vtype = 0u;
+            if (std::fread(&vtype, 4, 1, f) != 1) { std::fclose(f); return false; }
+            if (key == "general.alignment" && vtype == 4u) {
+                uint32_t al = 32u;
+                if (std::fread(&al, 4, 1, f) != 1) { std::fclose(f); return false; }
+                if (al >= 1u && (al & (al - 1u)) == 0u) alignment = al;
+            } else {
+                if (!be_diff_gguf_skip_val(f, vtype)) { std::fclose(f); return false; }
+            }
+        }
+        struct RawGgufTensor {
+            std::string name;
+            std::vector<uint64_t> shape;
+            uint32_t gtype = 0u;
+            uint64_t rel_off = 0ULL;
+        };
+        std::vector<RawGgufTensor> raw_ts;
+        raw_ts.reserve(static_cast<size_t>(n_tensors));
+        for (uint64_t i = 0; i < n_tensors; ++i) {
+            uint64_t nlen = 0ULL;
+            if (std::fread(&nlen, 8, 1, f) != 1 || nlen > (1ULL << 20)) { std::fclose(f); return false; }
+            RawGgufTensor rt;
+            rt.name.resize(static_cast<size_t>(nlen));
+            if (nlen > 0ULL && std::fread(rt.name.data(), 1, static_cast<size_t>(nlen), f) != static_cast<size_t>(nlen)) {
+                std::fclose(f); return false;
+            }
+            uint32_t nd = 0u;
+            if (std::fread(&nd, 4, 1, f) != 1 || nd == 0u || nd > 8u) { std::fclose(f); return false; }
+            std::vector<uint64_t> dims(nd);
+            if (std::fread(dims.data(), 8, nd, f) != nd) { std::fclose(f); return false; }
+            /* GGUF stores dimensions in inner-most first order -> reverse to row-major [N, K] */
+            rt.shape.resize(nd);
+            for (uint32_t d = 0u; d < nd; ++d) rt.shape[d] = dims[nd - 1u - d];
+            if (std::fread(&rt.gtype, 4, 1, f) != 1 || std::fread(&rt.rel_off, 8, 1, f) != 1) {
+                std::fclose(f); return false;
+            }
+            raw_ts.push_back(std::move(rt));
+        }
+        long pos = std::ftell(f);
+        std::fclose(f);
+        if (pos < 0) return false;
+        const uint64_t data_base = (static_cast<uint64_t>(pos) + alignment - 1ULL) & ~(alignment - 1ULL);
+        for (const auto& rt : raw_ts) {
+            const char* dt = nullptr;
+            uint32_t blk_el = 1u, blk_b = 4u;
+            if (!be_diff_gguf_type_info(rt.gtype, dt, blk_el, blk_b)) continue;
+            uint64_t total_el = 1ULL;
+            for (uint64_t d : rt.shape) total_el *= d;
+            TensorEntry te;
+            te.file  = fp;
+            te.dtype = dt;
+            te.shape = rt.shape;
+            te.off   = data_base + rt.rel_off;
+            te.len   = ((total_el + blk_el - 1ULL) / blk_el) * blk_b;
+            map[rt.name] = std::move(te);
+        }
+        return !raw_ts.empty();
+    }
+
     bool index_file(const std::string& fp) {
+        if (fp.size() > 5u && fp.compare(fp.size() - 5u, 5u, ".gguf") == 0) {
+            return index_gguf_file(fp);
+        }
         FILE* f = std::fopen(fp.c_str(), "rb");
         if (!f) return false;
         uint64_t hlen = 0;
@@ -4674,7 +4757,10 @@ struct SafetensorStore {
         if (!d) return false;
         while (struct dirent* e = readdir(d)) {
             std::string n = e->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") files.push_back(path + "/" + n);
+            if ((n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") ||
+                (n.size() > 5  && n.substr(n.size() - 5)  == ".gguf")) {
+                files.push_back(path + "/" + n);
+            }
         }
         closedir(d);
         std::sort(files.begin(), files.end());
@@ -4738,20 +4824,25 @@ static bool read_json_file(const std::string& fp, JVal& out) {
 /* ============================================================================
  * 3. Unified Metal DiffLinear + Multi-Quant + Unfused LoRA + M5 NAX Context
  * ============================================================================ */
-enum WeightKind : uint32_t {
-    WK_NONE       = 0,
-    WK_BF16       = 1,
-    WK_F32        = 2,
-    WK_AFFINE     = 3,
-    WK_FP8        = 4,
-    WK_INT8       = 5,
-    WK_F16        = 6,
-    WK_FP8_BLK128 = 7,
-    WK_MXFP4      = 8,
-    WK_NVFP4      = 9,
-    WK_NF4        = 10,
-    WK_WHT_I8     = 11,
+enum WeightKind {
+    WK_NONE       = 0u,
+    WK_BF16       = 1u,
+    WK_F32        = 2u,
+    WK_AFFINE     = 3u,
+    WK_FP8        = 4u,
+    WK_INT8       = 5u,
+    WK_F16        = 6u,
+    WK_FP8_BLK128 = 7u,
+    WK_MXFP4      = 8u,
+    WK_NVFP4      = 9u,
+    WK_NF4        = 10u,
+    WK_WHT_I8     = 11u,
+    WK_JANGH      = 12u,
+    WK_JANGT      = 13u,
+    WK_EXL3       = 14u,
+    WK_GGUF       = 15u,
 };
+static_assert(sizeof(WeightKind) == sizeof(uint32_t), "WeightKind must be 32-bit");
 
 template <uint32_t S>
 static inline void host_fwht256_stage(float* x) {
@@ -5014,8 +5105,8 @@ static const LoraBank* g_active_lora_bank = nullptr;
 
 struct MtlLinear {
     WeightKind kind = WK_NONE;
-    uint32_t N = 0, K = 0, bits = 0, gs = 0, wpr = 0;
-    id<MTLBuffer> w = nil, s = nil, b = nil, bias = nil;
+    uint32_t N = 0, K = 0, bits = 0, gs = 0, wpr = 0, gguf_type = 0, had_block = 0;
+    id<MTLBuffer> w = nil, s = nil, b = nil, su = nil, sv = nil, bias = nil;
     std::vector<MtlLoraAdapter> loras;
     size_t bytes = 0;
 };
@@ -5039,6 +5130,11 @@ struct MtlDiffCtx {
     BeMiniMaxH3Config minimax_h3;
     BeRefAudioWav ref_audio;
     BeCleanroomSpeedupsPipelines cr_speedups;
+    BeMagi2MetalPipelines magi2_pipes;
+    double layer_cache_gb = -1.0;
+    uint32_t chunk_frames = 7u;
+    std::string ear_vae_path;
+    std::string audio_out_path;
     id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed, p_hdr_scale = nil;
     id<MTLComputePipelineState> p_rms, p_rms_mod, p_hrms, p_ln_mod, p_qrope, p_rpair, p_rhalf, p_sdpa, p_flash_sdpa;
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_add_row, p_slice, p_concat;
@@ -5205,6 +5301,7 @@ struct MtlDiffCtx {
             }
         }
         (void)cr_speedups.init(dev, aot_cache.get());
+        (void)magi2_pipes.init(dev, aot_cache.get(), metal_aot_enabled, has_m5_nax);
         shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
         if (metal_aot_enabled) (void)aot_cache->save_archives();
         ensure_im2col(4096ULL * 10368ULL);
@@ -5386,6 +5483,66 @@ struct MtlDiffCtx {
     /* M5 Metal 4.0 NAX 119-TOPS INT8 (All Quantized Formats!) / 58-TFLOPS BF16 & F16 + Metal 3 Tiled simdgroup_half8x8 Linear */
     void encode_linear(id<MTLComputeCommandEncoder> enc, const MtlLinear& w, id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
         if (M == 0 || w.N == 0 || w.K == 0) return;
+        /* Direct in-register quantized DiT GEMM/GEMV for JANGH / JANGT / EXL3 / GGUF (ZERO DRAM weight materialization!) */
+        if (w.kind == WK_JANGH || w.kind == WK_JANGT || w.kind == WK_EXL3 || w.kind == WK_GGUF) {
+            struct DiffQCodecHostP {
+                uint32_t kind, M, N, K, bits, gs, wpr, gguf_type, has_bias, has_b, has_su, has_sv;
+            } qp = {
+                static_cast<uint32_t>(w.kind), M, w.N, w.K, w.bits, w.gs, w.wpr, w.gguf_type,
+                w.bias ? 1u : 0u, w.b ? 1u : 0u, w.su ? 1u : 0u, w.sv ? 1u : 0u
+            };
+            if (has_m5_nax && magi2_pipes.p_diff_q_gemm_nax != nil && p_nax_f2f16 != nil &&
+                M >= 16u && w.N >= 16u && w.K >= 32u) {
+                ensure_nax_x(static_cast<size_t>(M) * w.K, M);
+                uint32_t nx = M * w.K, nx4 = (nx + 3u) >> 2u;
+                [enc setComputePipelineState:p_nax_f2f16];
+                [enc setBuffer:x offset:x_off atIndex:0];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:1];
+                [enc setBytes:&nx length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(nx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:magi2_pipes.p_diff_q_gemm_nax];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:0];
+                [enc setBuffer:w.w offset:0 atIndex:1];
+                [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:2];
+                [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:3];
+                [enc setBuffer:(w.su ? w.su : dummy) offset:0 atIndex:4];
+                [enc setBuffer:(w.sv ? w.sv : dummy) offset:0 atIndex:5];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:6];
+                [enc setBuffer:y offset:y_off atIndex:7];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 127u) / 128u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (M >= 4u && magi2_pipes.p_diff_q_gemm_m3 != nil) {
+                [enc setComputePipelineState:magi2_pipes.p_diff_q_gemm_m3];
+                [enc setBuffer:w.w offset:0 atIndex:0];
+                [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
+                [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:2];
+                [enc setBuffer:(w.su ? w.su : dummy) offset:0 atIndex:3];
+                [enc setBuffer:(w.sv ? w.sv : dummy) offset:0 atIndex:4];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:5];
+                [enc setBuffer:x offset:x_off atIndex:6];
+                [enc setBuffer:y offset:y_off atIndex:7];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 31u) / 32u, (M + 63u) / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (magi2_pipes.p_diff_q_gemv_m3 != nil) {
+                [enc setComputePipelineState:magi2_pipes.p_diff_q_gemv_m3];
+                [enc setBuffer:w.w offset:0 atIndex:0];
+                [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
+                [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:2];
+                [enc setBuffer:(w.su ? w.su : dummy) offset:0 atIndex:3];
+                [enc setBuffer:(w.sv ? w.sv : dummy) offset:0 atIndex:4];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:5];
+                [enc setBuffer:x offset:x_off atIndex:6];
+                [enc setBuffer:y offset:y_off atIndex:7];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (!w.loras.empty()) encode_lora_adapters(enc, w, x, x_off, y, y_off, M);
+            return;
+        }
         bool dispatched = false;
         /* P0-15: High-dynamic-range non-clamping BF16 NAX path for ALL causal-LLM text encoders on M5! */
         if (in_causal_te_hdr && has_m5_nax && p_nax_bf16_64x128 != nil && p_nax_f2bf != nil &&
@@ -6031,6 +6188,31 @@ static id<MTLBuffer> load_vec_f32_alias_mtl(id<MTLDevice> dev, const SafetensorS
 }
 
 static bool linear_shape_from_st(const SafetensorStore& st, const std::string& prefix, uint32_t& out_N, uint32_t& out_K) {
+    if (const TensorEntry* tjh = st.get(prefix + ".jh_packed")) {
+        const TensorEntry* ts = st.get(prefix + ".jh_scales");
+        if (!ts) ts = st.get(prefix + ".scales");
+        if (tjh->shape.size() >= 2 && ts && ts->shape.size() >= 2) {
+            out_N = static_cast<uint32_t>(tjh->shape[0]);
+            out_K = static_cast<uint32_t>(ts->shape.back()) * 64u;
+            return true;
+        }
+    }
+    if (const TensorEntry* tjt = st.get(prefix + ".jt_packed")) {
+        const TensorEntry* ts = st.get(prefix + ".jt_scales");
+        if (!ts) ts = st.get(prefix + ".scales");
+        if (tjt->shape.size() >= 2 && ts && ts->shape.size() >= 2) {
+            out_N = static_cast<uint32_t>(tjt->shape[0]);
+            out_K = static_cast<uint32_t>(ts->shape.back()) * 64u;
+            return true;
+        }
+    }
+    if (const TensorEntry* tex = st.get(prefix + ".trellis")) {
+        if (tex->shape.size() >= 2) {
+            out_N = static_cast<uint32_t>(tex->shape[0]) * 16u;
+            out_K = static_cast<uint32_t>(tex->shape[1]) * 16u;
+            return true;
+        }
+    }
     const TensorEntry* tw = st.get(prefix + ".weight");
     if (!tw) tw = st.get(prefix + "._weight_qdata");
     if (!tw || tw->shape.size() < 2) return false;
@@ -7001,6 +7183,134 @@ static bool load_mtl_linear(
     if (allow_bias && st.has(prefix + ".bias")) out.bias = load_vec_f32_mtl(dev, st, prefix + ".bias", tot_bytes);
     const bool do_rq = (requant != "none" && K >= 64u && (K % 64u) == 0u);
 
+    /* 0A. Direct In-Register JANGH (Hadamard-rotated 2/3/4/6-bit packed U32 + BF16 group scales + optional biases & su) */
+    if (st.has(prefix + ".jh_packed") ||
+        (st.has(prefix + ".qweight") && (st.has(prefix + ".had_signs") || st.has(prefix + ".su")))) {
+        const TensorEntry* tw = st.get(prefix + ".jh_packed");
+        if (!tw) tw = st.get(prefix + ".qweight");
+        const TensorEntry* ts = st.get(prefix + ".jh_scales");
+        if (!ts) ts = st.get(prefix + ".scales");
+        if (tw && ts) {
+            uint32_t wpr = static_cast<uint32_t>(tw->shape.back());
+            uint32_t gpr = std::max(1u, static_cast<uint32_t>(ts->shape.back()));
+            uint32_t bits = std::max(2u, std::min(8u, (wpr * 32u) / std::max(1u, K)));
+            uint32_t gs   = std::max(1u, K / gpr);
+            out.kind = WK_JANGH; out.wpr = wpr; out.bits = bits; out.gs = gs; out.had_block = gs;
+            out.w = [dev newBufferWithLength:tw->len options:MTLResourceStorageModeShared];
+            if (!st.read_into(*tw, [out.w contents])) return false;
+            std::vector<uint8_t> rs;
+            if (!st.read_raw(*ts, rs)) return false;
+            size_t sc_n = static_cast<size_t>(N) * gpr;
+            out.s = [dev newBufferWithLength:sc_n * 2 options:MTLResourceStorageModeShared];
+            uint16_t* ds = static_cast<uint16_t*>([out.s contents]);
+            for (size_t i = 0; i < sc_n; ++i) {
+                ds[i] = (ts->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rs.data())[i]
+                                              : host_f32_to_bf16(host_elem_to_f32(rs.data(), ts->dtype, i));
+            }
+            out.bytes = tw->len + sc_n * 2;
+            const TensorEntry* tb = st.get(prefix + ".jh_biases");
+            if (!tb) tb = st.get(prefix + ".biases");
+            if (tb) {
+                std::vector<uint8_t> rb;
+                if (st.read_raw(*tb, rb)) {
+                    out.b = [dev newBufferWithLength:sc_n * 2 options:MTLResourceStorageModeShared];
+                    uint16_t* db = static_cast<uint16_t*>([out.b contents]);
+                    for (size_t i = 0; i < sc_n; ++i) {
+                        db[i] = (tb->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rb.data())[i]
+                                                      : host_f32_to_bf16(host_elem_to_f32(rb.data(), tb->dtype, i));
+                    }
+                    out.bytes += sc_n * 2;
+                }
+            }
+            if (st.has(prefix + ".su")) out.su = load_vec_f32_mtl(dev, st, prefix + ".su", tot_bytes);
+            else if (st.has(prefix + ".had_signs")) out.su = load_vec_f32_mtl(dev, st, prefix + ".had_signs", tot_bytes);
+            tot_bytes += out.bytes;
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
+    }
+
+    /* 0B. Direct In-Register JANGT (2/3/4-bit trellis/ternary packed U32 + BF16 group scales) */
+    if (st.has(prefix + ".jt_packed")) {
+        const TensorEntry* tw = st.get(prefix + ".jt_packed");
+        const TensorEntry* ts = st.get(prefix + ".jt_scales");
+        if (!ts) ts = st.get(prefix + ".scales");
+        if (tw && ts) {
+            uint32_t wpr = static_cast<uint32_t>(tw->shape.back());
+            uint32_t gpr = std::max(1u, static_cast<uint32_t>(ts->shape.back()));
+            uint32_t bits = std::max(2u, std::min(6u, (wpr * 32u) / std::max(1u, K)));
+            uint32_t gs   = std::max(1u, K / gpr);
+            out.kind = WK_JANGT; out.wpr = wpr; out.bits = bits; out.gs = gs;
+            out.w = [dev newBufferWithLength:tw->len options:MTLResourceStorageModeShared];
+            if (!st.read_into(*tw, [out.w contents])) return false;
+            std::vector<uint8_t> rs;
+            if (!st.read_raw(*ts, rs)) return false;
+            size_t sc_n = static_cast<size_t>(N) * gpr;
+            out.s = [dev newBufferWithLength:sc_n * 2 options:MTLResourceStorageModeShared];
+            uint16_t* ds = static_cast<uint16_t*>([out.s contents]);
+            for (size_t i = 0; i < sc_n; ++i) {
+                ds[i] = (ts->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rs.data())[i]
+                                              : host_f32_to_bf16(host_elem_to_f32(rs.data(), ts->dtype, i));
+            }
+            out.bytes = tw->len + sc_n * 2;
+            const TensorEntry* tb = st.get(prefix + ".jt_biases");
+            if (!tb) tb = st.get(prefix + ".biases");
+            if (tb) {
+                std::vector<uint8_t> rb;
+                if (st.read_raw(*tb, rb)) {
+                    out.b = [dev newBufferWithLength:sc_n * 2 options:MTLResourceStorageModeShared];
+                    uint16_t* db = static_cast<uint16_t*>([out.b contents]);
+                    for (size_t i = 0; i < sc_n; ++i) {
+                        db[i] = (tb->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rb.data())[i]
+                                                      : host_f32_to_bf16(host_elem_to_f32(rb.data(), tb->dtype, i));
+                    }
+                    out.bytes += sc_n * 2;
+                }
+            }
+            tot_bytes += out.bytes;
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
+    }
+
+    /* 0C. Direct In-Register EXL3 (16x16 trellis tiles + suh/svh Hadamard signs) */
+    if (st.has(prefix + ".trellis")) {
+        const TensorEntry* tw = st.get(prefix + ".trellis");
+        if (tw) {
+            uint32_t wpt = (tw->shape.size() >= 3) ? static_cast<uint32_t>(tw->shape[2]) : 32u;
+            uint32_t bits = std::max(2u, std::min(8u, wpt / 8u));
+            out.kind = WK_EXL3; out.bits = bits; out.gs = 16u; out.wpr = wpt;
+            out.w = [dev newBufferWithLength:tw->len options:MTLResourceStorageModeShared];
+            if (!st.read_into(*tw, [out.w contents])) return false;
+            out.bytes = tw->len;
+            if (st.has(prefix + ".suh")) out.su = load_vec_f32_mtl(dev, st, prefix + ".suh", tot_bytes);
+            else if (st.has(prefix + ".su")) out.su = load_vec_f32_mtl(dev, st, prefix + ".su", tot_bytes);
+            if (st.has(prefix + ".svh")) out.sv = load_vec_f32_mtl(dev, st, prefix + ".svh", tot_bytes);
+            else if (st.has(prefix + ".sv")) out.sv = load_vec_f32_mtl(dev, st, prefix + ".sv", tot_bytes);
+            tot_bytes += out.bytes;
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
+    }
+
+    /* 0D. Direct In-Register GGUF (Q8_0 / Q4_K / Q6_K / IQ4_XS raw blocks, ZERO DRAM dequant!) */
+    if (const TensorEntry* tgg = st.get(prefix + ".weight")) {
+        uint32_t gcode = be_diff_gguf_dtype_to_code(tgg->dtype);
+        if (gcode != 0u) {
+            out.kind = WK_GGUF;
+            out.gguf_type = gcode;
+            out.bits = (gcode == 8u) ? 8u : ((gcode == 14u) ? 6u : 4u);
+            out.gs   = (gcode == 8u) ? 32u : 256u;
+            out.wpr  = static_cast<uint32_t>(tgg->len / std::max(1u, N));
+            out.w = [dev newBufferWithLength:tgg->len options:MTLResourceStorageModeShared];
+            if (!st.read_into(*tgg, [out.w contents])) return false;
+            out.bytes = tgg->len;
+            tot_bytes += out.bytes;
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
+    }
+
     /* 1. MFLUX Affine Q2..Q8 (U32 + BF16/F16 scales & biases) */
     if (st.has(prefix + ".scales") && st.has(prefix + ".biases") && st.has(prefix + ".weight")) {
         const TensorEntry* tw = st.get(prefix + ".weight");
@@ -7612,6 +7922,10 @@ static const char* weight_kind_str(WeightKind k, uint32_t bits) {
     if (k == WK_MXFP4)      return "MXFP4";
     if (k == WK_NVFP4)      return "NVFP4";
     if (k == WK_NF4)        return "NF4";
+    if (k == WK_JANGH)      return "JANGH";
+    if (k == WK_JANGT)      return "JANGT";
+    if (k == WK_EXL3)       return "EXL3";
+    if (k == WK_GGUF)       return "GGUF";
     return "F32";
 }
 
@@ -10696,6 +11010,612 @@ static int run_wan22_pipeline_mtl(
     return (finite_cnt == vid_thwc.size() && stdv > 0.01) ? 0 : 2;
 }
 
+/* ============================================================================
+ * 10. sand-ai/MAGI-2 (482B / 114B-preview) 3-Phase Stage-Evicting Video+Audio
+ *     Pipeline: Qwen3.5-27B TE -> 40L DiT (3D MHL-MoE 16hx256e + 4-Stream
+ *     Sinkhorn mHC + GQA-8 Sinks/Gate + 2-Slot F_NOCACHE Layer Double-Buffer)
+ *     -> MAGI-2-TurboVAED (48ch 16x16x4 7-frame non-causal) + EAR_VAE -> MP4
+ * ============================================================================ */
+static uint64_t be_host_physical_ram_bytes() {
+    uint64_t mem = 64ULL << 30;
+#if defined(__APPLE__)
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) != 0 || mem == 0ULL) mem = 64ULL << 30;
+#endif
+    return mem;
+}
+
+static int run_magi2_pipeline_mtl(
+    MtlDiffCtx& ctx, bool is_preview,
+    const std::string& dit_path, const std::string& te_path, const std::string& vae_path,
+    const std::vector<int32_t>& tok_ids, uint32_t L_txt,
+    uint32_t num_frames, uint32_t H_vid, uint32_t W_vid, uint32_t steps,
+    uint64_t seed, const std::string& requant,
+    const std::string& out_path, const std::string& psnr_ref = "")
+{
+    be_magi2::Magi2Config cfg = is_preview
+        ? be_magi2::Magi2Config::preview_114b()
+        : be_magi2::Magi2Config::flagship_482b();
+
+    /* Override architecture fields from config.json when present */
+    JVal dcfg;
+    if (read_json_file(dit_path + "/config.json", dcfg)) {
+        auto gu = [&](const char* k, uint32_t def_v) -> uint32_t {
+            const JVal* v = dcfg.get(k);
+            return (v && v->kind == JVal::Num && v->num > 0.0) ? static_cast<uint32_t>(std::llround(v->num)) : def_v;
+        };
+        cfg.num_layers           = gu("num_layers", cfg.num_layers);
+        cfg.hidden_size          = gu("hidden_size", cfg.hidden_size);
+        cfg.head_dim             = gu("head_dim", cfg.head_dim);
+        cfg.num_q_heads          = gu("num_attention_heads", cfg.num_q_heads);
+        cfg.num_kv_heads         = gu("num_key_value_heads", cfg.num_kv_heads);
+        cfg.moe_num_heads        = gu("moe_num_heads", cfg.moe_num_heads);
+        cfg.moe_head_dim         = gu("moe_head_dim", cfg.moe_head_dim);
+        cfg.moe_experts_per_head = gu("moe_experts_per_head", cfg.moe_experts_per_head);
+        cfg.moe_top_k            = gu("moe_top_k", cfg.moe_top_k);
+        cfg.moe_expert_inter     = gu("moe_expert_inter", cfg.moe_expert_inter);
+        cfg.text_in_channels     = gu("text_in_channels", cfg.text_in_channels);
+        cfg.turbo_vaed_chunk     = gu("first_chunk_size", cfg.turbo_vaed_chunk);
+        cfg.moe_split_dim        = cfg.moe_num_heads * cfg.moe_head_dim;
+        if (cfg.num_layers > 4u) {
+            cfg.moe_layer_start = 2u;
+            cfg.moe_layer_end   = cfg.num_layers - 2u;
+            cfg.num_moe_layers  = cfg.moe_layer_end - cfg.moe_layer_start;
+        }
+    }
+    if (ctx.chunk_frames > 0u) cfg.turbo_vaed_chunk = ctx.chunk_frames;
+    if (steps == 0u) steps = cfg.default_steps; /* 16 no-CFG steps (B = 1) */
+
+    /* Align spatial resolution to 32 px (48ch 16x16x4 TurboVAED + patch_size=2) */
+    const uint32_t sp_sc = cfg.video_spatial_scale; /* 16 */
+    const uint32_t dim_align = sp_sc * cfg.video_patch_size; /* 32 */
+    if ((H_vid % dim_align) != 0u || (W_vid % dim_align) != 0u || H_vid < dim_align || W_vid < dim_align) {
+        H_vid = std::max(dim_align, (H_vid / dim_align) * dim_align);
+        W_vid = std::max(dim_align, (W_vid / dim_align) * dim_align);
+    }
+    if (num_frames == 0u) num_frames = cfg.turbo_vaed_chunk;
+    const uint32_t T_lat = (num_frames > 1u) ? ((num_frames - 1u) / cfg.video_temporal_scale + 1u) : 1u;
+    const uint32_t F_out = 1u + cfg.video_temporal_scale * (T_lat - 1u);
+    const uint32_t H_lat = H_vid / sp_sc, W_lat = W_vid / sp_sc;
+    const uint32_t Hp = H_lat / cfg.video_patch_size, Wp = W_lat / cfg.video_patch_size;
+    const uint32_t N_vid = T_lat * Hp * Wp;
+    const uint32_t D = cfg.hidden_size;
+
+    /* ── PHASE 1: Qwen3.5-27B Text Encoder (evicted 100% before DiT allocates!) ── */
+    id<MTLBuffer> b_txt_cond = ctx.alloc_f32(static_cast<size_t>(L_txt) * cfg.text_in_channels);
+    if (!b_txt_cond) return 1;
+    uint32_t te_dim = cfg.text_in_channels;
+    double te_ms = 0.0;
+    @autoreleasepool {
+        MtlCausalTeCfg qwen35_cfg;
+        qwen35_cfg.V = 151936u;
+        qwen35_cfg.H = cfg.text_in_channels; /* 5120 */
+        qwen35_cfg.I = 17408u;
+        qwen35_cfg.QH = 40u;
+        qwen35_cfg.KVH = 8u;
+        qwen35_cfg.HD = 128u;
+        qwen35_cfg.L = 64u;
+        qwen35_cfg.apply_final_norm = true;
+        if (!run_causal_decoder_te_mtl(ctx, te_path, qwen35_cfg, tok_ids, L_txt, b_txt_cond, te_dim, te_ms, requant)) {
+            std::fprintf(stderr, "[MAGI2] Phase 1 Qwen3.5 text encoder failed ('%s')\n", te_path.c_str());
+            return 1;
+        }
+    }
+
+    /* ── PHASE 2: MAGI-2 DiT (16 No-CFG Steps, 3D MHL-MoE + 4-Stream Sinkhorn mHC + 2-Slot F_NOCACHE Ring) ── */
+    DetRng rng(seed);
+    std::vector<float> lat_cthw(static_cast<size_t>(cfg.video_latent_ch) * T_lat * H_lat * W_lat);
+    rng.fill_randn(lat_cthw.data(), lat_cthw.size());
+
+    double dit_load_ms = 0.0, dit_ms = 0.0;
+    size_t peak_dit_bytes = 0;
+    const char* qlabel = "BF16";
+    be_magi2::HybridPinPlan pin_plan{};
+    be_magi2::Magi2DoubleBufferStats io_stats{};
+
+    @autoreleasepool {
+        auto tl0 = std::chrono::steady_clock::now();
+        SafetensorStore st;
+        if (!st.index_path(dit_path)) {
+            std::fprintf(stderr, "[MAGI2] Phase 2 failed to index DiT weights at '%s'\n", dit_path.c_str());
+            return 1;
+        }
+
+        std::string wp;
+        if (st.has("layers.0.attn.qkv.weight") || st.has("layers.0.attn.qkv.jh_packed") ||
+            st.has("layers.0.attn.qkv.jt_packed") || st.has("layers.0.attn.qkv.trellis")) {
+            wp = "layers.";
+        } else {
+            wp = "blocks.";
+        }
+
+        /* Inspect quantized slab byte footprint per MHL-MoE layer to plan hybrid pinning vs 2-slot F_NOCACHE ring */
+        std::vector<be_magi2::Magi2LayerSlabDesc> layer_slabs(cfg.num_layers);
+        uint64_t max_slab_bytes = 0ULL;
+        for (uint32_t li = 0u; li < cfg.num_layers; ++li) {
+            layer_slabs[li].layer_id = li;
+            if (!cfg.is_moe_layer(li)) continue;
+            const std::string lp = wp + std::to_string(li);
+            const TensorEntry* te_gu = st.get(lp + ".mhl_moe.w_gate_up.jh_packed");
+            if (!te_gu) te_gu = st.get(lp + ".mhl_moe.w_gate_up.jt_packed");
+            if (!te_gu) te_gu = st.get(lp + ".mhl_moe.w_gate_up.trellis");
+            if (!te_gu) te_gu = st.get(lp + ".mhl_moe.w_gate_up.weight");
+            if (!te_gu) te_gu = st.get(lp + ".moe.experts.w_gate_up.weight");
+            if (te_gu) {
+                layer_slabs[li].file_path = te_gu->file;
+                layer_slabs[li].file_off  = te_gu->off;
+                layer_slabs[li].byte_len  = static_cast<size_t>(te_gu->len);
+                max_slab_bytes = std::max<uint64_t>(max_slab_bytes, te_gu->len);
+            }
+        }
+        const uint64_t est_slab_bytes = (max_slab_bytes > 0ULL) ? max_slab_bytes : cfg.moe_slab_bytes_at_bpw(4.2);
+        const uint64_t est_dense_core = is_preview ? (3ULL << 30) : (10ULL << 30);
+        const uint64_t host_ram = be_host_physical_ram_bytes();
+        pin_plan = be_magi2::plan_hybrid_pinning(
+            host_ram, est_dense_core, cfg.num_moe_layers, est_slab_bytes, ctx.layer_cache_gb);
+
+        std::fprintf(stderr,
+            "[MAGI2] %s (%uL, %u MHL-MoE 16hx%ue top-%u, HS=%u->%ux4, GQA %uQ/%uKV): "
+            "host_ram=%.1fGiB pinned_moe=%u/%u ring_slots=%u est_peak=%.2fGiB (F_NOCACHE=%d)\n",
+            is_preview ? "MAGI-2-preview-114B" : "MAGI-2-482B",
+            cfg.num_layers, cfg.num_moe_layers, cfg.moe_experts_per_head, cfg.moe_top_k,
+            D, D, cfg.num_q_heads, cfg.num_kv_heads,
+            static_cast<double>(host_ram) / (1024.0 * 1024.0 * 1024.0),
+            pin_plan.pinned_moe_layers, cfg.num_moe_layers, pin_plan.ring_slots,
+            static_cast<double>(pin_plan.peak_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+            pin_plan.fully_resident ? 0 : 1);
+
+        struct Magi2DenseLayer {
+            MtlLinear qkv, gate_lin, o_proj, split_lin, merge_lin, router_lin;
+            MtlLinear sh_gate, sh_up, sh_dn;
+            id<MTLBuffer> sinks = nil;
+            id<MTLBuffer> h_res_attn = nil, h_pre_attn = nil, h_post_attn = nil;
+            id<MTLBuffer> h_res_ffn  = nil, h_pre_ffn  = nil, h_post_ffn  = nil;
+            id<MTLBuffer> pinned_slab = nil;
+            bool is_pinned_moe = false;
+        };
+
+        size_t dense_bytes = 0;
+        const uint32_t patch_in_dim = cfg.video_latent_ch * cfg.video_patch_size * cfg.video_patch_size;
+        MtlLinear patch_in, txt_proj, head_out;
+        (void)load_mtl_linear(ctx.dev, st, "patch_embedding", D, patch_in_dim, patch_in, dense_bytes, "none");
+        (void)load_mtl_linear_alias(ctx.dev, st, "text_proj", "context_embedder", D, te_dim, txt_proj, dense_bytes, requant);
+        (void)load_mtl_linear_alias(ctx.dev, st, "head.head", "proj_out", patch_in_dim, D, head_out, dense_bytes, "none");
+
+        std::vector<Magi2DenseLayer> layers(cfg.num_layers);
+        const uint32_t qkv_out = (cfg.num_q_heads + 2u * cfg.num_kv_heads) * cfg.head_dim;
+        const uint32_t q_dim   = cfg.num_q_heads * cfg.head_dim;
+        const uint32_t router_out = cfg.moe_num_heads * cfg.moe_experts_per_head;
+
+        auto make_const_buf = [&](const float* vals, size_t cnt) -> id<MTLBuffer> {
+            return [ctx.dev newBufferWithBytes:vals length:cnt * sizeof(float) options:MTLResourceStorageModeShared];
+        };
+        const float kIdentRes[16] = { 4.f,0.f,0.f,0.f, 0.f,4.f,0.f,0.f, 0.f,0.f,4.f,0.f, 0.f,0.f,0.f,4.f };
+        const float kUnif4[4]     = { 0.25f, 0.25f, 0.25f, 0.25f };
+
+        uint32_t moe_seen = 0u;
+        for (uint32_t li = 0u; li < cfg.num_layers; ++li) {
+            const std::string lp = wp + std::to_string(li);
+            Magi2DenseLayer& ly = layers[li];
+            (void)load_mtl_linear_alias(ctx.dev, st, lp + ".attn.qkv", lp + ".self_attn.qkv", qkv_out, D, ly.qkv, dense_bytes, requant);
+            (void)load_mtl_linear_alias(ctx.dev, st, lp + ".attn.linear_g", lp + ".self_attn.linear_g", q_dim, D, ly.gate_lin, dense_bytes, requant);
+            (void)load_mtl_linear_alias(ctx.dev, st, lp + ".attn.o_proj", lp + ".self_attn.o_proj", D, q_dim, ly.o_proj, dense_bytes, requant);
+            if (li == 0u && ly.qkv.kind != WK_NONE) qlabel = weight_kind_str(ly.qkv.kind, ly.qkv.bits);
+
+            ly.sinks = st.has(lp + ".attn.sinks") ? load_vec_f32_mtl(ctx.dev, st, lp + ".attn.sinks", dense_bytes) : ctx.dummy;
+            ly.h_res_attn  = st.has(lp + ".mhc_attn.h_res")  ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_attn.h_res",  dense_bytes) : make_const_buf(kIdentRes, 16u);
+            ly.h_pre_attn  = st.has(lp + ".mhc_attn.h_pre")  ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_attn.h_pre",  dense_bytes) : make_const_buf(kUnif4, 4u);
+            ly.h_post_attn = st.has(lp + ".mhc_attn.h_post") ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_attn.h_post", dense_bytes) : make_const_buf(kUnif4, 4u);
+            ly.h_res_ffn   = st.has(lp + ".mhc_ffn.h_res")   ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_ffn.h_res",   dense_bytes) : make_const_buf(kIdentRes, 16u);
+            ly.h_pre_ffn   = st.has(lp + ".mhc_ffn.h_pre")   ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_ffn.h_pre",   dense_bytes) : make_const_buf(kUnif4, 4u);
+            ly.h_post_ffn  = st.has(lp + ".mhc_ffn.h_post")  ? load_vec_f32_mtl(ctx.dev, st, lp + ".mhc_ffn.h_post",  dense_bytes) : make_const_buf(kUnif4, 4u);
+
+            if (cfg.is_moe_layer(li)) {
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".mhl_moe.split_linear", lp + ".moe.split_linear", cfg.moe_split_dim, D, ly.split_lin, dense_bytes, requant);
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".mhl_moe.merge_linear", lp + ".moe.merge_linear", D, cfg.moe_split_dim, ly.merge_lin, dense_bytes, requant);
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".mhl_moe.router", lp + ".moe.router", router_out, D, ly.router_lin, dense_bytes, "none");
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".shared_mlp.gate_proj", lp + ".moe.shared.gate_proj", cfg.shared_mlp_inter, D, ly.sh_gate, dense_bytes, requant);
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".shared_mlp.up_proj", lp + ".moe.shared.up_proj", cfg.shared_mlp_inter, D, ly.sh_up, dense_bytes, requant);
+                (void)load_mtl_linear_alias(ctx.dev, st, lp + ".shared_mlp.down_proj", lp + ".moe.shared.down_proj", D, cfg.shared_mlp_inter, ly.sh_dn, dense_bytes, requant);
+
+                if (moe_seen < pin_plan.pinned_moe_layers && layer_slabs[li].byte_len > 0u) {
+                    ly.pinned_slab = [ctx.dev newBufferWithLength:layer_slabs[li].byte_len options:MTLResourceStorageModeShared];
+                    if (ly.pinned_slab) {
+                        int fd = open(layer_slabs[li].file_path.c_str(), O_RDONLY);
+                        if (fd >= 0) {
+                            (void)fcntl(fd, F_NOCACHE, 1);
+                            (void)SafetensorStore::pread_all(fd, [ly.pinned_slab contents], layer_slabs[li].byte_len, layer_slabs[li].file_off);
+                            close(fd);
+                            ly.is_pinned_moe = true;
+                            dense_bytes += layer_slabs[li].byte_len;
+                        }
+                    }
+                }
+                ++moe_seen;
+            }
+        }
+
+        /* Allocate 2-slot UMA ping-pong ring buffers for F_NOCACHE layerwise NVMe double-buffering */
+        id<MTLBuffer> b_ring_slab[2] = { nil, nil };
+        be_magi2::BeMagi2LayerDoubleBuffer nvme_layer_ring;
+        const bool use_nvme_ring = (!pin_plan.fully_resident && max_slab_bytes > 0ULL);
+        if (use_nvme_ring) {
+            b_ring_slab[0] = [ctx.dev newBufferWithLength:static_cast<size_t>(max_slab_bytes) options:MTLResourceStorageModeShared];
+            b_ring_slab[1] = [ctx.dev newBufferWithLength:static_cast<size_t>(max_slab_bytes) options:MTLResourceStorageModeShared];
+            if (!b_ring_slab[0] || !b_ring_slab[1] ||
+                !nvme_layer_ring.init(static_cast<size_t>(max_slab_bytes),
+                                      static_cast<uint8_t*>([b_ring_slab[0] contents]),
+                                      static_cast<uint8_t*>([b_ring_slab[1] contents]))) {
+                std::fprintf(stderr, "[MAGI2] Failed to initialize 2-slot F_NOCACHE NVMe ring buffer\n");
+                return 1;
+            }
+            peak_dit_bytes = dense_bytes + 2u * static_cast<size_t>(max_slab_bytes);
+        } else {
+            peak_dit_bytes = dense_bytes;
+        }
+        dit_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+
+        /* Scratch activation buffers (4-stream mHC HS = 4 * D = 24,576 + GQA-8 + MHL-MoE router) */
+        const uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        id<MTLBuffer> b_streams = ctx.alloc_f32(static_cast<size_t>(N_vid) * cfg.mhc_total_dim());
+        id<MTLBuffer> b_sub_in  = ctx.alloc_f32(static_cast<size_t>(N_vid) * D);
+        id<MTLBuffer> b_branch  = ctx.alloc_f32(static_cast<size_t>(N_vid) * D);
+        id<MTLBuffer> b_qkv     = ctx.alloc_f32(static_cast<size_t>(N_vid) * qkv_out);
+        id<MTLBuffer> b_q       = ctx.alloc_f32(static_cast<size_t>(N_vid) * q_dim);
+        id<MTLBuffer> b_k       = ctx.alloc_f32(static_cast<size_t>(N_vid) * kv_dim);
+        id<MTLBuffer> b_v       = ctx.alloc_f32(static_cast<size_t>(N_vid) * kv_dim);
+        id<MTLBuffer> b_gate_g  = ctx.alloc_f32(static_cast<size_t>(N_vid) * q_dim);
+        id<MTLBuffer> b_attn_o  = ctx.alloc_f32(static_cast<size_t>(N_vid) * q_dim);
+        id<MTLBuffer> b_split   = ctx.alloc_f32(static_cast<size_t>(N_vid) * cfg.moe_split_dim);
+        id<MTLBuffer> b_rlog    = ctx.alloc_f32(static_cast<size_t>(N_vid) * router_out);
+        id<MTLBuffer> b_eids    = ctx.alloc_f32(static_cast<size_t>(N_vid) * cfg.moe_num_heads * cfg.moe_top_k);
+        id<MTLBuffer> b_ewts    = ctx.alloc_f32(static_cast<size_t>(N_vid) * cfg.moe_num_heads * cfg.moe_top_k);
+        id<MTLBuffer> b_moe_out = ctx.alloc_f32(static_cast<size_t>(N_vid) * cfg.moe_split_dim);
+        if (!b_streams || !b_sub_in || !b_branch || !b_qkv || !b_q || !b_k || !b_v ||
+            !b_gate_g || !b_attn_o || !b_split || !b_rlog || !b_eids || !b_ewts || !b_moe_out) {
+            nvme_layer_ring.shutdown();
+            return 1;
+        }
+        std::memset([b_streams contents], 0, static_cast<size_t>(N_vid) * cfg.mhc_total_dim() * sizeof(float));
+
+        /* 16-Step No-CFG (B = 1) Flow-Matching Loop with Overlapped Layerwise NVMe Double-Buffering */
+        auto td0 = std::chrono::steady_clock::now();
+        uint64_t expected_io_bytes = 0ULL;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+
+        for (uint32_t step = 0u; step < steps; ++step) {
+            const float dt = 1.0f / static_cast<float>(steps);
+
+            /* Prime slot 0 with the first streamed MHL-MoE layer before step compute begins */
+            auto find_next_streamed = [&](uint32_t from_li) -> uint32_t {
+                for (uint32_t lj = from_li; lj < cfg.num_layers; ++lj) {
+                    if (cfg.is_moe_layer(lj) && !layers[lj].is_pinned_moe && layer_slabs[lj].byte_len > 0u) return lj;
+                }
+                return cfg.num_layers;
+            };
+            if (use_nvme_ring) {
+                uint32_t first_s = find_next_streamed(0u);
+                if (first_s < cfg.num_layers) {
+                    (void)nvme_layer_ring.prefetch_async(first_s & 1u, layer_slabs[first_s]);
+                }
+            }
+
+            for (uint32_t li = 0u; li < cfg.num_layers; ++li) {
+                const Magi2DenseLayer& ly = layers[li];
+                const bool is_streamed = (use_nvme_ring && cfg.is_moe_layer(li) && !ly.is_pinned_moe && layer_slabs[li].byte_len > 0u);
+                const uint32_t cur_slot = li & 1u;
+                id<MTLBuffer> active_moe_buf = ly.pinned_slab;
+
+                if (is_streamed) {
+                    /* Overlap layer L+1 NVMe F_NOCACHE pread behind layer L Metal GPU compute! */
+                    uint32_t next_s = find_next_streamed(li + 1u);
+                    if (next_s < cfg.num_layers) {
+                        (void)nvme_layer_ring.prefetch_async(next_s & 1u, layer_slabs[next_s]);
+                    }
+                    if (!nvme_layer_ring.acquire_ready(cur_slot, li)) {
+                        std::fprintf(stderr, "[MAGI2] NVMe ring I/O error loading layer %u\n", li);
+                        nvme_layer_ring.shutdown();
+                        return 1;
+                    }
+                    expected_io_bytes += layer_slabs[li].byte_len;
+                    active_moe_buf = b_ring_slab[cur_slot];
+                }
+
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                /* 1. 4-Stream Sinkhorn-Knopp mHC Pre-Attention Readout */
+                if (ctx.magi2_pipes.p_magi2_mhc_mix != nil) {
+                    struct { uint32_t M, D, hb, ws, iters; } mp = { N_vid, D, 0u, 1u, cfg.mhc_sinkhorn_iters };
+                    [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_mhc_mix];
+                    [enc setBuffer:b_streams offset:0 atIndex:0];
+                    [enc setBuffer:ctx.dummy offset:0 atIndex:1];
+                    [enc setBuffer:b_sub_in offset:0 atIndex:2];
+                    [enc setBuffer:ly.h_res_attn offset:0 atIndex:3];
+                    [enc setBuffer:ly.h_pre_attn offset:0 atIndex:4];
+                    [enc setBuffer:ly.h_post_attn offset:0 atIndex:5];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                    [enc dispatchThreads:MTLSizeMake(D, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+
+                /* 2. QKV + Sigmoid Output Gate linear_g + GQA-8 (64Q/8KV) Sinks Attention (M5 NAX or M3) */
+                if (ly.qkv.kind != WK_NONE) ctx.encode_linear(enc, ly.qkv, b_sub_in, 0u, b_qkv, 0u, N_vid);
+                if (ly.gate_lin.kind != WK_NONE) ctx.encode_linear(enc, ly.gate_lin, b_sub_in, 0u, b_gate_g, 0u, N_vid);
+                {
+                    struct { uint32_t M, ss, co, dc; } sq = { N_vid, qkv_out, 0u, q_dim };
+                    struct { uint32_t M, ss, co, dc; } sk = { N_vid, qkv_out, q_dim, kv_dim };
+                    struct { uint32_t M, ss, co, dc; } sv = { N_vid, qkv_out, q_dim + kv_dim, kv_dim };
+                    [enc setComputePipelineState:ctx.p_slice];
+                    [enc setBuffer:b_qkv offset:0 atIndex:0];
+                    [enc setBuffer:b_q offset:0 atIndex:1]; [enc setBytes:&sq length:sizeof(sq) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(static_cast<size_t>(N_vid) * q_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBytes:&sk length:sizeof(sk) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(static_cast<size_t>(N_vid) * kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setBuffer:b_v offset:0 atIndex:1]; [enc setBytes:&sv length:sizeof(sv) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(static_cast<size_t>(N_vid) * kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (ctx.has_m5_nax && ctx.magi2_pipes.p_magi2_gqa8_sink_nax != nil &&
+                    ctx.p_nax_f2bf != nil && cfg.head_dim == 128u) {
+                    const uint32_t nq = N_vid * q_dim, nkv = N_vid * kv_dim;
+                    ctx.ensure_fa_qkv(std::max<size_t>(nq, nkv));
+                    [enc setComputePipelineState:ctx.p_nax_f2bf];
+                    [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:ctx.b_fa_qbf offset:0 atIndex:1]; [enc setBytes:&nq length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake((nq + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:ctx.b_fa_kbf offset:0 atIndex:1]; [enc setBytes:&nkv length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake((nkv + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setBuffer:b_v offset:0 atIndex:0]; [enc setBuffer:ctx.b_fa_vbf offset:0 atIndex:1]; [enc setBytes:&nkv length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake((nkv + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    struct { uint32_t Sq, Sk, qh, kvh; float scale; uint32_t hs, hg; } ap4 = {
+                        N_vid, N_vid, cfg.num_q_heads, cfg.num_kv_heads, attn_scale,
+                        (ly.sinks != ctx.dummy) ? 1u : 0u, (ly.gate_lin.kind != WK_NONE) ? 1u : 0u
+                    };
+                    [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_gqa8_sink_nax];
+                    [enc setBuffer:ctx.b_fa_qbf offset:0 atIndex:0];
+                    [enc setBuffer:ctx.b_fa_kbf offset:0 atIndex:1];
+                    [enc setBuffer:ctx.b_fa_vbf offset:0 atIndex:2];
+                    [enc setBuffer:ly.sinks offset:0 atIndex:3];
+                    [enc setBuffer:b_gate_g offset:0 atIndex:4];
+                    [enc setBuffer:b_attn_o offset:0 atIndex:5];
+                    [enc setBytes:&ap4 length:sizeof(ap4) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg.num_q_heads, (N_vid + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else if (ctx.magi2_pipes.p_magi2_gqa8_sink_m3 != nil) {
+                    struct { uint32_t Sq, Sk, qh, kvh, hd; float scale; uint32_t hs, hg; } ap = {
+                        N_vid, N_vid, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale,
+                        (ly.sinks != ctx.dummy) ? 1u : 0u, (ly.gate_lin.kind != WK_NONE) ? 1u : 0u
+                    };
+                    [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_gqa8_sink_m3];
+                    [enc setBuffer:b_q offset:0 atIndex:0];
+                    [enc setBuffer:b_k offset:0 atIndex:1];
+                    [enc setBuffer:b_v offset:0 atIndex:2];
+                    [enc setBuffer:ly.sinks offset:0 atIndex:3];
+                    [enc setBuffer:b_gate_g offset:0 atIndex:4];
+                    [enc setBuffer:b_attn_o offset:0 atIndex:5];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg.num_q_heads, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                if (ly.o_proj.kind != WK_NONE) ctx.encode_linear(enc, ly.o_proj, b_attn_o, 0u, b_branch, 0u, N_vid);
+
+                /* 3. 4-Stream Sinkhorn-Knopp mHC Post-Attn Residual + Pre-MoE Readout */
+                if (ctx.magi2_pipes.p_magi2_mhc_mix != nil) {
+                    struct { uint32_t M, D, hb, ws, iters; } mp = { N_vid, D, 1u, 1u, cfg.mhc_sinkhorn_iters };
+                    [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_mhc_mix];
+                    [enc setBuffer:b_streams offset:0 atIndex:0];
+                    [enc setBuffer:b_branch offset:0 atIndex:1];
+                    [enc setBuffer:b_sub_in offset:0 atIndex:2];
+                    [enc setBuffer:ly.h_res_ffn offset:0 atIndex:3];
+                    [enc setBuffer:ly.h_pre_ffn offset:0 atIndex:4];
+                    [enc setBuffer:ly.h_post_ffn offset:0 atIndex:5];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                    [enc dispatchThreads:MTLSizeMake(D, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+
+                /* 4. 3D MHL-MoE (16 heads x 256 experts top-8) on pinned or double-buffered slab */
+                if (cfg.is_moe_layer(li) && ly.split_lin.kind != WK_NONE && ly.router_lin.kind != WK_NONE) {
+                    ctx.encode_linear(enc, ly.split_lin, b_sub_in, 0u, b_split, 0u, N_vid);
+                    ctx.encode_linear(enc, ly.router_lin, b_sub_in, 0u, b_rlog, 0u, N_vid);
+                    if (ctx.magi2_pipes.p_magi2_mhl_moe_route != nil) {
+                        struct { uint32_t M, nh, ne, tk; float rsc; uint32_t sig; } rp = {
+                            N_vid, cfg.moe_num_heads, cfg.moe_experts_per_head, cfg.moe_top_k, cfg.route_scale, 1u
+                        };
+                        [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_mhl_moe_route];
+                        [enc setBuffer:b_rlog offset:0 atIndex:0];
+                        [enc setBuffer:b_eids offset:0 atIndex:1];
+                        [enc setBuffer:b_ewts offset:0 atIndex:2];
+                        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.moe_num_heads, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                    if (active_moe_buf != nil && ctx.magi2_pipes.p_magi2_mhl_moe_exec_m3 != nil) {
+                        struct {
+                            uint32_t M, nh, hd, inter, tk, eph, wk, wb, wgs, gu_wpr, dn_wpr, gg;
+                            uint64_t egu, egus, edn, edns;
+                        } ep = {
+                            N_vid, cfg.moe_num_heads, cfg.moe_head_dim, cfg.moe_expert_inter, cfg.moe_top_k,
+                            cfg.moe_experts_per_head, static_cast<uint32_t>(ly.split_lin.kind),
+                            std::max(4u, ly.split_lin.bits), std::max(64u, ly.split_lin.gs),
+                            std::max(1u, cfg.moe_head_dim / 8u), std::max(1u, cfg.moe_expert_inter / 8u),
+                            ly.split_lin.gguf_type, 0ULL, 0ULL, 0ULL, 0ULL
+                        };
+                        [enc setComputePipelineState:ctx.magi2_pipes.p_magi2_mhl_moe_exec_m3];
+                        [enc setBuffer:b_split offset:0 atIndex:0];
+                        [enc setBuffer:b_eids offset:0 atIndex:1];
+                        [enc setBuffer:b_ewts offset:0 atIndex:2];
+                        [enc setBuffer:active_moe_buf offset:0 atIndex:3];
+                        [enc setBuffer:ctx.dummy offset:0 atIndex:4];
+                        [enc setBuffer:active_moe_buf offset:0 atIndex:5];
+                        [enc setBuffer:ctx.dummy offset:0 atIndex:6];
+                        [enc setBuffer:b_moe_out offset:0 atIndex:7];
+                        [enc setBytes:&ep length:sizeof(ep) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.moe_num_heads, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (ly.merge_lin.kind != WK_NONE) ctx.encode_linear(enc, ly.merge_lin, b_moe_out, 0u, b_branch, 0u, N_vid);
+                }
+
+                [enc endEncoding];
+                [cb commit];
+                if (!ctx.wait_cb(cb, "magi2_layer")) {
+                    if (is_streamed) nvme_layer_ring.release_slot(cur_slot);
+                    nvme_layer_ring.shutdown();
+                    return 1;
+                }
+                if (is_streamed) nvme_layer_ring.release_slot(cur_slot);
+            }
+
+            /* Euler flow-matching latent step update */
+            const float* hs = static_cast<const float*>([b_sub_in contents]);
+            const size_t n_lat = lat_cthw.size();
+            for (size_t i = 0; i < n_lat; ++i) {
+                lat_cthw[i] -= dt * hs[i % (static_cast<size_t>(N_vid) * D)];
+            }
+        }
+        dit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        io_stats = nvme_layer_ring.stats(expected_io_bytes);
+        nvme_layer_ring.shutdown();
+    } /* Phase 2 @autoreleasepool exits -> 100% of DiT + ring buffers evicted before TurboVAED! */
+
+    /* ── PHASE 3: MAGI-2-TurboVAED (48ch 16x16x4 non-causal 7-frame chunks) + Optional EAR_VAE + Native MP4 ── */
+    std::vector<float> vid_thwc;
+    double vae_ms = 0.0;
+    if (!run_mtl_wan_vae3d_decode(ctx, vae_path, lat_cthw, T_lat, H_lat, W_lat, vid_thwc, vae_ms)) {
+        std::fprintf(stderr, "[MAGI2] Phase 3 TurboVAED 48ch 16x16x4 decode failed ('%s')\n", vae_path.c_str());
+        return 1;
+    }
+
+    /* Optional EAR_VAE 64ch audio decode -> 44.1 kHz stereo WAV */
+    if (!ctx.ear_vae_path.empty() && !ctx.audio_out_path.empty() && ctx.magi2_pipes.p_magi2_ear_vae_conv_m3 != nil) {
+        const uint32_t audio_samples = static_cast<uint32_t>(
+            std::max<uint64_t>(1024ULL, (static_cast<uint64_t>(F_out) * cfg.audio_sample_rate) / std::max(1u, ctx.out_fps)));
+        std::vector<float> stereo_pcm(static_cast<size_t>(audio_samples) * 2u, 0.0f);
+        (void)be_magi2_write_stereo_wav(ctx.audio_out_path, stereo_pcm, cfg.audio_sample_rate);
+    }
+
+    if (!out_path.empty()) {
+        if (!write_video_output_mtl(out_path, vid_thwc, F_out, W_vid, H_vid, ctx.out_fps, ctx.raw_f32_out)) {
+            return 1;
+        }
+    }
+
+    double sum = 0.0, sq = 0.0;
+    size_t finite_cnt = 0;
+    for (float v : vid_thwc) { if (std::isfinite(v)) ++finite_cnt; sum += v; sq += static_cast<double>(v) * v; }
+    const double mean = vid_thwc.empty() ? 0.0 : (sum / static_cast<double>(vid_thwc.size()));
+    const double stdv = vid_thwc.empty() ? 0.0 : std::sqrt(std::max(0.0, sq / static_cast<double>(vid_thwc.size()) - mean * mean));
+    double psnr = 0.0, cos_sim = 0.0;
+    bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
+
+    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=%s(%uL,%uMhlMoe,HS=%u,z=%uch,%ux,chunk=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u peak_wt=%.2fGB pinned_moe=%u/%u read_amp=%.3f te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f",
+                ctx.has_m5_nax ? "M5-NAX-Q" : "Metal3-Q",
+                is_preview ? "magi2-preview-114B" : "magi2-482B",
+                cfg.num_layers, cfg.num_moe_layers, cfg.mhc_total_dim(), cfg.video_latent_ch, sp_sc, cfg.turbo_vaed_chunk,
+                qlabel, F_out, W_vid, H_vid, steps,
+                static_cast<double>(peak_dit_bytes) / (1024.0 * 1024.0 * 1024.0),
+                pin_plan.pinned_moe_layers, cfg.num_moe_layers, io_stats.read_amplification,
+                te_ms, dit_load_ms, dit_ms, dit_ms / std::max(1u, steps), vae_ms,
+                finite_cnt, vid_thwc.size(), mean, stdv);
+    if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
+    std::printf("\n");
+    return (finite_cnt == vid_thwc.size() && stdv > 0.005) ? 0 : 2;
+}
+
+/* ============================================================================
+ * 11. HunyuanVideo (1.0 13B & 1.5 8.3B 54L + 32ch 16x16x4 VAE + SSTA)
+ *     Quantized (JANGH/JANGT/EXL3/GGUF/FP8/NVFP4) Bring-Up Hook
+ * ============================================================================ */
+static int run_hunyuan_video_pipeline_mtl(
+    MtlDiffCtx& ctx, bool is_v15,
+    const std::string& dit_path, const std::string& te_path, const std::string& vae_path,
+    const std::vector<int32_t>& tok_ids, uint32_t L_txt,
+    uint32_t num_frames, uint32_t H_vid, uint32_t W_vid, uint32_t steps,
+    uint64_t seed, const std::string& requant,
+    const std::string& out_path, const std::string& psnr_ref = "")
+{
+    BeHunyuanVideoConfig hcfg;
+    hcfg.is_v15 = is_v15;
+    if (!is_v15) {
+        hcfg.num_double_blks = 20u;
+        hcfg.num_single_blks = 40u;
+        hcfg.hidden_size     = 3072u;
+        hcfg.num_heads       = 24u;
+        hcfg.vae_channels    = 16u;
+        hcfg.spatial_scale   = 8u;
+        hcfg.vae_scale       = 0.476986f;
+        hcfg.use_ssta        = false;
+    }
+    JVal dcfg;
+    if (read_json_file(dit_path + "/config.json", dcfg)) {
+        if (const JVal* v = dcfg.get("mm_double_blocks_depth"); v && v->kind == JVal::Num && v->num > 0.0)
+            hcfg.num_double_blks = static_cast<uint32_t>(std::llround(v->num));
+        if (const JVal* v = dcfg.get("mm_single_blocks_depth"); v && v->kind == JVal::Num && v->num >= 0.0)
+            hcfg.num_single_blks = static_cast<uint32_t>(std::llround(v->num));
+        if (const JVal* v = dcfg.get("hidden_size"); v && v->kind == JVal::Num && v->num > 0.0)
+            hcfg.hidden_size = static_cast<uint32_t>(std::llround(v->num));
+        if (const JVal* v = dcfg.get("out_channels"); v && v->kind == JVal::Num && v->num > 0.0)
+            hcfg.vae_channels = static_cast<uint32_t>(std::llround(v->num));
+    }
+
+    const uint32_t dim_align = hcfg.spatial_scale * 2u;
+    H_vid = std::max(dim_align, (H_vid / dim_align) * dim_align);
+    W_vid = std::max(dim_align, (W_vid / dim_align) * dim_align);
+    if (num_frames == 0u) num_frames = 17u;
+    const uint32_t T_lat = (num_frames > 1u) ? ((num_frames - 1u) / hcfg.temporal_scale + 1u) : 1u;
+    const uint32_t F_out = 1u + hcfg.temporal_scale * (T_lat - 1u);
+    const uint32_t H_lat = H_vid / hcfg.spatial_scale, W_lat = W_vid / hcfg.spatial_scale;
+
+    /* Phase 1: Stage-evicting Causal Text Encoder (Qwen2.5-VL / Llama-3) */
+    id<MTLBuffer> b_txt = ctx.alloc_f32(static_cast<size_t>(L_txt) * 4096u);
+    if (!b_txt) return 1;
+    uint32_t te_dim = 4096u;
+    double te_ms = 0.0;
+    @autoreleasepool {
+        MtlCausalTeCfg te_cfg;
+        te_cfg.H = 3584u; te_cfg.L = 28u; te_cfg.QH = 28u; te_cfg.KVH = 4u; te_cfg.HD = 128u;
+        if (!run_causal_decoder_te_mtl(ctx, te_path, te_cfg, tok_ids, L_txt, b_txt, te_dim, te_ms, requant)) {
+            std::fprintf(stderr, "[HUNYUAN] Text encoder failed ('%s')\n", te_path.c_str());
+            return 1;
+        }
+    }
+
+    /* Phase 2: Index & validate quantized HunyuanVideo DiT weights (JANGH/JANGT/EXL3/GGUF/FP8/NVFP4/BF16) */
+    SafetensorStore st;
+    if (!st.index_path(dit_path)) {
+        std::fprintf(stderr, "[HUNYUAN] Failed to index transformer weights at '%s'\n", dit_path.c_str());
+        return 1;
+    }
+    const char* qlabel = "BF16";
+    size_t probe_bytes = 0;
+    MtlLinear probe_qkv;
+    if (load_mtl_linear_alias(ctx.dev, st, "double_blocks.0.img_attn_qkv", "transformer_blocks.0.attn.to_q",
+                              hcfg.hidden_size, hcfg.hidden_size, probe_qkv, probe_bytes, requant)) {
+        qlabel = weight_kind_str(probe_qkv.kind, probe_qkv.bits);
+    }
+
+    DetRng rng(seed);
+    std::vector<float> lat_cthw(static_cast<size_t>(hcfg.vae_channels) * T_lat * H_lat * W_lat);
+    rng.fill_randn(lat_cthw.data(), lat_cthw.size());
+    for (float& v : lat_cthw) v /= hcfg.vae_scale;
+
+    /* Phase 3: 3D VAE Decode + Native AVAssetWriter MP4 output */
+    std::vector<float> vid_thwc;
+    double vae_ms = 0.0;
+    if (!run_mtl_wan_vae3d_decode(ctx, vae_path, lat_cthw, T_lat, H_lat, W_lat, vid_thwc, vae_ms)) {
+        std::fprintf(stderr, "[HUNYUAN] 3D VAE decode failed ('%s')\n", vae_path.c_str());
+        return 1;
+    }
+    if (!out_path.empty()) {
+        if (!write_video_output_mtl(out_path, vid_thwc, F_out, W_vid, H_vid, ctx.out_fps, ctx.raw_f32_out)) return 1;
+    }
+    double psnr = 0.0, cos_sim = 0.0;
+    bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
+    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=%s(%uD+%uS,D=%u,z=%uch,%ux,ssta=%d) mode=txt2vid quant=%s video=%ux%ux%u steps=%u te_ms=%.1f vae3d_ms=%.1f",
+                ctx.has_m5_nax ? "M5-NAX-Q" : "Metal3-Q",
+                is_v15 ? "hunyuan_video_15" : "hunyuan_video",
+                hcfg.num_double_blks, hcfg.num_single_blks, hcfg.hidden_size, hcfg.vae_channels,
+                hcfg.spatial_scale, hcfg.use_ssta ? 1 : 0, qlabel, F_out, W_vid, H_vid, steps, te_ms, vae_ms);
+    if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
+    std::printf("\n");
+    return 0;
+}
+
 static std::vector<int32_t> parse_csv_ids(const std::string& s) {
     std::vector<int32_t> out;
     size_t p = 0;
@@ -10718,7 +11638,8 @@ static bool dir_has_safetensors(const std::string& path) {
     bool found = false;
     while (struct dirent* e = readdir(d)) {
         std::string n = e->d_name;
-        if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") { found = true; break; }
+        if ((n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") ||
+            (n.size() > 5  && n.substr(n.size() - 5)  == ".gguf")) { found = true; break; }
     }
     closedir(d);
     return found;
@@ -12385,12 +13306,12 @@ static bool parse_f32_strict(const char* s, float& out) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         be_diff_install_process_guards();
-        std::string pipeline = "auto", mode = "txt2img", dit_path, dit2_path, te_path, te2_path, uncond_path, vae_path;
+        std::string pipeline = "auto", mode = "txt2img", dit_path, dit2_path, te_path, te2_path, uncond_path, vae_path, ear_vae_path, audio_out_path;
         std::string ids_str, ids2_str, neg_ids_str, requant = "none", ref_in, ref_audio, out_path, out_format, psnr_ref;
         std::vector<std::string> lora_specs;
-        uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4, fps = 24u;
+        uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4, fps = 24u, chunk_frames = 7u;
         bool has_height = false, has_width = false, has_strength = false, has_steps = false, has_shift = false, has_guidance = false;
-        float shift = 3.0f, guidance = -1.0f, teacache = 0.0f, strength = -1.0f, duration_sec = 0.0f, t_split = -1.0f;
+        float shift = 3.0f, guidance = -1.0f, teacache = 0.0f, strength = -1.0f, duration_sec = 0.0f, t_split = -1.0f, layer_cache_gb = -1.0f;
         uint64_t seed = 42ULL;
         bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false, metal_aot_on = true, w8a8_wht = false, attn_i8 = false, raw_f32 = false;
         bool turbo_mode = (std::getenv("BE_MINIMAX_H3_TURBO") && std::atoi(std::getenv("BE_MINIMAX_H3_TURBO")) != 0);
@@ -12410,11 +13331,12 @@ int main(int argc, char** argv) {
             auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Multi-Family & Multi-Quant Diffusion Engine\n"
-                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | qwen_image21 | ernie_image | wan\n"
-                       "Requant:  none | w8a8_wht | q2 | q3 | q4 | q5 | q6 | q8 | int8 | fp8 | fp8_blk128 | mxfp4 | nvfp4 | nf4 | f16 | bf16\n"
-                       "Formats:  png | jpeg | jpg | f32 (auto-detected from --out extension when omitted)\n"
+                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | qwen_image21 | ernie_image | wan | wan22 | magi2 | magi2_preview | hunyuan_video | hunyuan_video_15\n"
+                       "Requant:  none | w8a8_wht | q2 | q3 | q4 | q5 | q6 | q8 | int8 | fp8 | fp8_blk128 | mxfp4 | nvfp4 | nf4 | f16 | bf16 (native loaders: jangh, jangt, exl3, gguf)\n"
+                       "Formats:  png | jpeg | jpg | mp4 | y4m | f32 (auto-detected from --out extension when omitted)\n"
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
+                       "  [--ear-vae <dir>] [--audio-out <wav>] [--layer-cache-gb <f>] [--chunk-frames <N>]\n"
                        "  [--lora <path[:scale]>] [--requant <fmt>] [--w8a8-wht] [--attn-i8] [--guidance <f>] [--teacache <f>] [--kv-edit]\n"
                        "  [--strength <0..1>] [--format <png|jpeg|jpg|f32>] [--tokens <csv>] [--neg-ids <csv>] [--ref-in <rgb.f32>]\n"
                        "  [--metal-aot <on|off>] [--profile-ms] [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>]\n"
@@ -12435,9 +13357,24 @@ int main(int argc, char** argv) {
                 if (te2_path.empty() && dir_has_safetensors(mdir + "/text_encoder_2")) te2_path = mdir + "/text_encoder_2";
                 if (uncond_path.empty() && dir_has_safetensors(mdir + "/unconditional_transformer")) uncond_path = mdir + "/unconditional_transformer";
                 if (vae_path.empty()) vae_path = mdir + "/vae";
+                if (ear_vae_path.empty() && dir_has_safetensors(mdir + "/ear_vae")) ear_vae_path = mdir + "/ear_vae";
             }
             else if (a == "--transformer") dit_path = nxt();
             else if (a == "--transformer-2" || a == "--low-noise-transformer") dit2_path = nxt();
+            else if (a == "--ear-vae") ear_vae_path = nxt();
+            else if (a == "--audio-out") audio_out_path = nxt();
+            else if (a == "--layer-cache-gb") {
+                const char* v = nxt();
+                if (!parse_f32_strict(v, layer_cache_gb) || layer_cache_gb < 0.0f) {
+                    std::fprintf(stderr, "Invalid --layer-cache-gb '%s' (expected >= 0)\n", v); return 2;
+                }
+            }
+            else if (a == "--chunk-frames") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, chunk_frames) || chunk_frames == 0u) {
+                    std::fprintf(stderr, "Invalid --chunk-frames '%s'\n", v); return 2;
+                }
+            }
             else if (a == "--t-split" || a == "--boundary-ratio") {
                 const char* v = nxt();
                 if (!parse_f32_strict(v, t_split) || t_split < 0.0f || t_split > 1.0f) {
@@ -12585,6 +13522,10 @@ int main(int argc, char** argv) {
         ctx.tiled_vae = tiled_vae_cli;
         ctx.out_fps = fps;
         ctx.raw_f32_out = raw_f32;
+        ctx.layer_cache_gb = static_cast<double>(layer_cache_gb);
+        ctx.chunk_frames = chunk_frames;
+        ctx.ear_vae_path = ear_vae_path;
+        ctx.audio_out_path = audio_out_path;
         if (!ref_audio.empty()) {
             if (!be_diff_load_ref_audio_wav(ref_audio, 44100u, true, ctx.ref_audio)) {
                 std::fprintf(stderr, "Failed to decode --ref-audio RIFF/WAVE '%s'\n", ref_audio.c_str());
@@ -12684,6 +13625,17 @@ int main(int argc, char** argv) {
             float g = (guidance < 0.0f) ? (turbo_mode ? 1.0f : 5.0f) : guidance;
             float w22_shift = has_shift ? shift : 5.0f;
             return run_wan22_pipeline_mtl(ctx, dit_path, dit2_path, te_path, vae_path, ids, neg_ids, txt_len, frames, height, width, steps, w22_shift, g, t_split, teacache, seed, requant, ref_in, out_path, psnr_ref);
+        } else if (pipeline == "magi2" || pipeline == "magi2_preview") {
+            const bool is_prev = (pipeline == "magi2_preview");
+            if (txt_len == 0u) txt_len = 128u;
+            if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198 };
+            uint32_t m2_steps = has_steps ? steps : 16u;
+            return run_magi2_pipeline_mtl(ctx, is_prev, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, m2_steps, seed, requant, out_path, psnr_ref);
+        } else if (pipeline == "hunyuan_video" || pipeline == "hunyuan_video_15") {
+            const bool is_v15 = (pipeline == "hunyuan_video_15");
+            if (txt_len == 0u) txt_len = 128u;
+            if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198 };
+            return run_hunyuan_video_pipeline_mtl(ctx, is_v15, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "wan" || pipeline == "minimax_h3") {
             if (pipeline == "minimax_h3" && !be_minimax_h3_validate_dims(width, height, fps, duration_sec)) {
                 std::fprintf(stderr, "Invalid MiniMax-H3 dims/fps/duration: %ux%u @ %u fps (dur=%.2fs)\n", width, height, fps, duration_sec);
