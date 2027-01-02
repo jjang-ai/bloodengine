@@ -1818,8 +1818,8 @@ struct Glm54Runtime {
     bool cert_head_checked = false;
 
     static constexpr size_t kRoceRelayFreeChunk = 1048576ULL; /* 4 x 262144 (2 MiB RS4 <= 16 MiB staging) */
-    float*         d_roce_rs_f32       = nullptr; /* [262144] */
-    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [262144] */
+    float*         d_roce_rs_f32       = nullptr; /* [1048576 / Sparks] */
+    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [1048576 / Sparks] */
     __nv_bfloat16* d_roce_ag_full_bf16 = nullptr; /* [1048576] */
 
     /* EXL3 MoE Prefill Scratch (allocated lazily only for MOE3D_EXL3 on M >= 17) */
@@ -2564,7 +2564,7 @@ struct Glm54Runtime {
             return false;
         }
         if (tp_ws >= 3u) {
-            const size_t shard_cap = kRoceRelayFreeChunk >> 2u;
+            const size_t shard_cap = (kRoceRelayFreeChunk + tp_ws - 1u) / tp_ws; /* one Spark's part */
             if (!glm54_cuda_malloc(d_roce_rs_f32, shard_cap) ||
                 !glm54_cuda_malloc(d_roce_ag_loc_bf16, shard_cap) ||
                 !glm54_cuda_malloc(d_roce_ag_full_bf16, kRoceRelayFreeChunk)) {

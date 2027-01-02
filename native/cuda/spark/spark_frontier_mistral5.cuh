@@ -1562,7 +1562,7 @@ struct Mistral5Runtime {
         if (d_roce_shard_bf16) { cudaFree(d_roce_shard_bf16); d_roce_shard_bf16 = nullptr; }
         if (d_roce_full_bf16)  { cudaFree(d_roce_full_bf16);  d_roce_full_bf16  = nullptr; }
         const size_t cap = std::max<size_t>(need_full, 65536ULL);
-        const size_t sh  = (cap + 3u) >> 2u;
+        const size_t sh  = (cap + tp_ws - 1u) / tp_ws; /* one Spark's part */
         if (cudaMalloc(&d_roce_shard_f32,  sh  * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&d_roce_shard_bf16, sh  * sizeof(__nv_bfloat16)) != cudaSuccess ||
             cudaMalloc(&d_roce_full_bf16,  cap * sizeof(__nv_bfloat16)) != cudaSuccess) {

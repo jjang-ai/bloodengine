@@ -4150,7 +4150,7 @@ struct Kimi31Runtime {
             return false;
         }
         if (tp_ws >= 3u) {
-            const size_t shard_cap = kRoceRelayFreeChunk >> 2u;
+            const size_t shard_cap = (kRoceRelayFreeChunk + tp_ws - 1u) / tp_ws; /* one Spark's part */
             if (cudaMalloc(&d_roce_rs_f32,       shard_cap * sizeof(float))         != cudaSuccess ||
                 cudaMalloc(&d_roce_ag_loc_bf16,  shard_cap * sizeof(__nv_bfloat16)) != cudaSuccess ||
                 cudaMalloc(&d_roce_ag_full_bf16, kRoceRelayFreeChunk * sizeof(__nv_bfloat16)) != cudaSuccess) {
