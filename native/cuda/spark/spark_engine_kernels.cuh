@@ -3816,7 +3816,7 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_tq4(
 }
 
 /* 1-Launch Ring-Aware Fused QK-Norm + RoPE + KV-Append (FP8 / BF16 / TQ4, zero extra launches on SWA ring!) */
-static __global__ __launch_bounds__(32, 8) void k_eng_qknorm_rope_kv_append_ring(
+static __device__ __forceinline__ void eng_qknorm_rope_kv_append_ring_block(
     float* __restrict__ q,
     const float* __restrict__ q_gate_packed,
     float* __restrict__ gate_out,
@@ -3829,15 +3829,13 @@ static __global__ __launch_bounds__(32, 8) void k_eng_qknorm_rope_kv_append_ring
     float* __restrict__ k_scale,
     void*  __restrict__ v_cache,
     float* __restrict__ v_scale,
-    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t rope_dim,
+    uint32_t m, uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t rope_dim,
     uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t max_seq, uint32_t kv_ring_cap, uint32_t slot, uint32_t kv_mode,
     float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
     float rope_theta, float rope_scale, float rope_mscale)
 {
-    BE_PDL_ENTRY();
     const uint32_t h_idx = blockIdx.x;
-    const uint32_t m     = blockIdx.y;
     const uint32_t lane  = threadIdx.x;
     const uint32_t gph   = head_dim >> 5u;
     if (m < M && h_idx < num_q_heads + num_kv_heads && gph > 0u && gph <= 8u) {
@@ -3994,26 +3992,49 @@ static __global__ __launch_bounds__(32, 8) void k_eng_qknorm_rope_kv_append_ring
         }
     }
     }
+}
+
+static __global__ __launch_bounds__(32, 8) void k_eng_qknorm_rope_kv_append_ring(
+    float* __restrict__ q,
+    const float* __restrict__ q_gate_packed,
+    float* __restrict__ gate_out,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    void*  __restrict__ k_cache,
+    float* __restrict__ k_scale,
+    void*  __restrict__ v_cache,
+    float* __restrict__ v_scale,
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t rope_dim,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t kv_ring_cap, uint32_t slot, uint32_t kv_mode,
+    float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
+    float rope_theta, float rope_scale, float rope_mscale)
+{
+    BE_PDL_ENTRY();
+    eng_qknorm_rope_kv_append_ring_block(
+        q, q_gate_packed, gate_out, k, v, q_norm_w, k_norm_w, inv_freq, k_cache, k_scale, v_cache, v_scale, blockIdx.y, M, num_q_heads, num_kv_heads, head_dim, rope_dim, start_pos, d_start_pos, max_seq, kv_ring_cap, slot, kv_mode, rms_eps, unit_offset, apply_rope, rope_theta, rope_scale, rope_mscale);
     BE_PDL_TAIL();
 }
 
 /* Fast Split-KV D=128 SDPA Part supporting BOTH circular SWA rings AND Case-B replicated KV!
  * Emits exact [M, num_q_heads, num_splits, 130] layout consumed by `k_mega_sdpa_splitkv_merge`. */
 template <bool FP8_KV>
-static __global__ __launch_bounds__(256, 3) void k_eng_sdpa_splitkv_universal_d128(
+static __device__ __forceinline__ void eng_sdpa_splitkv_universal_d128_block(
     const float* __restrict__ q,
     const void*  __restrict__ k_cache,
     const float* __restrict__ k_scale,
     const void*  __restrict__ v_cache,
     const float* __restrict__ v_scale,
     float*       __restrict__ split_buf,
-    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
+    uint32_t m, uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
     uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t max_seq, uint32_t kv_ring_cap, uint32_t slot,
     float attn_scale, float softcap, uint32_t window, uint32_t num_splits,
     uint32_t q_head_start = 0u, uint32_t global_gqa = 0u)
 {
-    BE_PDL_ENTRY();
     constexpr int BKV = 16;
     constexpr float kLog2E = 1.4426950408889634f;
     __shared__ __align__(16) float s_k[BKV][132];
@@ -4022,7 +4043,6 @@ static __global__ __launch_bounds__(256, 3) void k_eng_sdpa_splitkv_universal_d1
 
     const uint32_t sp     = blockIdx.x;
     const uint32_t hg_idx = blockIdx.y;
-    const uint32_t m      = blockIdx.z;
     if (sp < num_splits && m < M && num_kv_heads > 0u) {
     const uint32_t eff_gqa = (global_gqa > 0u) ? global_gqa : (num_q_heads / num_kv_heads);
     const uint32_t h_tiles = (eff_gqa + 15u) >> 4u;
@@ -4221,6 +4241,25 @@ static __global__ __launch_bounds__(256, 3) void k_eng_sdpa_splitkv_universal_d1
     }
     }
     }
+}
+
+template <bool FP8_KV>
+static __global__ __launch_bounds__(256, 3) void k_eng_sdpa_splitkv_universal_d128(
+    const float* __restrict__ q,
+    const void*  __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void*  __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float*       __restrict__ split_buf,
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t kv_ring_cap, uint32_t slot,
+    float attn_scale, float softcap, uint32_t window, uint32_t num_splits,
+    uint32_t q_head_start = 0u, uint32_t global_gqa = 0u)
+{
+    BE_PDL_ENTRY();
+    eng_sdpa_splitkv_universal_d128_block<FP8_KV>(
+        q, k_cache, k_scale, v_cache, v_scale, split_buf, blockIdx.z, M, num_q_heads, num_kv_heads, start_pos, d_start_pos, max_seq, kv_ring_cap, slot, attn_scale, softcap, window, num_splits, q_head_start, global_gqa);
     BE_PDL_TAIL();
 }
 

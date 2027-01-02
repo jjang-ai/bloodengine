@@ -30,8 +30,38 @@ CHECK = r"""
     CASE(layer.fused_q_gate, true)
     CASE(layer.qk_norm_full_row, true)
     CASE(e->embed_tokens.d_signs, e->d_x)
-    CASE(e->embed_tokens.kind, MAT_FP4_MICRO)
-    CASE(e->opts.kv_mode, BE_KV_BF16)
+    CASE(e->embed_tokens.kind, MAT_MXFP8)
+    CASE(e->opts.kv_mode, BE_KV_TQ4)
+    // NVFP4 and MXFP4 files may hold the embeddings in 4 bits too.
+    const auto kind = e->embed_tokens.kind;
+    e->embed_tokens.kind = MAT_FP4_MICRO;
+    check("4-bit embeddings", true);
+    e->embed_tokens.kind = kind;
+    // BF16 chat memory: up to 16 chats, when the build has the kernels a lone chat takes. 4 bits never.
+    assert(batch_decode_kv_ok(e, 64));
+    e->opts.kv_mode = BE_KV_BF16;
+#ifdef BE_HAS_CUBLASLT
+    assert(batch_decode_kv_ok(e, 16) && !batch_decode_kv_ok(e, 17));
+    layer.interleaved_rope = true;
+    assert(!batch_decode_kv_ok(e, 1));
+    layer.interleaved_rope = false;
+    // A sliding-window ring, or K/V that every Spark keeps in full: for heads of 128 only.
+    const uint32_t hd = e->info.head_dim, rope_dim = e->rope_dim, kv_cap = layer.kv_cap;
+    for (const bool ring : {true, false}) {
+        layer.kv_cap = ring ? e->opts.max_seq_len - 1 : kv_cap;
+        e->kv_replicated_all_ranks = !ring;
+        e->rope_dim = e->info.head_dim = 64;
+        assert(!batch_decode_kv_ok(e, 2));
+        e->rope_dim = e->info.head_dim = 128;
+        assert(batch_decode_kv_ok(e, 2));
+    }
+    e->kv_replicated_all_ranks = false; e->info.head_dim = hd; e->rope_dim = rope_dim; layer.kv_cap = kv_cap;
+#else
+    assert(!batch_decode_kv_ok(e, 1));
+#endif
+    e->opts.kv_mode = BE_KV_TQ4;
+    assert(!batch_decode_kv_ok(e, 1));
+    e->opts.kv_mode = BE_KV_FP8_DEFAULT;
     for (uint32_t kind = 1; kind <= 4; ++kind) {
         e->frontier_kind = kind;
         assert(be_engine_bench_batch(e, B, ids, 137, steps, first, nullptr) == BE_ERR_UNAVAILABLE);
