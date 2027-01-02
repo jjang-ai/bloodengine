@@ -35,6 +35,20 @@ test "two long chats that take turns are both answered to the end" {
     for m in hist { assert m.role != "user" || m.content.starts_with("chat 1 ") }
 }
 
+test "an answer the server doesn't have is a 404, also right after a start" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen3", allow_stub_placeholders: true })
+    let ask = "{\"input\":\"go on\",\"previous_response_id\":\"resp_gone\"}"
+    assert dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", ask, [], true)).status == 404u16
+    let r = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\"}", [], true))
+    assert r.status == 200u16
+    let id = std.json.Cursor.new(r.body).str_or("id", "") catch { std.json.Bad { .. } => { assert false; return } }
+    assert dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", ask, [], true)).status == 404u16
+    // The same after the last kept answer was deleted.
+    assert dispatch_http_request(mut st, make_test_http_req(.Delete, "/v1/responses/${id}", "", [], true)).status == 200u16
+    let next = "{\"input\":\"go on\",\"previous_response_id\":${std.json.encode(id)}}"
+    assert dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/responses", next, [], true)).status == 404u16
+}
+
 priv fn get_status(mut st: HttpServerState, path: str) -> u16 {
     dispatch_http_request(mut st, make_test_http_req(.Get, path, "", [], true)).status
 }
