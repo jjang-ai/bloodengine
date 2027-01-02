@@ -228,6 +228,13 @@ int32_t be_engine_decode_sampled_slot(
     uint32_t *out_drafted,
     uint32_t *out_accepted);
 
+/* Private v2 RAM replay. The opening step stores only its new attention row and the
+ * updated recurrent state. Neither format is written to the shared prefix pool. */
+size_t be_engine_retry_bytes(const be_engine_t *eng, uint32_t seq_len, bool opening);
+uint8_t *be_engine_retry_storage(be_engine_t *eng, size_t bytes);
+int32_t be_engine_copy_retry(be_engine_t *eng, uint32_t seq_len, bool opening,
+                            uint8_t *data, size_t bytes, bool restore);
+
 /* Token-verified async/4K-delta prefix match+restore (`*out_restored_tokens < prompt_len` strictly enforced!)
  * and incremental row-delta save supporting dense, MoE, hybrid (`ShortConv`/`GDN`), frontier runtimes,
  * and warm DFlash2 circular-ring KV. */

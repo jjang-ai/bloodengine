@@ -4198,6 +4198,7 @@ struct be_engine {
     bool has_ssd_cache = false;
     be_ssd_cache_t ssd_cache{};
     BeAsyncSsdFlusher ssd_flusher;
+    BeAsyncSsdFlusher::StagingBuf retry_storage;
 
     /* Multi-slot (`B = 1..128`) recurrent offset verification, warm DFlash2 anchor, & cancel hook */
     static constexpr uint32_t kMaxSparkBatchSlots = 128u;
@@ -11719,10 +11720,22 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
     return copy_prefix_range_slot(e, 0u, 0u, seq, host, restore);
 }
 
+enum class StateBoundary { Disk, Prompt, Opening };
+
+// Disk entries always contain a whole sliding window. A private checkpoint
+// needs only rows already written, then just the new row at the opening step.
+static inline uint32_t inkling_saved_rows(
+    uint32_t seq, uint32_t cap, uint32_t ring_mask, StateBoundary boundary) {
+    if (boundary == StateBoundary::Opening) return 1u;
+    if (boundary == StateBoundary::Disk && ring_mask) return cap;
+    return std::min(seq, cap);
+}
+
 /* Exact Hybrid (`ShortConv` / `GDN`) & Frontier (`Qwen4`..`Kimi31`) State Tail Serializer + Restorer
  * with fail-closed `attn_offset == recurrent_offset` verification, SWA circular-ring overwrite guard,
  * and pre-save / post-load NaN/Inf quarantine. */
-static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
+static size_t spark_state_tail_bytes(
+    const be_engine* e, uint32_t seq_len, StateBoundary boundary = StateBoundary::Disk) {
     if (!e || seq_len == 0u || seq_len > e->opts.max_seq_len) return 0u;
     if (e->frontier_kind == 0u) {
         size_t total = 0u;
@@ -11868,6 +11881,7 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         }
     } else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->loaded) {
         const auto* rt = e->mistral5_rt;
+        const size_t rows = boundary == StateBoundary::Opening ? 1u : seq_len;
         const uint32_t n_grp = (rt->head_dim + 31u) >> 5u;
         for (const auto& nd : rt->nodes) {
             if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
@@ -11882,16 +11896,16 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
                 if (nd.d_ssm_st)    total += sb;
             } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
                 if (rt->use_bf16_kv) {
-                    if (nd.d_k_bf16) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
-                    if (nd.d_v_bf16) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                    if (nd.d_k_bf16) total += rows * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                    if (nd.d_v_bf16) total += rows * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
                 } else {
-                    if (nd.d_k_fp8) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
-                    if (nd.d_k_sc)  total += static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
-                    if (nd.d_v_fp8) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
-                    if (nd.d_v_sc)  total += static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
+                    if (nd.d_k_fp8) total += rows * rt->n_kv_heads * rt->head_dim;
+                    if (nd.d_k_sc)  total += rows * rt->n_kv_heads * n_grp * sizeof(float);
+                    if (nd.d_v_fp8) total += rows * rt->n_kv_heads * rt->head_dim;
+                    if (nd.d_v_sc)  total += rows * rt->n_kv_heads * n_grp * sizeof(float);
                 }
-                if (nd.d_idx_k_fp8) total += static_cast<size_t>(seq_len) * rt->dsa_head_dim;
-                if (nd.d_idx_k_sc)  total += static_cast<size_t>(seq_len) * sizeof(float);
+                if (nd.d_idx_k_fp8) total += rows * rt->dsa_head_dim;
+                if (nd.d_idx_k_sc)  total += rows * sizeof(float);
             }
         }
     } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->loaded) {
@@ -11899,7 +11913,7 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         const uint32_t n_grp = (rt->HD + 31u) >> 5u;
         const uint32_t kv_dim = rt->H_kv * rt->HD;
         for (const auto& V : rt->visits) {
-            const uint32_t rows = (V.ring_mask != 0u) ? V.kv_cap : std::min<uint32_t>(seq_len, V.kv_cap);
+            const uint32_t rows = inkling_saved_rows(seq_len, V.kv_cap, V.ring_mask, boundary);
             if (rt->use_bf16_kv) {
                 if (V.d_k_bf16) total += static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
                 if (V.d_v_bf16) total += static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
@@ -11919,10 +11933,11 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
 }
 
 static bool spark_copy_state_tail(
-    be_engine* e, uint32_t slot, uint32_t seq_len, uint8_t* host, size_t cap, bool restore)
+    be_engine* e, uint32_t slot, uint32_t seq_len, uint8_t* host, size_t cap, bool restore,
+    StateBoundary boundary = StateBoundary::Disk)
 {
     if (!e || slot >= be_engine::kMaxSparkBatchSlots) return false;
-    const size_t need = spark_state_tail_bytes(e, seq_len);
+    const size_t need = spark_state_tail_bytes(e, seq_len, boundary);
     if (need == 0u) return !spark_has_recurrent_or_frontier_state(e);
     if (!host || cap < need) return false;
 
@@ -11982,6 +11997,10 @@ static bool spark_copy_state_tail(
     } else {
 #if defined(__CUDACC__)
         if (slot != 0u) return false;
+        const bool opening = boundary == StateBoundary::Opening;
+        auto xfer_rows = [&](size_t first, size_t rows, void* dev, size_t stride, bool f32, bool bf16) {
+            return xfer_dev(static_cast<uint8_t*>(dev) + first * stride, rows * stride, f32, bf16);
+        };
         if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->loaded) {
             auto* rt = e->qwen4_rt;
             if (!restore && rt->ple.active) rt->ple.sync_hist_from_gpu(e->stream);
@@ -12159,20 +12178,22 @@ static bool spark_copy_state_tail(
                     if (nd.d_v_conv_st && !xfer_dev(nd.d_v_conv_st, v_cb, true, false)) return false;
                     if (nd.d_ssm_st    && !xfer_dev(nd.d_ssm_st,    sb,   true, false)) return false;
                 } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
+                    const uint32_t first = opening ? seq_len - 1u : 0u;
+                    const uint32_t rows = opening ? 1u : seq_len;
                     if (rt->use_bf16_kv) {
-                        const size_t kb = static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
-                        if (nd.d_k_bf16 && !xfer_dev(nd.d_k_bf16, kb, false, true)) return false;
-                        if (nd.d_v_bf16 && !xfer_dev(nd.d_v_bf16, kb, false, true)) return false;
+                        const size_t kb = rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                        if (nd.d_k_bf16 && !xfer_rows(first, rows, nd.d_k_bf16, kb, false, true)) return false;
+                        if (nd.d_v_bf16 && !xfer_rows(first, rows, nd.d_v_bf16, kb, false, true)) return false;
                     } else {
-                        const size_t kb = static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
-                        const size_t sb = static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
-                        if (nd.d_k_fp8 && !xfer_dev(nd.d_k_fp8, kb, false, false)) return false;
-                        if (nd.d_k_sc  && !xfer_dev(nd.d_k_sc,  sb, true,  false)) return false;
-                        if (nd.d_v_fp8 && !xfer_dev(nd.d_v_fp8, kb, false, false)) return false;
-                        if (nd.d_v_sc  && !xfer_dev(nd.d_v_sc,  sb, true,  false)) return false;
+                        const size_t kb = rt->n_kv_heads * rt->head_dim;
+                        const size_t sb = rt->n_kv_heads * n_grp * sizeof(float);
+                        if (nd.d_k_fp8 && !xfer_rows(first, rows, nd.d_k_fp8, kb, false, false)) return false;
+                        if (nd.d_k_sc  && !xfer_rows(first, rows, nd.d_k_sc,  sb, true,  false)) return false;
+                        if (nd.d_v_fp8 && !xfer_rows(first, rows, nd.d_v_fp8, kb, false, false)) return false;
+                        if (nd.d_v_sc  && !xfer_rows(first, rows, nd.d_v_sc,  sb, true,  false)) return false;
                     }
-                    if (nd.d_idx_k_fp8 && !xfer_dev(nd.d_idx_k_fp8, static_cast<size_t>(seq_len) * rt->dsa_head_dim, false, false)) return false;
-                    if (nd.d_idx_k_sc  && !xfer_dev(nd.d_idx_k_sc,  static_cast<size_t>(seq_len) * sizeof(float),    true,  false)) return false;
+                    if (nd.d_idx_k_fp8 && !xfer_rows(first, rows, nd.d_idx_k_fp8, rt->dsa_head_dim, false, false)) return false;
+                    if (nd.d_idx_k_sc  && !xfer_rows(first, rows, nd.d_idx_k_sc,  sizeof(float),    true,  false)) return false;
                 }
             }
             if (restore) { rt->has_last_h = false; }
@@ -12181,18 +12202,20 @@ static bool spark_copy_state_tail(
             const uint32_t n_grp  = (rt->HD + 31u) >> 5u;
             const uint32_t kv_dim = rt->H_kv * rt->HD;
             for (auto& V : rt->visits) {
-                const uint32_t rows = (V.ring_mask != 0u) ? V.kv_cap : std::min<uint32_t>(seq_len, V.kv_cap);
+                const uint32_t first = opening ? (V.ring_mask ? (seq_len - 1u) & V.ring_mask : seq_len - 1u) : 0u;
+                const uint32_t rows = inkling_saved_rows(seq_len, V.kv_cap, V.ring_mask, boundary);
+                if (first >= V.kv_cap || rows > V.kv_cap - first) return false;
                 if (rt->use_bf16_kv) {
-                    const size_t kb = static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
-                    if (V.d_k_bf16 && !xfer_dev(V.d_k_bf16, kb, false, true)) return false;
-                    if (V.d_v_bf16 && !xfer_dev(V.d_v_bf16, kb, false, true)) return false;
+                    const size_t kb = kv_dim * sizeof(__nv_bfloat16);
+                    if (V.d_k_bf16 && !xfer_rows(first, rows, V.d_k_bf16, kb, false, true)) return false;
+                    if (V.d_v_bf16 && !xfer_rows(first, rows, V.d_v_bf16, kb, false, true)) return false;
                 } else {
-                    const size_t kb = static_cast<size_t>(rows) * kv_dim;
-                    const size_t sb = static_cast<size_t>(rows) * rt->H_kv * n_grp * sizeof(float);
-                    if (V.d_k_fp8 && !xfer_dev(V.d_k_fp8, kb, false, false)) return false;
-                    if (V.d_k_sc  && !xfer_dev(V.d_k_sc,  sb, true,  false)) return false;
-                    if (V.d_v_fp8 && !xfer_dev(V.d_v_fp8, kb, false, false)) return false;
-                    if (V.d_v_sc  && !xfer_dev(V.d_v_sc,  sb, true,  false)) return false;
+                    const size_t kb = kv_dim;
+                    const size_t sb = rt->H_kv * n_grp * sizeof(float);
+                    if (V.d_k_fp8 && !xfer_rows(first, rows, V.d_k_fp8, kb, false, false)) return false;
+                    if (V.d_k_sc  && !xfer_rows(first, rows, V.d_k_sc,  sb, true,  false)) return false;
+                    if (V.d_v_fp8 && !xfer_rows(first, rows, V.d_v_fp8, kb, false, false)) return false;
+                    if (V.d_v_sc  && !xfer_rows(first, rows, V.d_v_sc,  sb, true,  false)) return false;
                 }
             }
             if (rt->d_conv_slab && !xfer_dev(rt->d_conv_slab, rt->conv_slab_elems * sizeof(float), true, false)) return false;
@@ -12226,6 +12249,48 @@ static bool spark_restore_state_tail(
     if (spark_copy_state_tail(e, slot, seq, host, bytes, true)) return true;
     (void)be_engine_reset_slot_state(e, slot);
     return false;
+}
+
+// A full, independent prompt checkpoint followed by an optional single-row extension.
+// v2 only uses these for greedy text without a drafter. Other frontier runtimes
+// have additional state (indexer, draft windows, etc.) that this format omits.
+extern "C" size_t be_engine_retry_bytes(const be_engine_t* e, uint32_t seq, bool opening) {
+    if (!e || !e->prefix_model || !seq || seq > e->opts.max_seq_len ||
+        e->opts.tp_world_size != 1u || e->opts.max_batch_size != 1u || e->is_bert ||
+        (e->frontier_kind != 0u && e->frontier_kind != 7u && e->frontier_kind != 8u)) return 0u;
+    const size_t state = spark_state_tail_bytes(e, seq, opening ? StateBoundary::Opening : StateBoundary::Prompt);
+    if (!state && spark_has_recurrent_or_frontier_state(e)) return 0u;
+    return prefix_bytes(e, opening ? 1u : seq) + state;
+}
+
+// One pinned allocation per opted-in engine. Reuse it across sessions, even
+// after eviction. It is independent of the asynchronous SSD writer's buffers.
+extern "C" uint8_t* be_engine_retry_storage(be_engine_t* e, size_t bytes) {
+    if (!bytes || !be_engine_retry_bytes(e, 1u, false)) return nullptr;
+    auto& buf = e->retry_storage;
+    if (!buf.data() && !buf.allocate_exact(bytes, bytes)) {
+        std::fprintf(stderr, "Spark: cannot pin %zu bytes for retries, using normal prefix caching\n", bytes);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return buf.capacity() == bytes ? buf.data() : nullptr;
+}
+
+extern "C" int32_t be_engine_copy_retry(be_engine_t* e, uint32_t seq, bool opening,
+                                        uint8_t* data, size_t bytes, bool restore) {
+    if (!data || !bytes || bytes != be_engine_retry_bytes(e, seq, opening)) return BE_ERR_INVALID_ARG;
+    if (opening && restore && e->slot_recurrent_pos[0] != seq - 1u) return BE_ERR_INVALID_ARG;
+    const uint32_t rows = opening ? 1u : seq;
+    const size_t kv = prefix_bytes(e, rows);
+    const auto boundary = opening ? StateBoundary::Opening : StateBoundary::Prompt;
+    if ((kv && !copy_prefix_range_slot(e, 0u, seq - rows, rows, data, restore)) ||
+        (bytes > kv && !spark_copy_state_tail(e, 0u, seq, data + kv, bytes - kv, restore, boundary))) {
+        // A late validation error can follow successful copies on this stream.
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
+        return BE_ERR_IO_FAILED;
+    }
+    if (restore) e->slot_recurrent_pos[0] = seq;
+    return BE_OK;
 }
 
 /* Atomic 4K-aligned `.tmp` + `rename` writer (eliminates torn `O_TRUNC` overwrites). */
@@ -15707,6 +15772,9 @@ extern "C" int32_t be_engine_decode_step_greedy(
     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
     e->prof_flush_synced();
     if (!check_roce_synced(e, "decode_step_ar_sync")) return BE_ERR_COMM_FAILED;
+    // Graph capture uses a device position, so forward_causal_internal cannot
+    // advance the host checkpoint cursor. Commit the single row on replay.
+    if (use_m1_graph && e->graph_ready && e->frontier_kind == 0u) e->slot_recurrent_pos[0] = pos + 1u;
     e->step_history.push_back(next_tok);
     out_tokens[0] = next_tok;
     *out_count = 1u;
@@ -15888,6 +15956,8 @@ static bool spark_forward_and_sample_slot(
                     cudaGraphLaunch(e->slot_greedy_execs[slot_idx], e->stream) != cudaSuccess) {
                     return false;
                 }
+                // The graphed final prompt row also advances ShortConv/GDN.
+                e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
             } else {
                 if (!forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks)) {
                     return false;
@@ -15936,6 +16006,7 @@ static bool spark_forward_and_sample_slot(
         if (e->slot_logits_graph_ready[slot_idx]) {
             ran = put_position(e, e->h_pos_pin) &&
                   (cudaGraphLaunch(e->slot_logits_execs[slot_idx], e->stream) == cudaSuccess);
+            if (ran) e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
         } else {
             ran = forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks);
         }

@@ -39,10 +39,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -99,6 +103,18 @@ __attribute__((weak)) int32_t be_engine_reset_slot_state(be_engine_t *eng, uint3
 __attribute__((weak)) uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *eng) {
     (void)eng;
     return 0u;
+}
+
+__attribute__((weak)) size_t be_engine_retry_bytes(const be_engine_t *, uint32_t, bool) {
+    return 0u;
+}
+
+__attribute__((weak)) uint8_t *be_engine_retry_storage(be_engine_t *, size_t) {
+    return nullptr;
+}
+
+__attribute__((weak)) int32_t be_engine_copy_retry(be_engine_t *, uint32_t, bool, uint8_t *, size_t, bool) {
+    return BE_ERR_UNSUPPORTED;
 }
 
 __attribute__((weak)) int32_t be_engine_peek_prefix_key_tokens(
@@ -508,6 +524,89 @@ struct DmaFlightSlot {
     be_expert_dma_desc_v2_t desc{};
 };
 
+// Per loaded model. The key is the *entire* token buffer, including embedded zeroes.
+// A hash match alone cannot select a continuation. Only the single-slot text path
+// uses this list; a second conversation can evict an entry between requests.
+struct RetryCache {
+    struct Entry {
+        std::string_view prompt;
+        uint8_t *state;
+        size_t bytes, opening_bytes, charge;
+        int32_t first, next = -1;
+    };
+
+    size_t limit = 0;
+    std::list<Entry> lru;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> by_prompt;
+    std::map<uint8_t *, size_t> holes; // free ranges of the engine's pinned buffer
+
+    void init(be_engine_t *eng, size_t bytes) {
+        if (uint8_t *storage = be_engine_retry_storage(eng, bytes)) {
+            holes.emplace(storage, bytes);
+            limit = bytes;
+        }
+    }
+
+    Entry *find(std::string_view prompt) {
+        auto it = by_prompt.find(prompt);
+        if (it == by_prompt.end()) return nullptr;
+        lru.splice(lru.begin(), lru, it->second);
+        return &lru.front();
+    }
+
+    // Drop the key before reusing its backing storage. Coalesce adjacent ranges
+    // so a long prompt can replace several short ones without moving live data.
+    void drop(std::list<Entry>::iterator it) {
+        uint8_t *start = it->state;
+        size_t bytes = it->charge;
+        by_prompt.erase(it->prompt);
+        lru.erase(it);
+        auto next = holes.lower_bound(start);
+        if (next != holes.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == start) {
+                start = prev->first;
+                bytes += prev->second;
+                holes.erase(prev);
+            }
+        }
+        if (next != holes.end() && start + bytes == next->first) {
+            bytes += next->second;
+            holes.erase(next);
+        }
+        holes.emplace(start, bytes);
+    }
+
+    Entry *save(be_engine_t *eng, std::string_view prompt, uint32_t n, int32_t first) {
+        const size_t bytes = be_engine_retry_bytes(eng, n, false);
+        const auto aligned = [](size_t x) { return (x + 15u) & ~size_t(15u); };
+        const size_t base = aligned(bytes + prompt.size() + sizeof(Entry));
+        if (!bytes || base > limit) return nullptr;
+        size_t extra = be_engine_retry_bytes(eng, n + 1u, true);
+        if (aligned(extra) > limit - base) extra = 0;
+        const size_t charge = base + aligned(extra);
+        auto fits = [charge](const auto& hole) { return hole.second >= charge; };
+        auto hole = std::find_if(holes.begin(), holes.end(), fits);
+        while (hole == holes.end()) {
+            drop(std::prev(lru.end()));
+            hole = std::find_if(holes.begin(), holes.end(), fits);
+        }
+        uint8_t *state = hole->first;
+        const int32_t rc = be_engine_copy_retry(eng, n, false, state, bytes, false);
+        if (rc != BE_OK) {
+            std::fprintf(stderr, "Spark: skipping retry checkpoint after capture error %d\n", rc);
+            return nullptr;
+        }
+        if (hole->second > charge) holes.emplace(state + charge, hole->second - charge);
+        holes.erase(hole);
+        char *key = reinterpret_cast<char *>(state + bytes + extra);
+        std::memcpy(key, prompt.data(), prompt.size());
+        lru.push_front({{key, prompt.size()}, state, bytes, extra, charge, first});
+        by_prompt.emplace(lru.front().prompt, lru.begin());
+        return &lru.front();
+    }
+};
+
 struct SessionRecord {
     uint32_t slot_idx    = 0u;
     uint64_t lru_tick    = 0ULL;
@@ -522,6 +621,7 @@ struct SessionRecord {
 
     /* Deferred / verified prefix restore state for legacy `load_prefix_ssd` -> `prefill_ids`. */
     bool        just_prefilled           = false;
+    bool        retry_opening            = false;
     bool        restored_prefix_pending  = false;
     bool        restored_verified_on_gpu = false;
     uint32_t    pending_restore_len      = 0u;
@@ -568,6 +668,7 @@ struct SessionRecord {
         kv_tokens.clear();
         gen_only_tokens.clear();
         just_prefilled = false;
+        retry_opening = false;
         restored_prefix_pending = false;
         restored_verified_on_gpu = false;
         pending_restore_len = 0u;
@@ -724,6 +825,9 @@ struct be_engine_v2_s {
     bool has_verified_pool = false;
     bool is_recurrent_arch = false;
     bool is_qwen4 = false;
+    RetryCache retries;
+    bool bypass_read = false;
+    bool salted = false;
 
     uint64_t lru_clock = 1ULL;
     std::array<uint64_t, kSparkMaxBatchV2> slot_owners{};
@@ -888,6 +992,21 @@ static void copy_sampling_into_record(SessionRecord &rec, const be_sampling_desc
     }
 }
 
+// find() promoted this checkpoint to the front. A late restore failure can
+// leave a partially overwritten slot, so discard the checkpoint and invalidate
+// the session before reporting the error. A fresh prefill can recover the slot.
+static int32_t restore_retry_locked(be_engine_v2_t *engine, SessionRecord& rec,
+                                    const RetryCache::Entry& entry, uint32_t seq, bool opening) {
+    const int32_t rc = be_engine_copy_retry(engine->eng, seq, opening,
+        entry.state + (opening ? entry.bytes : 0u), opening ? entry.opening_bytes : entry.bytes, true);
+    if (rc == BE_OK) return BE_OK;
+    engine->retries.drop(engine->retries.lru.begin());
+    rec.reset_inference_state();
+    rec.append_blocked = true;
+    const int32_t reset = be_engine_reset_state(engine->eng);
+    return reset == BE_OK ? rc : reset;
+}
+
 static int32_t prefill_session_locked(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -970,7 +1089,35 @@ static int32_t prefill_session_locked(
     const bool still_reading = rec.just_prefilled;
     rec.just_prefilled = false;
 
-    if (rec.restored_prefix_pending) {
+    rec.retry_opening = false;
+    const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
+    const bool allow_read = !engine->bypass_read && !engine->salted;
+    // A prior explicit GPU restore can be followed by a *suffix* rather than a full
+    // prompt. A deferred file-key probe, on the other hand, always receives all IDs.
+    const bool retryable = engine->retries.limit && allow_read && unconstrained_greedy &&
+        (!eff_samp || !eff_samp->cancel_cb_ptr) && !rec.restored_verified_on_gpu;
+    const std::string_view key(reinterpret_cast<const char *>(prompt_ids), sizeof(*prompt_ids) * prompt_len);
+    RetryCache::Entry *retry = retryable ? engine->retries.find(key) : nullptr;
+    if (retry || (!allow_read && !rec.restored_verified_on_gpu)) {
+        if (!fresh_slot) {
+            const int32_t rc = be_engine_reset_slot_state(engine->eng, rec.slot_idx);
+            if (rc != BE_OK) {
+                if (out_stats) out_stats->status_code = rc;
+                return rc;
+            }
+        }
+        rec.restored_prefix_pending = false;
+        rec.pending_restore_key.clear();
+        rec.pending_restore_len = 0u;
+        if (retry) {
+            const int32_t rc = restore_retry_locked(engine, rec, *retry, prompt_len, false);
+            if (rc != BE_OK) {
+                if (out_stats) out_stats->status_code = rc;
+                return rc;
+            }
+            prefix_hit_tokens = prompt_len;
+        }
+    } else if (rec.restored_prefix_pending) {
         const uint32_t saved_pos = rec.restored_verified_on_gpu ? rec.emitted_pos : rec.pending_restore_len;
         const std::string pending_key = rec.pending_restore_key;
         const bool verified_already = rec.restored_verified_on_gpu;
@@ -1121,19 +1268,18 @@ static int32_t prefill_session_locked(
     }
 
     const uint32_t to_run = prompt_len - input_off;
-    const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
     /* A first token drawn with `be_engine_v2_prefill_sampled` changes nothing in the prompt pass, so the
      * drafters read the prompt as they do before a greedy reply. */
     const bool plain_draw = explicit_sampling && eff_samp->want_logprobs == 0u && eff_samp->top_logprobs == 0u &&
                             (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
     const uint32_t enable_spec =
         (engine->spec_enabled && (unconstrained_greedy || plain_draw) && rec.slot_idx == 0u) ? 1u : 0u;
-    const uint32_t auto_save_m1 = (engine->prefix_cache_enabled && engine->has_verified_pool &&
+    const uint32_t auto_save_m1 = (allow_read && engine->prefix_cache_enabled && engine->has_verified_pool &&
                                    full_prompt_len_for_cache >= 2u) ? 1u : 0u;
 
-    int32_t first_tok = -1;
+    int32_t first_tok = retry ? retry->first : -1;
     double prefill_ms = 0.0;
-    const int32_t rc = be_engine_prefill_sampled_slot(
+    const int32_t rc = retry ? BE_OK : be_engine_prefill_sampled_slot(
         engine->eng,
         rec.slot_idx,
         prompt_ids + input_off,
@@ -1152,6 +1298,8 @@ static int32_t prefill_session_locked(
         return rc;
     }
 
+    if (retryable && !retry) retry = engine->retries.save(engine->eng, key, prompt_len, first_tok);
+    rec.retry_opening = retry && retry->opening_bytes;
     engine->total_ssd_write_bytes += step_ssd_write;
     *out_first_token = first_tok;
 
@@ -1227,7 +1375,10 @@ static int32_t decode_session_locked(
 
     SessionRecord &rec = sit->second;
     rec.lru_tick = ++engine->lru_clock;
+    const bool opening = rec.just_prefilled && rec.retry_opening && last_token == rec.last_token &&
+                         !engine->bypass_read && !engine->salted && (!eff_samp || !eff_samp->cancel_cb_ptr);
     rec.just_prefilled = false;
+    rec.retry_opening = false;
 
     const auto t0 = std::chrono::steady_clock::now();
     const bool unconstrained_greedy =
@@ -1300,20 +1451,29 @@ static int32_t decode_session_locked(
             uint32_t step_count = 0u;
             uint32_t step_drafted = 0u;
             uint32_t step_accepted = 0u;
-            const int32_t rc = be_engine_decode_sampled_slot(
-                engine->eng,
-                rec.slot_idx,
-                last_token,
-                rec.kv_pos,
-                use_spec,
-                req_burst,
-                nullptr,
-                nullptr,
-                0u,
-                step_toks,
-                &step_count,
-                &step_drafted,
-                &step_accepted);
+            // Only advance past the opening token when the caller actually consumes
+            // it with the original greedy settings. Sampling or a different input
+            // still starts from the exact post-prompt state.
+            RetryCache::Entry *tip = opening ? engine->retries.find(std::string_view(
+                reinterpret_cast<const char *>(rec.kv_tokens.data()), rec.kv_tokens.size() * sizeof(int32_t))) : nullptr;
+            int32_t rc;
+            if (tip && tip->next >= 0) {
+                rc = restore_retry_locked(engine, rec, *tip, rec.kv_pos + 1u, true);
+                if (rc == BE_OK) {
+                    step_toks[0] = tip->next;
+                    step_count = 1u;
+                }
+            } else {
+                rc = be_engine_decode_sampled_slot(
+                    engine->eng, rec.slot_idx, last_token, rec.kv_pos, use_spec, req_burst,
+                    nullptr, nullptr, 0u, step_toks, &step_count, &step_drafted, &step_accepted);
+                if (tip && rc == BE_OK && step_count == 1u) {
+                    const int32_t saved = be_engine_copy_retry(engine->eng, rec.kv_pos + 1u, true,
+                        tip->state + tip->bytes, tip->opening_bytes, false);
+                    if (saved == BE_OK) tip->next = step_toks[0];
+                    else std::fprintf(stderr, "Spark: skipping opening checkpoint after capture error %d\n", saved);
+                }
+            }
             if (rc != BE_OK || step_count == 0u || step_count > kSparkBurstBufCap) {
                 const int32_t err = (rc != BE_OK) ? rc : BE_ERR_DISPATCH_FAILED;
                 if (out_stats) out_stats->status_code = err;
@@ -1746,6 +1906,11 @@ int32_t be_engine_v2_create_configured(
         kSparkMaxBatchV2);
     st->spec_enabled = (cfg->spec_mode != BE_SPEC_MODE_OFF);
     st->has_verified_pool = (be_engine_has_verified_prefix_pool(st->eng) != 0u);
+    if (cfg->ram_cache_mb && st->prefix_cache_enabled && st->has_verified_pool && !st->spec_enabled &&
+        st->num_batch_slots == 1u && st->tp_world_size == 1u &&
+        !(cfg->flags & (BE_CFG_FLAG_PURE_SSD_ZERO_RAM | BE_CFG_FLAG_VISION_ON))) {
+        st->retries.init(st->eng, static_cast<size_t>(cfg->ram_cache_mb) << 20u);
+    }
     st->is_recurrent_arch = is_recurrent_arch_name(st->info.arch_name);
     st->is_qwen4 = std::strstr(st->info.arch_name, "qwen4") != nullptr;
 
@@ -2282,6 +2447,18 @@ int32_t be_engine_v2_retire_expert_dma(
         }
     }
     return BE_ERR_INVALID_ARG;
+}
+
+int32_t be_engine_v2_set_prefix_controls(
+    be_engine_v2_t *engine, uint64_t cache_salt_hash, uint32_t bypass_cache_read)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    engine->bypass_read = bypass_cache_read != 0u;
+    // Spark's implicit token keys don't include a tenant salt. Never use the
+    // shared automatic caches for a salted request.
+    engine->salted = cache_salt_hash != 0u;
+    return BE_OK;
 }
 
 int32_t be_engine_v2_set_session_sampling(

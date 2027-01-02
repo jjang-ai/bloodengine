@@ -3692,6 +3692,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             let paths = build_metal_v2_paths(cfg)
             if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
                 let label = bloodengine.metal.loaded_engine_v2_label()
+                state.config.spark_token_cache = label == "CUDA Spark V2"
                 if state.config.metal_backend_name == "CPU/ControlPlane" && !label.is_empty() && label != "None" {
                     state.config.metal_backend_name = label.clone()
                 }

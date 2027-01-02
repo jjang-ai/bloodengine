@@ -61,6 +61,8 @@ pub struct HttpServerConfig {
     pub kv_precision: str = "Q8_0",
     pub prefix_cache_mode: str = "auto",
     pub pure_ssd_zero_ram: bool = false,
+    /// Spark v2 can also look up a prompt by token IDs alone during prefill.
+    pub spark_token_cache: bool = false,
     pub ram_cache_mb: u32 = 512u32,
     pub ssd_cache_mb: u32 = 4096u32,
     pub model_arch: str = "",
@@ -4492,6 +4494,14 @@ priv fn extract_inference_request(
     })
 }
 
+// Spark can save state before the reply ends. Its automatic token key carries
+// neither the session nor the media. Leave those to the server's keyed path.
+priv fn skip_native_cache(cfg: HttpServerConfig, parsed: ParsedInferenceRequest, first: bool) -> bool {
+    if !cfg.spark_token_cache { return first && parsed.bypass_cache_read }
+    parsed.bypass_cache_read || parsed.no_store_cache || parsed.keep_cache_in_ram == .Some(false)
+        || !parsed.session_key.is_empty() || !parsed.multimodal.attachments.is_empty()
+}
+
 priv fn apply_cache_headers_to_parsed(req: HttpRequest, mut parsed: ParsedInferenceRequest) {
     let dir = parse_request_cache_directives(req, parsed.prompt_cache_key, parsed.user_id, 0u64)
     parsed.bypass_cache_read = parsed.bypass_cache_read || dir.bypass_read
@@ -7075,14 +7085,26 @@ priv fn save_turn_prefix_ssd_checkpoint(
     saved_key_hex
 }
 
+/// A prefill can return the cached first prediction with the entire prompt
+/// committed. A prefix probe alone still has to leave a nonempty suffix.
+priv fn prefill_hit_tokens(stats: LiveStepTelemetry, prompt_tokens: u32) -> u32 {
+    if stats.prefix_hit_tokens < prompt_tokens { return stats.prefix_hit_tokens }
+    if stats.prefix_hit_tokens == prompt_tokens && stats.total_tokens_in_ctx == prompt_tokens.to_u64()
+        && stats.emitted_count > 0u32 {
+        return prompt_tokens
+    }
+    if prompt_tokens > 0u32 { prompt_tokens - 1u32 } else { 0u32 }
+}
+
 /// The engine reused a saved beginning while it read the prompt: what the probe took for a miss is a hit.
-priv fn count_prefill_reuse(mut state: HttpServerState, session_id: u64) {
+priv fn count_prefill_reuse(mut state: HttpServerState, session_id: u64, full_replay: bool) {
     state.prefix_cache_hits += 1u64
     if state.prefix_cache_misses > 0u64 {
         state.prefix_cache_misses -= 1u64
     }
     if state.key_found_session == session_id {
-        state.ssd_prefix_loads += 1u64
+        // A deferred key probe may find a file that the RAM retry never reads.
+        if !full_replay { state.ssd_prefix_loads += 1u64 }
         state.key_found_session = 0u64
     }
 }
@@ -7172,7 +7194,7 @@ priv fn execute_live_turn_seeded_with(
         session_id: session_id,
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
-        bypass_cache_read: parsed.bypass_cache_read,
+        bypass_cache_read: skip_native_cache(state.config, parsed, true),
         prefix_save_cutoff_tokens: eff_save_cutoff,
         first_draw: if split_tail_for_fused { .None } else { first_token_draw(parsed, state.config, parsed.seed + seed_offset) },
     }) {
@@ -7184,12 +7206,8 @@ priv fn execute_live_turn_seeded_with(
         return .Err(.PrefillFailed { message: "live inference engine prefill failed (status=${pf.stats.status_code})" })
     }
     if cached_tokens == 0u32 && !parsed.bypass_cache_read && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
-        cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
-            pf.stats.prefix_hit_tokens
-        } else {
-            prompt_tokens - 1u32
-        }
-        count_prefill_reuse(mut state, session_id)
+        cached_tokens = prefill_hit_tokens(pf.stats, prompt_tokens)
+        count_prefill_reuse(mut state, session_id, cached_tokens == prompt_tokens)
     }
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 {
         pf.stats.kv_bytes_resident
@@ -7337,6 +7355,7 @@ priv fn execute_live_turn_seeded_with(
                 session_id: session_id,
                 prompt_ids: prompt_ids.view_of().to_vec(),
                 cache_salt_hash: cache_salt_hash,
+                bypass_cache_read: skip_native_cache(state.config, parsed, true),
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7488,6 +7507,7 @@ priv fn execute_live_turn_seeded_with(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    bypass_cache_read: skip_native_cache(state.config, parsed, true),
                                     first_draw: first_token_draw(parsed, state.config, eff_seed),
                                 }) {
                                     .Prefill { res } => res,
@@ -7835,6 +7855,7 @@ priv fn execute_live_turn_seeded_with(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    bypass_cache_read: skip_native_cache(state.config, parsed, true),
                                     first_draw: first_token_draw(parsed, state.config, eff_seed + step_idx),
                                 }) {
                                     .Prefill { res } => res,
@@ -11902,7 +11923,7 @@ priv fn try_stream_live_tcp_request(
         session_id: session_id,
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
-        bypass_cache_read: parsed.bypass_cache_read,
+        bypass_cache_read: skip_native_cache(state.config, parsed, true),
         prefix_save_cutoff_tokens: eff_save_cutoff,
         first_draw: if split_tail_for_fused { .None } else { first_token_draw(parsed, state.config, parsed.seed) },
     }) {
@@ -11923,12 +11944,8 @@ priv fn try_stream_live_tcp_request(
     }
 
     if cached_tokens == 0u32 && !parsed.bypass_cache_read && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
-        cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
-            pf.stats.prefix_hit_tokens
-        } else {
-            prompt_tokens - 1u32
-        }
-        count_prefill_reuse(mut state, session_id)
+        cached_tokens = prefill_hit_tokens(pf.stats, prompt_tokens)
+        count_prefill_reuse(mut state, session_id, cached_tokens == prompt_tokens)
     }
     let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
@@ -12105,6 +12122,7 @@ priv fn try_stream_live_tcp_request(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    bypass_cache_read: skip_native_cache(state.config, parsed, true),
                                     first_draw: first_token_draw(parsed, state.config, parsed.seed),
                                 }) {
                                     .Prefill { res } => res,
@@ -12617,6 +12635,7 @@ priv fn try_stream_live_tcp_request(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    bypass_cache_read: skip_native_cache(state.config, parsed, true),
                                     first_draw: first_token_draw(parsed, state.config, parsed.seed + step_idx),
                                 }) {
                                     .Prefill { res } => res,
@@ -14114,6 +14133,7 @@ priv fn close_batch_slot_thinking(
         session_id: srv.peers[idx].stream_opt[0].session_id,
         prompt_ids: rec_ids.view_of().to_vec(),
         cache_salt_hash: rec_salt_hash,
+        bypass_cache_read: skip_native_cache(state.config, srv.peers[idx].stream_opt[0].parsed, true),
         first_draw: first_token_draw(
             srv.peers[idx].stream_opt[0].parsed,
             state.config,
@@ -15205,6 +15225,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     session_id: sess_id,
                     prompt_ids: delta1,
                     cache_salt_hash: d1_salt_hash,
+                    bypass_cache_read: skip_native_cache(state.config, srv.peers[pidx].stream_opt[0].parsed, true),
                 }) {
                     .Prefill { res } => res,
                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -15277,7 +15298,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.clone(),
                 end_pos: cut.end_pos,
                 cache_salt_hash: compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group),
-                bypass_cache_read: comp == 0u32 && bypass,
+                bypass_cache_read: skip_native_cache(state.config, srv.peers[pidx].stream_opt[0].parsed, comp == 0u32),
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -15291,7 +15312,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[pidx].stream_opt[0].prefill_us = srv.peers[pidx].stream_opt[0].prefill_us + part.stats.ttft_or_step_us
                 if srv.peers[pidx].stream_opt[0].cached_tokens == 0u32 && part.stats.prefix_hit_tokens > 0u32 && comp == 0u32 && !bypass {
                     srv.peers[pidx].stream_opt[0].cached_tokens = part.stats.prefix_hit_tokens
-                    count_prefill_reuse(mut state, sess_id)
+                    count_prefill_reuse(mut state, sess_id, false)
                 }
                 let reached = part.stats.total_tokens_in_ctx.to_u32()
                 srv.peers[pidx].stream_opt[0].prefill_cursor = if reached > cut.end_pos && reached < ptok { reached } else { cut.end_pos }
@@ -15356,7 +15377,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 session_id: sess_id,
                 prompt_ids: chunk_ids,
                 cache_salt_hash: slot_salt_hash,
-                bypass_cache_read: comp == 0u32 && slot_bypass,
+                bypass_cache_read: skip_native_cache(state.config, srv.peers[pidx].stream_opt[0].parsed, comp == 0u32),
                 first_draw: if is_final_tail && !split_tail_fused {
                     first_token_draw(srv.peers[pidx].stream_opt[0].parsed, state.config, srv.peers[pidx].stream_opt[0].parsed.seed)
                 } else {
@@ -15380,12 +15401,9 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 && pf.stats.prefix_hit_tokens > 0u32
                 && ptok >= 2u32
             {
-                srv.peers[pidx].stream_opt[0].cached_tokens = if pf.stats.prefix_hit_tokens < ptok {
-                    pf.stats.prefix_hit_tokens
-                } else {
-                    ptok - 1u32
-                }
-                count_prefill_reuse(mut state, sess_id)
+                let reused = prefill_hit_tokens(pf.stats, ptok)
+                srv.peers[pidx].stream_opt[0].cached_tokens = reused
+                count_prefill_reuse(mut state, sess_id, reused == ptok)
             }
             srv.peers[pidx].stream_opt[0].prefill_us = srv.peers[pidx].stream_opt[0].prefill_us + pf.stats.ttft_or_step_us
             if pf.stats.kv_bytes_resident > 0u64 {
@@ -15441,6 +15459,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             session_id: sess_id,
                             prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.view_of().to_vec(),
                             cache_salt_hash: slot_salt_hash,
+                            bypass_cache_read: skip_native_cache(state.config, srv.peers[pidx].stream_opt[0].parsed, true),
                         }) {
                             .Prefill { res } => res,
                             _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
