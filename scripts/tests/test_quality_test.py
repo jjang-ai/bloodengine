@@ -68,6 +68,28 @@ class Handler(BaseHTTPRequestHandler):
                 text = '{"device": "DemoGPU 3200", "memory_gb": "32", "ports": [8080, 9090]}'
             else:
                 text = '{"device": "DemoGPU 3200", "memory_gb": 32, "ports": [8080, 9090]}'
+        elif 'merge_intervals' in prompt:
+            if mode == 'bad_code':
+                text = '```python\\ndef merge_intervals(intervals):\\n    return intervals\\n```'
+            elif mode == 'unsafe_code':
+                text = '```python\\nimport os\\ndef merge_intervals(intervals):\\n    return []\\n```'
+            else:
+                text = (
+                    '```python\\n'
+                    'def merge_intervals(intervals):\\n'
+                    '    if not intervals:\\n'
+                    '        return []\\n'
+                    '    ordered = sorted(intervals, key=lambda x: (x[0], x[1]))\\n'
+                    '    out = [[ordered[0][0], ordered[0][1]]]\\n'
+                    '    for s, e in ordered[1:]:\\n'
+                    '        if s <= out[-1][1]:\\n'
+                    '            if e > out[-1][1]:\\n'
+                    '                out[-1][1] = e\\n'
+                    '        else:\\n'
+                    '            out.append([s, e])\\n'
+                    '    return out\\n'
+                    '```'
+                )
         else:
             m = re.search(r'passkey is ([0-9]{4}-[0-9]{4})', prompt)
             key = m.group(1) if m else '0000-0000'
@@ -114,6 +136,87 @@ class QualityUnitTest(unittest.TestCase):
         self.assertIn("needle_16k_start", ids_20k)
         self.assertIn("needle_16k_mid", ids_20k)
         self.assertIn("needle_16k_end", ids_20k)
+        self.assertNotIn("coding_merge_intervals", ids_20k)
+        ids_code = [c["id"] for c in quality_test.build_cases(4096, run_code=True)]
+        self.assertIn("coding_merge_intervals", ids_code)
+
+    def test_coding_verifier_runs_valid_and_blocks_unsafe_or_buggy_code(self):
+        good = (
+            "```python\n"
+            "def merge_intervals(intervals):\n"
+            "    if not intervals:\n"
+            "        return []\n"
+            "    ordered = sorted(intervals, key=lambda x: (x[0], x[1]))\n"
+            "    out = [[ordered[0][0], ordered[0][1]]]\n"
+            "    for s, e in ordered[1:]:\n"
+            "        if s <= out[-1][1]:\n"
+            "            out[-1][1] = max(out[-1][1], e)\n"
+            "        else:\n"
+            "            out.append([s, e])\n"
+            "    return out\n"
+            "```"
+        )
+        self.assertEqual(quality_test.verify_coding_merge_intervals(good), (True, ""))
+
+        good_py3 = good.replace("```python\n", "```python3\n", 1)
+        self.assertEqual(quality_test.verify_coding_merge_intervals(good_py3), (True, ""))
+
+        good_iter = (
+            "```python\ndef merge_intervals(intervals):\n"
+            "    it = iter(sorted(intervals))\n"
+            "    first = next(it, None)\n"
+            "    if first is None:\n        return []\n"
+            "    out = [[first[0], first[1]]]\n"
+            "    for s, e in it:\n"
+            "        if s <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], e)\n"
+            "        else:\n            out.append([s, e])\n"
+            "    return out\n```"
+        )
+        self.assertEqual(quality_test.verify_coding_merge_intervals(good_iter), (True, ""))
+
+        deep_unary = "```python\ndef merge_intervals(intervals):\n    return " + ("+" * 6000) + "0\n```"
+        ok_deep, err_deep = quality_test.verify_coding_merge_intervals(deep_unary)
+        self.assertFalse(ok_deep)
+        self.assertTrue(err_deep)
+
+        bad_logic = "```python\ndef merge_intervals(intervals):\n    return intervals\n```"
+        ok, err = quality_test.verify_coding_merge_intervals(bad_logic)
+        self.assertFalse(ok)
+        self.assertIn("failed tests", err)
+
+        bad_tuples = (
+            "```python\ndef merge_intervals(intervals):\n"
+            "    if not intervals:\n        return []\n"
+            "    ordered = sorted(intervals)\n"
+            "    out = [[ordered[0][0], ordered[0][1]]]\n"
+            "    for s, e in ordered[1:]:\n"
+            "        if s <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], e)\n"
+            "        else:\n            out.append([s, e])\n"
+            "    return [(a, b) for a, b in out]\n```"
+        )
+        self.assertFalse(quality_test.verify_coding_merge_intervals(bad_tuples)[0])
+
+        bad_bool = "```python\ndef merge_intervals(intervals):\n    return [[True, 6]] if intervals else []\n```"
+        self.assertFalse(quality_test.verify_coding_merge_intervals(bad_bool)[0])
+
+        for unsafe in (
+            "```python\nimport os\ndef merge_intervals(intervals):\n    return []\n```",
+            "```python\ndef merge_intervals(intervals):\n    open('x', 'w')\n    return []\n```",
+            "```python\ndef merge_intervals(intervals):\n    return ().__class__\n```",
+            "```python\ndef merge_intervals(intervals):\n    g = (x for x in [1])\n    return g.gi_frame\n```",
+            "```python\n@(lambda f: f)\ndef merge_intervals(intervals):\n    return []\n```",
+            "```python\ndef merge_intervals(intervals, _x=sum([1, 2])):\n    return []\n```",
+            "```python\ndef merge_intervals(intervals):\n    class Evil:\n        pass\n    return []\n```",
+            "```python\ndef merge_intervals(intervals):\n    return []\nmerge_intervals([])\n```",
+        ):
+            ok, err = quality_test.verify_coding_merge_intervals(unsafe)
+            self.assertFalse(ok, unsafe)
+            self.assertTrue(err)
+
+        hang = "```python\ndef merge_intervals(intervals):\n    while True:\n        pass\n```"
+        ok, err = quality_test.verify_coding_merge_intervals(hang, timeout_s=0.3)
+        self.assertFalse(ok)
+        self.assertIn("timed out", err)
 
 
 class QualityCliTest(unittest.TestCase):
@@ -270,6 +373,49 @@ class QualityCliTest(unittest.TestCase):
         bad_ref.write_text("[]")
         bad_ref_res = self.run_cli("ok", "--reference-report", str(bad_ref))
         self.assertEqual(bad_ref_res.returncode, 2)
+
+    def test_run_code_is_opt_in_and_verifies_candidate_code(self):
+        # Requesting coding_merge_intervals without --run-code fails with exit 2.
+        denied = self.run_cli("ok", "--checks", "coding_merge_intervals")
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("--run-code", denied.stderr)
+
+        # Help text explicitly notes --run-code is not a security sandbox.
+        help_res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("NOT a security sandbox", " ".join(help_res.stdout.split()))
+
+        # With --run-code, valid implementation passes (5/5 total).
+        r_ok = self.check_report(self.run_cli("ok", "--run-code"), 0)
+        self.assertTrue(r_ok["pass"])
+        self.assertTrue(r_ok["run_code"])
+        self.assertEqual((r_ok["passed"], r_ok["total"]), (5, 5))
+
+        # Buggy and unsafe model outputs fail cleanly.
+        r_bad = self.check_report(self.run_cli("bad_code", "--run-code", "--checks", "coding_merge_intervals"), 1)
+        self.assertFalse(r_bad["pass"])
+        self.assertIn("failed tests", r_bad["cases"][0]["errors"][0])
+
+        r_unsafe = self.check_report(self.run_cli("unsafe_code", "--run-code", "--checks", "coding_merge_intervals"), 1)
+        self.assertFalse(r_unsafe["pass"])
+        self.assertIn("disallowed", r_unsafe["cases"][0]["errors"][0])
+
+        # --run-code integrates with --reference-report (regression vs both_failed).
+        ref_path = self.root / "ref_code.json"
+        ref_path.write_text(json.dumps({
+            "cases": [{"case": "coding_merge_intervals", "pass": True, "errors": []}]
+        }))
+        r_reg = self.check_report(
+            self.run_cli("bad_code", "--run-code", "--checks", "coding_merge_intervals",
+                         "--reference-report", str(ref_path)),
+            1,
+        )
+        self.assertFalse(r_reg["pass"])
+        self.assertEqual(r_reg["regressions"], 1)
+        self.assertEqual(r_reg["cases"][0]["status"], "regression")
 
 
 if __name__ == "__main__":
