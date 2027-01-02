@@ -2279,6 +2279,294 @@ __global__ __launch_bounds__(256, 2) void k_l33_wide_csr_scatter_pdl(
     BE_PDL_TAIL();
 }
 
+/* ============================================================================
+ * 2b. Decode Context Parallelism (`dcp_size` / `dcp_rank`) MLA Kernels
+ *     - Position-cyclic latent KV sharding: `owner(pos) = pos % dcp_size`,
+ *       `local_idx(pos) = pos / dcp_size` (exact `dcp_size`x KV VRAM reduction!).
+ *     - Zero-spill, single-exit PDL online LSE merge `(m, l, o)` across ranks
+ *       with 0-overhead bypass when `dcp_size <= 1`.
+ * ============================================================================ */
+
+template <typename T, typename = void>
+struct L33HasOptsDcpSize : std::false_type {};
+template <typename T>
+struct L33HasOptsDcpSize<T, std::void_t<decltype(std::declval<const T&>().dcp_size)>> : std::true_type {};
+
+template <typename OptsT>
+static inline uint32_t l33_resolve_dcp_size(const OptsT& opts, uint32_t tp_ws) noexcept {
+    uint32_t req = 1u;
+    if constexpr (L33HasOptsDcpSize<OptsT>::value) {
+        if (opts.dcp_size > 1u) req = opts.dcp_size;
+    }
+    if (req <= 1u) {
+        if (const char* env = std::getenv("BE_DCP_SIZE")) {
+            const int v = std::atoi(env);
+            if (v > 1) req = static_cast<uint32_t>(v);
+        }
+    }
+    if (tp_ws <= 1u || req <= 1u) return 1u;
+    return (req <= tp_ws && (tp_ws % req) == 0u) ? req : 1u;
+}
+
+static inline uint32_t l33_dcp_local_cap(uint32_t full_cap, uint32_t dcp_size) noexcept {
+    return (dcp_size > 1u) ? ((full_cap + dcp_size - 1u) / dcp_size) : full_cap;
+}
+
+static __global__ __launch_bounds__(256, 4)
+void k_l33_dcp_mla_kv_write_bf16(
+    const float*   __restrict__ c_kv_in,    /* [M, c_in_stride] */
+    const float*   __restrict__ k_pe_in,    /* [M, k_in_stride] */
+    __nv_bfloat16* __restrict__ c_kv_cache, /* [local_cap, 512] */
+    __nv_bfloat16* __restrict__ k_pe_cache, /* [local_cap, 64] */
+    uint32_t M, uint32_t pos0_host, uint32_t local_cap,
+    const int32_t* __restrict__ d_pos_dev,
+    uint32_t c_in_stride, uint32_t k_in_stride,
+    uint32_t dcp_rank, uint32_t dcp_size)
+{
+    using namespace bloodengine::spark::ling33;
+    BE_PDL_ENTRY();
+    const uint32_t m = blockIdx.y;
+    if (m < M) {
+        const uint32_t pos = (d_pos_dev ? static_cast<uint32_t>(__ldg(d_pos_dev)) : pos0_host) + m;
+        const uint32_t loc = pos / dcp_size;
+        if ((pos % dcp_size) == dcp_rank && loc < local_cap) {
+            const float* cs = c_kv_in + static_cast<size_t>(m) * c_in_stride;
+            __nv_bfloat16* cd = c_kv_cache + static_cast<size_t>(loc) * kMlaKvLora;
+            for (uint32_t i = threadIdx.x; i < kMlaKvLora; i += 256u) {
+                cd[i] = __float2bfloat16_rn(cs[i]);
+            }
+            if (threadIdx.x < kMlaQkRope) {
+                const float* ks = k_pe_in + static_cast<size_t>(m) * k_in_stride;
+                k_pe_cache[static_cast<size_t>(loc) * kMlaQkRope + threadIdx.x] =
+                    __float2bfloat16_rn(ks[threadIdx.x]);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(32, 8)
+void k_l33_dcp_mla_kv_write_fp8(
+    const float*   __restrict__ c_kv_in,    /* [M, c_in_stride] */
+    const float*   __restrict__ k_pe_in,    /* [M, k_in_stride] */
+    uint8_t*       __restrict__ c_kv_fp8,   /* [local_cap, 512] */
+    float*         __restrict__ c_kv_scale, /* [local_cap, 16] */
+    __nv_bfloat16* __restrict__ k_pe_bf16,  /* [local_cap, 64] */
+    uint32_t M, uint32_t pos0_host, uint32_t local_cap,
+    const int32_t* __restrict__ d_pos_dev,
+    uint32_t c_in_stride, uint32_t k_in_stride,
+    uint32_t dcp_rank, uint32_t dcp_size)
+{
+    using namespace bloodengine::spark::ling33;
+    BE_PDL_ENTRY();
+    const uint32_t g    = blockIdx.x;
+    const uint32_t m    = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    if (m < M && g < 18u) {
+        const uint32_t pos = (d_pos_dev ? static_cast<uint32_t>(__ldg(d_pos_dev)) : pos0_host) + m;
+        const uint32_t loc = pos / dcp_size;
+        if ((pos % dcp_size) == dcp_rank && loc < local_cap) {
+            if (g < 16u) {
+                const uint32_t col = g * 32u + lane;
+                const float v      = c_kv_in[static_cast<size_t>(m) * c_in_stride + col];
+                const float amax   = l33_warp_max(fabsf(v));
+                const float sc     = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+                const float inv    = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+                c_kv_fp8[static_cast<size_t>(loc) * kMlaKvLora + col] = l33_f32_to_fp8_e4m3(v * inv);
+                if (lane == 0u) c_kv_scale[static_cast<size_t>(loc) * 16ULL + g] = sc;
+            } else {
+                const uint32_t col = (g - 16u) * 32u + lane;
+                const float v      = k_pe_in[static_cast<size_t>(m) * k_in_stride + col];
+                k_pe_bf16[static_cast<size_t>(loc) * kMlaQkRope + col] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 4)
+void k_l33_dcp_pack_q_pad(
+    const float* __restrict__ q_abs,  /* [M, H_loc, 512] */
+    const float* __restrict__ q_rope, /* [M, H_loc, q_rope_stride] (reads 0..63) */
+    float*       __restrict__ q_pad,  /* [M, H_max, 576] */
+    uint32_t M, uint32_t H_loc, uint32_t H_max, uint32_t q_rope_stride)
+{
+    using namespace bloodengine::spark::ling33;
+    BE_PDL_ENTRY();
+    const uint32_t h = blockIdx.x;
+    const uint32_t m = blockIdx.y;
+    if (h < H_max && m < M) {
+        const uint32_t tid = threadIdx.x;
+        float* dst = q_pad + (static_cast<size_t>(m) * H_max + h) * (kMlaKvLora + kMlaQkRope);
+        if (h < H_loc) {
+            const size_t mh = static_cast<size_t>(m) * H_loc + h;
+            const float* qa = q_abs + mh * kMlaKvLora;
+            dst[tid]        = __ldg(&qa[tid]);
+            dst[tid + 256u] = __ldg(&qa[tid + 256u]);
+            if (tid < kMlaQkRope) {
+                dst[kMlaKvLora + tid] = __ldg(&q_rope[mh * q_rope_stride + tid]);
+            }
+        } else {
+            dst[tid]        = 0.0f;
+            dst[tid + 256u] = 0.0f;
+            if (tid < kMlaQkRope) dst[kMlaKvLora + tid] = 0.0f;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(128, 4)
+void k_l33_dcp_mla_sdpa_part(
+    const float*         __restrict__ q_owner,    /* [M, H_max, 576] */
+    const __nv_bfloat16* __restrict__ c_kv_bf16,  /* [local_cap, 512] nullable */
+    const __nv_bfloat16* __restrict__ k_pe_bf16,  /* [local_cap, 64] */
+    const uint8_t*       __restrict__ c_kv_fp8,   /* [local_cap, 512] nullable */
+    const float*         __restrict__ c_kv_scale, /* [local_cap, 16]  nullable */
+    float*               __restrict__ out_pkt,    /* [M, H_max, 514] */
+    uint32_t M, uint32_t H_max, uint32_t local_cap,
+    uint32_t pos0_host, float scale,
+    const int32_t*       __restrict__ d_pos_dev,
+    uint32_t dcp_rank, uint32_t dcp_size)
+{
+    using namespace bloodengine::spark::ling33;
+    BE_PDL_ENTRY();
+    const uint32_t h   = blockIdx.x;
+    const uint32_t m   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (h < H_max && m < M && tid < 128u) {
+        const uint32_t warp  = tid >> 5u;
+        const uint32_t lane  = tid & 31u;
+        const uint32_t c_grp = tid >> 3u;
+        const uint32_t pos_q = (d_pos_dev ? static_cast<uint32_t>(__ldg(d_pos_dev)) : pos0_host) + m;
+
+        const float* qrow = q_owner + (static_cast<size_t>(m) * H_max + h) * (kMlaKvLora + kMlaQkRope);
+        const float qa0 = qrow[tid * 4u + 0u];
+        const float qa1 = qrow[tid * 4u + 1u];
+        const float qa2 = qrow[tid * 4u + 2u];
+        const float qa3 = qrow[tid * 4u + 3u];
+        const float qr0 = (tid < kMlaQkRope) ? qrow[kMlaKvLora + tid] : 0.0f;
+
+        __shared__ float s_red[4];
+        const bool use_c_fp8 = (c_kv_fp8 != nullptr && c_kv_scale != nullptr);
+        float run_m = -1e38f;
+        float run_l = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+        for (uint32_t loc = 0u; loc < local_cap; ++loc) {
+            const uint32_t global_pos = loc * dcp_size + dcp_rank;
+            if (global_pos > pos_q) break;
+
+            float k0, k1, k2, k3;
+            if (use_c_fp8) {
+                const float csc = __ldg(&c_kv_scale[static_cast<size_t>(loc) * 16ULL + c_grp]);
+                const uint8_t* ck = c_kv_fp8 + static_cast<size_t>(loc) * kMlaKvLora + tid * 4u;
+                k0 = l33_fp8_e4m3_to_f32(__ldg(&ck[0])) * csc;
+                k1 = l33_fp8_e4m3_to_f32(__ldg(&ck[1])) * csc;
+                k2 = l33_fp8_e4m3_to_f32(__ldg(&ck[2])) * csc;
+                k3 = l33_fp8_e4m3_to_f32(__ldg(&ck[3])) * csc;
+            } else {
+                const __nv_bfloat16* ck = c_kv_bf16 + static_cast<size_t>(loc) * kMlaKvLora + tid * 4u;
+                k0 = __bfloat162float(__ldg(&ck[0]));
+                k1 = __bfloat162float(__ldg(&ck[1]));
+                k2 = __bfloat162float(__ldg(&ck[2]));
+                k3 = __bfloat162float(__ldg(&ck[3]));
+            }
+
+            float dot = fmaf(qa0, k0, fmaf(qa1, k1, fmaf(qa2, k2, qa3 * k3)));
+            if (tid < kMlaQkRope && k_pe_bf16 != nullptr) {
+                const float kp = __bfloat162float(__ldg(&k_pe_bf16[static_cast<size_t>(loc) * kMlaQkRope + tid]));
+                dot = fmaf(qr0, kp, dot);
+            }
+            const float wsum = l33_warp_sum(dot);
+            if (lane == 0u) s_red[warp] = wsum;
+            __syncthreads();
+            const float s_val = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) * scale;
+            __syncthreads();
+
+            const float new_m = fmaxf(run_m, s_val);
+            const float alpha = (run_l > 0.0f) ? expf(run_m - new_m) : 0.0f;
+            const float p     = expf(s_val - new_m);
+            run_l = fmaf(run_l, alpha, p);
+            run_m = new_m;
+            o0 = fmaf(p, k0, o0 * alpha);
+            o1 = fmaf(p, k1, o1 * alpha);
+            o2 = fmaf(p, k2, o2 * alpha);
+            o3 = fmaf(p, k3, o3 * alpha);
+        }
+
+        float* dst = out_pkt + (static_cast<size_t>(m) * H_max + h) * 514ULL;
+        dst[tid * 4u + 0u] = o0;
+        dst[tid * 4u + 1u] = o1;
+        dst[tid * 4u + 2u] = o2;
+        dst[tid * 4u + 3u] = o3;
+        if (tid == 0u) {
+            dst[512] = run_m;
+            dst[513] = run_l;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(128, 4)
+void k_l33_dcp_online_lse_merge(
+    const float* __restrict__ dcp_pkts_grp, /* [dcp_size, M, H_max, 514] */
+    float*       __restrict__ attn_lat,     /* [M, H_loc, 512] */
+    uint32_t M, uint32_t H_loc, uint32_t H_max, uint32_t dcp_size)
+{
+    using namespace bloodengine::spark::ling33;
+    BE_PDL_ENTRY();
+    const uint32_t h   = blockIdx.x;
+    const uint32_t m   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (h < H_loc && m < M && tid < 128u) {
+        __shared__ float s_sc[8];
+        __shared__ float s_inv_sum;
+        const size_t rank_stride = static_cast<size_t>(M) * H_max * 514ULL;
+        const size_t mh_off      = (static_cast<size_t>(m) * H_max + h) * 514ULL;
+        const uint32_t P         = (dcp_size < 8u) ? dcp_size : 8u;
+        if (tid == 0u) {
+            float gmax = -1e38f;
+            for (uint32_t r = 0u; r < P; ++r) {
+                const float* pr = dcp_pkts_grp + static_cast<size_t>(r) * rank_stride + mh_off;
+                if (pr[513] > 0.0f) gmax = fmaxf(gmax, pr[512]);
+            }
+            float gsum = 0.0f;
+            for (uint32_t r = 0u; r < P; ++r) {
+                const float* pr = dcp_pkts_grp + static_cast<size_t>(r) * rank_stride + mh_off;
+                const float lr  = pr[513];
+                if (lr > 0.0f) {
+                    const float sc = expf(pr[512] - gmax);
+                    s_sc[r] = sc;
+                    gsum    = fmaf(lr, sc, gsum);
+                } else {
+                    s_sc[r] = 0.0f;
+                }
+            }
+            s_inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        }
+        __syncthreads();
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (uint32_t r = 0u; r < P; ++r) {
+            const float sc = s_sc[r];
+            if (sc > 0.0f) {
+                const float* pr = dcp_pkts_grp + static_cast<size_t>(r) * rank_stride + mh_off;
+                acc0 = fmaf(sc, pr[tid * 4u + 0u], acc0);
+                acc1 = fmaf(sc, pr[tid * 4u + 1u], acc1);
+                acc2 = fmaf(sc, pr[tid * 4u + 2u], acc2);
+                acc3 = fmaf(sc, pr[tid * 4u + 3u], acc3);
+            }
+        }
+        const float inv_s = s_inv_sum;
+        float* dst = attn_lat + (static_cast<size_t>(m) * H_loc + h) * kMlaKvLora;
+        dst[tid * 4u + 0u] = acc0 * inv_s;
+        dst[tid * 4u + 1u] = acc1 * inv_s;
+        dst[tid * 4u + 2u] = acc2 * inv_s;
+        dst[tid * 4u + 3u] = acc3 * inv_s;
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::ling33_rt
 
 /* ============================================================================
@@ -2428,6 +2716,11 @@ struct Ling33Runtime {
     uint32_t max_blocks = 512u;
     uint32_t tp_rank = 0u;
     uint32_t tp_ws = 1u;
+    uint32_t dcp_size = 1u; /* Decode Context Parallelism over MLA KV (1 = 0-overhead bypass) */
+    uint32_t dcp_rank = 0u;
+    uint32_t dcp_h_max = 0u;
+    uint32_t kv_local_cap = 0u;     /* ceil(max_seq / dcp_size) when dcp_size > 1 */
+    uint32_t max_blocks_local = 0u; /* ceil(max_blocks / dcp_size) when dcp_size > 1 */
     float    rms_eps = bloodengine::spark::ling33::kRmsEps;
     float    rope_theta = bloodengine::spark::ling33::kRopeTheta;
     float    kda_lower_bound = bloodengine::spark::ling33::kKdaLowerBound;
@@ -2448,6 +2741,38 @@ struct Ling33Runtime {
     float*   d_mla_sp_m = nullptr;
     float*   d_mla_sp_l = nullptr;
     size_t   mla_sp_cap_m = 0u;
+
+    /* DCP (dcp_size > 1) lazy scratch: 0 bytes allocated when dcp_size <= 1! */
+    static constexpr uint32_t kDcpChunkM = 32u;
+    float*   d_dcp_q_pad   = nullptr; /* [dcp_m_cap, dcp_h_max, 576] */
+    float*   d_dcp_q_all   = nullptr; /* [tp_ws, dcp_m_cap, dcp_h_max, 576] */
+    float*   d_dcp_pkt_loc = nullptr; /* [dcp_m_cap, dcp_h_max, 514] */
+    float*   d_dcp_pkt_all = nullptr; /* [tp_ws, dcp_m_cap, dcp_h_max, 514] */
+    uint32_t dcp_m_cap     = 0u;
+
+    bool ensure_dcp_scratch(uint32_t M) {
+        using namespace bloodengine::spark::ling33;
+        if (dcp_size <= 1u) return true;
+        const uint32_t h_max  = (dcp_h_max > 0u) ? dcp_h_max : H_loc;
+        const uint32_t m_need = std::min<uint32_t>(std::max<uint32_t>(M, 16u), kDcpChunkM);
+        if (m_need <= dcp_m_cap && d_dcp_q_pad && d_dcp_q_all && d_dcp_pkt_loc && d_dcp_pkt_all) return true;
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_dcp_q_pad); cf(d_dcp_q_all); cf(d_dcp_pkt_loc); cf(d_dcp_pkt_all);
+        dcp_m_cap = 0u;
+        const size_t q_loc_el   = static_cast<size_t>(m_need) * h_max * (kMlaKvLora + kMlaQkRope);
+        const size_t q_all_el   = static_cast<size_t>(tp_ws) * q_loc_el;
+        const size_t pkt_loc_el = static_cast<size_t>(m_need) * h_max * 514ULL;
+        const size_t pkt_all_el = static_cast<size_t>(tp_ws) * pkt_loc_el;
+        if (cudaMalloc(&d_dcp_q_pad,   q_loc_el   * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_dcp_q_all,   q_all_el   * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_dcp_pkt_loc, pkt_loc_el * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_dcp_pkt_all, pkt_all_el * sizeof(float)) != cudaSuccess) {
+            cf(d_dcp_q_pad); cf(d_dcp_q_all); cf(d_dcp_pkt_loc); cf(d_dcp_pkt_all);
+            return false;
+        }
+        dcp_m_cap = m_need;
+        return true;
+    }
 
     /* MoE 3D scratch */
     bloodengine::spark::moe3d::Moe3DScratch moe_sc{};
@@ -5341,6 +5666,19 @@ struct Ling33Runtime {
         dim_loc         = H_loc * kKdaHeadDim;
         max_seq         = std::max<uint32_t>(e->opts.max_seq_len, 64u);
         max_blocks      = (max_seq + kCsaBlockSize - 1u) / kCsaBlockSize;
+        dcp_size        = l33_resolve_dcp_size(e->opts, tp_ws);
+        dcp_rank        = (dcp_size > 1u) ? (tp_rank % dcp_size) : 0u;
+        dcp_h_max       = H_loc;
+        if (dcp_size > 1u) {
+            for (uint32_t r = 0u; r < tp_ws; ++r) {
+                uint32_t rs = 0u, rc = 0u;
+                if (l33_tp_partition(num_heads, head_align, r, tp_ws, rs, rc) && rc > dcp_h_max) {
+                    dcp_h_max = rc;
+                }
+            }
+        }
+        kv_local_cap     = l33_dcp_local_cap(max_seq, dcp_size);
+        max_blocks_local = l33_dcp_local_cap(max_blocks, dcp_size);
         use_bf16_kv     = (e->opts.kv_mode == BE_KV_BF16);
         const char* pf_mixed = std::getenv("BE_L33_PF_MIXED");
         moe_sc.pf_mixed_jangt = pf_mixed && std::strcmp(pf_mixed, "1") == 0;
@@ -5647,7 +5985,7 @@ struct Ling33Runtime {
                     l33_precompute_sw(e, L.idx_wq_b); l33_precompute_sw(e, L.idx_wk);
                     l33_precompute_sw(e, L.idx_wk_gate); l33_precompute_sw(e, L.idx_weights_proj);
 
-                    const size_t blk_bytes = static_cast<size_t>(max_blocks) * kCsaIdxDim * sizeof(float);
+                    const size_t blk_bytes = static_cast<size_t>(max_blocks_local) * kCsaIdxDim * sizeof(float);
                     const size_t stg_bytes = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
                     if (cudaMalloc(&L.d_csa_k_blk,    blk_bytes) != cudaSuccess ||
                         cudaMalloc(&L.d_csa_k_stage,  stg_bytes) != cudaSuccess ||
@@ -5662,19 +6000,19 @@ struct Ling33Runtime {
                     L.has_indexer = true;
                 }
 
-                /* Allocate MLA Latent KV Cache */
-                const size_t kpe_bytes = static_cast<size_t>(max_seq) * kMlaQkRope * sizeof(__nv_bfloat16);
+                /* Allocate MLA Latent KV Cache (sharded by dcp_size when dcp_size > 1!) */
+                const size_t kpe_bytes = static_cast<size_t>(kv_local_cap) * kMlaQkRope * sizeof(__nv_bfloat16);
                 if (cudaMalloc(&L.d_k_pe_bf16, kpe_bytes) != cudaSuccess) { free_gpu(); return false; }
                 cudaMemset(L.d_k_pe_bf16, 0, kpe_bytes);
                 kv_tot += kpe_bytes;
                 if (use_bf16_kv) {
-                    const size_t c_bytes = static_cast<size_t>(max_seq) * kMlaKvLora * sizeof(__nv_bfloat16);
+                    const size_t c_bytes = static_cast<size_t>(kv_local_cap) * kMlaKvLora * sizeof(__nv_bfloat16);
                     if (cudaMalloc(&L.d_c_kv_bf16, c_bytes) != cudaSuccess) { free_gpu(); return false; }
                     cudaMemset(L.d_c_kv_bf16, 0, c_bytes);
                     kv_tot += c_bytes;
                 } else {
-                    const size_t c_bytes = static_cast<size_t>(max_seq) * kMlaKvLora;
-                    const size_t s_bytes = static_cast<size_t>(max_seq) * 16ULL * sizeof(float);
+                    const size_t c_bytes = static_cast<size_t>(kv_local_cap) * kMlaKvLora;
+                    const size_t s_bytes = static_cast<size_t>(kv_local_cap) * 16ULL * sizeof(float);
                     if (cudaMalloc(&L.d_c_kv_fp8, c_bytes) != cudaSuccess ||
                         cudaMalloc(&L.d_c_kv_scale, s_bytes) != cudaSuccess) {
                         free_gpu();
@@ -6719,8 +7057,26 @@ struct Ling33Runtime {
                     e->stream, dim3(1u, M), dim3(128u), 0u, frontier_pdl_enabled(),
                     k_l33_rope_interleaved,
                     d_mla_kv_a, static_cast<const float*>(nullptr), M, 1u, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope, start_pos, d_start_pos, rope_theta);
-                /* Append latent KV (BF16 or FP8 c_kv + lossless BF16 k_pe) */
-                if (use_bf16_kv) {
+                /* Append latent KV (BF16 or FP8 c_kv + lossless BF16 k_pe; DCP-sharded if dcp_size > 1) */
+                if (dcp_size > 1u) {
+                    if (use_bf16_kv) {
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(1u, M), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_l33_dcp_mla_kv_write_bf16,
+                            d_mla_c_kv, d_mla_kv_a + kMlaKvLora,
+                            L.d_c_kv_bf16, L.d_k_pe_bf16,
+                            M, start_pos, kv_local_cap, d_start_pos,
+                            kMlaKvLora, kMlaKvLora + kMlaQkRope, dcp_rank, dcp_size);
+                    } else {
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(18u, M), dim3(32u), 0u, frontier_pdl_enabled(),
+                            k_l33_dcp_mla_kv_write_fp8,
+                            d_mla_c_kv, d_mla_kv_a + kMlaKvLora,
+                            L.d_c_kv_fp8, L.d_c_kv_scale, L.d_k_pe_bf16,
+                            M, start_pos, kv_local_cap, d_start_pos,
+                            kMlaKvLora, kMlaKvLora + kMlaQkRope, dcp_rank, dcp_size);
+                    }
+                } else if (use_bf16_kv) {
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3(1u, M), dim3(256u), 0u, frontier_pdl_enabled(),
                         k_l33_mla_kv_write_bf16,
@@ -6755,9 +7111,9 @@ struct Ling33Runtime {
                 }
                 e->cur_launches += 4u;
 
-                /* CSA 4-token block pooling + optional sparse Top-512 selection */
+                /* CSA 4-token block pooling + optional sparse Top-512 selection (bypassed on DCP) */
                 const int32_t* topk_ptr = nullptr;
-                if (L.has_indexer) {
+                if (L.has_indexer && dcp_size <= 1u) {
                     if (!graph_mode && d_start_pos == nullptr && M > 16u) {
                         const uint32_t head_rem = (4u - (start_pos & 3u)) & 3u;
                         const uint32_t h_cnt = std::min(head_rem, M);
@@ -6854,9 +7210,61 @@ struct Ling33Runtime {
                 }
 
                 /* Absorbed CSA-MLA SDPA:
+                 *   - dcp_size > 1: DCP Online LSE Merge across partitioned MLA KV shards
                  *   - M > 16: BF16 TC FlashAttention (boundary-guarded for TP=3 H_loc={22,22,20}!)
                  *   - M <= 16: Multi-CTA Split-KV Decode (constant n_splits=16 across ALL pos -> 0-ULP M=1==M=2..16!) */
-                if (M > 16u) {
+                if (dcp_size > 1u && e->roce != nullptr) {
+                    if (!ensure_dcp_scratch(M)) return false;
+                    const uint32_t h_max    = (dcp_h_max > 0u) ? dcp_h_max : H_loc;
+                    const uint32_t grp_base = (tp_rank / dcp_size) * dcp_size;
+                    for (uint32_t m0 = 0u; m0 < M; m0 += kDcpChunkM) {
+                        const uint32_t mc     = std::min<uint32_t>(kDcpChunkM, M - m0);
+                        const int32_t* sp_dev = (m0 == 0u) ? d_start_pos : nullptr;
+                        const size_t q_loc_b  = static_cast<size_t>(mc) * h_max * (kMlaKvLora + kMlaQkRope) * sizeof(float);
+                        const size_t pkt_b    = static_cast<size_t>(mc) * h_max * 514ULL * sizeof(float);
+                        const float* q_abs_c  = d_mla_q_abs + static_cast<size_t>(m0) * H_loc * kMlaKvLora;
+                        const float* q_rope_c = d_mla_q_b   + static_cast<size_t>(m0) * H_loc * kMlaQkHead + kMlaQkNope;
+                        float*       lat_c    = d_mla_attn_lat + static_cast<size_t>(m0) * H_loc * kMlaKvLora;
+
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(h_max, mc), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_l33_dcp_pack_q_pad,
+                            q_abs_c, q_rope_c, d_dcp_q_pad, mc, H_loc, h_max, kMlaQkHead);
+                        e->cur_launches++;
+                        if (!check_roce_rc(e, be_roce_allgather_fp8(e->roce, d_dcp_q_pad, d_dcp_q_all, q_loc_b, e->stream),
+                                           "l33_dcp_q_ag")) {
+                            return false;
+                        }
+                        e->cur_launches++;
+                        for (uint32_t p = 0u; p < dcp_size; ++p) {
+                            const uint32_t owner_r = grp_base + p;
+                            const float* q_owner = d_dcp_q_all + static_cast<size_t>(owner_r) * mc * h_max * (kMlaKvLora + kMlaQkRope);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(h_max, mc), dim3(128u), 0u, frontier_pdl_enabled(),
+                                k_l33_dcp_mla_sdpa_part,
+                                q_owner,
+                                use_bf16_kv ? L.d_c_kv_bf16 : static_cast<const __nv_bfloat16*>(nullptr), L.d_k_pe_bf16,
+                                use_bf16_kv ? static_cast<const uint8_t*>(nullptr) : L.d_c_kv_fp8,
+                                use_bf16_kv ? static_cast<const float*>(nullptr)   : L.d_c_kv_scale,
+                                d_dcp_pkt_loc, mc, h_max, kv_local_cap,
+                                start_pos + m0, mla_scale, sp_dev, dcp_rank, dcp_size);
+                            e->cur_launches++;
+                            if (!check_roce_rc(e, be_roce_allgather_fp8(e->roce, d_dcp_pkt_loc, d_dcp_pkt_all, pkt_b, e->stream),
+                                               "l33_dcp_lse_ag")) {
+                                return false;
+                            }
+                            e->cur_launches++;
+                            if (p == dcp_rank) {
+                                const float* pkt_grp = d_dcp_pkt_all + static_cast<size_t>(grp_base) * mc * h_max * 514ULL;
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(H_loc, mc), dim3(128u), 0u, frontier_pdl_enabled(),
+                                    k_l33_dcp_online_lse_merge,
+                                    pkt_grp, lat_c, mc, H_loc, h_max, dcp_size);
+                                e->cur_launches++;
+                            }
+                        }
+                    }
+                } else if (M > 16u) {
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3(M, (H_loc + 15u) >> 4u), dim3(256u), 0u, frontier_pdl_enabled(),
                         k_l33_mla_sdpa_csa_tc,
@@ -7262,7 +7670,7 @@ struct Ling33Runtime {
         };
 
         const char* ng_env = std::getenv("BE_L33_NO_GRAPH");
-        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && !strata_enabled &&
+        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && !strata_enabled && (dcp_size <= 1u) &&
                                    !(ng_env && ng_env[0] == '1') &&
                                    (d_start_pos == nullptr) && (M >= 1u && M <= kL33MaxGraphM) &&
                                    (d_graph_pos != nullptr) && (h_l33_pin != nullptr);
@@ -8306,6 +8714,11 @@ struct Ling33Runtime {
         if (d_mla_sp_o)   { cudaFree(d_mla_sp_o);   d_mla_sp_o = nullptr; }
         if (d_mla_sp_m)   { cudaFree(d_mla_sp_m);   d_mla_sp_m = nullptr; }
         if (d_mla_sp_l)   { cudaFree(d_mla_sp_l);   d_mla_sp_l = nullptr;   mla_sp_cap_m = 0u; }
+        if (d_dcp_q_pad)   { cudaFree(d_dcp_q_pad);   d_dcp_q_pad = nullptr; }
+        if (d_dcp_q_all)   { cudaFree(d_dcp_q_all);   d_dcp_q_all = nullptr; }
+        if (d_dcp_pkt_loc) { cudaFree(d_dcp_pkt_loc); d_dcp_pkt_loc = nullptr; }
+        if (d_dcp_pkt_all) { cudaFree(d_dcp_pkt_all); d_dcp_pkt_all = nullptr; }
+        dcp_m_cap = 0u; dcp_size = 1u; dcp_rank = 0u; dcp_h_max = 0u; kv_local_cap = 0u; max_blocks_local = 0u;
         if (d_rec_snap)   { cudaFree(d_rec_snap);   d_rec_snap = nullptr;   rec_snap_bytes = 0u; }
         exl3_pf_sc.free_gpu();
         using bloodengine::spark::ling33_rt::l33_cuda_free_null;

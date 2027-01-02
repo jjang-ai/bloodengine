@@ -13,7 +13,7 @@ RUNTIME = r"""
     unsigned kv_mode = 0;
     unsigned last_fwd_start_pos = 0, last_fwd_M = 0, last_h_pos = 0, last_seq_len = 0;
     std::vector<int32_t> eng_tok_history;
-    struct { struct { void reset() {} void sync(...) {} } sam; } dfly;
+    struct { uint32_t last_topk_rows[5] = {}; void clear_topk_state() {} struct { void reset() {} void sync(...) {} } sam; } dfly;
     struct {
         unsigned kv_ring_cap = 0, kv_row_cap = 0, max_groups = 0;
         void *d_ckv_cache = nullptr, *d_kpe_cache = nullptr;

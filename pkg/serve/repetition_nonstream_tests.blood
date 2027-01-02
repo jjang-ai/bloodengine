@@ -1,0 +1,95 @@
+namespace bloodengine.serve
+
+@derive(Copy)
+priv struct NonStreamRepetitionRun {
+    status: u16,
+    evals: u32,
+    decodes: u32,
+}
+
+/// One non-streaming request against a mocked engine whose own sampler always
+/// answers "A". The logits rank "A" just above "B", so a penalty that counts
+/// the prompt "AAA" picks "B" first.
+priv fn nonstream_repetition_post(backend: str, path: str, settings: str, mut run: NonStreamRepetitionRun) -> str {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":1,\"B\":2},\"merges\":[]},\"added_tokens\":[],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return "" }
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "repetition-regression",
+        model_arch: "qwen2",
+        prefix_cache_mode: "off",
+        metal_backend_name: backend.clone(),
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(375u64)
+    let body = "{\"model\":\"repetition-regression\",\"prompt\":\"AAA\",\"temperature\":0,\"max_tokens\":4,\"stream\":false,\"enable_thinking\":false,${settings}}"
+    let evals: u32 = 0u32
+    let decodes: u32 = 0u32
+    let resp = dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true)) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 375u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .EvalLogits { .. } => {
+                evals += 1u32
+                let lg: Vec<f32> = Vec.filled(3u64, -10.0f32)
+                lg[1] = 5.0f32
+                lg[2] = 4.5f32
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                decodes += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } }
+            },
+            .DecodeBatch { .. } => {
+                decodes += 1u32
+                .DecodeBatch { res: LiveDecodeBatchResult.unsupported() }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    run.status = resp.status
+    run.evals = evals
+    run.decodes = decodes
+    let text = std.text.from_utf8_lossy(resp.body)
+    let content_key = if path == "/v1/completions" { "text" } else { "content" }
+    let said = ""
+    let first = true
+    for piece in text.split("\"${content_key}\":\"") {
+        if first {
+            first = false
+        } else {
+            let end = piece.find("\"") ?? 0u64
+            said.push(piece[0u64..end])
+        }
+    }
+    said
+}
+
+/// #375: on CUDA the engine's own penalty ignores the prompt, so a request
+/// without streaming must use the CPU sampler, as a streaming one does.
+test "non-streaming repetition penalty uses the CPU sampler on CUDA" {
+    for backend in ["CUDA Spark V2", "GB10", "cuda-blackwell"] {
+        for path in ["/v1/completions", "/v1/chat/completions"] {
+            for include_prompt in [true, false] {
+                let run = NonStreamRepetitionRun { status: 0u16, evals: 0u32, decodes: 0u32 }
+                let said = nonstream_repetition_post(backend, path, "\"repetition_penalty\":2.0,\"repetition_penalty_prompt\":${include_prompt}", mut run)
+                assert run.status == 200u16
+                assert said == (if include_prompt { "BAAA" } else { "ABAA" })
+                assert run.evals == 4u32 && run.decodes == 0u32
+            }
+        }
+    }
+}
+
+test "non-streaming request without repetition penalty stays on the CUDA sampler" {
+    for path in ["/v1/completions", "/v1/chat/completions"] {
+        let run = NonStreamRepetitionRun { status: 0u16, evals: 0u32, decodes: 0u32 }
+        let said = nonstream_repetition_post("CUDA Spark V2", path, "\"repetition_penalty\":1.0", mut run)
+        assert run.status == 200u16
+        assert said == "AAAA"
+        assert run.evals == 0u32 && run.decodes == 3u32
+    }
+}

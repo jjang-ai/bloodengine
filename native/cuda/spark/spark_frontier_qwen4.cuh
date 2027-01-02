@@ -45,6 +45,7 @@
 #include "spark_qwen4.cuh"
 #include "spark_mtp_proxy_tree.cuh"
 #include "spark_specdec_tpos.cuh"
+#include "spark_q4_expert_cache.cuh"
 #if defined(__has_include) && __has_include("be_expert_offload.h")
 #include "be_expert_offload.h"
 #endif
@@ -420,6 +421,103 @@ static inline void q4_precompute_affine_sw(BeMatrix& m, cudaStream_t stream) {
     (void)m;
     (void)stream;
 #endif
+}
+
+/* BE_QWEN4_DENSE_BITS=8: change the BF16 weights to 8 bits at load. Anything else keeps them. */
+static inline uint32_t q4_dense_bits() {
+    const char* v = getenv("BE_QWEN4_DENSE_BITS");
+    const int b = v ? atoi(v) : 0;
+    return b == 8 ? 8u : 0u;
+}
+
+/* One number for the set of changed matrices. When memory runs out some stay in BF16, and two starts can differ in which. */
+static inline uint64_t q4_dense_tag(uint64_t tag, uint32_t place) {
+    const uint64_t x = (tag ^ place) * 0x9E3779B97F4A7C15ULL;
+    return (x ^ (x >> 29)) | 1ULL;
+}
+
+static inline bool q4_dense_eligible(const BeMatrix& m) {
+    return (m.kind == MAT_BF16) && (m.d_w != nullptr) &&
+           (m.N > 0u) && (m.K >= 64u) && ((m.K & 63u) == 0u) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr);
+}
+
+static inline bool q4_maybe_pack_dense(
+    BeMatrix& m,
+    cudaStream_t stream,
+    uint64_t& tot_bytes,
+    uint64_t& saved_bytes,
+    uint32_t& packed_cnt,
+    BeMatrix* beside = nullptr) /* set: m stays as it is and the small form goes here */
+{
+    const uint32_t bits = q4_dense_bits();
+    if (bits == 0u || !q4_dense_eligible(m)) return false;
+    const uint32_t wpr = (m.K >> 5u) * bits;
+    const uint32_t gpr = m.K >> 6u;
+    const size_t w_bytes = static_cast<size_t>(m.N) * wpr * sizeof(uint32_t);
+    const size_t s_bytes = static_cast<size_t>(m.N) * gpr * sizeof(__nv_bfloat16);
+    const size_t b_bytes = s_bytes;
+
+    uint32_t* d_w_new = nullptr;
+    __nv_bfloat16* d_s_new = nullptr;
+    __nv_bfloat16* d_b_new = nullptr;
+    if (cudaMalloc(&d_w_new, w_bytes) != cudaSuccess ||
+        cudaMalloc(&d_s_new, s_bytes) != cudaSuccess ||
+        cudaMalloc(&d_b_new, b_bytes) != cudaSuccess) {
+        if (d_w_new) cudaFree(d_w_new);
+        if (d_s_new) cudaFree(d_s_new);
+        if (d_b_new) cudaFree(d_b_new);
+        return false;
+    }
+
+    const cudaError_t lrc = bloodengine::spark::qwen4::launch_q4_pack_bf16_to_affine_g64(
+        reinterpret_cast<const __nv_bfloat16*>(m.d_w), d_w_new, d_s_new, d_b_new, m.N, m.K, bits, stream);
+    const cudaError_t src = (lrc == cudaSuccess) ? cudaStreamSynchronize(stream) : lrc;
+    if (src != cudaSuccess) {
+        cudaFree(d_w_new);
+        cudaFree(d_s_new);
+        cudaFree(d_b_new);
+        return false;
+    }
+
+    const uint64_t old_bytes = m.bytes;
+    const uint64_t new_bytes = static_cast<uint64_t>(w_bytes + s_bytes + b_bytes);
+    if (beside != nullptr) {
+        *beside = BeMatrix{};
+        beside->kind  = MAT_JANG_AFFINE;
+        beside->N     = m.N;
+        beside->K     = m.K;
+        beside->bits  = bits;
+        beside->gs    = 64u;
+        beside->wpr   = wpr;
+        beside->d_w   = d_w_new;
+        beside->d_s   = d_s_new;
+        beside->d_b   = d_b_new;
+        beside->bytes = new_bytes;
+        tot_bytes += new_bytes;
+        ++packed_cnt;
+        return true;
+    }
+    cudaFree(m.d_w);
+    if (m.d_fp8_sw) { cudaFree(m.d_fp8_sw); m.d_fp8_sw = nullptr; }
+    m.kind  = MAT_JANG_AFFINE;
+    m.bits  = bits;
+    m.gs    = 64u;
+    m.wpr   = wpr;
+    m.d_w   = d_w_new;
+    m.d_s   = d_s_new;
+    m.d_b   = d_b_new;
+    m.bytes = new_bytes;
+    if (old_bytes > new_bytes) {
+        const uint64_t diff = old_bytes - new_bytes;
+        tot_bytes = (tot_bytes >= diff) ? (tot_bytes - diff) : 0ULL;
+        saved_bytes += diff;
+    } else {
+        tot_bytes += (new_bytes - old_bytes);
+    }
+    q4_precompute_affine_sw(m, stream);
+    ++packed_cnt;
+    return true;
 }
 
 static inline uint32_t q4_dtype_code(const std::string& dt) {
@@ -1571,6 +1669,26 @@ static inline bool q4_be_mat_to_gmoe_codec(
     }
 }
 
+/* The same for a tensor that is still in the file. */
+static inline bool q4_gguf_dtype_to_gmoe_codec(
+    const std::string& dtype, uint32_t K,
+    bloodengine::spark::gguf_moe::GgufMoeCodecId& out_codec, size_t& out_row_bytes)
+{
+    static const struct { const char* name; MatKind kind; } kinds[] = {
+        { "GGUF_Q4_0", MAT_GGUF_Q4_0 }, { "GGUF_Q8_0", MAT_GGUF_Q8_0 }, { "GGUF_IQ4_NL", MAT_GGUF_IQ4_NL },
+        { "GGUF_Q2_K", MAT_GGUF_Q2_K }, { "GGUF_Q3_K", MAT_GGUF_Q3_K }, { "GGUF_Q4_K", MAT_GGUF_Q4_K },
+        { "GGUF_Q5_K", MAT_GGUF_Q5_K }, { "GGUF_Q6_K", MAT_GGUF_Q6_K } };
+    BeMatrix probe{};
+    for (const auto& k : kinds) if (dtype == k.name) probe.kind = k.kind;
+    if (dtype.rfind("GGUF_EXT:", 0) == 0) {
+        probe.kind = MAT_GGUF_EXT;
+        probe.bits = static_cast<uint32_t>(atoi(dtype.c_str() + 9));
+    }
+    uint8_t mark = 0u; /* never read: the check only wants a matrix that is there */
+    probe.d_w = &mark;
+    return q4_be_mat_to_gmoe_codec(probe, K, out_codec, out_row_bytes);
+}
+
 static inline bool q4_try_gguf_ext_dp4a_m1_16(
     be_engine* e, const BeMatrix& w, const float* d_x, float* d_y, uint32_t M, bool add_bias)
 {
@@ -2120,18 +2238,270 @@ static inline bool q4_load_lm_head_b16(
     return load_matrix(ts, lm_name, V, H, 0u, 0u, 1u, 0u, out, tot_bytes, false);
 }
 
+/* Zero-spill PDL pack/unpack/add helpers for TP=2/3/4 head-sharded Qwen4 GDN! */
+__global__ __launch_bounds__(256, 4) static void k_q4_pack_gdn_qkv_pdl(
+    const float* __restrict__ q_in,  /* [M, qk_dim] */
+    const float* __restrict__ k_in,  /* [M, qk_dim] */
+    const float* __restrict__ v0_in, /* [M, v0_dim] */
+    const float* __restrict__ v1_in, /* nullable: [M, v1_dim] (GGUF tiled_v) */
+    float*       __restrict__ out,   /* [M, 2*qk_dim + v0_dim + v1_dim] */
+    uint32_t M, uint32_t qk_dim, uint32_t v0_dim, uint32_t v1_dim)
+{
+    BE_PDL_ENTRY();
+    const uint32_t conv_dim = 2u * qk_dim + v0_dim + v1_dim;
+    const size_t total = static_cast<size_t>(M) * conv_dim;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (idx < total) {
+        const uint32_t m = static_cast<uint32_t>(idx / conv_dim);
+        const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(m) * conv_dim);
+        float v = 0.0f;
+        if (c < qk_dim) {
+            v = q_in[static_cast<size_t>(m) * qk_dim + c];
+        } else if (c < 2u * qk_dim) {
+            v = k_in[static_cast<size_t>(m) * qk_dim + (c - qk_dim)];
+        } else if (c < 2u * qk_dim + v0_dim) {
+            v = v0_in[static_cast<size_t>(m) * v0_dim + (c - 2u * qk_dim)];
+        } else if (v1_in != nullptr) {
+            v = v1_in[static_cast<size_t>(m) * v1_dim + (c - 2u * qk_dim - v0_dim)];
+        }
+        out[idx] = v;
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) static void k_q4_pack_2way_pdl(
+    const float* __restrict__ a_in, /* [M, half_dim] */
+    const float* __restrict__ b_in, /* [M, half_dim] */
+    float*       __restrict__ out,  /* [M, 2 * half_dim] */
+    uint32_t M, uint32_t half_dim)
+{
+    BE_PDL_ENTRY();
+    const uint32_t full_dim = 2u * half_dim;
+    const size_t total = static_cast<size_t>(M) * full_dim;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (idx < total) {
+        const uint32_t m = static_cast<uint32_t>(idx / full_dim);
+        const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(m) * full_dim);
+        out[idx] = (c < half_dim)
+            ? a_in[static_cast<size_t>(m) * half_dim + c]
+            : b_in[static_cast<size_t>(m) * half_dim + (c - half_dim)];
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) static void k_q4_unpack_2way_pdl(
+    const float* __restrict__ in,    /* [M, 2 * half_dim] */
+    float*       __restrict__ a_out, /* [M, half_dim] */
+    float*       __restrict__ b_out, /* [M, half_dim] */
+    uint32_t M, uint32_t half_dim)
+{
+    BE_PDL_ENTRY();
+    const uint32_t full_dim = 2u * half_dim;
+    const size_t total = static_cast<size_t>(M) * half_dim;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (idx < total) {
+        const uint32_t m = static_cast<uint32_t>(idx / half_dim);
+        const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(m) * half_dim);
+        a_out[idx] = in[static_cast<size_t>(m) * full_dim + c];
+        b_out[idx] = in[static_cast<size_t>(m) * full_dim + half_dim + c];
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) static void k_q4_add_inplace_f32_pdl(
+    float*       __restrict__ dst,
+    const float* __restrict__ src,
+    size_t n)
+{
+    BE_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (idx < n) dst[idx] += src[idx];
+    BE_PDL_TAIL();
+}
+
+/* Sharded GDN Conv1D weight loader: packs local [Q_loc || K_loc || V_loc] into [conv_dim_loc, K].
+ * Handles both Safetensors/EXL3 (tiled_v=0) and GGUF tiled V-heads (tiled_v=1). */
+static inline bool q4_load_conv_w_sharded(
+    const TensorStore& main_ts, const TensorStore& side_ts,
+    const std::vector<std::string>& names,
+    uint32_t hk_full, uint32_t hv_full, uint32_t dk, uint32_t dv, uint32_t K,
+    uint32_t hk_start, uint32_t hk_loc, uint32_t hv_start, uint32_t hv_loc,
+    uint32_t tiled_v, float** out_d, uint64_t* tot_bytes)
+{
+    const TensorStore* hit_ts = nullptr;
+    std::string hit_name;
+    if (!q4_find_tensor(main_ts, side_ts, names, &hit_ts, hit_name)) {
+        *out_d = nullptr;
+        return false;
+    }
+    const TensorEntry* te = hit_ts->get(hit_name);
+    if (!te) return false;
+    std::vector<uint8_t> raw;
+    if (!hit_ts->read_tensor_host(hit_name, raw)) return false;
+    const uint32_t qk_full = hk_full * dk;
+    const uint32_t v_full  = hv_full * dv;
+    const uint32_t C_full  = 2u * qk_full + v_full;
+    const size_t need_full = static_cast<size_t>(C_full) * K;
+    uint64_t ne = 1u;
+    for (uint64_t d : te->shape) ne *= d;
+    if (ne != need_full) return false;
+
+    const bool transposed =
+        ((te->shape.size() == 2u && te->shape[0] == K && te->shape[1] == C_full && K != C_full) ||
+         (te->shape.size() == 3u && te->shape[0] == K && te->shape[1] * te->shape[2] == C_full && K != C_full));
+    auto get_ck = [&](uint32_t c, uint32_t k) -> float {
+        const size_t idx = transposed ? (static_cast<size_t>(k) * C_full + c) : (static_cast<size_t>(c) * K + k);
+        return host_elem_to_f32(raw.data(), te->dtype, idx);
+    };
+
+    const uint32_t qk_loc = hk_loc * dk;
+    const uint32_t v_loc  = hv_loc * dv;
+    const uint32_t C_loc  = 2u * qk_loc + v_loc;
+    std::vector<float> loc(static_cast<size_t>(C_loc) * K);
+    auto copy_span = [&](uint32_t dst_c0, uint32_t src_c0, uint32_t cnt) {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                loc[static_cast<size_t>(dst_c0 + i) * K + k] = get_ck(src_c0 + i, k);
+            }
+        }
+    };
+    copy_span(0u,          hk_start * dk,           qk_loc);
+    copy_span(qk_loc,      qk_full + hk_start * dk, qk_loc);
+    if (tiled_v == 0u) {
+        copy_span(2u * qk_loc, 2u * qk_full + hv_start * dv, v_loc);
+    } else {
+        const uint32_t gqa = hv_full / hk_full;
+        for (uint32_t g = 0u; g < gqa; ++g) {
+            copy_span(2u * qk_loc + g * hk_loc * dv,
+                      2u * qk_full + (g * hk_full + hk_start) * dv,
+                      hk_loc * dv);
+        }
+    }
+    if (cudaMalloc(out_d, loc.size() * sizeof(float)) != cudaSuccess) { *out_d = nullptr; return false; }
+    cudaMemcpy(*out_d, loc.data(), loc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (tot_bytes) *tot_bytes += loc.size() * sizeof(float);
+    return true;
+}
+
+/* Sharded GDN per-V-head vector loader (A_log, dt_bias, or GGUF ssm_a -> log(max(-a, 1e-30))). */
+static inline bool q4_load_gdn_vhead_vec_sharded(
+    const TensorStore& main_ts, const TensorStore& side_ts,
+    const std::vector<std::string>& names,
+    uint32_t hk_full, uint32_t hv_full,
+    uint32_t hk_start, uint32_t hk_loc, uint32_t hv_start, uint32_t hv_loc,
+    uint32_t tiled_v, bool gguf_neg_exp_to_log,
+    float** out_d, uint64_t* tot_bytes)
+{
+    const TensorStore* hit_ts = nullptr;
+    std::string hit_name;
+    if (!q4_find_tensor(main_ts, side_ts, names, &hit_ts, hit_name)) {
+        *out_d = nullptr;
+        return false;
+    }
+    const TensorEntry* te = hit_ts->get(hit_name);
+    if (!te) return false;
+    std::vector<uint8_t> raw;
+    if (!hit_ts->read_tensor_host(hit_name, raw)) return false;
+    uint64_t ne = 1u;
+    for (uint64_t d : te->shape) ne *= d;
+    if (ne < hv_full) return false;
+    std::vector<float> loc(hv_loc);
+    auto read_one = [&](uint32_t src_i) -> float {
+        const float v = host_elem_to_f32(raw.data(), te->dtype, src_i);
+        return gguf_neg_exp_to_log ? std::log(std::max(-v, 1e-30f)) : v;
+    };
+    if (tiled_v == 0u) {
+        for (uint32_t i = 0u; i < hv_loc; ++i) loc[i] = read_one(hv_start + i);
+    } else {
+        const uint32_t gqa = hv_full / hk_full;
+        for (uint32_t g = 0u; g < gqa; ++g) {
+            for (uint32_t j = 0u; j < hk_loc; ++j) {
+                loc[g * hk_loc + j] = read_one(g * hk_full + hk_start + j);
+            }
+        }
+    }
+    if (cudaMalloc(out_d, loc.size() * sizeof(float)) != cudaSuccess) { *out_d = nullptr; return false; }
+    cudaMemcpy(*out_d, loc.data(), loc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (tot_bytes) *tot_bytes += loc.size() * sizeof(float);
+    return true;
+}
+
+/* Sharded GGUF tiled-V small row-matrix loader (for ssm_alpha / ssm_beta / ssm_beta_alpha):
+ * gathers [base_row + g*hk_full + hk_start .. +hk_loc) for g = 0..gqa-1 into one contiguous [hv_loc, K] BeMatrix. */
+static inline bool q4_load_gdn_tiled_small_mat(
+    const TensorStore& ts, const std::string& prefix,
+    uint32_t base_row, uint32_t hk_full, uint32_t hv_full,
+    uint32_t hk_start, uint32_t hk_loc, uint32_t full_K,
+    BeMatrix& out, uint64_t& tot_bytes)
+{
+    out = BeMatrix{};
+    const std::string wname = ts.has(prefix + ".weight") ? (prefix + ".weight") : prefix;
+    const TensorEntry* pw = ts.get(wname);
+    if (!pw || pw->shape.size() != 2u || pw->shape[1] != full_K) return false;
+    const uint32_t gqa = hv_full / hk_full;
+    const uint32_t hv_loc = hk_loc * gqa;
+    if (pw->shape[0] < static_cast<uint64_t>(base_row) + hv_full) return false;
+
+    MatKind kind = MAT_NONE;
+    size_t rb = 0u;
+    uint32_t bits = 0u, gs = 0u, wpr = 0u;
+    if (pw->dtype == "F32")       { kind = MAT_F32;  rb = static_cast<size_t>(full_K) * 4u; }
+    else if (pw->dtype == "BF16") { kind = MAT_BF16; rb = static_cast<size_t>(full_K) * 2u; }
+    else if (pw->dtype == "F16")  { kind = MAT_F16;  rb = static_cast<size_t>(full_K) * 2u; }
+    else if (pw->dtype.rfind("GGUF_", 0) == 0) {
+        if      (pw->dtype == "GGUF_Q4_0")   kind = MAT_GGUF_Q4_0;
+        else if (pw->dtype == "GGUF_Q4_1")   kind = MAT_GGUF_Q4_1;
+        else if (pw->dtype == "GGUF_Q5_0")   kind = MAT_GGUF_Q5_0;
+        else if (pw->dtype == "GGUF_Q5_1")   kind = MAT_GGUF_Q5_1;
+        else if (pw->dtype == "GGUF_Q8_0")   kind = MAT_GGUF_Q8_0;
+        else if (pw->dtype == "GGUF_IQ4_NL") kind = MAT_GGUF_IQ4_NL;
+        else if (pw->dtype == "GGUF_Q2_K")   kind = MAT_GGUF_Q2_K;
+        else if (pw->dtype == "GGUF_Q3_K")   kind = MAT_GGUF_Q3_K;
+        else if (pw->dtype == "GGUF_Q4_K")   kind = MAT_GGUF_Q4_K;
+        else if (pw->dtype == "GGUF_Q5_K")   kind = MAT_GGUF_Q5_K;
+        else if (pw->dtype == "GGUF_Q6_K")   kind = MAT_GGUF_Q6_K;
+        else if (pw->dtype.rfind("GGUF_EXT:", 0) == 0) {
+            uint32_t gtype = static_cast<uint32_t>(std::atoi(pw->dtype.c_str() + 9));
+            uint32_t qk32 = 0u, b32 = 0u;
+            if (be_gguf_ext_geom(gtype, &qk32, &b32) && qk32 > 0u && (full_K % qk32) == 0u) {
+                kind = MAT_GGUF_EXT; bits = gtype; gs = qk32; wpr = b32;
+                rb = static_cast<size_t>(full_K / qk32) * b32;
+            }
+        }
+        if (rb == 0u) rb = q4_gguf_row_bytes(pw->dtype, full_K);
+    }
+    if (kind == MAT_NONE || rb == 0u) return false;
+
+    std::vector<uint8_t> hw(static_cast<size_t>(hv_loc) * rb);
+    for (uint32_t g = 0u; g < gqa; ++g) {
+        const uint64_t src_off = static_cast<uint64_t>(base_row + g * hk_full + hk_start) * rb;
+        ts.read_named(wname, src_off, hw.data() + static_cast<size_t>(g * hk_loc) * rb,
+                      static_cast<size_t>(hk_loc) * rb);
+    }
+    if (cudaMalloc(&out.d_w, hw.size()) != cudaSuccess) return false;
+    cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+    out.kind = kind; out.N = hv_loc; out.K = full_K;
+    out.bits = bits; out.gs = gs; out.wpr = wpr;
+    out.bytes = hw.size();
+    tot_bytes += out.bytes;
+    return true;
+}
+
 } // namespace qwen4_rt_detail
 
 /* ============================================================================
  * Global-Scope Qwen4Runtime Struct (Forward-Declared by be_engine)
  * ============================================================================ */
 struct Qwen4Runtime {
+    uint64_t dense_bits = 0u; /* which matrices were changed to fewer bits, or 0: part of the tag of saved prompts */
     struct HcBlock {
         float*         d_norm     = nullptr; /* [hc_count, H] */
         __nv_bfloat16* d_inj_bf16 = nullptr; /* optional [4, 8192] BF16 pre-dequantized hc.inject for GGUF/EXL3 */
         BeMatrix down;              /* [lowrank, hc_count * H] */
         BeMatrix up;                /* [hc_count * H, lowrank] */
         BeMatrix inject;            /* [hc_count, hc_count * H] (unused on final mixer) */
+        BeMatrix down_few;          /* BE_QWEN4_DENSE_BITS: down and up in 8 bits for passes of 1 to 16 rows; */
+        BeMatrix up_few;            /* longer passes keep reading the BF16 ones, which are faster there. */
         uint32_t lowrank = bloodengine::spark::qwen4::kQwen4HcRank;
         bool     unit_offset = false;
         bool     active = false;
@@ -2142,6 +2512,8 @@ struct Qwen4Runtime {
             down.free_gpu();
             up.free_gpu();
             inject.free_gpu();
+            down_few.free_gpu();
+            up_few.free_gpu();
             active = false;
         }
     };
@@ -2306,8 +2678,10 @@ struct Qwen4Runtime {
         HcBlock hc_attn;
         HcBlock hc_mlp;
 
-        /* GDN (30L) */
+        /* GDN (30L; supports TP=2/3/4 head sharding via split Q/K/V + col-sharded out_proj!) */
         BeMatrix gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_ba, gdn_out;
+        BeMatrix gdn_q_sub, gdn_k_sub, gdn_v_sub, gdn_v_sub2, gdn_z_sub2, gdn_out_v1;
+        bool     gdn_qkv_split = false;
         bool     gdn_ba_fused = false;
         float*   d_gdn_conv_w  = nullptr;
         float*   d_gdn_a_log   = nullptr;
@@ -2346,6 +2720,8 @@ struct Qwen4Runtime {
         bool     use_gguf_moe = false;
         BeMatrix gguf_gate_all, gguf_up_all, gguf_down_all;
         bloodengine::spark::gguf_moe::GgufMoeProj gmoe_gate{}, gmoe_up{}, gmoe_down{};
+        uint32_t* d_expert_hist = nullptr; /* set when expert_cache holds this layer's experts */
+        uint32_t  cache_layer   = 0u;
         std::vector<BeMatrix> exp_gate, exp_up, exp_down; /* EP local [ep_count] for non-stacked fallback */
 
         /* Strata NVMe 3-tier SSD Expert Streaming metadata (be_expert_offload.h / SparkStrataGpuPool) */
@@ -2365,6 +2741,7 @@ struct Qwen4Runtime {
             hc_attn.free_gpu();
             hc_mlp.free_gpu();
             gdn_qkv.free_gpu(); gdn_z.free_gpu(); gdn_a.free_gpu(); gdn_b.free_gpu(); gdn_ba.free_gpu(); gdn_out.free_gpu();
+            gdn_q_sub.free_gpu(); gdn_k_sub.free_gpu(); gdn_v_sub.free_gpu(); gdn_v_sub2.free_gpu(); gdn_z_sub2.free_gpu(); gdn_out_v1.free_gpu();
             if (d_gdn_conv_w)  { cudaFree(d_gdn_conv_w);  d_gdn_conv_w  = nullptr; }
             if (d_gdn_a_log)   { cudaFree(d_gdn_a_log);   d_gdn_a_log   = nullptr; }
             if (d_gdn_dt_bias) { cudaFree(d_gdn_dt_bias); d_gdn_dt_bias = nullptr; }
@@ -2387,6 +2764,7 @@ struct Qwen4Runtime {
             moe_gate3d.free_gpu(); moe_up3d.free_gpu(); moe_down3d.free_gpu();
             gguf_gate_all.free_gpu(); gguf_up_all.free_gpu(); gguf_down_all.free_gpu();
             gmoe_gate = {}; gmoe_up = {}; gmoe_down = {};
+            d_expert_hist = nullptr;
             use_gguf_moe = false;
             for (auto& m : exp_gate) m.free_gpu();
             for (auto& m : exp_up)   m.free_gpu();
@@ -2493,6 +2871,11 @@ struct Qwen4Runtime {
     float    eps = bloodengine::spark::qwen4::kQwen4RmsEps;
     uint32_t gdn_hk = bloodengine::spark::qwen4::kQwen4GdnHk;
     uint32_t gdn_hv = bloodengine::spark::qwen4::kQwen4GdnHv;
+    uint32_t gdn_hk_global = bloodengine::spark::qwen4::kQwen4GdnHk;
+    uint32_t gdn_hv_global = bloodengine::spark::qwen4::kQwen4GdnHv;
+    uint32_t gdn_hk_start = 0u;
+    uint32_t gdn_hv_start = 0u;
+    bool     gdn_sharded = false;
     uint32_t gdn_dk = bloodengine::spark::qwen4::kQwen4GdnDk;
     uint32_t gdn_dv = bloodengine::spark::qwen4::kQwen4GdnDv;
     uint32_t gdn_conv_k = bloodengine::spark::qwen4::kQwen4GdnConvK;
@@ -2690,6 +3073,9 @@ struct Qwen4Runtime {
         }
     } batch_state;
 
+    /* GGUF experts in pinned RAM, the busiest in card memory (`--expert-offload auto|ram`) */
+    bloodengine::spark::qwen4::Q4ExpertCache expert_cache{};
+
     /* Strata NVMe 3-tier SSD Expert Streaming (`SparkStrataGpuPool` + `be_expert_offload.h`) */
     bool                                               strata_enabled    = false;
     bloodengine::spark::strata_gpu::SparkStrataGpuPool strata_pool{};
@@ -2791,6 +3177,28 @@ struct Qwen4Runtime {
         }
         strata_exp_y_cap = y_need;
         return true;
+    }
+
+    /* The experts of one layer, ready to compute: what the card doesn't have is copied there first. */
+    struct ReadyExperts { bloodengine::spark::gguf_moe::GgufMoeProj gate, up, down; bool counted = false; };
+    inline ReadyExperts ready_experts(be_engine* e, const Layer& L, uint32_t M) {
+        ReadyExperts r{ L.gmoe_gate, L.gmoe_up, L.gmoe_down, false };
+        if (!L.d_expert_hist || M > 16u) return r;
+        const uint8_t* const* t = expert_cache.fetch(L.cache_layer, e->d_moe_grp_ids, M * top_k, frontier_pdl_enabled(), e->stream);
+        if (!t) return r;
+        r.gate.d_tab = t; r.up.d_tab = t + E; r.down.d_tab = t + 2u * E;
+        r.counted = true;
+        e->cur_launches += 2u;
+        return r;
+    }
+
+    inline void count_experts(be_engine* e, const Layer& L, uint32_t M) {
+        if (!L.d_expert_hist) return;
+        const uint32_t n = M * top_k;
+        bloodengine::spark::qwen4::q4_launch_pdl(
+            e->stream, dim3((n + 255u) >> 8u), dim3(256u), 0u, frontier_pdl_enabled(),
+            bloodengine::spark::qwen4::k_q4_expert_count, e->d_moe_grp_ids, n, E, L.d_expert_hist);
+        e->cur_launches++;
     }
 
     /* Strata NVMe 3-tier SSD Slot-Indirect MoE Layer Execution (SparkStrataGpuPool + k_q4_strata_moe_slot_gemv_pdl). */
@@ -3442,8 +3850,12 @@ struct Qwen4Runtime {
 
         if (hc_block_mega_ok(hc, need_inj)) {
             Qwen4HcWeightKind dk{}, uk{}, ik{};
-            (void)qwen4_rt_detail::q4_hc_mat_ok(hc.down, dk);
-            (void)qwen4_rt_detail::q4_hc_mat_ok(hc.up, uk);
+            const bool few = M <= 16u && qwen4_rt_detail::q4_hc_mat_ok(hc.down_few, dk) &&
+                             qwen4_rt_detail::q4_hc_mat_ok(hc.up_few, uk);
+            const BeMatrix& w_down = few ? hc.down_few : hc.down;
+            const BeMatrix& w_up   = few ? hc.up_few : hc.up;
+            (void)qwen4_rt_detail::q4_hc_mat_ok(w_down, dk);
+            (void)qwen4_rt_detail::q4_hc_mat_ok(w_up, uk);
             if (need_inj) (void)qwen4_rt_detail::q4_hc_mat_ok(hc.inject, ik);
 
             const bool do_inj = pending_inj && (d_prev_y != nullptr) && (d_prev_z != nullptr);
@@ -3460,13 +3872,13 @@ struct Qwen4Runtime {
             dd.low_act     = d_hc_a;
             dd.next_inj    = need_inj ? d_inj_out : nullptr;
             dd.splitk_buf  = (M >= 17u) ? d_bank1 : nullptr;
-            dd.down_w      = hc.down.d_w;
-            dd.down_s      = reinterpret_cast<const __nv_bfloat16*>(hc.down.d_s);
-            dd.down_b      = reinterpret_cast<const __nv_bfloat16*>(hc.down.d_b);
+            dd.down_w      = w_down.d_w;
+            dd.down_s      = reinterpret_cast<const __nv_bfloat16*>(w_down.d_s);
+            dd.down_b      = reinterpret_cast<const __nv_bfloat16*>(w_down.d_b);
             dd.down_kind   = static_cast<uint32_t>(dk);
-            dd.down_bits   = hc.down.bits;
-            dd.down_gs     = hc.down.gs;
-            dd.down_wpr    = hc.down.wpr;
+            dd.down_bits   = w_down.bits;
+            dd.down_gs     = w_down.gs;
+            dd.down_wpr    = w_down.wpr;
             if (need_inj) {
                 dd.inj_w    = hc.inject.d_w;
                 dd.inj_s    = reinterpret_cast<const __nv_bfloat16*>(hc.inject.d_s);
@@ -3489,14 +3901,14 @@ struct Qwen4Runtime {
             Qwen4HcUpMixDesc ud{};
             ud.low_act = d_hc_a;
             ud.hn      = d_bank0;
-            ud.up_w    = hc.up.d_w;
-            ud.up_s    = reinterpret_cast<const __nv_bfloat16*>(hc.up.d_s);
-            ud.up_b    = reinterpret_cast<const __nv_bfloat16*>(hc.up.d_b);
+            ud.up_w    = w_up.d_w;
+            ud.up_s    = reinterpret_cast<const __nv_bfloat16*>(w_up.d_s);
+            ud.up_b    = reinterpret_cast<const __nv_bfloat16*>(w_up.d_b);
             ud.out     = d_x_out;
             ud.up_kind = static_cast<uint32_t>(uk);
-            ud.up_bits = hc.up.bits;
-            ud.up_gs   = hc.up.gs;
-            ud.up_wpr  = hc.up.wpr;
+            ud.up_bits = w_up.bits;
+            ud.up_gs   = w_up.gs;
+            ud.up_wpr  = w_up.wpr;
             ud.rows    = M;
             ud.dim     = H;
             ud.hc      = hc_count;
@@ -3755,6 +4167,139 @@ struct Qwen4Runtime {
     }
 
     /* Execute ONE Qwen4 layer (GDN or QSA + MoE + Shared Expert) on ping-pong d_h_cur / d_h_alt_ptr */
+    /* Sharded GDN (TP=2/3/4) QKV + Z input projections -> d_bank0[M, gdn_conv_dim], d_bank2[M, gdn_v_dim] */
+    void run_gdn_sharded_qkvz(be_engine* e, const Layer& L, const float* d_x_in, uint32_t M) {
+        using namespace bloodengine::spark::qwen4;
+        const uint32_t qk_dim = gdn_hk * gdn_dk;
+        const bool tiled_v2   = (L.gdn_v_sub2.kind != MAT_NONE);
+        const uint32_t v0_dim = tiled_v2 ? (gdn_v_dim >> 1u) : gdn_v_dim;
+        const uint32_t v1_dim = tiled_v2 ? (gdn_v_dim - v0_dim) : 0u;
+
+        const bool fuse_exl3_4 = !tiled_v2 && (M <= 16u) && (d_exl3_xh4 != nullptr) &&
+            L.gdn_q_sub.kind == MAT_EXL3 && L.gdn_k_sub.kind == MAT_EXL3 &&
+            L.gdn_v_sub.kind == MAT_EXL3 && L.gdn_z.kind     == MAT_EXL3 &&
+            L.gdn_q_sub.bits == L.gdn_k_sub.bits && L.gdn_q_sub.bits == L.gdn_v_sub.bits && L.gdn_q_sub.bits == L.gdn_z.bits &&
+            L.gdn_q_sub.exl3_variant == L.gdn_k_sub.exl3_variant &&
+            L.gdn_q_sub.exl3_variant == L.gdn_v_sub.exl3_variant &&
+            L.gdn_q_sub.exl3_variant == L.gdn_z.exl3_variant &&
+            (H & 127u) == 0u &&
+            (L.gdn_q_sub.exl3_n_pad & 127u) == 0u && (L.gdn_k_sub.exl3_n_pad & 127u) == 0u &&
+            (L.gdn_v_sub.exl3_n_pad & 127u) == 0u && (L.gdn_z.exl3_n_pad     & 127u) == 0u &&
+            L.gdn_q_sub.N <= L.gdn_q_sub.exl3_n_pad && L.gdn_k_sub.N <= L.gdn_k_sub.exl3_n_pad &&
+            L.gdn_v_sub.N <= L.gdn_v_sub.exl3_n_pad && L.gdn_z.N     <= L.gdn_z.exl3_n_pad &&
+            L.gdn_q_sub.bits >= 2u && L.gdn_q_sub.bits <= 16u && L.gdn_q_sub.exl3_variant <= 2u;
+
+        float* q_dst  = (M == 1u) ? d_bank0                  : d_bank1;
+        float* k_dst  = (M == 1u) ? (d_bank0 + qk_dim)       : (d_bank1 + static_cast<size_t>(M) * qk_dim);
+        float* v0_dst = (M == 1u) ? (d_bank0 + 2u * qk_dim)  : (d_bank1 + 2ULL * static_cast<size_t>(M) * qk_dim);
+        float* v1_dst = (M == 1u) ? (d_bank0 + 2u * qk_dim + v0_dim)
+                                  : (v0_dst + static_cast<size_t>(M) * v0_dim);
+
+        if (fuse_exl3_4) {
+            const size_t xh_st = static_cast<size_t>(M) * H;
+            Q4Exl3MultiFwhtInDesc fd{};
+            fd.d_x = d_x_in; fd.n_mats = 4u; fd.M = M; fd.K = H;
+            fd.d_su[0] = L.gdn_q_sub.d_exl3_su; fd.d_xh[0] = d_exl3_xh4;
+            fd.d_su[1] = L.gdn_k_sub.d_exl3_su; fd.d_xh[1] = d_exl3_xh4 + xh_st;
+            fd.d_su[2] = L.gdn_v_sub.d_exl3_su; fd.d_xh[2] = d_exl3_xh4 + 2ULL * xh_st;
+            fd.d_su[3] = L.gdn_z.d_exl3_su;     fd.d_xh[3] = d_exl3_xh4 + 3ULL * xh_st;
+            launch_q4_exl3_fwht128_multi_pdl(fd, e->stream, frontier_pdl_enabled());
+            Q4Exl3MultiMatDesc md{};
+            md.n_mats = 4u; md.M = M; md.K = H; md.bits2 = L.gdn_q_sub.bits;
+            md.trellis[0] = reinterpret_cast<const uint16_t*>(L.gdn_q_sub.d_w);
+            md.d_xh[0] = fd.d_xh[0]; md.d_sv[0] = L.gdn_q_sub.d_exl3_sv; md.d_bias[0] = L.gdn_q_sub.d_bias;
+            md.d_y[0] = q_dst; md.n_pad[0] = L.gdn_q_sub.exl3_n_pad; md.n_out[0] = L.gdn_q_sub.N;
+            md.trellis[1] = reinterpret_cast<const uint16_t*>(L.gdn_k_sub.d_w);
+            md.d_xh[1] = fd.d_xh[1]; md.d_sv[1] = L.gdn_k_sub.d_exl3_sv; md.d_bias[1] = L.gdn_k_sub.d_bias;
+            md.d_y[1] = k_dst; md.n_pad[1] = L.gdn_k_sub.exl3_n_pad; md.n_out[1] = L.gdn_k_sub.N;
+            md.trellis[2] = reinterpret_cast<const uint16_t*>(L.gdn_v_sub.d_w);
+            md.d_xh[2] = fd.d_xh[2]; md.d_sv[2] = L.gdn_v_sub.d_exl3_sv; md.d_bias[2] = L.gdn_v_sub.d_bias;
+            md.d_y[2] = v0_dst; md.n_pad[2] = L.gdn_v_sub.exl3_n_pad; md.n_out[2] = L.gdn_v_sub.N;
+            md.trellis[3] = reinterpret_cast<const uint16_t*>(L.gdn_z.d_w);
+            md.d_xh[3] = fd.d_xh[3]; md.d_sv[3] = L.gdn_z.d_exl3_sv; md.d_bias[3] = L.gdn_z.d_bias;
+            md.d_y[3] = d_bank2; md.n_pad[3] = L.gdn_z.exl3_n_pad; md.n_out[3] = L.gdn_z.N;
+            md.sb_off[0] = 0u;
+            md.sb_off[1] = L.gdn_q_sub.exl3_n_pad >> 7u;
+            md.sb_off[2] = md.sb_off[1] + (L.gdn_k_sub.exl3_n_pad >> 7u);
+            md.sb_off[3] = md.sb_off[2] + (L.gdn_v_sub.exl3_n_pad >> 7u);
+            md.sb_off[4] = md.sb_off[3] + (L.gdn_z.exl3_n_pad >> 7u);
+            launch_q4_exl3_multi_sb_gemv_fwht_pdl(md, L.gdn_q_sub.exl3_variant, e->stream, frontier_pdl_enabled());
+            e->cur_launches += 2u;
+        } else {
+            run_linear_safe(e, L.gdn_q_sub, d_x_in, q_dst,  M, true);
+            run_linear_safe(e, L.gdn_k_sub, d_x_in, k_dst,  M, true);
+            run_linear_safe(e, L.gdn_v_sub, d_x_in, v0_dst, M, true);
+            if (tiled_v2) {
+                run_linear_safe(e, L.gdn_v_sub2, d_x_in, v1_dst, M, true);
+            }
+            if (L.gdn_z_sub2.kind != MAT_NONE) {
+                if (M == 1u) {
+                    run_linear_safe(e, L.gdn_z,      d_x_in, d_bank2,          1u, true);
+                    run_linear_safe(e, L.gdn_z_sub2, d_x_in, d_bank2 + v0_dim, 1u, true);
+                } else {
+                    run_linear_safe(e, L.gdn_z,      d_x_in, d_bank3,                             M, true);
+                    run_linear_safe(e, L.gdn_z_sub2, d_x_in, d_bank3 + static_cast<size_t>(M) * v0_dim, M, true);
+                    const size_t ztot = static_cast<size_t>(M) * gdn_v_dim;
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(static_cast<unsigned>((ztot + 255ULL) >> 8u)), dim3(256u), 0u,
+                        frontier_pdl_enabled(),
+                        qwen4_rt_detail::k_q4_pack_2way_pdl,
+                        d_bank3, d_bank3 + static_cast<size_t>(M) * v0_dim, d_bank2, M, v0_dim);
+                    e->cur_launches++;
+                }
+            } else {
+                run_linear_safe(e, L.gdn_z, d_x_in, d_bank2, M, true);
+            }
+        }
+        if (M > 1u) {
+            const size_t qkv_tot = static_cast<size_t>(M) * gdn_conv_dim;
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(static_cast<unsigned>((qkv_tot + 255ULL) >> 8u)), dim3(256u), 0u,
+                frontier_pdl_enabled(),
+                qwen4_rt_detail::k_q4_pack_gdn_qkv_pdl,
+                q_dst, k_dst, v0_dst, tiled_v2 ? v1_dst : nullptr, d_bank0,
+                M, qk_dim, v0_dim, v1_dim);
+            e->cur_launches++;
+        }
+    }
+
+    /* GDN Output projection + optional TP=2/3/4 AllReduce (0-overhead bypass on TP=1!) */
+    bool run_gdn_out_proj(be_engine* e, const Layer& L, uint32_t M, const char* ar_tag) {
+        if (L.gdn_out_v1.kind == MAT_NONE) {
+            run_linear_safe(e, L.gdn_out, d_bank3, d_o_buf, M, true);
+        } else {
+            const uint32_t half_v = gdn_v_dim >> 1u;
+            if (M == 1u) {
+                run_linear_safe(e, L.gdn_out,    d_bank3,          d_o_buf, 1u, true);
+                run_linear_safe(e, L.gdn_out_v1, d_bank3 + half_v, d_bank1, 1u, false);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((H + 255u) >> 8u), dim3(256u), 0u, frontier_pdl_enabled(),
+                    qwen4_rt_detail::k_q4_add_inplace_f32_pdl, d_o_buf, d_bank1, static_cast<size_t>(H));
+                e->cur_launches++;
+            } else {
+                const size_t htot = static_cast<size_t>(M) * half_v;
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((htot + 255ULL) >> 8u)), dim3(256u), 0u,
+                    frontier_pdl_enabled(),
+                    qwen4_rt_detail::k_q4_unpack_2way_pdl, d_bank3, d_bank0, d_bank1, M, half_v);
+                e->cur_launches++;
+                qwen4_rt_detail::q4_invalidate_fp8_x(e);
+                run_linear_safe(e, L.gdn_out,    d_bank0, d_o_buf, M, true);
+                run_linear_safe(e, L.gdn_out_v1, d_bank1, d_bank2, M, false);
+                const size_t mh = static_cast<size_t>(M) * H;
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((mh + 255ULL) >> 8u)), dim3(256u), 0u,
+                    frontier_pdl_enabled(),
+                    qwen4_rt_detail::k_q4_add_inplace_f32_pdl, d_o_buf, d_bank2, mh);
+                e->cur_launches++;
+            }
+        }
+        if (L.o_needs_allreduce && !frontier_allreduce_f32(e, d_o_buf, static_cast<size_t>(M) * H, ar_tag)) {
+            return false;
+        }
+        return true;
+    }
+
     bool run_layer(
         be_engine* e,
         Layer& L,
@@ -3802,8 +4347,11 @@ struct Qwen4Runtime {
         }
 
         if (!L.is_qsa) {
-            /* 2A. GDN (30L, replicated cleanly, o_needs_allreduce = false) */
+            /* 2A. GDN (30L; TP=1 exact zero-overhead, TP=2/3/4 head-sharded + AllReduce!) */
             e->prof_mark(be_engine::PB_SSM_GDN);
+            if (L.gdn_qkv_split) {
+                run_gdn_sharded_qkvz(e, L, d_x_blk, M);
+            } else {
             const bool fuse_gdn_qkvz = (M <= 16u) && e->d_xq8 && (H <= e->xq8_max_k) &&
                 dp4a_affine_ok(L.gdn_qkv) && dp4a_affine_ok(L.gdn_z) &&
                 !L.gdn_qkv.d_bias && !L.gdn_z.d_bias &&
@@ -3849,6 +4397,7 @@ struct Qwen4Runtime {
             } else {
                 run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, M, true);
                 run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, M, true);
+            }
             }
             if (L.gdn_ba_fused) {
                 run_linear_safe(e, L.gdn_ba, d_x_blk, d_gdn_ba_tmp, M, true);
@@ -3922,7 +4471,7 @@ struct Qwen4Runtime {
             }
             qwen4_rt_detail::q4_invalidate_fp8_x(e);
 
-            run_linear_safe(e, L.gdn_out, d_bank3, d_o_buf, M, true);
+            if (!run_gdn_out_proj(e, L, M, "q4_gdn_o")) return false;
         } else {
             /* 2B. QSA (10L + MTP 1L, ColParallel Q / KvHeads KV / RowParallel O -> AllReduce) */
             e->prof_mark(be_engine::PB_QKV);
@@ -4468,13 +5017,15 @@ struct Qwen4Runtime {
                 e->cur_launches++;
             }
             uint32_t gml = 0u;
-            bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+            const ReadyExperts rx = ready_experts(e, L, M);
+            if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                rx.gate, rx.up, rx.down,
                 d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                 e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                 M, top_k, ep_start, ep_end,
-                e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
             e->cur_launches += gml;
+            if (!rx.counted) count_experts(e, L, M);
         } else {
             /* Per-expert MoE (GGUF ffn_*_exps & EXL3 experts.{e}.* & BF16/FP8 HF) */
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
@@ -5131,6 +5682,8 @@ struct Qwen4Runtime {
 #endif
         const uint32_t ws = e->opts.tp_world_size;
         const uint32_t rank = e->opts.tp_rank;
+        size_t free_at_start = 0u, card_total = 0u;
+        cudaMemGetInfo(&free_at_start, &card_total);
         max_seq = e->opts.max_seq_len ? e->opts.max_seq_len : 2048u;
 
         /* Parse optional jang_config.json / root_cfg MTP policy BEFORE sidecar indexing:
@@ -5867,8 +6420,139 @@ struct Qwen4Runtime {
             }
         }
 
+        /* GGUF experts that don't fit on the card go to pinned RAM, with a cache in card memory. */
+        uint64_t cached_expert_bytes = 0u;
+        if (is_gguf && ws == 1u && !e->roce && ep_start == 0u && ep_count == E && E <= 512u) {
+            const char* mode = std::getenv("BE_EXPERT_OFFLOAD");
+            const std::string m = mode ? mode : "auto";
+            uint64_t file_bytes = 0u, expert_bytes = 0u;
+            for (const auto& kv : ts.map) {
+                if (kv.first.find("per_layer_token_embd") != std::string::npos ||
+                    kv.first.find("ple_ngram") != std::string::npos) continue;
+                file_bytes += kv.second.byte_len;
+                if (kv.first.find("_exps.weight") != std::string::npos) expert_bytes += kv.second.byte_len;
+            }
+            int dev = 0, integrated = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            const bool too_big = !integrated && file_bytes + (1ull << 30) > free_at_start;
+            if (expert_bytes != 0u && (m == "ram" || (m != "off" && m != "ssd" && too_big))) {
+                const uint64_t avail = host_avail_bytes();
+                if (!experts_fit_in_ram(expert_bytes, avail)) {
+                    fprintf(stderr, "[qwen4] keeping this model's experts in normal memory takes %.1f GB plus %.1f GB to spare; %.1f GB is free\n",
+                            static_cast<double>(expert_bytes) / 1e9, static_cast<double>(kExpertRamSpare) / 1e9, static_cast<double>(avail) / 1e9);
+                    if (m != "ram") {
+                        fprintf(stderr, "[qwen4] close other programs or use a smaller version of the model; --expert-offload ram tries it anyway\n");
+                        return false;
+                    }
+                }
+                if (!expert_cache.init(L_num + 8u, E)) {
+                    fprintf(stderr, "[qwen4] no memory for the expert cache's tables\n");
+                    return false;
+                }
+            }
+        }
+        bool expert_ram_ok = true;
+        /* Puts one layer's experts in the cache. False: load them the usual way, unless expert_ram_ok is false. */
+        auto cache_layer_experts = [&](const TensorStore& m_ts, const std::string& lp, uint32_t ci, Layer& ly) -> bool {
+            using namespace bloodengine::spark::gguf_moe;
+            if (!expert_cache.active()) return false;
+            const char* names[3] = { ".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight" };
+            const uint32_t rows[3] = { moe_inter, moe_inter, H }, cols[3] = { H, H, moe_inter };
+            GgufMoeProj* proj[3] = { &ly.gmoe_gate, &ly.gmoe_up, &ly.gmoe_down };
+            const TensorEntry* te[3] = {};
+            GgufMoeCodecId codec[3] = {};
+            size_t bytes[3] = {};
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                te[p] = m_ts.get(lp + names[p]);
+                size_t rb = 0u;
+                if (!te[p] || !qwen4_rt_detail::q4_gguf_dtype_to_gmoe_codec(te[p]->dtype, cols[p], codec[p], rb)) return false;
+                bytes[p] = rb * rows[p];
+                if (te[p]->byte_len != bytes[p] * E) return false;
+            }
+            uint8_t* host[3] = {};
+            if (!expert_cache.alloc_layer(ci, bytes, host)) {
+                fprintf(stderr, "[qwen4] the computer gave no more pinned memory for experts after %.1f GB: %s\n",
+                        static_cast<double>(expert_cache.host_bytes()) / 1e9,
+                        ci >= L_num ? "drafting stays off" : "the model can't be loaded");
+                expert_ram_ok = false;
+                return false;
+            }
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                m_ts.read_named(lp + names[p], 0u, host[p], te[p]->byte_len);
+                *proj[p] = GgufMoeProj{ nullptr, bytes[p], E, rows[p], cols[p], codec[p], expert_cache.table(ci, p) };
+                cached_expert_bytes += te[p]->byte_len;
+            }
+            ly.d_expert_hist = expert_cache.hist(ci);
+            ly.cache_layer = ci;
+            ly.use_gguf_moe = true;
+            return true;
+        };
+
         /* 7. Layer Loader Helper (shared by Trunk 0..39 and MTP Layer 0) */
         const JVal* lt_arr = (!is_gguf && cfg) ? cfg->get("layer_types") : nullptr;
+
+        /* Universal TP=2/3/4 GDN head sharding plan (probed across all GDN layers for codec alignment).
+         * Keeps TP=1 100% bit-exact zero-overhead while eliminating W× GDN weight, conv/SSM state,
+         * presnap/replay/tree buffer, and SSD prefix duplication on 2x/3x/4x Sparks! */
+        gdn_hk_global = gdn_hk;
+        gdn_hv_global = gdn_hv;
+        gdn_hk_start  = 0u;
+        gdn_hv_start  = 0u;
+        gdn_sharded   = false;
+        if (ws > 1u && gdn_hk_global >= ws && (gdn_hv_global % gdn_hk_global) == 0u) {
+            uint32_t max_o_al = 1u;
+            uint32_t max_r_al = 1u;
+            const uint32_t gdn_v_full = gdn_hv_global * gdn_dv;
+            for (uint32_t li = 0u; li < L_num; ++li) {
+                const std::string lp = is_gguf ? ("blk." + std::to_string(li)) : (tpref + "layers." + std::to_string(li));
+                bool is_qsa_l = false;
+                if (is_gguf) {
+                    is_qsa_l = has_any_matrix(ts, lp + ".attn_q") && !has_any_matrix(ts, lp + ".ssm_out");
+                } else {
+                    std::string ltype = (lt_arr && li < lt_arr->arr.size()) ? lt_arr->arr[li].str : "";
+                    if (ltype == "full_attention") is_qsa_l = true;
+                    else if (ltype == "linear_attention") is_qsa_l = false;
+                    else is_qsa_l = has_any_matrix(ts, lp + ".self_attn.q_proj") || is_qwen4_qsa_layer(li);
+                }
+                if (is_qsa_l) continue;
+                const TensorStore* tp_o = nullptr; std::string nm_o;
+                if (is_gguf) {
+                    if (q4_find_matrix(ts, side_ts, { lp + ".ssm_out" }, &tp_o, nm_o)) {
+                        max_o_al = be_lcm_u32(max_o_al, q4_matrix_col_shard_align(*tp_o, nm_o, gdn_v_full));
+                    }
+                    if (q4_find_matrix(ts, side_ts, { lp + ".attn_qkv_gate", lp + ".attn_qkv", lp + ".ssm_in" }, &tp_o, nm_o)) {
+                        max_r_al = be_lcm_u32(max_r_al, be_matrix_row_align(*tp_o, nm_o));
+                    }
+                    if (q4_find_matrix(ts, side_ts, { lp + ".attn_gate", lp + ".ssm_z" }, &tp_o, nm_o)) {
+                        max_r_al = be_lcm_u32(max_r_al, be_matrix_row_align(*tp_o, nm_o));
+                    }
+                } else {
+                    const std::string gp = lp + ".linear_attn";
+                    if (q4_find_matrix(ts, side_ts, { gp + ".out_proj" }, &tp_o, nm_o)) {
+                        max_o_al = be_lcm_u32(max_o_al, q4_matrix_col_shard_align(*tp_o, nm_o, gdn_v_full));
+                    }
+                    if (q4_find_matrix(ts, side_ts, { gp + ".in_proj_qkv" }, &tp_o, nm_o)) {
+                        max_r_al = be_lcm_u32(max_r_al, be_matrix_row_align(*tp_o, nm_o));
+                    }
+                    if (q4_find_matrix(ts, side_ts, { gp + ".in_proj_z" }, &tp_o, nm_o)) {
+                        max_r_al = be_lcm_u32(max_r_al, be_matrix_row_align(*tp_o, nm_o));
+                    }
+                }
+            }
+            const auto gdn_sp = q4_tp_gdn_head_split(
+                gdn_hk_global, gdn_hv_global, gdn_dk, gdn_dv, rank, ws, max_o_al, max_r_al, gdn_tiled_v);
+            if (gdn_sp.ok && gdn_sp.sharded) {
+                gdn_sharded  = true;
+                gdn_hk_start = gdn_sp.hk_start;
+                gdn_hv_start = gdn_sp.hv_start;
+                gdn_hk       = gdn_sp.hk_loc;
+                gdn_hv       = gdn_sp.hv_loc;
+                gdn_conv_dim = 2u * gdn_hk * gdn_dk + gdn_hv * gdn_dv;
+                gdn_v_dim    = gdn_hv * gdn_dv;
+            }
+        }
+
         auto load_one_layer = [&](const TensorStore& m_ts, const TensorStore& s_ts,
                                   uint32_t li, const std::string& lp, bool is_mtp_ly,
                                   bool norm_p1, Layer& ly) -> bool {
@@ -5932,73 +6616,203 @@ struct Qwen4Runtime {
 
             /* Load GDN OR QSA */
             if (!ly.is_qsa) {
-                ly.o_needs_allreduce = false;
+                ly.o_needs_allreduce = gdn_sharded;
+                ly.gdn_qkv_split     = gdn_sharded;
+                const uint32_t qk_full       = gdn_hk_global * gdn_dk;
+                const uint32_t v_full        = gdn_hv_global * gdn_dv;
+                const uint32_t conv_dim_full = 2u * qk_full + v_full;
+                const uint32_t qk_start      = gdn_hk_start * gdn_dk;
+                const uint32_t qk_loc        = gdn_hk * gdn_dk;
+                const uint32_t v_start       = gdn_hv_start * gdn_dv;
+                const uint32_t v_loc         = gdn_hv * gdn_dv;
+                const uint32_t gdn_gqa       = gdn_hv_global / gdn_hk_global;
                 if (is_gguf) {
                     const TensorStore* t_ptr = nullptr; std::string nm;
-                    if (q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv_gate" }, &t_ptr, nm)) {
-                        if (!load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes, false, 0u) ||
-                            !load_matrix(*t_ptr, nm, gdn_v_dim,    H, 0, 0, 1, 0, ly.gdn_z,   tot_bytes, false, gdn_conv_dim)) return false;
+                    if (!gdn_sharded) {
+                        if (q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv_gate" }, &t_ptr, nm)) {
+                            if (!load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes, false, 0u) ||
+                                !load_matrix(*t_ptr, nm, gdn_v_dim,    H, 0, 0, 1, 0, ly.gdn_z,   tot_bytes, false, gdn_conv_dim)) return false;
+                        } else {
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv", lp + ".ssm_in" }, &t_ptr, nm) ||
+                                !load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes)) return false;
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_gate", lp + ".ssm_z" }, &t_ptr, nm) ||
+                                !load_matrix(*t_ptr, nm, gdn_v_dim, H, 0, 0, 1, 0, ly.gdn_z, tot_bytes)) return false;
+                        }
+                        if (q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta_alpha" }, &t_ptr, nm)) {
+                            ly.gdn_ba_fused = true;
+                            if (!load_matrix(*t_ptr, nm, 2u * gdn_hv, H, 0, 0, 1, 0, ly.gdn_ba, tot_bytes)) return false;
+                        } else {
+                            ly.gdn_ba_fused = false;
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_alpha" }, &t_ptr, nm) ||
+                                !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_a, tot_bytes)) return false;
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta" }, &t_ptr, nm) ||
+                                !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_b, tot_bytes)) return false;
+                        }
+                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_out" }, &t_ptr, nm) ||
+                            !load_matrix(*t_ptr, nm, H, gdn_v_dim, 0, 0, 1, 0, ly.gdn_out, tot_bytes)) return false;
+                        if (!q4_load_conv_w_f32(m_ts, s_ts, { lp + ".ssm_conv1d.weight", lp + ".ssm_conv1d" },
+                                                gdn_conv_dim, gdn_conv_k, &ly.d_gdn_conv_w, &tot_bytes)) return false;
+                        if (!q4_load_gguf_ssm_a_as_alog(m_ts, { lp + ".ssm_a", lp + ".ssm_a.weight" },
+                                                        &ly.d_gdn_a_log, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { lp + ".ssm_dt.bias", lp + ".ssm_dt_bias", lp + ".ssm_dt.weight" },
+                                                 &ly.d_gdn_dt_bias, nullptr, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { lp + ".ssm_norm.weight", lp + ".ssm_norm" },
+                                                 &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
                     } else {
-                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv", lp + ".ssm_in" }, &t_ptr, nm) ||
-                            !load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes)) return false;
-                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_gate", lp + ".ssm_z" }, &t_ptr, nm) ||
-                            !load_matrix(*t_ptr, nm, gdn_v_dim, H, 0, 0, 1, 0, ly.gdn_z, tot_bytes)) return false;
-                    }
-                    if (q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta_alpha" }, &t_ptr, nm)) {
-                        ly.gdn_ba_fused = true;
-                        if (!load_matrix(*t_ptr, nm, 2u * gdn_hv, H, 0, 0, 1, 0, ly.gdn_ba, tot_bytes)) return false;
-                    } else {
+                        /* GGUF tiled_v=1 TP=2/3/4 sharded GDN loader (supports gqa==2 V-tiles + gqa==1) */
+                        const bool has_v2   = (gdn_tiled_v != 0u && gdn_gqa == 2u);
+                        const uint32_t v0_s = has_v2 ? (gdn_hk_start * gdn_dv) : v_start;
+                        const uint32_t v0_c = has_v2 ? (gdn_hk * gdn_dv) : v_loc;
+                        const uint32_t v1_s = (gdn_hk_global + gdn_hk_start) * gdn_dv;
+                        if (q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv_gate" }, &t_ptr, nm)) {
+                            const uint32_t full_qkvz = conv_dim_full + v_full;
+                            if (!qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, qk_start, qk_loc, 0u, H, ly.gdn_q_sub, tot_bytes, false) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, qk_full + qk_start, qk_loc, 0u, H, ly.gdn_k_sub, tot_bytes, false) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, 2u * qk_full + v0_s, v0_c, 0u, H, ly.gdn_v_sub, tot_bytes, false) ||
+                                (has_v2 && !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, 2u * qk_full + v1_s, v0_c, 0u, H, ly.gdn_v_sub2, tot_bytes, false)) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, conv_dim_full + v0_s, v0_c, 0u, H, ly.gdn_z, tot_bytes, false) ||
+                                (has_v2 && !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, full_qkvz, H, conv_dim_full + v1_s, v0_c, 0u, H, ly.gdn_z_sub2, tot_bytes, false))) {
+                                return false;
+                            }
+                        } else {
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_qkv", lp + ".ssm_in" }, &t_ptr, nm) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, qk_start, qk_loc, 0u, H, ly.gdn_q_sub, tot_bytes) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, qk_full + qk_start, qk_loc, 0u, H, ly.gdn_k_sub, tot_bytes) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, 2u * qk_full + v0_s, v0_c, 0u, H, ly.gdn_v_sub, tot_bytes) ||
+                                (has_v2 && !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, 2u * qk_full + v1_s, v0_c, 0u, H, ly.gdn_v_sub2, tot_bytes))) {
+                                return false;
+                            }
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".attn_gate", lp + ".ssm_z" }, &t_ptr, nm) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, v_full, H, v0_s, v0_c, 0u, H, ly.gdn_z, tot_bytes) ||
+                                (has_v2 && !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, v_full, H, v1_s, v0_c, 0u, H, ly.gdn_z_sub2, tot_bytes))) {
+                                return false;
+                            }
+                        }
                         ly.gdn_ba_fused = false;
-                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_alpha" }, &t_ptr, nm) ||
-                            !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_a, tot_bytes)) return false;
-                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta" }, &t_ptr, nm) ||
-                            !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_b, tot_bytes)) return false;
+                        if (q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta_alpha" }, &t_ptr, nm)) {
+                            if (!qwen4_rt_detail::q4_load_gdn_tiled_small_mat(*t_ptr, nm, 0u, gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, H, ly.gdn_b, tot_bytes) ||
+                                !qwen4_rt_detail::q4_load_gdn_tiled_small_mat(*t_ptr, nm, gdn_hv_global, gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, H, ly.gdn_a, tot_bytes)) {
+                                return false;
+                            }
+                        } else {
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_alpha" }, &t_ptr, nm) ||
+                                !qwen4_rt_detail::q4_load_gdn_tiled_small_mat(*t_ptr, nm, 0u, gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, H, ly.gdn_a, tot_bytes)) {
+                                return false;
+                            }
+                            if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_beta" }, &t_ptr, nm) ||
+                                !qwen4_rt_detail::q4_load_gdn_tiled_small_mat(*t_ptr, nm, 0u, gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, H, ly.gdn_b, tot_bytes)) {
+                                return false;
+                            }
+                        }
+                        if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_out" }, &t_ptr, nm) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, H, v_full, 0u, H, v0_s, v0_c, ly.gdn_out, tot_bytes, rank == 0u) ||
+                            (has_v2 && !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, H, v_full, 0u, H, v1_s, v0_c, ly.gdn_out_v1, tot_bytes, false))) {
+                            return false;
+                        }
+                        if (!qwen4_rt_detail::q4_load_conv_w_sharded(
+                                m_ts, s_ts, { lp + ".ssm_conv1d.weight", lp + ".ssm_conv1d" },
+                                gdn_hk_global, gdn_hv_global, gdn_dk, gdn_dv, gdn_conv_k,
+                                gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv, gdn_tiled_v,
+                                &ly.d_gdn_conv_w, &tot_bytes)) return false;
+                        if (!qwen4_rt_detail::q4_load_gdn_vhead_vec_sharded(
+                                m_ts, s_ts, { lp + ".ssm_a", lp + ".ssm_a.weight" },
+                                gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv,
+                                gdn_tiled_v, true, &ly.d_gdn_a_log, &tot_bytes)) return false;
+                        if (!qwen4_rt_detail::q4_load_gdn_vhead_vec_sharded(
+                                m_ts, s_ts, { lp + ".ssm_dt.bias", lp + ".ssm_dt_bias", lp + ".ssm_dt.weight" },
+                                gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv,
+                                gdn_tiled_v, false, &ly.d_gdn_dt_bias, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { lp + ".ssm_norm.weight", lp + ".ssm_norm" },
+                                                 &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
                     }
-                    if (!q4_find_matrix(m_ts, s_ts, { lp + ".ssm_out" }, &t_ptr, nm) ||
-                        !load_matrix(*t_ptr, nm, H, gdn_v_dim, 0, 0, 1, 0, ly.gdn_out, tot_bytes)) return false;
-                    if (!q4_load_conv_w_f32(m_ts, s_ts, { lp + ".ssm_conv1d.weight", lp + ".ssm_conv1d" },
-                                            gdn_conv_dim, gdn_conv_k, &ly.d_gdn_conv_w, &tot_bytes)) return false;
-                    if (!q4_load_gguf_ssm_a_as_alog(m_ts, { lp + ".ssm_a", lp + ".ssm_a.weight" },
-                                                    &ly.d_gdn_a_log, &tot_bytes)) return false;
-                    if (!q4_load_vec_f32_any(m_ts, s_ts, { lp + ".ssm_dt.bias", lp + ".ssm_dt_bias", lp + ".ssm_dt.weight" },
-                                             &ly.d_gdn_dt_bias, nullptr, &tot_bytes)) return false;
-                    if (!q4_load_vec_f32_any(m_ts, s_ts, { lp + ".ssm_norm.weight", lp + ".ssm_norm" },
-                                             &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
                 } else {
                     const std::string gp = lp + ".linear_attn";
                     const TensorStore* t_ptr = nullptr; std::string nm;
-                    if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_qkv" }, &t_ptr, nm) ||
-                        !load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes)) return false;
-                    if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_z" }, &t_ptr, nm) ||
-                        !load_matrix(*t_ptr, nm, gdn_v_dim, H, 0, 0, 1, 0, ly.gdn_z, tot_bytes)) return false;
-                    if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_a" }, &t_ptr, nm)) {
-                        ly.gdn_ba_fused = false;
-                        if (!load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_a, tot_bytes)) return false;
-                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_b" }, &t_ptr, nm) ||
-                            !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_b, tot_bytes)) return false;
-                    } else if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_ba" }, &t_ptr, nm)) {
-                        ly.gdn_ba_fused = true;
-                        if (!load_matrix(*t_ptr, nm, 2u * gdn_hv, H, 0, 0, 1, 0, ly.gdn_ba, tot_bytes)) return false;
+                    if (!gdn_sharded) {
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_qkv" }, &t_ptr, nm) ||
+                            !load_matrix(*t_ptr, nm, gdn_conv_dim, H, 0, 0, 1, 0, ly.gdn_qkv, tot_bytes)) return false;
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_z" }, &t_ptr, nm) ||
+                            !load_matrix(*t_ptr, nm, gdn_v_dim, H, 0, 0, 1, 0, ly.gdn_z, tot_bytes)) return false;
+                        if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_a" }, &t_ptr, nm)) {
+                            ly.gdn_ba_fused = false;
+                            if (!load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_a, tot_bytes)) return false;
+                            if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_b" }, &t_ptr, nm) ||
+                                !load_matrix(*t_ptr, nm, gdn_hv, H, 0, 0, 1, 0, ly.gdn_b, tot_bytes)) return false;
+                        } else if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_ba" }, &t_ptr, nm)) {
+                            ly.gdn_ba_fused = true;
+                            if (!load_matrix(*t_ptr, nm, 2u * gdn_hv, H, 0, 0, 1, 0, ly.gdn_ba, tot_bytes)) return false;
+                        } else {
+                            return false;
+                        }
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".out_proj" }, &t_ptr, nm) ||
+                            !load_matrix(*t_ptr, nm, H, gdn_v_dim, 0, 0, 1, 0, ly.gdn_out, tot_bytes)) return false;
+                        if (!q4_load_conv_w_f32(m_ts, s_ts, { gp + ".conv1d.weight", gp + ".conv1d_weight" },
+                                                gdn_conv_dim, gdn_conv_k, &ly.d_gdn_conv_w, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".A_log", gp + ".A_log.weight" },
+                                                 &ly.d_gdn_a_log, nullptr, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".dt_bias", gp + ".dt_bias.weight" },
+                                                 &ly.d_gdn_dt_bias, nullptr, &tot_bytes)) return false;
+                        /* NOTE: linear_attn.norm.weight is ALWAYS +0.0 across ALL formats (even raw HF/EXL3)! */
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".norm.weight" },
+                                                 &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
+                        q4_precompute_affine_sw(ly.gdn_qkv, e->stream);
+                        q4_precompute_affine_sw(ly.gdn_z,   e->stream);
+                        q4_precompute_affine_sw(ly.gdn_a,   e->stream);
+                        q4_precompute_affine_sw(ly.gdn_b,   e->stream);
+                        q4_precompute_affine_sw(ly.gdn_ba,  e->stream);
+                        q4_precompute_affine_sw(ly.gdn_out, e->stream);
                     } else {
-                        return false;
+                        /* Safetensors / JANG / EXL3 TP=2/3/4 head-sharded GDN loader */
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_qkv" }, &t_ptr, nm) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, qk_start, qk_loc, 0u, H, ly.gdn_q_sub, tot_bytes) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, qk_full + qk_start, qk_loc, 0u, H, ly.gdn_k_sub, tot_bytes) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, conv_dim_full, H, 2u * qk_full + v_start, v_loc, 0u, H, ly.gdn_v_sub, tot_bytes)) {
+                            return false;
+                        }
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_z" }, &t_ptr, nm) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, v_full, H, v_start, v_loc, 0u, H, ly.gdn_z, tot_bytes)) {
+                            return false;
+                        }
+                        ly.gdn_ba_fused = false;
+                        if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_a" }, &t_ptr, nm)) {
+                            if (!qwen4_rt_detail::q4_load_slice(*t_ptr, nm, gdn_hv_global, H, gdn_hv_start, gdn_hv, 0u, H, ly.gdn_a, tot_bytes)) return false;
+                            if (!q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_b" }, &t_ptr, nm) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, gdn_hv_global, H, gdn_hv_start, gdn_hv, 0u, H, ly.gdn_b, tot_bytes)) return false;
+                        } else if (q4_find_matrix(m_ts, s_ts, { gp + ".in_proj_ba" }, &t_ptr, nm)) {
+                            if (!qwen4_rt_detail::q4_load_slice(*t_ptr, nm, 2u * gdn_hv_global, H, gdn_hv_start, gdn_hv, 0u, H, ly.gdn_b, tot_bytes) ||
+                                !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, 2u * gdn_hv_global, H, gdn_hv_global + gdn_hv_start, gdn_hv, 0u, H, ly.gdn_a, tot_bytes)) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                        if (!q4_find_matrix(m_ts, s_ts, { gp + ".out_proj" }, &t_ptr, nm) ||
+                            !qwen4_rt_detail::q4_load_slice(*t_ptr, nm, H, v_full, 0u, H, v_start, v_loc, ly.gdn_out, tot_bytes, rank == 0u)) {
+                            return false;
+                        }
+                        if (!qwen4_rt_detail::q4_load_conv_w_sharded(
+                                m_ts, s_ts, { gp + ".conv1d.weight", gp + ".conv1d_weight" },
+                                gdn_hk_global, gdn_hv_global, gdn_dk, gdn_dv, gdn_conv_k,
+                                gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv, 0u,
+                                &ly.d_gdn_conv_w, &tot_bytes)) return false;
+                        if (!qwen4_rt_detail::q4_load_gdn_vhead_vec_sharded(
+                                m_ts, s_ts, { gp + ".A_log", gp + ".A_log.weight" },
+                                gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv,
+                                0u, false, &ly.d_gdn_a_log, &tot_bytes)) return false;
+                        if (!qwen4_rt_detail::q4_load_gdn_vhead_vec_sharded(
+                                m_ts, s_ts, { gp + ".dt_bias", gp + ".dt_bias.weight" },
+                                gdn_hk_global, gdn_hv_global, gdn_hk_start, gdn_hk, gdn_hv_start, gdn_hv,
+                                0u, false, &ly.d_gdn_dt_bias, &tot_bytes)) return false;
+                        if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".norm.weight" },
+                                                 &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
+                        q4_precompute_affine_sw(ly.gdn_q_sub, e->stream);
+                        q4_precompute_affine_sw(ly.gdn_k_sub, e->stream);
+                        q4_precompute_affine_sw(ly.gdn_v_sub, e->stream);
+                        q4_precompute_affine_sw(ly.gdn_z,     e->stream);
+                        q4_precompute_affine_sw(ly.gdn_a,     e->stream);
+                        q4_precompute_affine_sw(ly.gdn_b,     e->stream);
+                        q4_precompute_affine_sw(ly.gdn_out,   e->stream);
                     }
-                    if (!q4_find_matrix(m_ts, s_ts, { gp + ".out_proj" }, &t_ptr, nm) ||
-                        !load_matrix(*t_ptr, nm, H, gdn_v_dim, 0, 0, 1, 0, ly.gdn_out, tot_bytes)) return false;
-                    if (!q4_load_conv_w_f32(m_ts, s_ts, { gp + ".conv1d.weight", gp + ".conv1d_weight" },
-                                            gdn_conv_dim, gdn_conv_k, &ly.d_gdn_conv_w, &tot_bytes)) return false;
-                    if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".A_log", gp + ".A_log.weight" },
-                                             &ly.d_gdn_a_log, nullptr, &tot_bytes)) return false;
-                    if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".dt_bias", gp + ".dt_bias.weight" },
-                                             &ly.d_gdn_dt_bias, nullptr, &tot_bytes)) return false;
-                    /* NOTE: linear_attn.norm.weight is ALWAYS +0.0 across ALL formats (even raw HF/EXL3)! */
-                    if (!q4_load_vec_f32_any(m_ts, s_ts, { gp + ".norm.weight" },
-                                             &ly.d_gdn_norm_w, nullptr, &tot_bytes)) return false;
-                    q4_precompute_affine_sw(ly.gdn_qkv, e->stream);
-                    q4_precompute_affine_sw(ly.gdn_z,   e->stream);
-                    q4_precompute_affine_sw(ly.gdn_a,   e->stream);
-                    q4_precompute_affine_sw(ly.gdn_b,   e->stream);
-                    q4_precompute_affine_sw(ly.gdn_ba,  e->stream);
-                    q4_precompute_affine_sw(ly.gdn_out, e->stream);
                 }
                 const size_t cst_b = static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float);
                 const size_t sst_b = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
@@ -6155,7 +6969,9 @@ struct Qwen4Runtime {
                 ly.use_moe3d = false;
                 ly.use_gguf_moe = false;
                 const char* gm3 = getenv("BE_Q4_GGUF_MOE3D");
-                if (!(gm3 && gm3[0] == '0') && ep_count > 0u && ep_count <= 512u) {
+                if (!(gm3 && gm3[0] == '0') && ep_count > 0u && ep_count <= 512u &&
+                    !cache_layer_experts(m_ts, lp, is_mtp_ly ? L_num + li : li, ly)) {
+                    if (!expert_ram_ok) return false;
                     uint64_t g3d_bytes = 0u;
                     if (load_matrix(m_ts, lp + ".ffn_gate_exps", ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_gate_all, g3d_bytes, false, ep_start * moe_inter) &&
                         load_matrix(m_ts, lp + ".ffn_up_exps",   ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_up_all,   g3d_bytes, false, ep_start * moe_inter) &&
@@ -6332,6 +7148,51 @@ struct Qwen4Runtime {
             if (!load_one_layer(ts, side_ts, li, lp, false, trunk_plus1, layers[li])) {
                 fprintf(stderr, "[qwen4] failed to load trunk layer %u (%s)\n", li, lp.c_str());
                 return false;
+            }
+        }
+        if (const char* want = getenv("BE_QWEN4_DENSE_BITS"); want && want[0] && strcmp(want, "0") != 0 &&
+            (q4_dense_bits() == 0u || e->opts.tp_world_size > 1u)) {
+            fprintf(stderr, "[qwen4] BE_QWEN4_DENSE_BITS=%s ignored: %s\n", want,
+                    q4_dense_bits() == 0u ? "only 8 is supported" : "one Spark only");
+        }
+        if (q4_dense_bits() != 0u && e->opts.tp_world_size <= 1u) { /* not tried on more than one Spark */
+            const uint64_t before = tot_bytes;
+            uint64_t saved_bytes = 0ULL;
+            uint32_t packed_cnt  = 0u;
+            uint64_t which = 0ULL;
+            uint32_t place = 0u;
+            const auto pack = [&](BeMatrix& m, BeMatrix* beside = nullptr) {
+                ++place;
+                if (q4_maybe_pack_dense(m, e->stream, tot_bytes, saved_bytes, packed_cnt, beside)) which = q4_dense_tag(which, place);
+            };
+            for (auto& L : layers) {
+                if (!L.is_qsa) {
+                    pack(L.gdn_qkv);
+                    pack(L.gdn_z);
+                    pack(L.gdn_out);
+                } else {
+                    pack(L.q_proj);
+                    pack(L.k_proj);
+                    pack(L.v_proj);
+                    pack(L.o_proj);
+                    pack(L.idx_qk_proj);
+                    pack(L.idx_q_proj);
+                    pack(L.idx_k_proj);
+                }
+                pack(L.hc_attn.down, &L.hc_attn.down_few);
+                pack(L.hc_attn.up, &L.hc_attn.up_few);
+                pack(L.hc_mlp.down, &L.hc_mlp.down_few);
+                pack(L.hc_mlp.up, &L.hc_mlp.up_few);
+                if (L.has_shared_expert) {
+                    pack(L.shared_gate);
+                    pack(L.shared_up);
+                    pack(L.shared_down);
+                }
+            }
+            if (packed_cnt > 0u) {
+                dense_bits = which;
+                fprintf(stderr, "[qwen4] BE_QWEN4_DENSE_BITS=%u: changed %u BF16 dense matrices to %u bits (saved %.1f MiB)\n",
+                        q4_dense_bits(), packed_cnt, q4_dense_bits(), (static_cast<double>(before) - static_cast<double>(tot_bytes)) / (1024.0 * 1024.0));
             }
         }
         shared_inter_loc = 0u;
@@ -6743,7 +7604,7 @@ struct Qwen4Runtime {
                         }
                     }
                 }
-                if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL) {
+                if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL && !expert_cache.active()) { /* experts need that memory more */
                     const uint64_t avail_b = gpu_avail_bytes();
                     bool auto_pin = be_engram_should_auto_pin_vram(ple_table_bytes, avail_b);
                     if (e->roce && ws > 1u) {
@@ -7471,6 +8332,10 @@ struct Qwen4Runtime {
                 }
             }
         }
+        if (expert_cache.active()) {
+            if (!expert_cache.start_in_ram(e->stream)) return false; /* fill_expert_cache() comes last */
+            tot_bytes += cached_expert_bytes;
+        }
         /* Wave 28D: Strata NVMe Expert Streaming probe (`BE_STRATA_OFFLOAD` / `BE_EXPERT_OFFLOAD_SSD`) */
         {
             const char* st_env = std::getenv("BE_STRATA_OFFLOAD");
@@ -7725,6 +8590,7 @@ struct Qwen4Runtime {
         using namespace bloodengine::spark::qwen4;
         if (!loaded || !e || M == 0u) return false;
         if (d_start_pos == nullptr && idx_rewind_blocked(start_pos)) return false;
+        if (expert_cache.active() && !expert_cache.tick(M, e->stream)) return false;
         // The trunk and MTP graphs both capture scratch addresses. MoE buffers
         // can grow even within the same rounded-up trunk allocation.
         if (q4_graph_prealloc_done && M > graph_scratch_rows) {
@@ -8764,6 +9630,32 @@ struct Qwen4Runtime {
         return true;
     }
 
+    /* After everything else is on the card, so that the cache gets what is really left. */
+    bool fill_expert_cache(be_engine* e) {
+        auto mib = [](const char* name, size_t def) -> size_t {
+            const char* v = std::getenv(name);
+            return ((v && v[0]) ? static_cast<size_t>(strtoull(v, nullptr, 10)) : def) << 20;
+        };
+        /* A prompt of the longest step makes every buffer that later ones need. Without this the first long prompt
+         * would ask for them when the cache has already taken the card. */
+        const uint32_t rows = std::min<uint32_t>(e->max_m, max_seq);
+        std::vector<int32_t> ids(rows);
+        for (uint32_t i = 0u; i < rows; ++i) ids[i] = static_cast<int32_t>(i % std::max<uint32_t>(V, 1u));
+        const bool ran = cudaMemcpyAsync(e->d_tok_in, ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) == cudaSuccess &&
+                         forward_rows(e, e->d_tok_in, ids.data(), rows, 0u, nullptr, false);
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess || !ran) {
+            fprintf(stderr, "[qwen4] not enough card memory to read %u words of a prompt at once; try BE_PREFILL_CHUNK=%u\n", rows, std::max(rows / 2u, 256u));
+            return false;
+        }
+        reset_state(e);
+        if (!expert_cache.build_pool(mib("BE_EXPERT_RESERVE_MB", 1024u), mib("BE_EXPERT_VRAM_MB", 0u), e->stream)) return false;
+        fprintf(stderr, "[qwen4] experts: %.1f GB in pinned RAM, %u also in card memory\n",
+                static_cast<double>(expert_cache.host_bytes()) / 1e9, expert_cache.resident());
+        /* The times measured before had every expert in RAM. */
+        if (spec_prewarm_done) { spec_prewarm_done = false; (void)prewarm_specdec(e); }
+        return true;
+    }
+
     /* Zero-Ramp Load-Time SpecDec Prewarm (`BE_SPEC_PREWARM`, default ON):
      *   - Captures `bb_graphs` across [1, 2, 4, 6, 8] verify widths + `mtp_graphs` using
      *     zero persistent KV allocation, seeds `spec_ctrl` CostPrior, and resets state cleanly! */
@@ -8882,8 +9774,12 @@ struct Qwen4Runtime {
             std::swap(d_inj_cur, d_inj_alt_p);
 
             if (!L.is_qsa) {
-                run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, M, true);
-                run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, M, true);
+                if (L.gdn_qkv_split) {
+                    run_gdn_sharded_qkvz(e, L, d_x_blk, M);
+                } else {
+                    run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, M, true);
+                    run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, M, true);
+                }
                 if (L.gdn_ba_fused) {
                     run_linear_safe(e, L.gdn_ba, d_x_blk, d_gdn_ba_tmp, M, true);
                     launch_q4_split_gguf_ba(d_gdn_ba_tmp, d_gdn_b, d_gdn_a, M, gdn_hv, e->stream);
@@ -8903,7 +9799,7 @@ struct Qwen4Runtime {
                 e->cur_launches++;
                 ++gdn_idx;
                 qwen4_rt_detail::q4_invalidate_fp8_x(e);
-                run_linear_safe(e, L.gdn_out, d_bank3, d_o_buf, M, true);
+                if (!run_gdn_out_proj(e, L, M, "q4_tree_gdn_o")) return false;
             } else {
                 float* q_dst = L.fused_q_gate ? d_bank0 : d_bank1;
                 run_linear_safe(e, L.q_proj, d_x_blk, q_dst,   M, true);
@@ -9043,13 +9939,15 @@ struct Qwen4Runtime {
                     e->cur_launches++;
                 }
                 uint32_t gml = 0u;
-                bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                    L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+                const ReadyExperts rx = ready_experts(e, L, M);
+                if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                    rx.gate, rx.up, rx.down,
                     d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                     e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                     M, top_k, ep_start, ep_end,
-                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
                 e->cur_launches += gml;
+                if (!rx.counted) count_experts(e, L, M);
             } else {
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
                 const size_t need_x  = static_cast<size_t>(M) * H;
@@ -10631,8 +11529,12 @@ struct Qwen4Runtime {
             std::swap(d_inj_cur, d_inj_alt_p);
 
             if (!L.is_qsa) {
-                run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, B, true);
-                run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, B, true);
+                if (L.gdn_qkv_split) {
+                    run_gdn_sharded_qkvz(e, L, d_x_blk, B);
+                } else {
+                    run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, B, true);
+                    run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, B, true);
+                }
                 if (L.gdn_ba_fused) {
                     run_linear_safe(e, L.gdn_ba, d_x_blk, d_gdn_ba_tmp, B, true);
                     launch_q4_split_gguf_ba(d_gdn_ba_tmp, d_gdn_b, d_gdn_a, B, gdn_hv, e->stream);
@@ -10665,7 +11567,7 @@ struct Qwen4Runtime {
                 e->cur_launches++;
                 ++gdn_idx;
                 qwen4_rt_detail::q4_invalidate_fp8_x(e);
-                run_linear_safe(e, L.gdn_out, d_bank3, d_o_buf, B, true);
+                if (!run_gdn_out_proj(e, L, B, "q4_batch_gdn_o")) return false;
             } else {
                 float* q_dst = L.fused_q_gate ? d_bank0 : d_bank1;
                 run_linear_safe(e, L.q_proj, d_x_blk, q_dst,   B, true);
@@ -10759,13 +11661,15 @@ struct Qwen4Runtime {
                               k_q4_wide_csr_route_batch_pdl,
                               e->d_moe_grp_ids, batch_state.d_csr_offsets, batch_state.d_csr_pairs, B, top_k, E);
                 uint32_t gml = 0u;
-                bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                    L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+                const ReadyExperts rx = ready_experts(e, L, B);
+                if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                    rx.gate, rx.up, rx.down,
                     d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                     e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                     B, top_k, ep_start, ep_end,
-                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
                 e->cur_launches += gml + 2u;
+                if (!rx.counted) count_experts(e, L, B);
             }
             if (L.has_shared_expert && (L.shared_is_sharded || e->opts.tp_rank == 0u)) {
                 run_linear_safe(e, L.shared_gate, d_x_blk, d_bank0, B, false);
@@ -10813,6 +11717,7 @@ struct Qwen4Runtime {
         specdec_tpos_ws.destroy();
         free_gdn_presnap_replay();
         batch_state.free_gpu();
+        expert_cache.close();
         strata_pool.close();
         strata_enabled = false;
         if (d_strata_slot_map) { cudaFree(d_strata_slot_map); d_strata_slot_map = nullptr; }

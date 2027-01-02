@@ -541,6 +541,33 @@ priv fn run_selftest() -> u8 needs {
     0u8
 }
 
+/// Why one GGUF file (or one part of a split model) isn't all there, or `.None`.
+priv fn gguf_part_problem(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .Some("Missing part '${path}'")
+    }
+    let extent = bloodengine.formats.read_gguf_file_extent(path) catch {
+        bloodengine.formats.FormatError.TruncatedHeader => {
+            return .Some("Incomplete file '${path}': it stops before the end of its tensor list. Download it again.")
+        },
+        bloodengine.formats.FormatError.InvalidMagic => {
+            return .Some("'${path}' isn't a GGUF v2 or v3 file")
+        },
+        bloodengine.formats.FormatError.InvalidJson { msg } => {
+            return .Some("Failed to parse GGUF metadata in '${path}': ${msg}")
+        },
+        bloodengine.formats.FormatError.InvalidTensorOffset { name } => {
+            return .Some("Failed to parse GGUF tensor list in '${path}': invalid size or offset for ${name}")
+        },
+        err => { return .Some("I/O error reading GGUF file '${path}': ${err}") },
+    }
+    let .Some(needed) = extent.needed else { return .None }
+    if extent.actual >= needed {
+        return .None
+    }
+    .Some("Incomplete file '${path}': ${needed - extent.actual} bytes are missing (it has ${extent.actual}, its last tensor ends at ${needed}). Download it again.")
+}
+
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
         let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
@@ -586,7 +613,14 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
             },
         }
         write_line("GGUF v${g.version}: ${g.tensor_count} tensors, ${g.kv_count} metadata KVs")?
-        return 0u8
+        let bad = false
+        for part in bloodengine.formats.gguf_split_part_paths(path) {
+            if gguf_part_problem(part) is .Some(problem) {
+                write_line(problem)?
+                bad = true
+            }
+        }
+        return if bad { 1u8 } else { 0u8 }
     }
     let st = bloodengine.formats.read_safetensors_file(path) catch {
         bloodengine.formats.FormatError.TruncatedHeader => {
@@ -613,6 +647,22 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let schemes = bloodengine.formats.detect_module_schemes(st.tensors)
     write_line("Safetensors '${path}': ${st.tensors.len()} tensors, ${schemes.len()} modules, total=${gib_text(st.total_tensor_bytes)}, unaligned_u32=${st.unaligned_u32_count}")?
     0u8
+}
+
+/// `inspect` and `plan`: `--help` and `-h` print the usage, any other argument is a file path.
+priv fn run_inspect_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = args[0]
+    let usage = "usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>"
+    if args.len() < 2 {
+        write_line(usage)?
+        return 2u8
+    }
+    if args[1] == "--help" || args[1] == "-h" {
+        write_line(usage)?
+        write_line("Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
+        return 0u8
+    }
+    run_inspect(args[1])?
 }
 
 priv fn parse_csv_i32(csv: str) -> Vec<i32> {
@@ -722,6 +772,14 @@ priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
         "0" | "off" | "false" | "no" => false,
         "1" | "on" | "true" | "yes" => true,
         _ => fallback,
+    }
+}
+
+/// Whether `BE_EMULATE_NO_NAX` is on, by the same rules as `be_metal_env_truthy` in the Metal engine.
+priv fn no_nax_env_on(raw: str) -> bool {
+    match raw {
+        "" | "0" | "false" | "FALSE" | "no" | "NO" => false,
+        _ => true,
     }
 }
 
@@ -1345,6 +1403,10 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             return .Err("missing required --model <path>")
         }
     }
+    // The Metal engine also reads this variable itself, so the printed settings have to count it.
+    if no_nax_env_on(std.sys.Env.var("BE_EMULATE_NO_NAX") ?? "") {
+        cfg.emulate_no_nax = true
+    }
     .Ok(cfg)
 }
 
@@ -1354,7 +1416,19 @@ const CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2: u32 = 256u32
 
 /// Format resolved cross-backend CLI settings for logging or diagnostics.
 pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
-    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead},la_depth=${cfg.expert_lookahead_depth}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB,ssd_async=${cfg.ssd_async}) engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
+    format_run_config_summary_with_spec(cfg, cfg.spec)
+}
+
+pub fn format_run_config_summary_for_engine(cfg: CliRunConfig, engine_label: str) -> str {
+    let metal_runs_off = engine_label == "Metal V2"
+        && cfg.draft_dir.is_empty()
+        && build_metal_runtime_config(cfg).spec_mode == bloodengine.metal.BE_SPEC_MODE_AUTO
+    let spec = if metal_runs_off { "${cfg.spec}->off" } else { cfg.spec.clone() }
+    format_run_config_summary_with_spec(cfg, spec)
+}
+
+priv fn format_run_config_summary_with_spec(cfg: CliRunConfig, spec: str) -> str {
+    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead},la_depth=${cfg.expert_lookahead_depth}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB,ssd_async=${cfg.ssd_async}) engram=${cfg.engram} ple=${cfg.ple} spec=${spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
 }
 
 /// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
@@ -1804,7 +1878,7 @@ priv fn run_metal_v2_generate(
     handle.destroy()
     let nap_tok = bloodengine.metal.release_live_app_nap_lease(move nap)
 
-    write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary(cfg)}")?
+    write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary_for_engine(cfg, label)}")?
     write_line("BLOOD_METAL_V2_TELEMETRY backend=${label} app_nap_token=${nap_tok} phys_footprint_bytes=${fp_bytes} kv_bytes=${last_kv_bytes} ttft_us=${pf_stats.ttft_or_step_us} decode_us=${total_decode_us} specdec_accepted=${total_spec_acc} generated=${out_toks.len()} reset_ok=${reset_ok}")?
     let tok_line = "TOKENS="
     let ti: u64 = 0u64
@@ -3851,7 +3925,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
                 if cfg.tp > 1u32 && cfg.rank > 0u32 {
-                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary(cfg)} phys_footprint=${fp})")
+                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary_for_engine(cfg, label)} phys_footprint=${fp})")
                     if worker_banner is .Err(io_err) {
                         handle.destroy()
                         let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
@@ -3881,7 +3955,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                     state.set_max_context(served_ctx)
                 }
                 state.last_phys_footprint_bytes = fp
-                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
+                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary_for_engine(cfg, label)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
                 if banner_res is .Err(io_err) {
                     handle.destroy()
                     let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
@@ -3945,6 +4019,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  bloodengine run --model <path> [flags]    Run native end-to-end GPU inference (standardized docs/CLI-FLAGS.md)")?
     write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
     write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
+    write_line("  bloodengine --version                     Print the release this program was built as")?
     write_line("")?
     write_line("Standardized Runtime Flags (Shared Across Metal, CUDA Spark, and CUDA Blackwell):")?
     write_line("  --model <path>                  Model directory or .gguf file")?
@@ -4018,15 +4093,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "selftest" => run_selftest()?,
             "serve" => run_serve_command(args)?,
             "run" => run_native_generate(args)?,
-            "inspect" | "plan" => {
-                if args.len() < 2 {
-                    write_line("usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>")?
-                    return 2u8
-                }
-                run_inspect(args[1])?
-            },
+            "inspect" | "plan" => run_inspect_command(args)?,
             "-h" | "--help" | "help" => {
                 print_help()?
+                0u8
+            },
+            "-V" | "--version" | "version" => {
+                write_line(format_version_line(BLOODENGINE_VERSION))?
                 0u8
             },
             _ => {

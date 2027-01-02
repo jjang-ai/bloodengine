@@ -2137,6 +2137,85 @@ kernel void be_m_fpi_fp8_verify16(
     FPI_V16_EMIT_ROW(row, m0, m_cnt, p.N, p.p2 != 0u, bias, 1.0f);
 }
 
+/* 1B-4b. FP8 E4M3 / E5M2 / MXFP8 Lean M<=8 Verify8 (128T 4 rows/TG, aligned float4, 0-ULP bit-exact!) */
+kernel void be_m_fpi_fp8_verify8(
+    device const uint8_t *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant FpiDenseP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m0 = tgid.y * 8u;
+    if (m0 >= p.M || row >= p.N) return;
+    uint mn = min(8u, p.M - m0);
+    const bool is_mx = (FC_FPI_MODE == 2u);
+    const bool is_e5m2 = (FC_FPI_MODE == 1u);
+    const uint bn = is_mx ? 1u : max(1u, p.p0);
+    const uint bk = is_mx ? 32u : ((p.p1 > 0u) ? p.p1 : p.K);
+    const bool bk_p2 = ((bk & (bk - 1u)) == 0u);
+    const uint bk_sh = bk_p2 ? ctz(bk) : 0u;
+    const uint gpr = (p.K + bk - 1u) / bk;
+    const uint k16 = p.K >> 4u;
+    device const uint4 *w16 = (device const uint4 *)(w + ulong(row) * p.K);
+    device const float *sf = !is_mx ? (((device const float *)s) + ulong(row / bn) * gpr) : nullptr;
+    device const uint8_t *sm = is_mx ? (s + ulong(row) * gpr) : nullptr;
+    device const float4 *x0 = (device const float4 *)(x + ulong(m0 + 0u) * p.K);
+    device const float4 *x1 = (mn > 1u) ? (device const float4 *)(x + ulong(m0 + 1u) * p.K) : x0;
+    device const float4 *x2 = (mn > 2u) ? (device const float4 *)(x + ulong(m0 + 2u) * p.K) : x0;
+    device const float4 *x3 = (mn > 3u) ? (device const float4 *)(x + ulong(m0 + 3u) * p.K) : x0;
+    device const float4 *x4 = (mn > 4u) ? (device const float4 *)(x + ulong(m0 + 4u) * p.K) : x0;
+    device const float4 *x5 = (mn > 5u) ? (device const float4 *)(x + ulong(m0 + 5u) * p.K) : x0;
+    device const float4 *x6 = (mn > 6u) ? (device const float4 *)(x + ulong(m0 + 6u) * p.K) : x0;
+    device const float4 *x7 = (mn > 7u) ? (device const float4 *)(x + ulong(m0 + 7u) * p.K) : x0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    #define FPI_V8_FP8(XP, ACC) do { \
+        float _d = (dot(wv0, (XP)[i4 + 0u]) + dot(wv1, (XP)[i4 + 1u])) + (dot(wv2, (XP)[i4 + 2u]) + dot(wv3, (XP)[i4 + 3u])); \
+        (ACC) = fma(_d, sc, (ACC)); \
+    } while (0)
+
+    for (uint i = lane; i < k16; i += 32u) {
+        uint c = i << 4u, i4 = i << 2u;
+        uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+        uint4 q = w16[i];
+        float sc = is_mx ? fpi_ue8m0_ns(sm[g]) : sf[g];
+        float4 wv0 = fpi_fp8_dec4_ns(q.x, is_e5m2), wv1 = fpi_fp8_dec4_ns(q.y, is_e5m2);
+        float4 wv2 = fpi_fp8_dec4_ns(q.z, is_e5m2), wv3 = fpi_fp8_dec4_ns(q.w, is_e5m2);
+        FPI_V8_FP8(x0, a0);
+        if (mn > 1u) FPI_V8_FP8(x1, a1);
+        if (mn > 2u) FPI_V8_FP8(x2, a2);
+        if (mn > 3u) FPI_V8_FP8(x3, a3);
+        if (mn > 4u) FPI_V8_FP8(x4, a4);
+        if (mn > 5u) FPI_V8_FP8(x5, a5);
+        if (mn > 6u) FPI_V8_FP8(x6, a6);
+        if (mn > 7u) FPI_V8_FP8(x7, a7);
+    }
+    #undef FPI_V8_FP8
+    float bv = (p.p2 != 0u) ? bias[row] : 0.0f;
+    a0 = simd_sum(a0);
+    if (mn > 1u) a1 = simd_sum(a1);
+    if (mn > 2u) a2 = simd_sum(a2);
+    if (mn > 3u) a3 = simd_sum(a3);
+    if (mn > 4u) a4 = simd_sum(a4);
+    if (mn > 5u) a5 = simd_sum(a5);
+    if (mn > 6u) a6 = simd_sum(a6);
+    if (mn > 7u) a7 = simd_sum(a7);
+    if (lane == 0u) {
+        y[ulong(m0 + 0u) * p.N + row] = a0 + bv;
+        if (mn > 1u) y[ulong(m0 + 1u) * p.N + row] = a1 + bv;
+        if (mn > 2u) y[ulong(m0 + 2u) * p.N + row] = a2 + bv;
+        if (mn > 3u) y[ulong(m0 + 3u) * p.N + row] = a3 + bv;
+        if (mn > 4u) y[ulong(m0 + 4u) * p.N + row] = a4 + bv;
+        if (mn > 5u) y[ulong(m0 + 5u) * p.N + row] = a5 + bv;
+        if (mn > 6u) y[ulong(m0 + 6u) * p.N + row] = a6 + bv;
+        if (mn > 7u) y[ulong(m0 + 7u) * p.N + row] = a7 + bv;
+    }
+}
+
 /* 1B-5. MXFP4 / NVFP4 BM=16 Verify16 (256T 8 rows/TG, 0 B TG SRAM GOLD, 0 barriers, L1-cached x, 0-ULP M=1..16!) */
 kernel void be_m_fpi_fp4_verify16(
     device const uint *w [[buffer(0)]],
@@ -5560,6 +5639,7 @@ struct BeMetalFpIntEngine {
     id<MTLComputePipelineState> p_gemv_fp8_sk4[3] = {nil};
     id<MTLComputePipelineState> p_v16_fp8[3] = {nil};
     id<MTLComputePipelineState> p_v16_fp4[2] = {nil};
+    id<MTLComputePipelineState> p_v8_fp8[3] = {nil};
     id<MTLComputePipelineState> p_gemv_int8[2] = {nil};
     id<MTLComputePipelineState> p_v16_int8[2] = {nil};
     id<MTLComputePipelineState> p_gemv_int4_nf4[2] = {nil};
@@ -5809,6 +5889,7 @@ struct BeMetalFpIntEngine {
             p_gemv_fp8[m]       = mk_fc(lib_base_, "be_m_fpi_fp8_gemv_fast", m);
             p_gemv_fp8_sk4[m]   = mk_fc(lib_base_, "be_m_fpi_fp8_gemv_sk4", m);
             p_v16_fp8[m]        = mk_fc(lib_base_, "be_m_fpi_fp8_verify16", m);
+            p_v8_fp8[m]         = mk_fc(lib_base_, "be_m_fpi_fp8_verify8", m);
         }
         const uint32_t aff_bits[6] = { 2u, 3u, 4u, 5u, 6u, 8u };
         for (uint32_t i = 0u; i < 6u; ++i) {
@@ -5912,7 +5993,7 @@ struct BeMetalFpIntEngine {
         float global_mult, bool is_fp8_e5m2,
         id<MTLBuffer> w_buf, id<MTLBuffer> s_buf, id<MTLBuffer> b_buf, id<MTLBuffer> bias_buf,
         id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
-        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, bool allow_x_cache = false, NSUInteger w_off = 0u)
+        uint32_t M, bool strict_m1_parity, bool allow_row_i8, bool *bias_done_out, bool allow_x_cache = false, NSUInteger w_off = 0u, bool fp8_sk4_narrow = false)
     {
         if (!enc || !w_buf || !x || !y || M == 0u || N == 0u || K == 0u) return false;
         auto bar = [&]() { if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
@@ -5926,7 +6007,7 @@ struct BeMetalFpIntEngine {
         /* 1. Native BF16 (kind==2) & Native FP16 (kind==3): ZERO copy/dequant! */
         if (kind == 2u || kind == 3u) {
             const uint32_t fm = (kind == 3u) ? 1u : 0u;
-            if (M == 1u && p_gemv_fp[fm]) {
+            if (M == 1u && !strict_m1_parity && p_gemv_fp[fm]) {
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp[fm]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
@@ -5942,6 +6023,8 @@ struct BeMetalFpIntEngine {
                 if (pv) {
                     uint32_t sh[2] = { M, K };
                     uint64_t tot4 = ((uint64_t)M * (uint64_t)K) >> 2u;
+                    bar();
+                    xfp_src_buf_ = nil; xfp_enc_ = nil;
                     [enc setComputePipelineState:p_nax_cast_x_fp[fm]];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                     [enc setBytes:sh length:sizeof(sh) atIndex:2];
@@ -5957,7 +6040,7 @@ struct BeMetalFpIntEngine {
                     return true;
                 }
             }
-            if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_fp[fm]) {
+            if ((M >= 2u ? (M <= 16u || (strict_m1_parity && M <= 32u)) : strict_m1_parity) && p_v16_fp[fm]) {
                 BeFpiDenseP dp = { M, N, K, fm, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_fp[fm]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
@@ -5972,6 +6055,8 @@ struct BeMetalFpIntEngine {
                 if (M >= 32u && pl128 && p_nax_cast_x_fp[fm] && ensure_xfp_scratch(M, K)) {
                     uint32_t sh[2] = { M, K };
                     uint64_t tot4 = ((uint64_t)M * (uint64_t)K) >> 2u;
+                    bar();
+                    xfp_src_buf_ = nil; xfp_enc_ = nil;
                     [enc setComputePipelineState:p_nax_cast_x_fp[fm]];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                     [enc setBytes:sh length:sizeof(sh) atIndex:2];
@@ -6026,7 +6111,7 @@ struct BeMetalFpIntEngine {
 
         /* 2. Direct signed INT8 (kind==27: raw int8_t + per-row F32 scale) */
         if (kind == 27u && s_buf != nil) {
-            if (M == 1u && ((K & 15u) == 0u) && p_gemv_int8[0]) {
+            if (M == 1u && !strict_m1_parity && ((K & 15u) == 0u) && p_gemv_int8[0]) {
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_int8[0]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6040,6 +6125,7 @@ struct BeMetalFpIntEngine {
             if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 63u) == 0u) &&
                 p_nax_int8_dir_v16 && p_nax_quant_row_kl && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 1u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_row_kl];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6057,7 +6143,7 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && ((K & 15u) == 0u) && p_v16_int8[0]) {
+            if ((M >= 2u ? (M <= 16u || (strict_m1_parity && M <= 32u)) : strict_m1_parity) && ((K & 15u) == 0u) && p_v16_int8[0]) {
                 BeFpiDenseP dp = { M, N, K, 0u, 0u, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_int8[0]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6070,6 +6156,7 @@ struct BeMetalFpIntEngine {
             }
             if (M >= 17u && !strict_m1_parity && has_m5_nax && ((K & 63u) == 0u) && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 1u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_row_kl];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6109,7 +6196,8 @@ struct BeMetalFpIntEngine {
             const uint32_t smode = (kind == 22u) ? 2u : (is_fp8_e5m2 ? 1u : 0u);
             const uint32_t bn = (kind == 22u) ? 1u : (bits & 0x7FFFFFFFu);
             const uint32_t bk = (kind == 22u) ? 32u : ((gs > 0u) ? gs : K);
-            if (M == 1u && !strict_m1_parity && N < 8192u && K >= 1024u && ((K & 15u) == 0u) && p_gemv_fp8_sk4[smode]) {
+            const uint32_t sk4_n_cap = fp8_sk4_narrow ? 1025u : 8192u;
+            if (M == 1u && !strict_m1_parity && N < sk4_n_cap && K >= 1024u && ((K & 15u) == 0u) && p_gemv_fp8_sk4[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp8_sk4[smode]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6119,7 +6207,7 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M == 1u && p_gemv_fp8[smode]) {
+            if (M == 1u && (!strict_m1_parity || (K & 15u) != 0u || !p_v8_fp8[smode]) && p_gemv_fp8[smode]) {
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_fp8[smode]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6129,9 +6217,10 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u) &&
+            if (false && M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u) &&
                 p_nax_quant_g32 && p_nax_sf_v16[smode] && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 0u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_g32];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
@@ -6144,6 +6233,16 @@ struct BeMetalFpIntEngine {
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
                 [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (bias_done_out) *bias_done_out = true;
+                return true;
+            }
+            if (M >= 1u && (M <= 16u || (strict_m1_parity && M <= 32u)) && (K & 15u) == 0u && p_v8_fp8[smode]) {
+                BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
+                [enc setComputePipelineState:p_v8_fp8[smode]];
+                [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
+                [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:bi_use offset:0 atIndex:3];
+                [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
@@ -6245,6 +6344,7 @@ struct BeMetalFpIntEngine {
                 }
                 if (allow_fullk && p_nax_sf_fullk_64[smode] && ensure_quant_scratch(M, K)) {
                     BeFpiQuantP qp = { M, K, 1u, 0u };
+                    bar();
                     [enc setComputePipelineState:p_nax_quant_row_kl];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6308,8 +6408,9 @@ struct BeMetalFpIntEngine {
         if (kind == 17u && s_buf != nil && ((K & 31u) == 0u)) {
             const uint32_t is_nv = (bits != 0u) ? 1u : 0u;
             const uint32_t smode = 3u + is_nv; /* 3=MXFP4, 4=NVFP4 */
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[smode] && ensure_quant_scratch(M, K)) {
+            if (false && M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[smode] && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 0u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_g32];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
@@ -6338,6 +6439,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && has_m5_nax) {
                 if (allow_fullk && p_nax_sf_fullk_64[smode] && ensure_quant_scratch(M, K)) {
                     BeFpiQuantP qp = { M, K, 1u, 0u };
+                    bar();
                     [enc setComputePipelineState:p_nax_quant_row_kl];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6386,7 +6488,7 @@ struct BeMetalFpIntEngine {
         /* 5. NF4 (kind==18: bitsandbytes packed U32 + BF16 absmax + float[16] quant_map) */
         if (kind == 18u && s_buf != nil && b_buf != nil && gs >= 16u && ((gs & (gs - 1u)) == 0u) && ((K & 31u) == 0u)) {
             const uint32_t gsh = ctz32(gs);
-            if (M == 1u && p_gemv_int4_nf4[1]) {
+            if (M == 1u && !strict_m1_parity && p_gemv_int4_nf4[1]) {
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_gemv_int4_nf4[1]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6397,8 +6499,9 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[5] && ensure_quant_scratch(M, K)) {
+            if (M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[5] && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 0u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_g32];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
@@ -6414,7 +6517,7 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u)) && p_v16_int4_nf4[1]) {
+            if ((M >= 2u ? (M <= 16u || (strict_m1_parity && M <= 32u)) : strict_m1_parity) && p_v16_int4_nf4[1]) {
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_v16_int4_nf4[1]];
                 [enc setBuffer:w_buf offset:w_off atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
@@ -6428,6 +6531,7 @@ struct BeMetalFpIntEngine {
             if (M >= 17u && !strict_m1_parity && has_m5_nax) {
                 if (allow_fullk && p_nax_sf_fullk_64[5] && ensure_quant_scratch(M, K)) {
                     BeFpiQuantP qp = { M, K, 1u, 0u };
+                    bar();
                     [enc setComputePipelineState:p_nax_quant_row_kl];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6502,7 +6606,7 @@ struct BeMetalFpIntEngine {
             const uint32_t imode = (bits == 8u) ? 1u : 0u;
             const uint32_t gsh = 7u;
             (void)wpr;
-            if (M == 1u) {
+            if (M == 1u && !strict_m1_parity) {
                 id<MTLComputePipelineState> pl = (imode == 1u) ? p_gemv_int8[1] : p_gemv_int4_nf4[0];
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
@@ -6516,8 +6620,9 @@ struct BeMetalFpIntEngine {
                     return true;
                 }
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[6u + imode] && ensure_quant_scratch(M, K)) {
+            if (M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[6u + imode] && ensure_quant_scratch(M, K)) {
                 BeFpiQuantP qp = { M, K, 0u, 0u };
+                bar();
                 [enc setComputePipelineState:p_nax_quant_g32];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                 [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
@@ -6533,7 +6638,7 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && (M <= 16u || (strict_m1_parity && M <= 32u))) {
+            if (M >= 2u ? (M <= 16u || (strict_m1_parity && M <= 32u)) : strict_m1_parity) {
                 id<MTLComputePipelineState> pl = (imode == 1u) ? p_v16_int8[1] : p_v16_int4_nf4[0];
                 if (pl) {
                     BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
@@ -6551,6 +6656,7 @@ struct BeMetalFpIntEngine {
                 const uint32_t fk_mode = 6u + imode; /* 6=INT4_G, 7=INT8_G */
                 if (allow_fullk && p_nax_sf_fullk_64[fk_mode]) {
                     BeFpiQuantP qp = { M, K, 1u, 0u };
+                    bar();
                     [enc setComputePipelineState:p_nax_quant_row_kl];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                     [enc setBuffer:b_xsc_ offset:0 atIndex:2]; [enc setBuffer:b_ocol_ offset:0 atIndex:3];
@@ -6573,6 +6679,7 @@ struct BeMetalFpIntEngine {
                 }
                 if (p_nax_quant_g64 && p_nax_int_grp_64[imode]) {
                     BeFpiQuantP qp = { M, K, 0u, 0u };
+                    bar();
                     [enc setComputePipelineState:p_nax_quant_g64];
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
                     [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
