@@ -4449,6 +4449,18 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
         assert std.text.from_utf8_lossy(r_tpl_g4.body).contains(want)
     }
 
+    // A question that quotes the tag doesn't open a thought, so the answer is kept.
+    for quoted in ["<|channel>thought", "\u{2B55}thought\n"] {
+        let asked = "<bos><|turn>user\nWhat does ${quoted} mean?<turn|>\n<|turn>model\n"
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, asked)
+        assert prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n")
+        assert !prompt_has_implicit_think_open(.Gemma4Thought, "${asked}<|channel>thought\n<channel|>")
+        for off in [(ReasoningEffort.None, ThinkingMode.Disabled), (ReasoningEffort.Medium, ThinkingMode.Enabled)] {
+            let said = run_reasoning_1byte(.Gemma4Thought, off.0, off.1, asked, [], "It starts a thought.")
+            assert said.0.is_empty() && said.1 == "It starts a thought."
+        }
+    }
+
     // Live mock-engine proof: with `enable_thinking: false` + small `max_tokens: 20` on MiniCPM-o-5.5,
     // prompt ends with `<think>\n\n</think>\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
     let saw_prefill_no_think = false
