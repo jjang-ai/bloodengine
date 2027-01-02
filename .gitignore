@@ -24,6 +24,7 @@ __pycache__/
 # CMake / CUDA build directories
 native/cuda/build/
 native/vulkan/build/
+native/hexagon/build/
 CMakeCache.txt
 CMakeFiles/
 
