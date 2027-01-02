@@ -1,8 +1,14 @@
 # BloodEngine Roadmap
 
-What is left to build, most important first. Checked against `main` at `f2bc747` on 2 January 2027.
+What is left to build, most important first. Checked against `main` at `8377400` on 2 January 2027.
 
-**Want to help? Look up your computer in [Find your machine](#find-your-machine).** It says what runs on it today and what to type.
+**New here?** You don't need to write code to help.
+
+1. Look up your computer in [Find your machine](#find-your-machine). It says what runs on it today and which steps to follow.
+2. Run [All machines](#all-machines-get-the-code) first, then the steps for your card or system.
+3. Post what happened [as an issue](#what-to-send-back), also if it failed. That needs a free GitHub account. You don't have to ask first.
+
+Want to write code? Go to [Take a job](#take-a-job), and open an issue before you start.
 
 **Status:** `open` = free to take · `part` = some of it is in `main`, the line says what is missing · `busy` = someone is on it, ask in an issue before you start.
 **Needs:** `any` = any computer, no GPU · `mac` = Apple Silicon · `spark` = DGX Spark · `bw` = RTX 50, RTX PRO or other Blackwell card · `vk` = AMD, Intel or older NVIDIA card with a Vulkan driver.
@@ -21,20 +27,20 @@ What that means in practice:
 |---|---|---|
 | **Works on every machine** | Mac, DGX Spark and RTX 50 answer chats. AMD and older NVIDIA cards run their first small models through Vulkan. | Vulkan on Intel, with GGUF files and at speed; installing without a compiler, Windows, tests with the apps people use (`A1` to `A5`, `V3` to `V9`, `X3`) |
 | **Runs the models and files people have** | Safetensors and GGUF with many quantized formats. Chat, pictures, video, speech in and out, embeddings. Not every kind runs on every device. | Testing real files, pictures in chat on Spark, adapters, voice chat (`T9`, `M7`, `V4`, `X1`, `X8`) |
-| **Top speed, without worse answers** | The big open models Qwen4, DeepSeek V4.1, Hy4.1 and Ling 3.3 have their own code for Mac and DGX Spark. | More speed, the largest models in full, a check that answers stay as good (`M1` to `M6`, `T5`) |
+| **Top speed, without worse answers** | The big open models Qwen4, DeepSeek V4.1, Hy4.1 and Ling 3.3 have their own code for Mac and DGX Spark. | More speed, the largest models in full, a check that answers stay as good (`M1` to `M6`, `M9`, `T5`) |
 | **Fast with several users at once** | Many models share the work between chats. Most of the large hybrid ones still answer one chat at a time on DGX Spark. | Shared steps and saved prompts for all of them (`M2`, `M3`, `T8`) |
 
 After that: one model over more machines (Priority 5) and ideas nobody has started (Priority 6).
 
 ## Take a job
 
-1. Pick a line and open an issue with its number (for example `V3`), so two people don't do the same work. Bigger jobs: agree on the shape there first.
+1. Testing: just run the steps and post the result. Code: first look through the [open issues](https://github.com/jjang-ai/bloodengine/issues) for the job's number (for example `T4`). If nobody has it, open an issue with that number, so two people don't do the same work. Bigger jobs: agree on the shape there first.
 2. Work on your own fork, one job per pull request. The rules and the checks to run are in [`AGENTS.md`](../AGENTS.md).
 3. Fixes come with a test that fails without them. Speed changes come with before and after figures from the same machine and prompt, median of 3 or more.
 4. Testing counts as much as code. A report with hardware, model, exact command and full output is a finished job.
 5. Keep this file true: a pull request that finishes a line also moves it to [Done](#done).
 
-**First jobs, no GPU code:** `A1` `A2` `A4` `T1` `T2` `T9` `V9` `D1` `D3`
+**First jobs, no GPU code:** `A1` `A2` `A4` `T1` `T9` `V9` `D1` `D3`
 
 ---
 
@@ -58,7 +64,8 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 | AMD RX 6000, 7000, 9000, Radeon 600M to 800M, Strix Halo (Radeon 8050S, 8060S), BC-250 | First small models, through Vulkan | The same: `V3`, `V9`, and `V6` on Linux | `V4` `V5` `V7` `X10` |
 | Intel Arc, cards or built-in | Should, through Vulkan, nobody has reported it yet | The same: `V3`, `V9`. The first Intel report is worth a lot | `V5` |
 | AMD Instinct, such as the MI210 | No | `V9` first: the driver file shows whether Vulkan works on it | `X10` |
-| GTX 10, RX 400, 500 and 5000, RX 640, older Quadro and Intel graphics | No, and not promised | `V9` helps to decide where support starts. `V3` is worth a try if the driver has Vulkan 1.1 | |
+| GTX 10, Tesla P100, RX 400, 500 and 5000, RX 640, older Quadro and Intel graphics | No, and not promised | `V9` helps to decide where support starts. `V3` is worth a try if the driver has Vulkan 1.1. Nobody has reported a P100 | |
+| Android phone | First small model, through Vulkan, on one Galaxy S23 Ultra ([242](https://github.com/jjang-ai/bloodengine/issues/242)) | `V3` in Termux, `V9`. The program itself still needs a small fix there | |
 | PC or server without a graphics card, also an old one | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` | `X2` |
 | Raspberry Pi, 64-bit system | No | `T9`; nobody has reported a build on one yet | `X2` |
 
@@ -85,7 +92,12 @@ blood build bloodengine.cli.main -o ./bloodengine
 ./bloodengine discover
 ```
 
-`discover` lists the engines this machine can use. Three times `unavailable` is the right answer on a machine without a supported GPU.
+`discover` lists the engines this machine can use. On a machine without a supported GPU, `unavailable` is the right answer. A Vulkan line that says `llvmpipe` is a software driver, not your card. AMD, Intel and older NVIDIA cards show up after you have built the Vulkan engine in [their steps](#amd-intel-and-older-nvidia-cards).
+
+**A first model.** The steps below need a model file. Two small ones to start with:
+
+- Mac, DGX Spark, RTX 50 and RTX PRO: `Qwen3-1.7B-Q8_0.gguf`, about 1.8 GB, from [Qwen/Qwen3-1.7B-GGUF](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF)
+- AMD, Intel and older NVIDIA cards: `Qwen3-0.6B-Q8_0.gguf`, about 0.6 GB, from [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF)
 
 ### Mac
 
@@ -129,9 +141,11 @@ cmake --build native/cuda/build -j
 
 Choose a model clearly smaller than the card's memory: on an 8 GB card, 1 to 4 GB. `discover` and `selftest` output is useful even when `serve` fails. One model can't be split over two cards yet (`N2`).
 
+A 16 GB card can hold more than that suggests: a tester runs a Qwen4-35B of about 2 bits whole on an RTX 5080, with `--vision off --spec off` and a context of 4096 ([241](https://github.com/jjang-ai/bloodengine/issues/241)). Versions that don't fit are slow today (`M9`).
+
 If the build doesn't find CUDA because it's somewhere else than `/usr/local/cuda`, for example on Arch or CachyOS, issue [158](https://github.com/jjang-ai/bloodengine/issues/158) has the flags that worked.
 
-If CMake's CUDA check stops with an error about `rsqrt` and `rsqrtf`, your system's C library is newer than that CUDA version expects. Seen with CUDA 13.0 on Ubuntu 26.04 (glibc 2.43); [229](https://github.com/jjang-ai/bloodengine/issues/229) has the small change to a CUDA header that fixed it.
+If CMake's CUDA check stops with an error about `rsqrt` and `rsqrtf`, your system's C library is newer than that CUDA version expects. Seen with CUDA 13.0 on Ubuntu 26.04 (glibc 2.43); [229](https://github.com/jjang-ai/bloodengine/issues/229) has the small change to a CUDA header that fixed it. CUDA 13.2.1 or newer may not need it; nobody has reported trying.
 
 If the server says there is not enough memory for scratch buffers, first check with `nvidia-smi` that no other program is using the card.
 
@@ -175,7 +189,7 @@ BE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test
 
 The output must name your card, not `llvmpipe`. With two cards, run it again with `BE_VULKAN_DEVICE=1`. Then do the model checks in [`VULKAN.md`](VULKAN.md#on-a-real-card-amd-intel-or-nvidia-linux). On Windows, follow [On Windows](VULKAN.md#on-windows) in the same file, for both kinds of check.
 
-2. **Chat with it (`V6`, Linux).** Use a small model as a folder of safetensors files, for example Qwen2.5 0.5B. [`VULKAN.md`](VULKAN.md#what-runs) lists what else runs.
+2. **Chat with it (`V6`, Linux).** Use the small Qwen3 GGUF from [A first model](#all-machines-get-the-code), or a small model as a folder of safetensors files, for example Qwen2.5 0.5B. Other GGUF files are refused for now. [`VULKAN.md`](VULKAN.md#what-runs) lists what else runs.
 
 ```sh
 ./bloodengine discover
@@ -272,7 +286,7 @@ Vulkan opens BloodEngine to AMD, Intel and older NVIDIA cards. The engine is in 
 | T5 | **Answer-quality check** per model and format against the original weights: distance between predictions plus a small question set. [A first test](ACCURACY-TEST.md) covers one small model in two formats. | any GPU | part | One table per release; a worse result blocks it |
 | T7 | **State-machine checks** (`pkg/verify`) for the batch scheduler, prefix cache and both SSD pools. | any | open | The checker covers every state change |
 | T8 | **24-hour soak test:** many users, cancels, long chats, SSD cache full. | any GPU | open; DGX Spark is taken ([204](https://github.com/jjang-ai/bloodengine/issues/204)) | Memory and speed stay level; answers stay right |
-| T9 | **Model files people really have.** Run `inspect` on your GGUF and safetensors files and report the ones it refuses or describes wrongly. | any | open | Each find becomes a test |
+| T9 | **Model files people really have.** Run `inspect` on your GGUF and safetensors files and report the ones it refuses or describes wrongly. [228](https://github.com/jjang-ai/bloodengine/issues/228) is a good example. | any | open | Each find becomes a test |
 
 ## Priority 4: frontier models, complete and fast
 
@@ -280,12 +294,13 @@ Vulkan opens BloodEngine to AMD, Intel and older NVIDIA cards. The engine is in 
 |---|---|---|---|---|
 | M1 | **Full runs of GLM-5.4 and Kimi K3.1** on several Sparks. Their kernels are checked; whole checkpoints aren't yet. | spark | part | Published figures and correct answers |
 | M2 | **Shared-step batching for the large hybrid models,** so several users don't wait in line. Hy4.1 shares steps for up to 16 chats. DeepSeek V4.1 has batch code, but the server still gives it one place ([217](https://github.com/jjang-ai/bloodengine/pull/217) is open to change that), and the others too. | spark | part | 4 users get the same words as 1, at higher total speed |
-| M3 | **Saved prompts for every frontier model,** so a longer chat never reads its whole history again. | spark, mac | part | Second turn is fast and exact for each family |
-| M4 | **Guessing ahead at temperature above 0** for every drafter, with the same spread of answers. On Spark the code for this now covers more drafters and models than Qwen4; each still needs its test. | spark, mac | part | A statistical test passes; speed shown |
+| M3 | **Saved prompts for every frontier model,** so a longer chat never reads its whole history again. In the works: smaller saved prompts for Qwen4 ([232](https://github.com/jjang-ai/bloodengine/issues/232); a new file format gets agreed there first) and faster exact repeats ([244](https://github.com/jjang-ai/bloodengine/pull/244)). | spark, mac | part; ask in those issues first | Second turn is fast and exact for each family |
+| M4 | **Guessing ahead at temperature above 0** for every drafter, with the same spread of answers. On Spark the code for this now covers more drafters and models than Qwen4; each still needs its test ([210](https://github.com/jjang-ai/bloodengine/pull/210) is open). | spark, mac | part | A statistical test passes; speed shown |
 | M5 | **Remaining drafters:** Eagle-3 and LiLiCorr model loading. | spark, mac | open | Each runs a public drafter exactly |
 | M6 | **1M-token proof:** find-the-fact tests and saved-prompt replay at 128K, 512K and 1M. | spark, mac | open | Published recall and speed per model |
 | M7 | **Pictures in chat on Spark** for every model family that has a vision part. | spark | part | Same answers as the reference code |
 | M8 | **`Kimi`, `GLM` and `DeepSeek` tool-call formats tested with real agents.** | any GPU | open | Long agent runs without a broken call |
+| M9 | **Qwen4 on NVIDIA cards it doesn't fit,** such as 16 GB ones: busy experts on the card, the rest in normal memory. Plan and progress: [182](https://github.com/jjang-ai/bloodengine/issues/182). | bw | busy | Faster than reading them from the SSD, same words |
 
 ## Priority 5: more than one machine
 
