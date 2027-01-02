@@ -45,6 +45,7 @@
 #include "spark_qwen4.cuh"
 #include "spark_mtp_proxy_tree.cuh"
 #include "spark_specdec_tpos.cuh"
+#include "spark_q4_expert_cache.cuh"
 #if defined(__has_include) && __has_include("be_expert_offload.h")
 #include "be_expert_offload.h"
 #endif
@@ -1561,6 +1562,26 @@ static inline bool q4_be_mat_to_gmoe_codec(
     }
 }
 
+/* The same for a tensor that is still in the file. */
+static inline bool q4_gguf_dtype_to_gmoe_codec(
+    const std::string& dtype, uint32_t K,
+    bloodengine::spark::gguf_moe::GgufMoeCodecId& out_codec, size_t& out_row_bytes)
+{
+    static const struct { const char* name; MatKind kind; } kinds[] = {
+        { "GGUF_Q4_0", MAT_GGUF_Q4_0 }, { "GGUF_Q8_0", MAT_GGUF_Q8_0 }, { "GGUF_IQ4_NL", MAT_GGUF_IQ4_NL },
+        { "GGUF_Q2_K", MAT_GGUF_Q2_K }, { "GGUF_Q3_K", MAT_GGUF_Q3_K }, { "GGUF_Q4_K", MAT_GGUF_Q4_K },
+        { "GGUF_Q5_K", MAT_GGUF_Q5_K }, { "GGUF_Q6_K", MAT_GGUF_Q6_K } };
+    BeMatrix probe{};
+    for (const auto& k : kinds) if (dtype == k.name) probe.kind = k.kind;
+    if (dtype.rfind("GGUF_EXT:", 0) == 0) {
+        probe.kind = MAT_GGUF_EXT;
+        probe.bits = static_cast<uint32_t>(atoi(dtype.c_str() + 9));
+    }
+    uint8_t mark = 0u; /* never read: the check only wants a matrix that is there */
+    probe.d_w = &mark;
+    return q4_be_mat_to_gmoe_codec(probe, K, out_codec, out_row_bytes);
+}
+
 static inline bool q4_try_gguf_ext_dp4a_m1_16(
     be_engine* e, const BeMatrix& w, const float* d_x, float* d_y, uint32_t M, bool add_bias)
 {
@@ -2011,6 +2032,8 @@ struct Qwen4Runtime {
         bool     use_gguf_moe = false;
         BeMatrix gguf_gate_all, gguf_up_all, gguf_down_all;
         bloodengine::spark::gguf_moe::GgufMoeProj gmoe_gate{}, gmoe_up{}, gmoe_down{};
+        uint32_t* d_expert_hist = nullptr; /* set when expert_cache holds this layer's experts */
+        uint32_t  cache_layer   = 0u;
         std::vector<BeMatrix> exp_gate, exp_up, exp_down; /* EP local [ep_count] for non-stacked fallback */
 
         /* Strata NVMe 3-tier SSD Expert Streaming metadata (be_expert_offload.h / SparkStrataGpuPool) */
@@ -2052,6 +2075,7 @@ struct Qwen4Runtime {
             moe_gate3d.free_gpu(); moe_up3d.free_gpu(); moe_down3d.free_gpu();
             gguf_gate_all.free_gpu(); gguf_up_all.free_gpu(); gguf_down_all.free_gpu();
             gmoe_gate = {}; gmoe_up = {}; gmoe_down = {};
+            d_expert_hist = nullptr;
             use_gguf_moe = false;
             for (auto& m : exp_gate) m.free_gpu();
             for (auto& m : exp_up)   m.free_gpu();
@@ -2338,6 +2362,9 @@ struct Qwen4Runtime {
         }
     } batch_state;
 
+    /* GGUF experts in pinned RAM, the busiest in card memory (`--expert-offload auto|ram`) */
+    bloodengine::spark::qwen4::Q4ExpertCache expert_cache{};
+
     /* Strata NVMe 3-tier SSD Expert Streaming (`SparkStrataGpuPool` + `be_expert_offload.h`) */
     bool                                               strata_enabled    = false;
     bloodengine::spark::strata_gpu::SparkStrataGpuPool strata_pool{};
@@ -2438,6 +2465,28 @@ struct Qwen4Runtime {
         }
         strata_exp_y_cap = y_need;
         return true;
+    }
+
+    /* The experts of one layer, ready to compute: what the card doesn't have is copied there first. */
+    struct ReadyExperts { bloodengine::spark::gguf_moe::GgufMoeProj gate, up, down; bool counted = false; };
+    inline ReadyExperts ready_experts(be_engine* e, const Layer& L, uint32_t M) {
+        ReadyExperts r{ L.gmoe_gate, L.gmoe_up, L.gmoe_down, false };
+        if (!L.d_expert_hist || M > 16u) return r;
+        const uint8_t* const* t = expert_cache.fetch(L.cache_layer, e->d_moe_grp_ids, M * top_k, frontier_pdl_enabled(), e->stream);
+        if (!t) return r;
+        r.gate.d_tab = t; r.up.d_tab = t + E; r.down.d_tab = t + 2u * E;
+        r.counted = true;
+        e->cur_launches += 2u;
+        return r;
+    }
+
+    inline void count_experts(be_engine* e, const Layer& L, uint32_t M) {
+        if (!L.d_expert_hist) return;
+        const uint32_t n = M * top_k;
+        bloodengine::spark::qwen4::q4_launch_pdl(
+            e->stream, dim3((n + 255u) >> 8u), dim3(256u), 0u, frontier_pdl_enabled(),
+            bloodengine::spark::qwen4::k_q4_expert_count, e->d_moe_grp_ids, n, E, L.d_expert_hist);
+        e->cur_launches++;
     }
 
     /* Strata NVMe 3-tier SSD Slot-Indirect MoE Layer Execution (SparkStrataGpuPool + k_q4_strata_moe_slot_gemv_pdl). */
@@ -3988,13 +4037,15 @@ struct Qwen4Runtime {
                 e->cur_launches++;
             }
             uint32_t gml = 0u;
-            bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+            const ReadyExperts rx = ready_experts(e, L, M);
+            if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                rx.gate, rx.up, rx.down,
                 d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                 e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                 M, top_k, ep_start, ep_end,
-                e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
             e->cur_launches += gml;
+            if (!rx.counted) count_experts(e, L, M);
         } else {
             /* Per-expert MoE (GGUF ffn_*_exps & EXL3 experts.{e}.* & BF16/FP8 HF) */
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
@@ -4591,6 +4642,8 @@ struct Qwen4Runtime {
 #endif
         const uint32_t ws = e->opts.tp_world_size;
         const uint32_t rank = e->opts.tp_rank;
+        size_t free_at_start = 0u, card_total = 0u;
+        cudaMemGetInfo(&free_at_start, &card_total);
         max_seq = e->opts.max_seq_len ? e->opts.max_seq_len : 2048u;
 
         /* Parse optional jang_config.json / root_cfg MTP policy BEFORE sidecar indexing:
@@ -5285,6 +5338,58 @@ struct Qwen4Runtime {
             }
         }
 
+        /* GGUF experts that don't fit on the card go to pinned RAM, with a cache in card memory. */
+        uint64_t cached_expert_bytes = 0u;
+        if (is_gguf && ws == 1u && !e->roce && ep_start == 0u && ep_count == E && E <= 512u) {
+            const char* mode = std::getenv("BE_EXPERT_OFFLOAD");
+            const std::string m = mode ? mode : "auto";
+            uint64_t file_bytes = 0u;
+            bool has_experts = false;
+            for (const auto& kv : ts.map) {
+                if (kv.first.find("per_layer_token_embd") != std::string::npos ||
+                    kv.first.find("ple_ngram") != std::string::npos) continue;
+                file_bytes += kv.second.byte_len;
+                has_experts = has_experts || kv.first.find("_exps.weight") != std::string::npos;
+            }
+            int dev = 0, integrated = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            const bool too_big = !integrated && file_bytes + (1ull << 30) > free_at_start;
+            if (has_experts && (m == "ram" || (m != "off" && m != "ssd" && too_big))) {
+                if (!expert_cache.init(L_num + 8u, E))
+                    fprintf(stderr, "[qwen4] no memory for the expert cache: loading every expert onto the card\n");
+            }
+        }
+        /* Puts one layer's experts in the cache. False: load them the usual way. */
+        auto cache_layer_experts = [&](const TensorStore& m_ts, const std::string& lp, uint32_t ci, Layer& ly) -> bool {
+            using namespace bloodengine::spark::gguf_moe;
+            if (!expert_cache.active()) return false;
+            const char* names[3] = { ".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight" };
+            const uint32_t rows[3] = { moe_inter, moe_inter, H }, cols[3] = { H, H, moe_inter };
+            GgufMoeProj* proj[3] = { &ly.gmoe_gate, &ly.gmoe_up, &ly.gmoe_down };
+            const TensorEntry* te[3] = {};
+            GgufMoeCodecId codec[3] = {};
+            size_t bytes[3] = {};
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                te[p] = m_ts.get(lp + names[p]);
+                size_t rb = 0u;
+                if (!te[p] || !qwen4_rt_detail::q4_gguf_dtype_to_gmoe_codec(te[p]->dtype, cols[p], codec[p], rb)) return false;
+                bytes[p] = rb * rows[p];
+                if (te[p]->byte_len != bytes[p] * E) return false;
+            }
+            uint8_t* host[3] = {};
+            if (!expert_cache.alloc_layer(ci, bytes, host)) return false;
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                m_ts.read_named(lp + names[p], 0u, host[p], te[p]->byte_len);
+                *proj[p] = GgufMoeProj{ nullptr, bytes[p], E, rows[p], cols[p], codec[p], expert_cache.table(ci, p) };
+                cached_expert_bytes += te[p]->byte_len;
+            }
+            ly.d_expert_hist = expert_cache.hist(ci);
+            ly.cache_layer = ci;
+            ly.use_gguf_moe = true;
+            return true;
+        };
+
         /* 7. Layer Loader Helper (shared by Trunk 0..39 and MTP Layer 0) */
         const JVal* lt_arr = (!is_gguf && cfg) ? cfg->get("layer_types") : nullptr;
         auto load_one_layer = [&](const TensorStore& m_ts, const TensorStore& s_ts,
@@ -5555,7 +5660,8 @@ struct Qwen4Runtime {
                 ly.use_moe3d = false;
                 ly.use_gguf_moe = false;
                 const char* gm3 = getenv("BE_Q4_GGUF_MOE3D");
-                if (!(gm3 && gm3[0] == '0') && ep_count > 0u && ep_count <= 512u) {
+                if (!(gm3 && gm3[0] == '0') && ep_count > 0u && ep_count <= 512u &&
+                    !cache_layer_experts(m_ts, lp, is_mtp_ly ? L_num + li : li, ly)) {
                     uint64_t g3d_bytes = 0u;
                     if (load_matrix(m_ts, lp + ".ffn_gate_exps", ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_gate_all, g3d_bytes, false, ep_start * moe_inter) &&
                         load_matrix(m_ts, lp + ".ffn_up_exps",   ep_count * moe_inter, H, 0, 0, 1, 0, ly.gguf_up_all,   g3d_bytes, false, ep_start * moe_inter) &&
@@ -6135,7 +6241,7 @@ struct Qwen4Runtime {
                         }
                     }
                 }
-                if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL) {
+                if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL && !expert_cache.active()) { /* experts need that memory more */
                     const uint64_t avail_b = gpu_avail_bytes();
                     bool auto_pin = be_engram_should_auto_pin_vram(ple_table_bytes, avail_b);
                     if (e->roce && ws > 1u) {
@@ -6816,6 +6922,10 @@ struct Qwen4Runtime {
                 }
             }
         }
+        if (expert_cache.active()) {
+            if (!expert_cache.start_in_ram(e->stream)) return false; /* fill_expert_cache() comes last */
+            tot_bytes += cached_expert_bytes;
+        }
         /* Wave 28D: Strata NVMe Expert Streaming probe (`BE_STRATA_OFFLOAD` / `BE_EXPERT_OFFLOAD_SSD`) */
         {
             const char* st_env = std::getenv("BE_STRATA_OFFLOAD");
@@ -7070,6 +7180,7 @@ struct Qwen4Runtime {
         using namespace bloodengine::spark::qwen4;
         if (!loaded || !e || M == 0u) return false;
         if (d_start_pos == nullptr && idx_rewind_blocked(start_pos)) return false;
+        if (expert_cache.active() && !expert_cache.tick(M, e->stream)) return false;
         // The trunk and MTP graphs both capture scratch addresses. MoE buffers
         // can grow even within the same rounded-up trunk allocation.
         if (q4_graph_prealloc_done && M > graph_scratch_rows) {
@@ -8067,6 +8178,32 @@ struct Qwen4Runtime {
         return true;
     }
 
+    /* After everything else is on the card, so that the cache gets what is really left. */
+    bool fill_expert_cache(be_engine* e) {
+        auto mib = [](const char* name, size_t def) -> size_t {
+            const char* v = std::getenv(name);
+            return ((v && v[0]) ? static_cast<size_t>(strtoull(v, nullptr, 10)) : def) << 20;
+        };
+        /* A prompt of the longest step makes every buffer that later ones need. Without this the first long prompt
+         * would ask for them when the cache has already taken the card. */
+        const uint32_t rows = std::min<uint32_t>(e->max_m, max_seq);
+        std::vector<int32_t> ids(rows);
+        for (uint32_t i = 0u; i < rows; ++i) ids[i] = static_cast<int32_t>(i % std::max<uint32_t>(V, 1u));
+        const bool ran = cudaMemcpyAsync(e->d_tok_in, ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) == cudaSuccess &&
+                         forward_rows(e, e->d_tok_in, ids.data(), rows, 0u, nullptr, false);
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess || !ran) {
+            fprintf(stderr, "[qwen4] not enough card memory to read %u words of a prompt at once; try BE_PREFILL_CHUNK=%u\n", rows, std::max(rows / 2u, 256u));
+            return false;
+        }
+        reset_state(e);
+        if (!expert_cache.build_pool(mib("BE_EXPERT_RESERVE_MB", 1024u), mib("BE_EXPERT_VRAM_MB", 0u), e->stream)) return false;
+        fprintf(stderr, "[qwen4] experts: %.1f GB in pinned RAM, %u also in card memory\n",
+                static_cast<double>(expert_cache.host_bytes()) / 1e9, expert_cache.resident());
+        /* The times measured before had every expert in RAM. */
+        if (spec_prewarm_done) { spec_prewarm_done = false; (void)prewarm_specdec(e); }
+        return true;
+    }
+
     /* Zero-Ramp Load-Time SpecDec Prewarm (`BE_SPEC_PREWARM`, default ON):
      *   - Captures `bb_graphs` across [1, 2, 4, 6, 8] verify widths + `mtp_graphs` using
      *     zero persistent KV allocation, seeds `spec_ctrl` CostPrior, and resets state cleanly! */
@@ -8346,13 +8483,15 @@ struct Qwen4Runtime {
                     e->cur_launches++;
                 }
                 uint32_t gml = 0u;
-                bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                    L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+                const ReadyExperts rx = ready_experts(e, L, M);
+                if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                    rx.gate, rx.up, rx.down,
                     d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                     e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                     M, top_k, ep_start, ep_end,
-                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
                 e->cur_launches += gml;
+                if (!rx.counted) count_experts(e, L, M);
             } else {
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
                 const size_t need_x  = static_cast<size_t>(M) * H;
@@ -10015,13 +10154,15 @@ struct Qwen4Runtime {
                               k_q4_wide_csr_route_batch_pdl,
                               e->d_moe_grp_ids, batch_state.d_csr_offsets, batch_state.d_csr_pairs, B, top_k, E);
                 uint32_t gml = 0u;
-                bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
-                    L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+                const ReadyExperts rx = ready_experts(e, L, B);
+                if (bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                    rx.gate, rx.up, rx.down,
                     d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
                     e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
                     B, top_k, ep_start, ep_end,
-                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml) != cudaSuccess) return false;
                 e->cur_launches += gml + 2u;
+                if (!rx.counted) count_experts(e, L, B);
             }
             if (L.has_shared_expert && (L.shared_is_sharded || e->opts.tp_rank == 0u)) {
                 run_linear_safe(e, L.shared_gate, d_x_blk, d_bank0, B, false);
@@ -10069,6 +10210,7 @@ struct Qwen4Runtime {
         specdec_tpos_ws.destroy();
         free_gdn_presnap_replay();
         batch_state.free_gpu();
+        expert_cache.close();
         strata_pool.close();
         strata_enabled = false;
         if (d_strata_slot_map) { cudaFree(d_strata_slot_map); d_strata_slot_map = nullptr; }
