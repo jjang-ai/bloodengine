@@ -48,7 +48,7 @@ After that: one model over more machines (Priority 5) and ideas nobody has start
 |---|---|
 | Images and video | Test it on your machine: [steps](#images-and-video), `X14`. Code: `X13` (from your own words to a picture), `X14` (Vulkan, Windows), `X1` (adapters) |
 | Speech | `X8` |
-| Windows | Help is wanted. Test: [RTX 50 in Windows itself](#rtx-50-in-windows-itself), or `V9` on any other card. Code: `X3`, the Windows part of `V6`, and tests that fail on Windows ([288](https://github.com/jjang-ai/bloodengine/issues/288)) or in WSL ([306](https://github.com/jjang-ai/bloodengine/issues/306)) |
+| Windows | Help is wanted. Test: [RTX 50 in Windows itself](#rtx-50-in-windows-itself), or `V9` on any other card. Code: `X3`, the Windows part of `V6` |
 | Code without a graphics card | `T1` `T4` `T7` `X9` `D2` `D4` |
 | Code for AMD, Intel or older NVIDIA cards | `V4` `V7`, and figures for `V5` |
 
@@ -330,7 +330,7 @@ What you expected, if it went wrong:
 | # | Job | Needs | Status | Done when |
 |---|---|---|---|---|
 | A1 | **Mac build steps.** `scripts/build_metal_lib.sh` builds the engine library, and the README and [`INSTALL.md`](../INSTALL.md) use it. Missing: someone who follows them from a fresh clone and says what was unclear. An M5 Max is being tried in [277](https://github.com/jjang-ai/bloodengine/issues/277); other Macs are welcome. | mac | part | A new Mac goes from clone to first answer with the README's commands only |
-| A2 | **Install guide per machine:** Mac, DGX Spark, RTX 50 / PRO 6000, Windows through WSL. The steps are here and in [`INSTALL.md`](../INSTALL.md), with the usual errors and their fixes. Missing: people who follow them. In WSL, everything builds and a few server tests fail ([306](https://github.com/jjang-ai/bloodengine/issues/306)). | any | part | Someone else follows each guide on a clean machine without help |
+| A2 | **Install guide per machine:** Mac, DGX Spark, RTX 50 / PRO 6000, Windows through WSL. The steps are here and in [`INSTALL.md`](../INSTALL.md), with the usual errors and their fixes. Missing: people who follow them. | any | part | Someone else follows each guide on a clean machine without help |
 | A4 | **App reports.** Try the server with Open WebUI, Claude Code, Cline, Continue, llauncher, the OpenAI and Anthropic SDKs: chat, streaming, tools, pictures, cancel. | any GPU | open; DGX Spark is taken ([203](https://github.com/jjang-ai/bloodengine/issues/203)) | One report per app: what works, what breaks, settings used |
 | A5 | **Ready-made downloads:** the CLI and GPU libraries as release files for macOS arm64, Linux arm64 and Linux x86-64, with checksums. The [releases](https://github.com/jjang-ai/bloodengine/releases) have Metal and Vulkan, and beta 5 is the newest. Missing: CUDA, and reports on how the install goes. | mac, spark, bw, vk | part | Install needs no compiler |
 
