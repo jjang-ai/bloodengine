@@ -1,0 +1,291 @@
+namespace bloodengine.serve
+
+test "serve_full_connections_give_way_to_a_new_client" {
+    provide { std.sys.Net.Live, std.sys.SystemFs } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "full-connections-test",
+            allow_stub_placeholders: true,
+            max_batch_slots: 4u32,
+            keepalive_idle_timeout_ms: 30_000u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        // Lower max_tcp_peers to 4 so the test runs fast and deterministically without opening 65 sockets.
+        srv.max_tcp_peers = 4u32
+        srv.evict_idle_ns = 0u64
+        let port = srv.bound_port
+
+        // Open 4 connections that send only an incomplete header and never finish.
+        let slow_fds = Vec.new_linear<std.os.Fd>()
+        let si: u32 = 0u32
+        let setup_ok = true
+        while si < 4u32 && setup_ok {
+            let s_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            match move s_res {
+                .Ok(s) => {
+                    let partial: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    if (try std.sys.Net.send(s, partial)) is .Err(_) {
+                        setup_ok = false
+                    }
+                    std.Vec.push_linear(mut slow_fds, move s)
+                },
+                .Err(_) => { setup_ok = false },
+            }
+            si += 1u32
+        }
+
+        // Pump server so all 4 sockets are accepted and sitting in ReadingRequest.
+        let p0: u32 = 0u32
+        while p0 < 10u32 && setup_ok {
+            let _ = accept_pending_with_peer_inspection(mut srv)
+            let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+            p0 += 1u32
+        }
+        let filled_four = srv.active_connections() == 4u32
+
+        // Now a healthy 5th client connects and requests GET /health.
+        let got_completed = false
+        let h_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move h_res {
+            .Ok(healthy) => {
+                let req_wire: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                if (try std.sys.Net.send(healthy, req_wire)) is .Err(_) {
+                    setup_ok = false
+                }
+
+                // Pump server: the healthy client must be accepted (in the place of a silent one)
+                // and served HTTP 200 OK immediately, NOT starved for 30 seconds!
+                let p1: u32 = 0u32
+                while srv.total_completed_requests == 0u64 && p1 < 50u32 {
+                    let _ = accept_pending_with_peer_inspection(mut srv)
+                    let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+                    p1 += 1u32
+                }
+                got_completed = srv.total_completed_requests >= 1u64
+                std.sys.Net.close_quiet(move healthy)
+            },
+            .Err(_) => { setup_ok = false },
+        }
+
+        slow_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert setup_ok
+        assert filled_four
+        assert got_completed
+    }
+}
+
+test "serve_full_connections_stay_without_a_new_client" {
+    provide { std.sys.Net.Live, std.sys.SystemFs } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "full-connections-idle-test",
+            allow_stub_placeholders: true,
+            max_batch_slots: 2u32,
+            keepalive_idle_timeout_ms: 30_000u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        srv.max_tcp_peers = 2u32
+        srv.evict_idle_ns = 0u64
+        let port = srv.bound_port
+
+        let idle_fds = Vec.new_linear<std.os.Fd>()
+        let i: u32 = 0u32
+        let ok = true
+        while i < 2u32 && ok {
+            let s_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            match move s_res {
+                .Ok(s) => std.Vec.push_linear(mut idle_fds, move s),
+                .Err(_) => { ok = false },
+            }
+            i += 1u32
+        }
+
+        let p: u32 = 0u32
+        while p < 10u32 && ok {
+            let _ = accept_pending_with_peer_inspection(mut srv)
+            let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+            p += 1u32
+        }
+        let still_two = srv.active_connections() == 2u32
+        let zero_closed = srv.total_closed_connections == 0u64
+
+        idle_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert ok
+        assert still_two
+        assert zero_closed
+    }
+}
+
+test "serve_full_connections_never_drop_a_stream" {
+    provide { std.sys.Net.Live, std.sys.SystemFs } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "full-connections-stream-test",
+            allow_stub_placeholders: true,
+            max_batch_slots: 2u32,
+            keepalive_idle_timeout_ms: 30_000u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        srv.max_tcp_peers = 1u32
+        srv.evict_idle_ns = 0u64
+        let port = srv.bound_port
+
+        let ok = true
+        let s1_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move s1_res {
+            .Ok(s1) => {
+                let body = "{\"model\":\"full-connections-stream-test\",\"stream\":true,\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+                let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+                let req_bytes = std.bytes.of_str(req)
+                if (try std.sys.Net.send(s1, req_bytes.view_of())) is .Err(_) {
+                    ok = false
+                }
+                // Accept s1 and pump until it transitions into .ActiveStream.
+                let is_streaming = false
+                let sp: u32 = 0u32
+                while !is_streaming && sp < 10u32 {
+                    let _ = accept_pending_with_peer_inspection(mut srv)
+                    let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+                    if srv.peers.len() == 1u64 && srv.peers[0].phase == .ActiveStream {
+                        is_streaming = true
+                    }
+                    sp += 1u32
+                }
+
+                // Now connect a 2nd client while s1 is actively streaming: s1 must NEVER be evicted!
+                let evictable = find_evictable_idle_peer_idx(srv)
+                let accepted_while_busy: u32 = 0u32
+                let s2_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+                match move s2_res {
+                    .Ok(s2) => {
+                        accepted_while_busy = accept_pending_with_peer_inspection(mut srv)
+                        std.sys.Net.close_quiet(move s2)
+                    },
+                    .Err(_) => { ok = false },
+                }
+
+                std.sys.Net.close_quiet(move s1)
+                srv.close()
+                assert ok
+                assert is_streaming
+                assert evictable.is_none()
+                assert accepted_while_busy == 0u32
+            },
+            .Err(_) => {
+                srv.close()
+                assert false
+            },
+        }
+    }
+}
+
+test "serve_full_connections_keep_a_client_that_just_came" {
+    provide { std.sys.Net.Live, std.sys.SystemFs } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "full-connections-new-test",
+            allow_stub_placeholders: true,
+            max_batch_slots: 1u32,
+            keepalive_idle_timeout_ms: 30_000u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        srv.max_tcp_peers = 1u32
+        let port = srv.bound_port
+        let ok = true
+        let fds = Vec.new_linear<std.os.Fd>()
+        let i: u32 = 0u32
+        while i < 2u32 {
+            match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+                .Ok(s) => std.Vec.push_linear(mut fds, move s),
+                .Err(_) => { ok = false },
+            }
+            i += 1u32
+        }
+        // Two clients come at once for one place: the second waits, it doesn't push the first one out.
+        let p: u32 = 0u32
+        while p < 5u32 {
+            let _ = accept_pending_with_peer_inspection(mut srv)
+            let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+            p += 1u32
+        }
+        let one = srv.active_connections() == 1u32
+        let kept = srv.total_closed_connections == 0u64
+        // Its time is up only when the sockets were read after it: a long engine call alone doesn't count.
+        srv.peers[0].last_activity_ns = srv.last_read_ns - 999_999_999u64
+        let early = find_evictable_idle_peer_idx(srv).is_none()
+        srv.peers[0].last_activity_ns = srv.last_read_ns - 1_000_000_000u64
+        let late = find_evictable_idle_peer_idx(srv).is_some()
+        fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert ok
+        assert one
+        assert kept
+        assert early
+        assert late
+    }
+}
+
+test "serve_full_connections_keep_a_request_nobody_read_yet" {
+    provide { std.sys.Net.Live, std.sys.SystemFs } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "full-connections-unread-test",
+            allow_stub_placeholders: true,
+            max_batch_slots: 1u32,
+            keepalive_idle_timeout_ms: 30_000u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        srv.max_tcp_peers = 1u32
+        let port = srv.bound_port
+        let ok = true
+        let fds = Vec.new_linear<std.os.Fd>()
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+            .Ok(s) => std.Vec.push_linear(mut fds, move s),
+            .Err(_) => { ok = false },
+        }
+        let p: u32 = 0u32
+        while srv.active_connections() == 0u32 && p < 50u32 {
+            let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+            p += 1u32
+        }
+        // Silent for a second when the sockets were last read. Then, as during an engine call, its request
+        // comes in and a new client knocks.
+        srv.peers[0].last_activity_ns = srv.last_read_ns - 1_000_000_000u64
+        let req: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        if (try std.sys.Net.send(fds.view_linear()[0], req)) is .Err(_) { ok = false }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+            .Ok(s) => std.Vec.push_linear(mut fds, move s),
+            .Err(_) => { ok = false },
+        }
+        let _ = srv.poll_and_step(mut state, { _cmd => .Avail { ok: false } }, { mcmd => default_media_runner(mcmd) })
+        let answered = srv.total_completed_requests == 1u64
+        let kept = srv.total_closed_connections == 0u64
+        fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert ok
+        assert kept
+        assert answered
+    }
+}

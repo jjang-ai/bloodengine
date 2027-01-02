@@ -1,8 +1,9 @@
 """Run Spark's grouped expert kernels on the CPU and check values and alignment."""
-import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+
+from host_loader import cuda_include_dir
 
 code = (Path(__file__).resolve().parents[1] / "spark/spark_fp8_int8_prefill.cuh").read_text()
 
@@ -168,5 +169,5 @@ with TemporaryDirectory() as directory:
     (tmp / "moe.cpp").write_text(source)
     # The GPU traps on a misaligned 8-byte write. The sanitizer does the same here.
     subprocess.run(["c++", "-std=c++17", "-O1", "-fsanitize=alignment", "-fno-sanitize-recover=all", "-pthread",
-                    "-I" + os.getenv("CUDA_HOME", "/usr/local/cuda") + "/include", tmp / "moe.cpp", "-o", tmp / "moe"], check=True)
+                    "-I" + str(cuda_include_dir()), tmp / "moe.cpp", "-o", tmp / "moe"], check=True)
     subprocess.run([tmp / "moe"], check=True)

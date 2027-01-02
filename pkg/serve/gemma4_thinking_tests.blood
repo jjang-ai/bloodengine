@@ -1,0 +1,278 @@
+namespace bloodengine.serve
+
+test "issue364: Gemma-4 thinking off omits empty thought block and thinking on emits <|think|> system turn" {
+    let memo = RenderMemoCache.new(16u32)
+    let user_only: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "What is the capital of France? Reply with one word." },
+    ]
+
+    // 1. Thinking OFF via `enable_thinking: false`, `reasoning_effort: .None`, and `applying_utility_thinking_off()`
+    let off_et = memo.render_incremental(.Gemma34, user_only, [], ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: false,
+        reasoning_effort: .Medium,
+    })
+    assert off_et.prompt == "<bos><|turn>user\nWhat is the capital of France? Reply with one word.<turn|>\n<|turn>model\n"
+    assert !off_et.prompt.contains("<|think|>")
+    assert !off_et.prompt.contains("<|channel>thought")
+
+    let off_eff = memo.render_incremental(.Gemma34, user_only, [], ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        reasoning_effort: .None,
+    })
+    assert off_eff.prompt == "<bos><|turn>user\nWhat is the capital of France? Reply with one word.<turn|>\n<|turn>model\n"
+    assert !off_eff.prompt.contains("<|think|>")
+    assert !off_eff.prompt.contains("<|channel>thought")
+
+    let off_util = memo.render_incremental(.Gemma34, user_only, [], (ChatRenderOptions {}).applying_utility_thinking_off())
+    assert off_util.prompt.ends_with("<|turn>model\n")
+    assert !off_util.prompt.contains("<|think|>")
+    assert !off_util.prompt.contains("<|channel>thought")
+
+    // 2. Thinking ON emits `<|think|>` inside the `<|turn>system` turn per Gemma-4's official template
+    let on_r = memo.render_incremental(.Gemma34, user_only, [], ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        reasoning_effort: .Medium,
+    })
+    assert on_r.prompt.starts_with("<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n")
+    assert on_r.prompt.ends_with("<|turn>model\n<|channel>thought\n")
+
+    // 3. All three Issue #364 opt-out request shapes on `/v1/chat/apply-template` for E2B produce
+    //    a clean `<|turn>model\n` ending with no empty thought block!
+    let e2b_tpl = "{{- bos_token -}}{%- if enable_thinking -%}{{- '<|turn>system\\n<|think|>\\n<turn|>\\n' -}}{%- endif -%}{%- for message in messages -%}{{- '<|turn>' + message['role'] + '\\n' + message['content'] + '<turn|>\\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|turn>model\\n' -}}{%- endif -%}"
+    let opt_outs = [
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"reasoning_effort\":\"none\"}",
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"enable_thinking\":false}",
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+    ]
+    for body in opt_outs {
+        let st = HttpServerState.new(HttpServerConfig {
+            model_id: "mlx-community/gemma-4-e2b-it-4bit",
+            model_arch: "gemma4",
+            chat_template: e2b_tpl.clone(),
+        })
+        let resp = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/chat/apply-template", body, [], true))
+        assert resp.status == 200u16
+        let cur = std.json.Cursor.new(resp.body)
+        let prompt = cur.str_or("prompt", "") catch { std.json.Bad { .. } => "ERR_BAD_JSON" }
+        assert prompt.ends_with("<|turn>model\n")
+        assert !prompt.contains("<|channel>thought")
+        assert !prompt.contains("<|think|>")
+    }
+
+    // 4. Default (thinking ON) on E2B `/v1/chat/apply-template` sends `<|turn>system\n<|think|>\n<turn|>\n`
+    let st_on = HttpServerState.new(HttpServerConfig {
+        model_id: "mlx-community/gemma-4-e2b-it-4bit",
+        model_arch: "gemma4",
+        chat_template: e2b_tpl.clone(),
+    })
+    let resp_on = dispatch_http_request(mut st_on, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}]}",
+        [],
+        true,
+    ))
+    assert resp_on.status == 200u16
+    let prompt_on = std.json.Cursor.new(resp_on.body).str_or("prompt", "") catch { std.json.Bad { .. } => "ERR_BAD_JSON" }
+    assert prompt_on.contains("<|turn>system\n<|think|>\n<turn|>\n")
+
+    // 5. Large-model canonical Google template (26B/31B) that explicitly closes `<|channel>thought\n<channel|>`
+    //    gets that exact closed block (without extra blank lines) when thinking is off!
+    let big_26b_tpl = "{{- bos_token -}}{%- if enable_thinking -%}{{- '<|turn>system\\n<|think|>\\n<turn|>\\n' -}}{%- endif -%}{%- if add_generation_prompt -%}{{- '<|turn>model\\n' -}}{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}{%- endif -%}{%- endif -%}"
+    let st_26b = HttpServerState.new(HttpServerConfig {
+        model_id: "google/gemma-4-26B-A4B-it",
+        model_arch: "gemma4",
+        chat_template: big_26b_tpl,
+    })
+    let resp_26b = dispatch_http_request(mut st_26b, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"model\":\"google/gemma-4-26B-A4B-it\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
+        [],
+        true,
+    ))
+    assert resp_26b.status == 200u16
+    let prompt_26b = std.json.Cursor.new(resp_26b.body).str_or("prompt", "") catch { std.json.Bad { .. } => "ERR_BAD_JSON" }
+    assert prompt_26b.ends_with("<|turn>model\n<|channel>thought\n<channel|>")
+    assert !prompt_26b.contains("<|channel>thought\n\n<channel|>")
+    assert !prompt_26b.contains("<|think|>")
+}
+
+test "issue364: live /v1/chat/completions prompt plan for Gemma-4-E2B thinking off and on" {
+    let e2b_tpl = "{{- bos_token -}}{%- if enable_thinking -%}{{- '<|turn>system\\n<|think|>\\n<turn|>\\n' -}}{%- endif -%}{%- for message in messages -%}{{- '<|turn>' + message['role'] + '\\n' + message['content'] + '<turn|>\\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|turn>model\\n' -}}{%- endif -%}"
+
+    // Thinking OFF across all three Issue #364 opt-out request shapes hits `prepare_rendered_prompt_plan`
+    // and passes a clean `<|turn>model\n` prompt to the engine (no empty thought block!).
+    let opt_outs = [
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"reasoning_effort\":\"none\"}",
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":false}",
+        "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Reply with one word.\"}],\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+    ]
+    for body in opt_outs {
+        let captured_prompt = ""
+        let st = HttpServerState.new(HttpServerConfig {
+            model_id: "mlx-community/gemma-4-e2b-it-4bit",
+            model_arch: "gemma4",
+            chat_template: e2b_tpl.clone(),
+            prefix_cache_mode: "off",
+        })
+        st.attach_live_engine(3640u64)
+        let r = dispatch_http_request_with(
+            mut st,
+            make_test_http_req(.Post, "/v1/chat/completions", body, [], true),
+        ) { cmd =>
+            match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 3640u64 },
+                .Prefill { prompt_ids, .. } => {
+                    captured_prompt = decode_bytes_fallback_all(prompt_ids)
+                    .Prefill {
+                        res: LivePrefillResult {
+                            ok: true,
+                            first_token: 80i32, // 'P'
+                            stats: LiveStepTelemetry.zero(),
+                        },
+                    }
+                },
+                .Decode { req, .. } => {
+                    let out_toks: Vec<i32> = if req.last_token == 80i32 { [97i32, 114i32, 105i32, 115i32] } else { [] } // "aris"
+                    .Decode {
+                        res: LiveDecodeResult { ok: true, tokens: out_toks, stats: LiveStepTelemetry.zero() },
+                    }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        }
+        assert r.status == 200u16
+        assert captured_prompt.ends_with("<|turn>model\n")
+        assert !captured_prompt.contains("<|channel>thought")
+        assert !captured_prompt.contains("<|think|>")
+        assert std.text.from_utf8_lossy(r.body).contains("\"content\":\"Paris\"")
+    }
+
+    // Thinking ON via `/v1/chat/completions` emits `<|turn>system\n<|think|>\n<turn|>\n`!
+    let captured_on = ""
+    let st_on = HttpServerState.new(HttpServerConfig {
+        model_id: "mlx-community/gemma-4-e2b-it-4bit",
+        model_arch: "gemma4",
+        chat_template: e2b_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_on.attach_live_engine(3641u64)
+    let r_on = dispatch_http_request_with(
+        mut st_on,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"gemma-4-e2b-it-4bit\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":64,\"stream\":false}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 3641u64 },
+            .Prefill { prompt_ids, .. } => {
+                captured_on = decode_bytes_fallback_all(prompt_ids)
+                .Prefill {
+                    res: LivePrefillResult {
+                        ok: true,
+                        first_token: 60i32, // '<'
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                }
+            },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() },
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_on.status == 200u16
+    assert captured_on.contains("<|turn>system\n<|think|>\n<turn|>\n")
+}
+
+test "issue364: Gemma-3 unchanged and Gemma-4 tool-calling + PR #345 multimodal folding preserved" {
+    let memo = RenderMemoCache.new(16u32)
+
+    // 1. Gemma-3 (non-thinking) stays completely unchanged for both thinking flags
+    let g3_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "Capital of France?" },
+    ]
+    let g3_on = memo.render_incremental(.Gemma3, g3_msgs, [], ChatRenderOptions { add_generation_prompt: true, enable_thinking: true })
+    let g3_off = memo.render_incremental(.Gemma3, g3_msgs, [], ChatRenderOptions { add_generation_prompt: true, enable_thinking: false })
+    assert g3_on.prompt == "<bos><start_of_turn>user\nCapital of France?<end_of_turn>\n<start_of_turn>model\n"
+    assert g3_off.prompt == g3_on.prompt
+    assert !g3_on.prompt.contains("<|think|>") && !g3_on.prompt.contains("<|channel>thought")
+
+    // 2. Gemma-4 tool-calling with thinking ON keeps `<|think|>` at the top of the system turn before `<|tool>`
+    //    and with thinking OFF keeps `<|tool>` in the system turn without `<|think|>` and ends cleanly with `<|turn>model\n`!
+    let tools: Vec<ToolDefSpec> = [
+        ToolDefSpec {
+            name: "get_weather",
+            description: "Fetch weather",
+            properties: [ToolPropertySpec { name: "city", prop_type: "string" }],
+            property_order: ["city"],
+            required: ["city"],
+        },
+    ]
+    let tool_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "Weather in Paris?" },
+        ChatMessage {
+            role: "assistant",
+            content: "",
+            tool_calls: [ParsedToolCall { id: "c1", name: "get_weather", arguments_json: "{\"city\":\"Paris\"}", argument_order: ["city"] }],
+        },
+        ChatMessage { role: "tool", content: "{\"temp\":20}", tool_call_id: "c1", name: "get_weather" },
+    ]
+    let g4_tool_on = memo.render_incremental(.Gemma34, tool_msgs, tools, ChatRenderOptions { add_generation_prompt: true, enable_thinking: true, reasoning_effort: .Medium })
+    assert g4_tool_on.prompt.starts_with("<bos><|turn>system\n<|think|>\n<|tool>")
+    assert g4_tool_on.prompt.contains("<|tool_call>call:get_weather{")
+    assert g4_tool_on.prompt.contains("<|tool_response>response:get_weather{")
+
+    let g4_tool_off = memo.render_incremental(.Gemma34, tool_msgs, tools, ChatRenderOptions { add_generation_prompt: true, enable_thinking: false, reasoning_effort: .None })
+    assert g4_tool_off.prompt.starts_with("<bos><|turn>system\n<|tool>")
+    assert !g4_tool_off.prompt.contains("<|think|>")
+    assert g4_tool_off.prompt.contains("<|tool_call>call:get_weather{")
+    assert g4_tool_off.prompt.contains("<|tool_response>response:get_weather{")
+    assert g4_tool_off.prompt.ends_with("<|turn>model\n")
+
+    // 3. Multimodal folding (PR #345) on Gemma-4 with system prompt + picture + adjacent text preserved
+    let mm_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "You are a pirate." },
+        ChatMessage {
+            role: "user",
+            content: "What is this?",
+            parts: [
+                .Text { text: "What is this?" },
+                .Image { url: "data:image/png;base64,iVBORw0KGgo=", detail: "auto" },
+            ],
+            media_count: 1u32,
+        },
+        ChatMessage { role: "user", content: "Answer in one word." },
+    ]
+    let mm_off = memo.render_incremental(.Gemma34, mm_msgs, [], ChatRenderOptions { add_generation_prompt: true, enable_thinking: false, reasoning_effort: .None })
+    assert mm_off.prompt.contains("You are a pirate.")
+    assert mm_off.prompt.contains("What is this?")
+    assert mm_off.prompt.contains("<start_of_image>")
+    assert mm_off.prompt.contains("Answer in one word.")
+    assert mm_off.prompt.ends_with("<|turn>model\n")
+    assert !mm_off.prompt.contains("<|think|>") && !mm_off.prompt.contains("<|channel>thought")
+
+    let mm_on = memo.render_incremental(.Gemma34, mm_msgs, [], ChatRenderOptions { add_generation_prompt: true, enable_thinking: true, reasoning_effort: .Medium })
+    assert mm_on.prompt.starts_with("<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n")
+    assert mm_on.prompt.contains("You are a pirate.") && mm_on.prompt.contains("<start_of_image>") && mm_on.prompt.contains("Answer in one word.")
+}

@@ -205,11 +205,7 @@ pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
 
 /// Return `true` iff `chat_template` declares a reasoning / thinking tag or knob.
 pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
-    tpl.contains("<think>")
-        || tpl.contains("</think>")
-        || tpl.contains("<thinking>")
-        || tpl.contains("</thinking>")
-        || tpl.contains("enable_thinking")
+    if tpl.contains("enable_thinking")
         || tpl.contains("reasoning_effort")
         || tpl.contains("reasoning_strength")
         || tpl.contains("<|channel>thought")
@@ -220,6 +216,22 @@ pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
         || tpl.contains("<ernie:think>")
         || tpl.contains("<mm:think>")
         || tpl.contains("<think:opensource>")
+    {
+        return true
+    }
+    // Non-thinking Qwen3 templates (e.g. Qwen3-4B-Instruct-2507) still strip `<think>`/`</think>`
+    // from prior assistant turns while emitting only `<|im_start|>assistant\n` under
+    // `add_generation_prompt`. When `add_generation_prompt` is present without an explicit
+    // thinking toggle, only treat generic `<think>`/`<thinking>` tags as reasoning markers
+    // when they appear in the generation-prompt section.
+    let scope = match try tpl.rfind("add_generation_prompt") {
+        .Ok(at) => tpl[at..tpl.len()],
+        .Err(_) => tpl,
+    }
+    scope.contains("<think>")
+        || scope.contains("</think>")
+        || scope.contains("<thinking>")
+        || scope.contains("</thinking>")
 }
 
 /// Auto-detect reasoning syntax inspecting an optional model `chat_template` string
@@ -3412,6 +3424,11 @@ priv fn find_structural_close_tag(
     // for non-JSON XML blocks `quote_aware = false` uses balanced nesting depth & skips `<![CDATA[...]]>`!
     let cdata_open: [u8] = "<![CDATA["
     let cdata_close: [u8] = "]]>"
+    // The text in front of `start_at` was searched with the last piece and held no end. Without a new candidate
+    // behind it there is nothing to find, so a long argument is not read again from byte 0 for every piece.
+    if quote_aware && find_subslice_from(hay, close_tag, start_at) is .None {
+        return .None
+    }
     let scan_from = if quote_aware { 0u64 } else { start_at }
     let in_str = false
     let esc = false
@@ -4676,7 +4693,8 @@ priv fn parse_pythonic_tool_calls(raw_body: str, schemas: [ToolSchemaDef]) -> (V
         }
         return ([], 1u32)
     }
-    if t.starts_with("[") && t.contains("\"name\"") {
+    // `[get_weather(city="name")]` holds `"name"` too; only an array of objects is JSON.
+    if t.starts_with("[") && t[1u64..t.len()].trim().starts_with("{") {
         return parse_json_tool_array(t)
     }
     let inner = if t.starts_with("[") && t.ends_with("]") {
@@ -4839,7 +4857,9 @@ priv fn parse_mistral_tool_body(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
         }
         return ([], 1u32)
     }
-    if t.contains("[TOOL_CALLS]") {
+    let scan = MistralScan {}
+    let call_end = if find_mistral_call_end(t, mut scan) is .Some(e) { e.0 } else { t.len() }
+    if call_end < t.len() {
         let parts = t.split("[TOOL_CALLS]")
         let out: Vec<ParsedToolCall> = []
         let rej: u32 = 0u32
@@ -5263,6 +5283,7 @@ pub struct StreamingToolParser {
     pub holdback: Vec<u8>,
     pub block_buf: Vec<u8>,
     pub block_scan_cursor: u64,
+    pub mistral_scan: MistralScan,
     pub pending_capped_ws: Vec<u8>,
     pub visible_json_brace_depth: u32,
     pub visible_in_json_str: bool,
@@ -5405,6 +5426,7 @@ pub fn StreamingToolParser.new(parallel_tool_calls: bool) -> StreamingToolParser
         holdback: Vec.with_capacity(512),
         block_buf: Vec.with_capacity(4096),
         block_scan_cursor: 0u64,
+        mistral_scan: MistralScan {},
         pending_capped_ws: Vec.with_capacity(32),
         visible_json_brace_depth: 0u32,
         visible_in_json_str: false,
@@ -5507,6 +5529,8 @@ priv fn advance_tool_code_state(
         } else if bt_run > 0u32 {
             flush_tool_bt_run(mut in_fence, mut inline_len, mut bt_run)
         }
+        // A lone backtick in the text must not hide the calls below it: inline code ends with its line.
+        if slice[i] == 10u8 { inline_len = 0u32 }
         i += 1u64
     }
 }
@@ -5694,31 +5718,108 @@ pub fn StreamingToolParser.feed_bytes_fast(
 
 /// Find end of a complete balanced top-level JSON `{...}` or `[...]` value inside `hay`.
 priv fn find_balanced_json_end(hay: [u8]) -> Option<u64> {
+    let scan = MistralScan {}
+    find_json_end(hay, mut scan)
+}
+
+/// The same for text that comes in pieces: goes on where `scan` stopped, so every byte is read once.
+priv fn find_json_end(hay: [u8], mut scan: MistralScan) -> Option<u64> {
     let n = hay.len()
-    let i: u64 = 0u64
-    while i < n && is_ascii_ws(hay[i]) { i += 1u64 }
-    if i >= n { return .None }
-    let open = hay[i]
-    if open != 123u8 && open != 91u8 { return .None }
-    let close = if open == 123u8 { 125u8 } else { 93u8 }
-    let depth: u32 = 0u32
-    let in_str = false
-    let esc = false
-    while i < n {
+    if scan.open == 0u8 {
+        while scan.pos < n && is_ascii_ws(hay[scan.pos]) { scan.pos += 1u64 }
+        if scan.pos >= n || (hay[scan.pos] != 123u8 && hay[scan.pos] != 91u8) { return .None }
+        scan.open = hay[scan.pos]
+    }
+    while scan.pos < n {
+        let b = hay[scan.pos]
+        scan.pos += 1u64
+        if scan.in_str {
+            if scan.esc { scan.esc = false } else if b == 92u8 { scan.esc = true } else if b == 34u8 { scan.in_str = false }
+        } else if b == 34u8 {
+            scan.in_str = true
+        } else if b == scan.open {
+            scan.depth += 1u32
+        } else if b == scan.open + 2u8 {
+            // `}` and `]` come two after `{` and `[`.
+            scan.depth -= 1u32
+            if scan.depth == 0u32 { return .Some(scan.pos) }
+        }
+    }
+    .None
+}
+
+/// Where the search for the end of a Mistral or Inkling call stopped, so that the next piece goes on from there.
+@derive(Copy)
+pub struct MistralScan {
+    pub pos: u64 = 0u64,
+    /// 0 before the first byte, 1 in the name, 2 right after `[ARGS]`, 3 inside JSON, 4 in arguments that aren't JSON.
+    pub part: u8 = 0u8,
+    pub open: u8 = 0u8,
+    pub depth: u32 = 0u32,
+    pub in_str: bool = false,
+    pub esc: bool = false,
+}
+
+/// True when `hay` ends at `pos` with only a beginning of `needle`.
+priv fn ends_inside_marker(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    let left = hay.len() - pos
+    left < needle.len() && bytes_starts_with_at(hay, pos, needle[0u64..left])
+}
+
+/// End of a Mistral call in `hay` as (position, bytes to drop): `</s>`, a further `[TOOL_CALLS]` or the end of its JSON.
+/// Inside a JSON string the two marks are the model's text (`</s>` is also how HTML ends struck-out text).
+/// Every byte is read once over all pieces.
+priv fn find_mistral_call_end(hay: [u8], mut scan: MistralScan) -> Option<(u64, u64)> {
+    let eos = std.bytes.of_str("</s>")
+    let next = std.bytes.of_str("[TOOL_CALLS]")
+    let args = std.bytes.of_str("[ARGS]")
+    let n = hay.len()
+    while scan.pos < n {
+        let i = scan.pos
         let b = hay[i]
-        if in_str {
-            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
-        } else {
-            if b == 34u8 { in_str = true }
-            else if b == open { depth += 1u32 }
-            else if b == close {
-                depth -= 1u32
-                if depth == 0u32 {
-                    return .Some(i + 1u64)
+        if scan.in_str {
+            if scan.esc { scan.esc = false } else if b == 92u8 { scan.esc = true } else if b == 34u8 { scan.in_str = false }
+            scan.pos += 1u64
+            continue
+        }
+        if b == 60u8 {
+            if bytes_starts_with_at(hay, i, eos) { return .Some((i, 4u64)) }
+            if ends_inside_marker(hay, i, eos) { return .None }
+        }
+        if b == 91u8 {
+            if i > 0u64 && bytes_starts_with_at(hay, i, next) { return .Some((i, 0u64)) }
+            if i > 0u64 && ends_inside_marker(hay, i, next) { return .None }
+            if scan.part == 1u8 {
+                if ends_inside_marker(hay, i, args) { return .None }
+                if bytes_starts_with_at(hay, i, args) {
+                    scan.part = 2u8
+                    scan.pos += args.len()
+                    continue
                 }
             }
         }
-        i += 1u64
+        if (scan.part == 0u8 || scan.part == 2u8) && !is_ascii_ws(b) {
+            if b == 123u8 || b == 91u8 {
+                scan.part = 3u8
+                scan.open = b
+            } else {
+                scan.part = if scan.part == 0u8 { 1u8 } else { 4u8 }
+            }
+        }
+        if scan.part == 3u8 {
+            if b == 34u8 {
+                scan.in_str = true
+            } else if b == scan.open {
+                scan.depth += 1u32
+            } else if b == scan.open + 2u8 {
+                // `}` and `]` come two after `{` and `[`.
+                scan.depth -= 1u32
+                if scan.depth == 0u32 {
+                    return .Some((i + 1u64, if bytes_starts_with_at(hay, i + 1u64, eos) { 4u64 } else { 0u64 }))
+                }
+            }
+        }
+        scan.pos += 1u64
     }
     .None
 }
@@ -5765,6 +5866,28 @@ priv fn find_tool_call_end(body: str) -> Option<u64> {
         cur = opt_find_from(body, "</tool_call>", p + 12u64)
     }
     first
+}
+
+/// End of an Inkling call in `hay` as (position, bytes to drop).
+priv fn find_inkling_call_end(hay: [u8], start_at: u64, mut scan: MistralScan) -> Option<(u64, u64)> {
+    let ends = ["</|content_invoke_tool_json|>", "<|end_message|>"]
+    // A second call can follow in the same chunk, so the first one ends with its own JSON.
+    if find_json_end(hay, mut scan) is .Some(end_pos) {
+        for e in ends {
+            let eb: [u8] = e
+            if bytes_starts_with_at(hay, end_pos, eb) {
+                return .Some((end_pos, eb.len()))
+            }
+        }
+        return .Some((end_pos, 0u64))
+    }
+    for e in ends {
+        let eb: [u8] = e
+        if find_subslice_from(hay, eb, start_at) is .Some(p) {
+            return .Some((p, eb.len()))
+        }
+    }
+    .None
 }
 
 priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u64) -> Option<(u64, u64)> {
@@ -5922,61 +6045,12 @@ priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u6
             .None
         }
         .MistralCalls => {
-            // Pick the EARLIEST terminator among `</s>`, next `[TOOL_CALLS]`, and balanced JSON end
-            // so Tekken v15 repeated `[TOOL_CALLS]fn1[ARGS]{...}[TOOL_CALLS]fn2[ARGS]{...}</s>`
-            // splits every call cleanly in both 1-byte streaming and batched chunks!
-            let best_pos = std.u64.MAX
-            let best_consume: u64 = 0u64
-            let found = false
-
-            if find_subslice_from(hay, std.bytes.of_str("</s>"), start_at) is .Some(p) {
-                best_pos = p
-                best_consume = 4u64
-                found = true
-            }
-            if find_subslice_from(hay, std.bytes.of_str("[TOOL_CALLS]"), 1u64) is .Some(p) {
-                if !found || p < best_pos {
-                    best_pos = p
-                    best_consume = 0u64
-                    found = true
-                }
-            }
-            if starts_like_json(hay) {
-                if find_balanced_json_end(hay) is .Some(end_pos) {
-                    if !found || end_pos < best_pos {
-                        best_pos = end_pos
-                        best_consume = 0u64
-                        found = true
-                    }
-                }
-            } else if find_subslice_from(hay, std.bytes.of_str("[ARGS]"), 0u64) is .Some(ap) {
-                let sub = hay[(ap + 6u64)..hay.len()]
-                if find_balanced_json_end(sub) is .Some(sub_end) {
-                    let cand = ap + 6u64 + sub_end
-                    if !found || cand < best_pos {
-                        best_pos = cand
-                        best_consume = 0u64
-                        found = true
-                    }
-                }
-            }
-            if found {
-                return .Some((best_pos, best_consume))
-            }
-            .None
+            let scan = MistralScan {}
+            find_mistral_call_end(hay, mut scan)
         }
         .InklingJson => {
-            let ends = ["</|content_invoke_tool_json|>", "<|end_message|>"]
-            for e in ends {
-                let eb: [u8] = e
-                if find_subslice_from(hay, eb, start_at) is .Some(p) {
-                    return .Some((p, eb.len()))
-                }
-            }
-            if find_balanced_json_end(hay) is .Some(end_pos) {
-                return .Some((end_pos, 0u64))
-            }
-            .None
+            let scan = MistralScan {}
+            find_inkling_call_end(hay, start_at, mut scan)
         }
         .Lfm2Call => {
             let tag = std.bytes.of_str("<|tool_call_end|>")
@@ -6396,7 +6470,7 @@ priv fn dispatch_completed_block(
             if t.starts_with("[") {
                 let res = parse_json_tool_array(t)
                 emit_parsed_batch(mut parser, res.0, res.1, mut out_calls)
-            } else if t.contains("<invoke") {
+            } else if !t.starts_with("{") && t.contains("<invoke") {
                 let res = parse_namespaced_invoke_xml(
                     t,
                     XmlInvokeDelims {
@@ -7051,6 +7125,7 @@ pub fn StreamingToolParser.feed_bytes(
                     parser.active_raw_open_tag.clear()
                     parser.block_buf.clear()
                     parser.block_scan_cursor = 0u64
+                    parser.mistral_scan = MistralScan {}
                 } else {
                     shift_left_in_place(mut parser.holdback, best_pos + best_len)
                     if !is_strip {
@@ -7059,6 +7134,7 @@ pub fn StreamingToolParser.feed_bytes(
                         push_slice_bytes(mut parser.active_raw_open_tag, parser.open_tags[best_open_idx])
                         parser.block_buf.clear()
                         parser.block_scan_cursor = 0u64
+                        parser.mistral_scan = MistralScan {}
                     }
                 }
                 keep_looping = true
@@ -7122,7 +7198,14 @@ pub fn StreamingToolParser.feed_bytes(
             push_slice_bytes(mut parser.block_buf, parser.holdback)
             parser.holdback.clear()
 
-            if find_close_for_active(parser.active_kind, parser.block_buf, start_scan) is .Some((cpos, clen)) {
+            let close = if parser.active_kind == .MistralCalls {
+                find_mistral_call_end(parser.block_buf, mut parser.mistral_scan)
+            } else if parser.active_kind == .InklingJson {
+                find_inkling_call_end(parser.block_buf, start_scan, mut parser.mistral_scan)
+            } else {
+                find_close_for_active(parser.active_kind, parser.block_buf, start_scan)
+            }
+            if close is .Some((cpos, clen)) {
                 let kind = parser.active_kind
                 parser.active_kind = .None
                 let open_tag_snap = parser.active_raw_open_tag.slice(0u64, parser.active_raw_open_tag.len())
@@ -7135,6 +7218,7 @@ pub fn StreamingToolParser.feed_bytes(
                 }
                 parser.block_buf.clear()
                 parser.block_scan_cursor = 0u64
+                parser.mistral_scan = MistralScan {}
                 let calls_before_blk = calls.len()
                 let rej_before_blk = parser.rejected_calls
                 let und_before_blk = parser.undeclared_rejected_calls
@@ -7392,6 +7476,7 @@ priv fn is_reasoning_example_quoted_at(raw: [u8], target_pos: u64) -> bool {
             }
             continue
         }
+        if raw[i] == 10u8 { inline_bt = 0u32 }
         i += 1u64
     }
     if in_fence || inline_bt > 0u32 {
