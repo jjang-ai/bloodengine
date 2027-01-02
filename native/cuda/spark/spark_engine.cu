@@ -8968,15 +8968,25 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
         // Some converters emit only expert-specific FFN keys. Fall back from the
         // generic key to the shared-expert (closest dense-FFN analogue) and then
-        // to the per-expert FFN length before giving up.
+        // to the per-expert FFN length before giving up. A key may also arrive as
+        // a per-layer list (array); its first entry stands for the whole model.
         uint64_t g_inter = 0ULL;
         std::string g_inter_key;
+        auto ffl_lookup = [&](const std::string& key) -> uint64_t {
+            const auto ffl_it = ts.gguf_u64_kv.find(key);
+            if (ffl_it != ts.gguf_u64_kv.end() && ffl_it->second > 0ULL) return ffl_it->second;
+            const auto ffl_ar = ts.gguf_u64_arr_kv.find(key);
+            if (ffl_ar != ts.gguf_u64_arr_kv.end() && !ffl_ar->second.empty() && ffl_ar->second.front() > 0ULL) {
+                return ffl_ar->second.front();
+            }
+            return 0ULL;
+        };
         for (const std::string& ffl_key : {arch + ".feed_forward_length",
                                            arch + ".expert_shared_feed_forward_length",
                                            arch + ".expert_feed_forward_length"}) {
-            const auto ffl_it = ts.gguf_u64_kv.find(ffl_key);
-            if (ffl_it != ts.gguf_u64_kv.end() && ffl_it->second > 0ULL) {
-                g_inter = ffl_it->second;
+            const uint64_t v = ffl_lookup(ffl_key);
+            if (v > 0ULL) {
+                g_inter = v;
                 g_inter_key = ffl_key;
                 break;
             }
@@ -8988,11 +8998,23 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (g_draft != 0ULL && g_draft < g_layers) g_layers -= g_draft;
         while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
-        if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
+        if (g_inter == 0ULL || g_inter > (1ULL << 24)) {
+            return bad_gguf_dim(g_inter_key.empty() ? arch + ".feed_forward_length" : g_inter_key, g_inter);
+        }
         if (g_inter_key != arch + ".feed_forward_length") {
             fprintf(stderr, "Spark: %s missing in GGUF %s, using %s = %llu for intermediate_size\n",
                     (arch + ".feed_forward_length").c_str(), mpath.c_str(),
                     g_inter_key.c_str(), static_cast<unsigned long long>(g_inter));
+            // Guard: when the size came from a fallback key, dense FFN layers must
+            // agree with it. All-expert models have no ffn_gate.weight and skip this.
+            if (const TensorEntry* gate = ts.get("blk.0.ffn_gate.weight")) {
+                if (!gate->shape.empty() && gate->shape[0] != g_inter) {
+                    fprintf(stderr, "Spark: blk.0.ffn_gate.weight has %llu rows but fallback %s gives intermediate_size %llu in GGUF %s\n",
+                            static_cast<unsigned long long>(gate->shape[0]), g_inter_key.c_str(),
+                            static_cast<unsigned long long>(g_inter), mpath.c_str());
+                    return BE_ERR_INVALID_ARG;
+                }
+            }
         }
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
         e->info.num_layers        = static_cast<uint32_t>(g_layers);

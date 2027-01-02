@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
     (tmp / "loader.cpp").write_text(instrument(source) if instrument else source)
     subprocess.run(["cc", *flags, "-c", spark / "spark_io_uring.c", "-o", tmp / "io.o"], check=True)
     subprocess.run(["c++", "-std=c++17", *flags, tmp / "loader.cpp", tmp / "io.o",
-                    "-o", tmp / "loader"], check=True)
+                    "-o", tmp / "loader", "-luring"], check=True)
 
 
 def forward_source(launch="(void)0;"):
@@ -359,11 +359,11 @@ def shard(path, shapes, value=0.25, cut=0):
     path.write_bytes(struct.pack("<Q", len(text)) + text + data[:len(data) - cut])
 
 
-def load(tmp, path, error=None):
+def load(tmp, path, error=None, rc=1):
     results = []
     for args in ([], ["buffered"]):
         p = subprocess.run([tmp / "loader", path, *args], capture_output=True, text=True)
-        assert p.returncode == (1 if error else 0), (error, p.returncode, p.stderr)
+        assert p.returncode == (rc if error else 0), (error, p.returncode, p.stderr)
         if error:
             assert error in p.stderr, (error, p.stderr)
         results.append(p)
