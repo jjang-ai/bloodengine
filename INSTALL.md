@@ -103,6 +103,8 @@ Pick a small starter GGUF model (standalone `.gguf` includes its embedded tokeni
 - **Mac, DGX Spark, RTX 50, RTX PRO:** `Qwen3-1.7B-Q8_0.gguf` (~1.8 GB) from `https://huggingface.co/Qwen/Qwen3-1.7B-GGUF`
 - **Vulkan (AMD, Intel, Older NVIDIA):** `Qwen3-0.6B-Q8_0.gguf` (~0.6 GB) from `https://huggingface.co/Qwen/Qwen3-0.6B-GGUF`
 
+For source builds with the current Vulkan GGUF reader, Q4_K_M is limited to dense Qwen2/Qwen3 architectures, not arbitrary GGUF models. The reader also accepts complete locally merged single-file GGUF metadata, not a partial shard. See [VULKAN.md](docs/VULKAN.md) for the precise supported tensor formats. Older packaged releases may not yet include these changes.
+
 Start the 5-door HTTP/1.1 + SSE server (OpenAI, Responses, Anthropic, Ollama):
 
 ```sh
