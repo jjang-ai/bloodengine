@@ -1706,6 +1706,391 @@ static __global__ __launch_bounds__(256, 4) void k_ds41_rt_unshuffle_b16_logits(
     DS41_PDL_TAIL();
 }
 
+/* ============================================================================
+ * Decode Context Parallelism (`dcp_size` / `dcp_rank`) MLA Kernels
+ *   - Position-cyclic compressed KV sharding: `owner(j) = j % dcp_size`,
+ *     `local_idx(j) = j / dcp_size` (exact `dcp_size`x KV VRAM reduction!).
+ *   - Zero-spill, single-exit PDL online LSE merge `(m, l, o)` across ranks
+ *     combined with local lossless SWA-128 + virtual sink + trailing-64 InvRoPE.
+ * ============================================================================ */
+
+static __global__ __launch_bounds__(256, 4) void k_ds41_dcp_kv_compress_ratio2(
+    const __nv_bfloat16* __restrict__ ckv_in,
+    const __nv_bfloat16* __restrict__ cgate_in,
+    const float*         __restrict__ carry_ckv,
+    const float*         __restrict__ carry_cgate,
+    const __nv_bfloat16* __restrict__ comp_norm,
+    const __nv_bfloat16* __restrict__ idx_wk,
+    const __nv_bfloat16* __restrict__ idx_k_norm,
+    const float*         __restrict__ yarn_inv_freq,
+    __nv_bfloat16*       __restrict__ out_kv_bf16,
+    uint8_t*             __restrict__ out_kv_fp4,
+    __nv_bfloat16*       __restrict__ out_ik_bf16,
+    uint8_t*             __restrict__ out_ik_fp4,
+    int comp_start, int has_carry, int n_out,
+    uint32_t dcp_rank, uint32_t dcp_size,
+    const bloodengine::spark::ds41::Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
+    int kv_src_idx = -1)
+{
+    using namespace bloodengine::spark::ds41;
+    DS41_PDL_ENTRY();
+    const bool use_meta = (d_meta != nullptr && kv_src_idx >= 0);
+    const int eff_cs    = use_meta ? d_meta->kv_comp_start[kv_src_idx] : comp_start;
+    const int eff_hc    = use_meta ? d_meta->kv_in_carry[kv_src_idx]   : has_carry;
+    const int eff_nout  = use_meta ? d_meta->kv_n_out[kv_src_idx]      : n_out;
+    const int o         = static_cast<int>(blockIdx.x);
+    const int global_c  = eff_cs + o;
+    if (o < eff_nout && (static_cast<uint32_t>(global_c) % dcp_size) == dcp_rank) {
+        const int local_o = static_cast<int>(static_cast<uint32_t>(global_c) / dcp_size);
+        const int tid     = static_cast<int>(threadIdx.x);
+        const int warp    = tid >> 5;
+        const int lane    = tid & 31;
+
+        __shared__ float s_kv[kHeadDim];
+        __shared__ float s_ik[kIndexHeadDim];
+        __shared__ float s_w[8];
+
+        float sq = 0.0f;
+        for (int d = tid; d < kHeadDim; d += 256) {
+            float ka, sa, kb, sb;
+            if (eff_hc != 0 && o == 0) {
+                ka = carry_ckv[d];
+                sa = carry_cgate[d];
+                kb = __bfloat162float(ckv_in[d]);
+                sb = __bfloat162float(cgate_in[d]);
+            } else {
+                const int r0 = (eff_hc != 0) ? (2 * o - 1) : (2 * o);
+                const int r1 = r0 + 1;
+                ka = __bfloat162float(ckv_in[static_cast<size_t>(r0) * kHeadDim + d]);
+                sa = __bfloat162float(cgate_in[static_cast<size_t>(r0) * kHeadDim + d]);
+                kb = __bfloat162float(ckv_in[static_cast<size_t>(r1) * kHeadDim + d]);
+                sb = __bfloat162float(cgate_in[static_cast<size_t>(r1) * kHeadDim + d]);
+            }
+            const float mx = fmaxf(sa, sb);
+            const float ea = expf(sa - mx);
+            const float eb = expf(sb - mx);
+            const float v  = (ea * ka + eb * kb) / (ea + eb);
+            s_kv[d] = v;
+            sq = fmaf(v, v, sq);
+        }
+        ds41_kv_compress_finalize_cta(
+            s_kv, s_ik, s_w, sq, comp_norm, idx_wk, idx_k_norm, yarn_inv_freq,
+            out_kv_bf16, out_kv_fp4, out_ik_bf16, out_ik_fp4,
+            local_o, global_c * 2, tid, warp, lane);
+    }
+    DS41_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 4) void k_ds41_dcp_kv_compress_ratio1(
+    const __nv_bfloat16* __restrict__ ckv_in,
+    const __nv_bfloat16* __restrict__ comp_norm,
+    const __nv_bfloat16* __restrict__ idx_wk,
+    const __nv_bfloat16* __restrict__ idx_k_norm,
+    const float*         __restrict__ yarn_inv_freq,
+    __nv_bfloat16*       __restrict__ out_kv_bf16,
+    uint8_t*             __restrict__ out_kv_fp4,
+    __nv_bfloat16*       __restrict__ out_ik_bf16,
+    uint8_t*             __restrict__ out_ik_fp4,
+    int comp_start, int n_out,
+    uint32_t dcp_rank, uint32_t dcp_size,
+    const bloodengine::spark::ds41::Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
+    int kv_src_idx = -1)
+{
+    using namespace bloodengine::spark::ds41;
+    DS41_PDL_ENTRY();
+    const bool use_meta = (d_meta != nullptr && kv_src_idx >= 0);
+    const int eff_cs    = use_meta ? d_meta->kv_comp_start[kv_src_idx] : comp_start;
+    const int eff_nout  = use_meta ? d_meta->kv_n_out[kv_src_idx]      : n_out;
+    const int o         = static_cast<int>(blockIdx.x);
+    const int global_c  = eff_cs + o;
+    if (o < eff_nout && (static_cast<uint32_t>(global_c) % dcp_size) == dcp_rank) {
+        const int local_o = static_cast<int>(static_cast<uint32_t>(global_c) / dcp_size);
+        const int tid     = static_cast<int>(threadIdx.x);
+        const int warp    = tid >> 5;
+        const int lane    = tid & 31;
+
+        __shared__ float s_kv[kHeadDim];
+        __shared__ float s_ik[kIndexHeadDim];
+        __shared__ float s_w[8];
+
+        float sq = 0.0f;
+        const __nv_bfloat16* src = ckv_in + static_cast<size_t>(o) * kHeadDim;
+        for (int d = tid; d < kHeadDim; d += 256) {
+            const float v = __bfloat162float(src[d]);
+            s_kv[d] = v;
+            sq = fmaf(v, v, sq);
+        }
+        ds41_kv_compress_finalize_cta(
+            s_kv, s_ik, s_w, sq, comp_norm, idx_wk, idx_k_norm, yarn_inv_freq,
+            out_kv_bf16, out_kv_fp4, out_ik_bf16, out_ik_fp4,
+            local_o, global_c, tid, warp, lane);
+    }
+    DS41_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 4) void k_ds41_dcp_pack_q_pad(
+    const __nv_bfloat16* __restrict__ q_in,   /* [M, H_loc, 512] */
+    __nv_bfloat16*       __restrict__ q_out,  /* [M, H_max, 512] */
+    int M, int H_loc, int H_max)
+{
+    using namespace bloodengine::spark::ds41;
+    DS41_PDL_ENTRY();
+    const int h = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (h < H_max && m < M) {
+        const int tid = static_cast<int>(threadIdx.x);
+        __nv_bfloat16* dst = q_out + (static_cast<size_t>(m) * H_max + h) * kHeadDim;
+        if (h < H_loc) {
+            const __nv_bfloat16* src = q_in + (static_cast<size_t>(m) * H_loc + h) * kHeadDim;
+            dst[tid]       = __ldg(src + tid);
+            dst[tid + 256] = __ldg(src + tid + 256);
+        } else {
+            const __nv_bfloat16 z = __float2bfloat16(0.0f);
+            dst[tid]       = z;
+            dst[tid + 256] = z;
+        }
+    }
+    DS41_PDL_TAIL();
+}
+
+/* DCP partial compressed-KV attention for target rank `owner_p`'s heads `[0..H_max-1]`:
+ *   Reads ONLY this rank's compressed KV shard (`global_c = loc * dcp_size + dcp_rank`).
+ *   Emits unnormalized FP32 `(o[0..511], m_max, l_sum)` into `out_pkt[m, h, 0..513]`.
+ *   Grid: dim3(H_max, M), Block: 256. Zero spills, strict single-exit PDL! */
+static __global__ __launch_bounds__(256, 4) void k_ds41_dcp_comp_sdpa_part(
+    const __nv_bfloat16* __restrict__ q_owner,      /* [M, H_max, 512] */
+    const __nv_bfloat16* __restrict__ comp_kv_bf16, /* nullable [local_cap, 512] */
+    const uint8_t*       __restrict__ comp_kv_fp4,  /* nullable [local_cap, 288] */
+    float*               __restrict__ out_pkt,      /* [M, H_max, 514] */
+    int start_pos, int M, int H_max, int ratio, int c_len_max,
+    uint32_t dcp_rank, uint32_t dcp_size,
+    const bloodengine::spark::ds41::Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
+    int kv_src_idx = -1)
+{
+    using namespace bloodengine::spark::ds41;
+    DS41_PDL_ENTRY();
+    const int h = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (h < H_max && m < M) {
+        const int tid  = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int eff_sp   = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
+        const int eff_clen = (d_meta != nullptr && kv_src_idx >= 0) ? d_meta->kv_c_len[kv_src_idx] : c_len_max;
+        const int q_pos    = eff_sp + m;
+        const float sm_scale = rsqrtf(static_cast<float>(kHeadDim));
+
+        const __nv_bfloat16* q_mh = q_owner + (static_cast<size_t>(m) * H_max + h) * kHeadDim;
+        const float q0 = __bfloat162float(__ldg(q_mh + tid));
+        const float q1 = __bfloat162float(__ldg(q_mh + tid + 256));
+
+        __shared__ float s_wsum[8];
+        __shared__ float s_bcast[3]; /* [0]=alpha, [1]=w_cur, [2]=m_max */
+
+        float o0 = 0.0f;
+        float o1 = 0.0f;
+        float m_cur = -3.4e38f;
+        float l_cur = 0.0f;
+
+        const bool has_comp = (ratio > 0) && (comp_kv_bf16 != nullptr || comp_kv_fp4 != nullptr);
+        const int valid_comp = has_comp ? min(eff_clen, max(0, (q_pos + 1) / ratio)) : 0;
+        const int d0 = tid;
+        const int d1 = tid + 256;
+        const int g0 = d0 >> 4;
+        const int g1 = d1 >> 4;
+
+        for (int loc = 0; ; ++loc) {
+            const int global_c = loc * static_cast<int>(dcp_size) + static_cast<int>(dcp_rank);
+            if (global_c >= valid_comp) break;
+            float k0, k1;
+            if (comp_kv_bf16 != nullptr) {
+                const __nv_bfloat16* src = comp_kv_bf16 + static_cast<size_t>(loc) * kHeadDim;
+                k0 = __bfloat162float(__ldg(src + d0));
+                k1 = __bfloat162float(__ldg(src + d1));
+            } else {
+                const uint8_t* ep = comp_kv_fp4 + static_cast<size_t>(loc) * kKvEntryBytes;
+                const float sc0   = ds41_fp8_e4m3_to_f32(__ldg(ep + 256 + g0));
+                const float sc1   = ds41_fp8_e4m3_to_f32(__ldg(ep + 256 + g1));
+                const uint8_t b0  = __ldg(ep + (d0 >> 1));
+                const uint8_t b1  = __ldg(ep + (d1 >> 1));
+                const uint32_t n0 = ((d0 & 1) == 0) ? (b0 & 0xFu) : ((b0 >> 4) & 0xFu);
+                const uint32_t n1 = ((d1 & 1) == 0) ? (b1 & 0xFu) : ((b1 >> 4) & 0xFu);
+                k0 = ds41_e2m1_decode(n0) * sc0;
+                k1 = ds41_e2m1_decode(n1) * sc1;
+            }
+            const float wp = ds41_warp_sum_f32(fmaf(q0, k0, q1 * k1));
+            if (lane == 0) s_wsum[warp] = wp;
+            __syncthreads();
+            if (tid == 0) {
+                const float dot = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])) +
+                                  ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
+                const float sc  = dot * sm_scale;
+                const float nm  = fmaxf(m_cur, sc);
+                const float al  = (l_cur > 0.0f) ? expf(m_cur - nm) : 0.0f;
+                const float wk  = expf(sc - nm);
+                m_cur           = nm;
+                l_cur           = fmaf(l_cur, al, wk);
+                s_bcast[0]      = al;
+                s_bcast[1]      = wk;
+                s_bcast[2]      = nm;
+            }
+            __syncthreads();
+            const float al = s_bcast[0];
+            const float wk = s_bcast[1];
+            o0 = fmaf(wk, k0, o0 * al);
+            o1 = fmaf(wk, k1, o1 * al);
+            __syncthreads();
+        }
+
+        float* dst = out_pkt + (static_cast<size_t>(m) * H_max + h) * 514ULL;
+        dst[d0] = o0;
+        dst[d1] = o1;
+        if (tid == 0) {
+            dst[512] = m_cur;
+            dst[513] = l_cur;
+        }
+    }
+    DS41_PDL_TAIL();
+}
+
+/* DCP Online Log-Sum-Exp Merge across `dcp_size` ranks + Local SWA-128 + Virtual Sink + InvRoPE:
+ *   Grid: dim3(H_loc, M), Block: 256. Zero spills, strict single-exit PDL! */
+static __global__ __launch_bounds__(256, 4) void k_ds41_dcp_online_lse_merge_swa_invrope(
+    const __nv_bfloat16* __restrict__ q,          /* [M, H_loc, 512] */
+    const __nv_bfloat16* __restrict__ kv_swa,     /* [128, 512] ring */
+    const __nv_bfloat16* __restrict__ kv_swa_cur, /* [M, 512] */
+    const float*         __restrict__ attn_sink,  /* [H_loc] */
+    const float*         __restrict__ inv_freq,   /* nullable [32] */
+    const float*         __restrict__ dcp_pkts,   /* [dcp_size, M, H_max, 514] */
+    __nv_bfloat16*       __restrict__ out_bf16,   /* [M, H_loc, 512] */
+    int start_pos, int M, int H_loc, int H_max, uint32_t dcp_size,
+    const bloodengine::spark::ds41::Ds41GraphStepMeta* __restrict__ d_meta = nullptr)
+{
+    using namespace bloodengine::spark::ds41;
+    DS41_PDL_ENTRY();
+    const int h = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (h < H_loc && m < M) {
+        const int tid  = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int eff_sp = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
+        const int q_pos  = eff_sp + m;
+        const float sm_scale = rsqrtf(static_cast<float>(kHeadDim));
+
+        const __nv_bfloat16* q_mh = q + (static_cast<size_t>(m) * H_loc + h) * kHeadDim;
+        const float q0 = __bfloat162float(__ldg(q_mh + tid));
+        const float q1 = __bfloat162float(__ldg(q_mh + tid + 256));
+
+        __shared__ float s_wsum[8];
+        __shared__ float s_bcast[2];
+        __shared__ float s_sc[8]; /* dcp_size <= 8 */
+        __shared__ float s_swa_sc;
+        __shared__ float s_inv_sum;
+        __shared__ float s_out[kHeadDim];
+
+        /* 1. Local lossless SWA-128 + virtual zero-V attention sink */
+        float o0 = 0.0f;
+        float o1 = 0.0f;
+        float m_swa = attn_sink[h];
+        float l_swa = 1.0f;
+
+        if (kv_swa != nullptr && q_pos >= 0) {
+            const int win_lo = max(0, q_pos - kSwaWindow + 1);
+            for (int kp = win_lo; kp <= q_pos; ++kp) {
+                const __nv_bfloat16* src =
+                    (kv_swa_cur != nullptr && kp >= eff_sp && kp < eff_sp + M)
+                        ? (kv_swa_cur + static_cast<size_t>(kp - eff_sp) * kHeadDim)
+                        : (kv_swa + static_cast<size_t>(kp & (kSwaWindow - 1)) * kHeadDim);
+                const float k0 = __bfloat162float(__ldg(src + tid));
+                const float k1 = __bfloat162float(__ldg(src + tid + 256));
+                const float wp = ds41_warp_sum_f32(fmaf(q0, k0, q1 * k1));
+                if (lane == 0) s_wsum[warp] = wp;
+                __syncthreads();
+                if (tid == 0) {
+                    const float dot = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])) +
+                                      ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
+                    const float sc  = dot * sm_scale;
+                    const float nm  = fmaxf(m_swa, sc);
+                    const float al  = expf(m_swa - nm);
+                    const float wk  = expf(sc - nm);
+                    m_swa           = nm;
+                    l_swa           = fmaf(l_swa, al, wk);
+                    s_bcast[0]      = al;
+                    s_bcast[1]      = wk;
+                }
+                __syncthreads();
+                o0 = fmaf(s_bcast[1], k0, o0 * s_bcast[0]);
+                o1 = fmaf(s_bcast[1], k1, o1 * s_bcast[0]);
+                __syncthreads();
+            }
+        }
+
+        /* 2. Exact Online Log-Sum-Exp merge across `dcp_size` compressed KV rank partials */
+        const size_t rank_stride = static_cast<size_t>(M) * H_max * 514ULL;
+        const size_t mh_off      = (static_cast<size_t>(m) * H_max + h) * 514ULL;
+        const uint32_t P         = min(dcp_size, 8u);
+        if (tid == 0) {
+            float gmax = m_swa;
+            for (uint32_t r = 0u; r < P; ++r) {
+                const float* pr = dcp_pkts + static_cast<size_t>(r) * rank_stride + mh_off;
+                if (pr[513] > 0.0f) gmax = fmaxf(gmax, pr[512]);
+            }
+            const float swa_sc = expf(m_swa - gmax);
+            float gsum         = l_swa * swa_sc;
+            s_swa_sc           = swa_sc;
+            for (uint32_t r = 0u; r < P; ++r) {
+                const float* pr = dcp_pkts + static_cast<size_t>(r) * rank_stride + mh_off;
+                const float lr  = pr[513];
+                if (lr > 0.0f) {
+                    const float sc = expf(pr[512] - gmax);
+                    s_sc[r] = sc;
+                    gsum    = fmaf(lr, sc, gsum);
+                } else {
+                    s_sc[r] = 0.0f;
+                }
+            }
+            s_inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        }
+        __syncthreads();
+
+        float acc0 = o0 * s_swa_sc;
+        float acc1 = o1 * s_swa_sc;
+        for (uint32_t r = 0u; r < P; ++r) {
+            const float sc = s_sc[r];
+            if (sc > 0.0f) {
+                const float* pr = dcp_pkts + static_cast<size_t>(r) * rank_stride + mh_off;
+                acc0 = fmaf(sc, pr[tid],       acc0);
+                acc1 = fmaf(sc, pr[tid + 256], acc1);
+            }
+        }
+        const float inv_s = s_inv_sum;
+        s_out[tid]       = acc0 * inv_s;
+        s_out[tid + 256] = acc1 * inv_s;
+        __syncthreads();
+
+        /* 3. Fused Trailing-64 Inverse RoPE (-sin) */
+        if (inv_freq != nullptr && tid < kRopeHalfDim) {
+            const double ang = static_cast<double>(q_pos) * static_cast<double>(inv_freq[tid]);
+            double sd = 0.0, cd = 0.0;
+            ds41_sincos_exact_nostack(ang, &sd, &cd);
+            const float c = static_cast<float>(cd);
+            const float s = -static_cast<float>(sd);
+            const int   j = (kHeadDim - kQkRopeHeadDim) + tid * 2;
+            const float a = s_out[j];
+            const float b = s_out[j + 1];
+            s_out[j]     = a * c - b * s;
+            s_out[j + 1] = a * s + b * c;
+        }
+        __syncthreads();
+
+        __nv_bfloat16* omh = out_bf16 + (static_cast<size_t>(m) * H_loc + h) * kHeadDim;
+        omh[tid]       = __float2bfloat16(s_out[tid]);
+        omh[tid + 256] = __float2bfloat16(s_out[tid + 256]);
+    }
+    DS41_PDL_TAIL();
+}
+
 static __global__ __launch_bounds__(256, 4) void k_ds41_rt_f16_to_bf16(
     const __half*  __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -3032,6 +3417,166 @@ static inline bool ds41_load_mat_bf16_b16(
     return true;
 }
 
+/* SFINAE-safe resolver for `opts.dcp_size` (works seamlessly with or without `be_engine_opts_t::dcp_size`
+ * plus `BE_DCP_SIZE` env override; exact 0-overhead bypass when `dcp_size <= 1`). */
+template <typename T, typename = void>
+struct Ds41HasOptsDcpSize : std::false_type {};
+template <typename T>
+struct Ds41HasOptsDcpSize<T, std::void_t<decltype(std::declval<const T&>().dcp_size)>> : std::true_type {};
+
+template <typename OptsT>
+static inline uint32_t ds41_resolve_dcp_size(const OptsT& opts, uint32_t tp_ws) noexcept {
+    uint32_t req = 1u;
+    if constexpr (Ds41HasOptsDcpSize<OptsT>::value) {
+        if (opts.dcp_size > 1u) req = opts.dcp_size;
+    }
+    if (req <= 1u) {
+        if (const char* env = std::getenv("BE_DCP_SIZE")) {
+            const int v = std::atoi(env);
+            if (v > 1) req = static_cast<uint32_t>(v);
+        }
+    }
+    if (tp_ws <= 1u || req <= 1u) return 1u;
+    return (req <= tp_ws && (tp_ws % req) == 0u) ? req : 1u;
+}
+
+/* Uneven Block-16 cyclic `lm_head` loader for `TP=3` (`vocab_size % 16 == 0`, e.g. `129280` -> `{43104, 43088, 43088}`):
+ * supports JANG Affine, MXFP8, FP4-micro, and BF16/F16/F32 without requiring `vocab_size % (16 * tp_ws) == 0`. */
+static inline bool ds41_load_lm_head_b16_uneven(
+    const TensorStore& ts,
+    const std::string& prefix,
+    uint32_t full_N, uint32_t full_K,
+    uint32_t tp_rank, uint32_t tp_ws,
+    BeMatrix& out, uint64_t& total_bytes)
+{
+    if (tp_ws <= 1u || (full_N & 15u) != 0u || full_K == 0u) return false;
+    const uint32_t n_loc = ds41_b16_local_rows(full_N, tp_rank, tp_ws);
+    if (n_loc == 0u) return false;
+    auto src_row_for = [&](uint32_t r) noexcept -> uint32_t {
+        return (((r >> 4u) * tp_ws + tp_rank) << 4u) + (r & 15u);
+    };
+    const uint64_t need_rows = static_cast<uint64_t>(src_row_for(n_loc - 1u)) + 1ULL;
+
+    /* 1. JANG Affine (.weight U32 + .scales + .biases) */
+    if (ts.has(prefix + ".weight") && ts.has(prefix + ".scales") && ts.has(prefix + ".biases")) {
+        const TensorEntry* pw = ts.get(prefix + ".weight");
+        const TensorEntry* ps = ts.get(prefix + ".scales");
+        const TensorEntry* pb = ts.get(prefix + ".biases");
+        if (!pw || !ps || !pb || pw->dtype != "U32" || pw->shape.size() != 2 ||
+            ps->shape.size() != 2 || pb->shape.size() != 2 || ps->shape != pb->shape ||
+            pw->shape[0] < need_rows || ps->shape[0] < need_rows || pb->shape[0] < need_rows) {
+            return false;
+        }
+        const uint32_t full_words = static_cast<uint32_t>(pw->shape.back());
+        const uint32_t full_g     = static_cast<uint32_t>(ps->shape.back());
+        if (full_words == 0u || full_g == 0u || full_g > full_K || (full_K % full_g) != 0u) return false;
+        const uint32_t bits = static_cast<uint32_t>((static_cast<uint64_t>(full_words) * 32ULL) / full_K);
+        if (bits == 0u || bits > 8u || static_cast<uint64_t>(full_words) * 32ULL != static_cast<uint64_t>(full_K) * bits) return false;
+        const uint32_t gs = full_K / full_g;
+        const size_t sb_elem = (ps->dtype == "F32") ? 4u : 2u;
+        const size_t bb_elem = (pb->dtype == "F32") ? 4u : 2u;
+
+        std::vector<uint8_t> rw, rs, rb;
+        if (!ts.read_tensor_host(prefix + ".weight", rw) ||
+            !ts.read_tensor_host(prefix + ".scales", rs) ||
+            !ts.read_tensor_host(prefix + ".biases", rb)) return false;
+        if (rw.size() < need_rows * full_words * 4ULL ||
+            rs.size() < need_rows * full_g * sb_elem ||
+            rb.size() < need_rows * full_g * bb_elem) return false;
+
+        std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * full_words);
+        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * full_g);
+        std::vector<uint16_t> hb(static_cast<size_t>(n_loc) * full_g);
+        const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
+        for (uint32_t r = 0u; r < n_loc; ++r) {
+            const uint32_t sr = src_row_for(r);
+            std::memcpy(hw.data() + static_cast<size_t>(r) * full_words,
+                        sw + static_cast<size_t>(sr) * full_words, static_cast<size_t>(full_words) * 4u);
+            for (uint32_t g = 0u; g < full_g; ++g) {
+                const size_t si = static_cast<size_t>(sr) * full_g + g;
+                hs[static_cast<size_t>(r) * full_g + g] = (ps->dtype == "BF16")
+                    ? reinterpret_cast<const uint16_t*>(rs.data())[si]
+                    : host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, si));
+                hb[static_cast<size_t>(r) * full_g + g] = (pb->dtype == "BF16")
+                    ? reinterpret_cast<const uint16_t*>(rb.data())[si]
+                    : host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, si));
+            }
+        }
+        out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = full_K;
+        out.bits = bits; out.gs = gs; out.wpr = full_words;
+        if (cudaMalloc(&out.d_w, hw.size() * 4u) != cudaSuccess ||
+            cudaMalloc(&out.d_s, hs.size() * 2u) != cudaSuccess ||
+            cudaMalloc(&out.d_b, hb.size() * 2u) != cudaSuccess) {
+            out.free_gpu();
+            return false;
+        }
+        cudaMemcpy(out.d_w, hw.data(), hw.size() * 4u, cudaMemcpyHostToDevice);
+        cudaMemcpy(out.d_s, hs.data(), hs.size() * 2u, cudaMemcpyHostToDevice);
+        cudaMemcpy(out.d_b, hb.data(), hb.size() * 2u, cudaMemcpyHostToDevice);
+        out.bytes = hw.size() * 4u + hs.size() * 2u + hb.size() * 2u;
+        if (ts.has(prefix + ".signs")) {
+            load_vec_f32(ts, prefix + ".signs", &out.d_signs, nullptr, &total_bytes, 0u, full_K);
+            out.had_block = 512u;
+        }
+        total_bytes += out.bytes;
+        return true;
+    }
+
+    /* 2. MXFP8 (.weight + .scales or .weight_scale_inv) */
+    if (ts.has(prefix + ".weight") && (ts.has(prefix + ".scales") || ts.has(prefix + ".weight_scale_inv")) &&
+        !ts.has(prefix + ".biases")) {
+        const std::string sc_name = ts.has(prefix + ".scales") ? (prefix + ".scales") : (prefix + ".weight_scale_inv");
+        const TensorEntry* pw = ts.get(prefix + ".weight");
+        const TensorEntry* ps = ts.get(sc_name);
+        if (pw && ps && pw->shape.size() == 2 && ps->shape.size() == 2 &&
+            pw->shape[0] >= need_rows && ps->shape[0] >= need_rows &&
+            (pw->dtype == "F8_E4M3" || pw->dtype == "U8" || pw->dtype == "U32") &&
+            (ps->dtype == "U8" || ps->dtype == "F8_E8M0") &&
+            ps->shape[1] * 32ULL == full_K &&
+            (pw->dtype == "F8_E4M3" || pw->shape[1] == full_K || pw->shape[1] * 4ULL == full_K)) {
+            const uint32_t full_g = full_K / 32u;
+            std::vector<uint8_t> rw, rs;
+            if (!ts.read_tensor_host(prefix + ".weight", rw) || !ts.read_tensor_host(sc_name, rs)) return false;
+            std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * full_K);
+            std::vector<uint8_t> hs(static_cast<size_t>(n_loc) * full_g);
+            for (uint32_t r = 0u; r < n_loc; ++r) {
+                const uint32_t sr = src_row_for(r);
+                std::memcpy(hw.data() + static_cast<size_t>(r) * full_K,
+                            rw.data() + static_cast<size_t>(sr) * full_K, full_K);
+                std::memcpy(hs.data() + static_cast<size_t>(r) * full_g,
+                            rs.data() + static_cast<size_t>(sr) * full_g, full_g);
+            }
+            out.kind = MAT_MXFP8; out.N = n_loc; out.K = full_K; out.gs = 32u;
+            if (cudaMalloc(&out.d_w, hw.size()) != cudaSuccess ||
+                cudaMalloc(&out.d_s, hs.size()) != cudaSuccess) {
+                out.free_gpu();
+                return false;
+            }
+            cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(out.d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice);
+            out.bytes = hw.size() + hs.size();
+            total_bytes += out.bytes;
+            return true;
+        }
+    }
+
+    /* 3. Dense BF16 / F16 / F32 */
+    if (ts.has(prefix + ".weight")) {
+        __nv_bfloat16* d_bf16 = nullptr;
+        uint32_t out_r = 0u;
+        if (ds41_load_mat_bf16_b16(ts, prefix + ".weight", full_N, full_K,
+                                   true, tp_rank, tp_ws, &d_bf16, out_r, total_bytes)) {
+            out.kind  = MAT_BF16;
+            out.N     = out_r;
+            out.K     = full_K;
+            out.d_w   = d_bf16;
+            out.bytes = static_cast<size_t>(out_r) * full_K * sizeof(__nv_bfloat16);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Integrity guard against physically zero-holed DSpark safetensors (unless BE_DSPARK_ALLOW_CORRUPT=1). */
 static inline bool ds41_check_dspark_clean(
     const TensorStore& dts, const std::string& pfx, uint32_t n_layers, const std::string& label)
@@ -4170,6 +4715,7 @@ struct Ds41Runtime {
         int      source_layer = 0;
         int      ratio        = 0;
         uint32_t cap          = 0;
+        uint32_t full_cap     = 0; /* logical capacity across all DCP ranks (== cap when dcp_size==1) */
         uint32_t comp_len     = 0;
         uint32_t has_carry    = 0;
 
@@ -4501,6 +5047,9 @@ struct Ds41Runtime {
     uint32_t moe_inter    = bloodengine::spark::ds41::kMoeInterSize;
     uint32_t tp_rank      = 0;
     uint32_t tp_ws        = 1;
+    uint32_t dcp_size     = 1; /* Decode Context Parallelism over MLA compressed KV (1 = 0-overhead bypass) */
+    uint32_t dcp_rank     = 0;
+    uint32_t dcp_h_max    = 0; /* max(h_loc) across DCP ranks for uniform RoCE AllGather even on uneven TP=3 */
     uint32_t h_start      = 0;
     uint32_t h_loc        = bloodengine::spark::ds41::kNumHeads;
     uint32_t g_start      = 0;
@@ -4657,6 +5206,13 @@ struct Ds41Runtime {
 
     uint32_t is_img_m_cap = 0;
     uint8_t* d_is_img     = nullptr; /* [M_cap] */
+
+    /* DCP (dcp_size > 1) lazy scratch: 0 bytes allocated when dcp_size <= 1! */
+    uint32_t       dcp_m_cap     = 0;
+    __nv_bfloat16* d_dcp_q_pad   = nullptr; /* [M, dcp_h_max, 512] */
+    __nv_bfloat16* d_dcp_q_all   = nullptr; /* [dcp_size, M, dcp_h_max, 512] */
+    float*         d_dcp_pkt_loc = nullptr; /* [M, dcp_h_max, 514] */
+    float*         d_dcp_pkt_all = nullptr; /* [dcp_size, M, dcp_h_max, 514] */
 
     uint32_t splitk_m_cap = 0;
     size_t   split_o_floats = 0;      /* room in d_split_o */
@@ -4915,7 +5471,10 @@ struct Ds41Runtime {
         __nv_bfloat16* taps = nullptr;    /* d_dsp_taps */
         __nv_bfloat16* win  = nullptr;    /* d_dsp_win */
         int32_t        win_last_pos = -1, win_valid = 0;
+        int32_t        taps_min_valid_pos = 0;
+        decltype(Ds41Runtime::pending_vis_spans) pending_vis_spans{};
     };
+    int32_t dsp_taps_min_valid_pos = 0; /* lower bound on valid circular d_dsp_taps pos after prefix restore */
     std::vector<SeatMem> seats;      /* seats[live_seat] is stale while that seat is live: seat_store() refreshes it */
     uint32_t live_seat = 0u;         /* the seat whose memory kv_pools, layers and the drafter point at */
     std::vector<SeatCopy> seat_copies; /* [seat], only kept while copy_rows > 0 */
@@ -4953,10 +5512,12 @@ struct Ds41Runtime {
         d.ring.reserve(layers.size());
         for (size_t li = 0; li < layers.size(); ++li) d.ring.push_back(layers[li].d_swa_ring);
         for (int k = 0; k < 3; ++k) d.hist3[k] = engram_hist_prev3[k];
-        d.taps         = d_dsp_taps;
-        d.win          = d_dsp_win;
-        d.win_last_pos = dsp_win_last_pos;
-        d.win_valid    = dsp_win_valid;
+        d.taps               = d_dsp_taps;
+        d.win                = d_dsp_win;
+        d.win_last_pos       = dsp_win_last_pos;
+        d.win_valid          = dsp_win_valid;
+        d.taps_min_valid_pos = dsp_taps_min_valid_pos;
+        d.pending_vis_spans  = pending_vis_spans;
     }
 
     /* Free one stored seat's own buffers; the live seat is never passed here. */
@@ -4981,9 +5542,11 @@ struct Ds41Runtime {
         m.ring.clear();
         if (m.taps) { cudaFree(m.taps); m.taps = nullptr; }
         if (m.win)  { cudaFree(m.win);  m.win  = nullptr; }
-        m.win_last_pos = -1;
-        m.win_valid    = 0;
-        m.ready        = false;
+        m.win_last_pos       = -1;
+        m.win_valid          = 0;
+        m.taps_min_valid_pos = 0;
+        m.pending_vis_spans.clear();
+        m.ready              = false;
     }
 
     /* Per-part and per-row staging for a batched pass; made at the first second seat. */
@@ -5059,10 +5622,12 @@ struct Ds41Runtime {
         m.ready = false;
         m.ring.clear();
         for (int k = 0; k < 3; ++k) m.hist3[k] = 0;
-        m.taps         = nullptr;
-        m.win          = nullptr;
-        m.win_last_pos = -1;
-        m.win_valid    = 0;
+        m.taps               = nullptr;
+        m.win                = nullptr;
+        m.win_last_pos       = -1;
+        m.win_valid          = 0;
+        m.taps_min_valid_pos = 0;
+        m.pending_vis_spans.clear();
         cudaStream_t st = e ? e->stream : nullptr;
         bool ok = true;
 
@@ -5140,9 +5705,11 @@ struct Ds41Runtime {
             return false;
         }
         for (int k = 0; k < 3; ++k) m.hist3[k] = static_cast<int32_t>(engram_pad_id);
-        m.win_last_pos = -1;
-        m.win_valid    = 0;
-        m.ready        = true;
+        m.win_last_pos       = -1;
+        m.win_valid          = 0;
+        m.taps_min_valid_pos = 0;
+        m.pending_vis_spans.clear();
+        m.ready              = true;
         return true;
     }
 
@@ -5178,11 +5745,13 @@ struct Ds41Runtime {
             layers[li].d_swa_ring = (li < src.ring.size()) ? src.ring[li] : nullptr;
         }
         for (int k = 0; k < 3; ++k) engram_hist_prev3[k] = src.hist3[k];
-        d_dsp_taps       = src.taps;
-        d_dsp_win        = src.win;
-        dsp_win_last_pos = src.win_last_pos;
-        dsp_win_valid    = src.win_valid;
-        live_seat        = seat;
+        d_dsp_taps             = src.taps;
+        d_dsp_win              = src.win;
+        dsp_win_last_pos       = src.win_last_pos;
+        dsp_win_valid          = src.win_valid;
+        dsp_taps_min_valid_pos = src.taps_min_valid_pos;
+        pending_vis_spans      = src.pending_vis_spans;
+        live_seat              = seat;
         return true;
     }
 
@@ -5470,11 +6039,15 @@ struct Ds41Runtime {
                 sm.hist3[0] = static_cast<int32_t>(engram_pad_id);
                 sm.hist3[1] = static_cast<int32_t>(engram_pad_id);
                 sm.hist3[2] = static_cast<int32_t>(engram_pad_id);
-                sm.win_last_pos = -1;
-                sm.win_valid    = 0;
+                sm.win_last_pos       = -1;
+                sm.win_valid          = 0;
+                sm.taps_min_valid_pos = 0;
+                sm.pending_vis_spans.clear();
                 if (p.seat == back) {
-                    dsp_win_last_pos = -1;
-                    dsp_win_valid    = 0;
+                    dsp_win_last_pos       = -1;
+                    dsp_win_valid          = 0;
+                    dsp_taps_min_valid_pos = 0;
+                    pending_vis_spans.clear();
                     for (int s = 0; s < kNumKvSources; ++s) {
                         kv_pools[s].comp_len  = 0u;
                         kv_pools[s].has_carry = 0u;
@@ -5908,6 +6481,30 @@ struct Ds41Runtime {
         if (cudaMalloc(&d_is_img, m_pad * sizeof(uint8_t)) != cudaSuccess) return false;
         cudaMemset(d_is_img, 0, m_pad * sizeof(uint8_t));
         is_img_m_cap = m_pad;
+        return true;
+    }
+
+    bool ensure_dcp_scratch(uint32_t M) {
+        if (dcp_size <= 1u) return true;
+        const uint32_t h_max = (dcp_h_max > 0u) ? dcp_h_max : h_loc;
+        const uint32_t m_pad = std::max<uint32_t>(M, 16u);
+        if (m_pad <= dcp_m_cap && d_dcp_q_pad && d_dcp_q_all && d_dcp_pkt_loc && d_dcp_pkt_all) return true;
+        destroy_graphs();
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_dcp_q_pad); cf(d_dcp_q_all); cf(d_dcp_pkt_loc); cf(d_dcp_pkt_all);
+        dcp_m_cap = 0u;
+        const size_t q_loc_b   = static_cast<size_t>(m_pad) * h_max * head_dim * sizeof(__nv_bfloat16);
+        const size_t q_all_b   = static_cast<size_t>(dcp_size) * q_loc_b;
+        const size_t pkt_loc_b = static_cast<size_t>(m_pad) * h_max * 514ULL * sizeof(float);
+        const size_t pkt_all_b = static_cast<size_t>(dcp_size) * pkt_loc_b;
+        if (cudaMalloc(&d_dcp_q_pad, q_loc_b) != cudaSuccess ||
+            cudaMalloc(&d_dcp_q_all, q_all_b) != cudaSuccess ||
+            cudaMalloc(&d_dcp_pkt_loc, pkt_loc_b) != cudaSuccess ||
+            cudaMalloc(&d_dcp_pkt_all, pkt_all_b) != cudaSuccess) {
+            cf(d_dcp_q_pad); cf(d_dcp_q_all); cf(d_dcp_pkt_loc); cf(d_dcp_pkt_all);
+            return false;
+        }
+        dcp_m_cap = m_pad;
         return true;
     }
 
@@ -7359,6 +7956,8 @@ struct Ds41Runtime {
         cf(d_int4_q_f32); cf(d_int4_o_f32);
         cf(d_int4_split_o); cf(d_int4_split_m); cf(d_int4_split_l);
         cf(d_is_img);
+        cf(d_dcp_q_pad); cf(d_dcp_q_all); cf(d_dcp_pkt_loc); cf(d_dcp_pkt_all);
+        dcp_m_cap = 0u;
         cf(d_split_o); cf(d_split_m); cf(d_split_l);
         cf(d_jmoe_grp_exp); cf(d_jmoe_grp_cnt); cf(d_jmoe_grp_slots);
         cf(d_jmoe_num_grps); cf(d_jmoe_tile_ctr);
@@ -8767,7 +9366,7 @@ struct Ds41Runtime {
             qkv_done = true;
         }
 #ifdef BE_HAS_CUBLASLT
-        if (!qkv_done && use_nv4_l && e->lt_handle) {
+        if (!qkv_done && !by_seat && use_nv4_l && e->lt_handle) {
             if (!was_mhc_precomputed) {
                 const int d_kb16   = static_cast<int>(D >> 4u);
                 const int d_kb16_p = (d_kb16 + 3) & ~3;
@@ -8844,7 +9443,7 @@ struct Ds41Runtime {
                 }
             }
         }
-        if (!qkv_done && M >= 17u && can_ext && e->lt_handle &&
+        if (!qkv_done && !by_seat && M >= 17u && can_ext && e->lt_handle &&
             L.d_wq_a_sc_swz != nullptr && L.d_wkv_sc_swz != nullptr && L.d_wq_b_sc_swz != nullptr &&
             (!L.is_idx_src || L.d_idx_wq_b_sc_swz != nullptr))
         {
@@ -8960,12 +9559,41 @@ struct Ds41Runtime {
             e->cur_launches += 2u;
         }
 
-        /* A3. KV Compression (Graph-safe via d_meta_eff when non-null!) */
+        /* A3. KV Compression (Graph-safe via d_meta_eff when non-null; DCP shards by global_c % dcp_size!) */
         e->prof_mark(be_engine::PB_ATTN_KV);
         if (!by_seat && L.is_kv_src && !skip_kv_compress && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
             KvPool& kp = kv_pools[L.kv_src];
             const int s = L.kv_src;
-            if (use_int4_mla_kv && kp.d_kv_int4 != nullptr) {
+            if (dcp_size > 1u && !use_int4_mla_kv) {
+                if (kp.ratio == 2) {
+                    const uint32_t grid_no = (d_meta_eff != nullptr) ? ((M + 1u) / 2u) : static_cast<uint32_t>(meta_host.kv_n_out[s]);
+                    if (grid_no > 0u) {
+                        ds41_rt_pdl(e->stream, dim3(grid_no), dim3(256u), 0u, k_ds41_dcp_kv_compress_ratio2,
+                            d_ckv_bf16, d_cgate_bf16, kp.d_carry_ckv, kp.d_carry_cgate,
+                            kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16, d_yarn_inv_freq,
+                            kp.d_kv_bf16, kp.d_kv_fp4, kp.d_ik_bf16, kp.d_ik_fp4,
+                            meta_host.kv_comp_start[s], meta_host.kv_in_carry[s], meta_host.kv_n_out[s],
+                            dcp_rank, dcp_size, d_meta_eff, (d_meta_eff != nullptr) ? s : -1);
+                        e->cur_launches++;
+                    }
+                    if (d_meta_eff != nullptr || meta_host.kv_out_carry[s] != 0) {
+                        ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_kv_save_ratio2_carry,
+                            d_ckv_bf16, d_cgate_bf16, kp.d_carry_ckv, kp.d_carry_cgate, kp.d_carry_pos,
+                            static_cast<int>(eff_start_pos), static_cast<int>(M), d_meta_eff, (d_meta_eff != nullptr) ? s : -1);
+                        e->cur_launches++;
+                    }
+                } else {
+                    const uint32_t grid_no = (d_meta_eff != nullptr) ? M : static_cast<uint32_t>(meta_host.kv_n_out[s]);
+                    if (grid_no > 0u) {
+                        ds41_rt_pdl(e->stream, dim3(grid_no), dim3(256u), 0u, k_ds41_dcp_kv_compress_ratio1,
+                            d_ckv_bf16, kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16, d_yarn_inv_freq,
+                            kp.d_kv_bf16, kp.d_kv_fp4, kp.d_ik_bf16, kp.d_ik_fp4,
+                            meta_host.kv_comp_start[s], meta_host.kv_n_out[s],
+                            dcp_rank, dcp_size, d_meta_eff, (d_meta_eff != nullptr) ? s : -1);
+                        e->cur_launches++;
+                    }
+                }
+            } else if (use_int4_mla_kv && kp.d_kv_int4 != nullptr) {
                 using namespace bloodengine::spark::int4_mla_kv;
                 if (kp.ratio == 2) {
                     if (d_meta_eff != nullptr) {
@@ -9153,7 +9781,7 @@ struct Ds41Runtime {
         const KvPool* active_kp = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? &kv_pools[L.kv_src] : nullptr;
         const int active_c_len  = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? meta_host.kv_c_len[L.kv_src] : 0;
 
-        if (!by_seat && L.is_idx_src && active_kp != nullptr) {
+        if (!by_seat && dcp_size <= 1u && L.is_idx_src && active_kp != nullptr) {
             const bool cand_possible = (max_seq_len > static_cast<uint32_t>(kCandidateThreshold));
             if (li == static_cast<uint32_t>(kCandidateSourceLayer)) {
                 const bool launch_l20_cand = (d_meta_eff != nullptr) ? cand_possible : (meta_host.l20_use_cands != 0);
@@ -9302,6 +9930,48 @@ struct Ds41Runtime {
 #endif
         if (by_seat) {
             if (!emit_seat_attention(e, li, layer_inv_freq)) return false;
+        } else if (dcp_size > 1u && e->roce != nullptr && !use_int4_mla_kv &&
+                   d_dcp_q_pad != nullptr && d_dcp_q_all != nullptr &&
+                   d_dcp_pkt_loc != nullptr && d_dcp_pkt_all != nullptr) {
+            /* Decode Context Parallelism (`dcp_size > 1`): AllGather padded Q across DCP ranks,
+             * evaluate each rank's `1/dcp_size` compressed KV shard, exchange FP32 `(o, m, l)`
+             * partials via RoCE, and merge online LSE + local SWA-128 + virtual sink + InvRoPE! */
+            const uint32_t h_max = (dcp_h_max > 0u) ? dcp_h_max : h_loc;
+            const size_t q_loc_b = static_cast<size_t>(M) * h_max * head_dim * sizeof(__nv_bfloat16);
+            const size_t pkt_b   = static_cast<size_t>(M) * h_max * 514ULL * sizeof(float);
+            ds41_rt_pdl(e->stream, dim3(h_max, M), dim3(256u), 0u, k_ds41_dcp_pack_q_pad,
+                d_q_bf16, d_dcp_q_pad, static_cast<int>(M), static_cast<int>(h_loc), static_cast<int>(h_max));
+            e->cur_launches++;
+            if (!check_roce_rc(e, be_roce_allgather_fp8(e->roce, d_dcp_q_pad, d_dcp_q_all, q_loc_b, e->stream),
+                               "ds41_dcp_q_ag")) {
+                return false;
+            }
+            e->cur_launches++;
+            for (uint32_t owner_p = 0u; owner_p < dcp_size; ++owner_p) {
+                const __nv_bfloat16* q_p = d_dcp_q_all + static_cast<size_t>(owner_p) * M * h_max * head_dim;
+                ds41_rt_pdl(e->stream, dim3(h_max, M), dim3(256u), 0u, k_ds41_dcp_comp_sdpa_part,
+                    q_p,
+                    active_kp ? active_kp->d_kv_bf16 : nullptr,
+                    active_kp ? active_kp->d_kv_fp4  : nullptr,
+                    d_dcp_pkt_loc,
+                    static_cast<int>(eff_start_pos), static_cast<int>(M), static_cast<int>(h_max),
+                    L.ratio, active_c_len, dcp_rank, dcp_size,
+                    d_meta_eff, (d_meta_eff != nullptr) ? L.kv_src : -1);
+                e->cur_launches++;
+                if (!check_roce_rc(e, be_roce_allgather_fp8(e->roce, d_dcp_pkt_loc, d_dcp_pkt_all, pkt_b, e->stream),
+                                   "ds41_dcp_lse_ag")) {
+                    return false;
+                }
+                e->cur_launches++;
+                if (owner_p == dcp_rank) {
+                    ds41_rt_pdl(e->stream, dim3(h_loc, M), dim3(256u), 0u, k_ds41_dcp_online_lse_merge_swa_invrope,
+                        d_q_bf16, L.d_swa_ring, d_kv_bf16, L.d_attn_sink, layer_inv_freq,
+                        d_dcp_pkt_all, d_attn_out_bf16,
+                        static_cast<int>(eff_start_pos), static_cast<int>(M),
+                        static_cast<int>(h_loc), static_cast<int>(h_max), dcp_size, d_meta_eff);
+                    e->cur_launches++;
+                }
+            }
         } else if (use_int4_mla_kv && active_kp != nullptr && active_kp->d_kv_int4 != nullptr) {
             /* Wave 15A: Pipelined prmt.b32 + fmaf WHT-H128 INT4 Split-KV + Joint SWA-128/Sink + InvRoPE.
              * Chunked at <= kInt4MlaChunkM (16) with fixed kInt4MlaSplits (8) for bounded ~20 MiB
@@ -12191,7 +12861,8 @@ struct Ds41Runtime {
         /* Wave 27A-B Data-Parallel Full-Head + Full-Shared Encoder (L0..L19, M_loc = M / tp_ws):
          *   Active cleanly across ALL 1-seg and 3-seg SSD Engram runs when M >= 64 & M % tp_ws == 0! */
         const bool use_dp_enc =
-            dp_enc_ready && (d_meta_eff == nullptr) && (M >= 64u) && ((M % tp_ws) == 0u) &&
+            dp_enc_ready && (seat_batch == nullptr) && (dcp_size <= 1u) && (d_meta_eff == nullptr) &&
+            (M >= 64u) && ((M % tp_ws) == 0u) &&
             !e->need_all_logits && !e->exact_prefill_parity && !use_int4_mla_kv &&
             (num_layers == static_cast<uint32_t>(kNumLayers)) && (e->roce != nullptr) &&
             (!engram_active || engram_layers[0].fmt != ENGRAM_FMT_RAW_BF16) &&
@@ -12264,7 +12935,7 @@ struct Ds41Runtime {
          * logits, 40 SWA-128 rings, and 128 DSpark taps through positions >= P - 129 - (39-l)*127! */
         static const bool dec_pyramid_env = ds41_parse_bool_env("BE_DS41_DEC_PYRAMID", true);
         const bool use_dec_pyramid =
-            dec_pyramid_env && (d_meta_eff == nullptr) && (M >= 32u) &&
+            dec_pyramid_env && (seat_batch == nullptr) && (dcp_size <= 1u) && (d_meta_eff == nullptr) && (M >= 32u) &&
             (e->prefill_total_len > 0u) && !e->need_all_logits && !e->exact_prefill_parity &&
             (num_layers == static_cast<uint32_t>(kNumLayers));
 
@@ -12650,8 +13321,20 @@ struct Ds41Runtime {
         h_loc      = static_cast<uint32_t>(h_loc_i);
         o_group_in = (num_heads / o_groups) * head_dim;
 
+        dcp_size  = ds41_resolve_dcp_size(e->opts, tp_ws);
+        dcp_rank  = (dcp_size > 1u) ? (tp_rank % dcp_size) : 0u;
+        dcp_h_max = (dcp_size > 1u)
+            ? (((o_groups + tp_ws - 1u) / tp_ws) * (num_heads / o_groups))
+            : h_loc;
+
+        /* Opt-in Strata NVMe Expert Offloading (BE_EXPERT_OFFLOAD=ssd): auto-enable EP when tp_ws > 1! */
+        const char* offload_env = std::getenv("BE_EXPERT_OFFLOAD");
+        const bool want_strata_offload = (offload_env != nullptr && strcmp(offload_env, "ssd") == 0);
         const char* ep_env = std::getenv("BE_DS41_EP");
-        ep_mode = (ep_env && std::atoi(ep_env) != 0 && tp_ws > 1u && num_experts >= tp_ws);
+        const bool ep_explicit_off = (ep_env != nullptr && std::atoi(ep_env) == 0);
+        ep_mode = (tp_ws > 1u && num_experts >= tp_ws) &&
+                  ((ep_env != nullptr && std::atoi(ep_env) != 0) ||
+                   (want_strata_offload && !ep_explicit_off));
         if (ep_mode) {
             int e0_i = 0, e_loc_i = 0;
             if (!ds41_expert_ep_slice(static_cast<int>(num_experts), static_cast<int>(tp_rank),
@@ -12750,15 +13433,32 @@ struct Ds41Runtime {
             pfx + "head", "head", pfx + "lm_head", "lm_head", "model.lm_head"
         });
         if (!head_name.empty()) {
-            const bool shard_lm = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u) &&
-                                  !ts.has(head_name + ".trellis");
-            e->lm_head_sharded_b16 = shard_lm;
-            if (!load_matrix(ts, head_name, vocab_size, hidden_size,
-                             shard_lm ? 3u : 0u, shard_lm ? tp_rank : 0u, shard_lm ? tp_ws : 1u,
-                             BE_WEIGHT_NATIVE, e->lm_head, tot_bytes, false)) {
-                fprintf(stderr, "[ds41] Failed to load LM head %s\n", head_name.c_str());
-                free_gpu();
-                return false;
+            const bool want_b16_lm = (tp_ws > 1u) && ((vocab_size & 15u) == 0u) &&
+                                     !ts.has(head_name + ".trellis");
+            const bool even_b16_lm = want_b16_lm && ((vocab_size % (16u * tp_ws)) == 0u);
+            bool head_loaded = false;
+            if (even_b16_lm) {
+                e->lm_head_sharded_b16 = true;
+                head_loaded = load_matrix(ts, head_name, vocab_size, hidden_size,
+                                          3u, tp_rank, tp_ws,
+                                          BE_WEIGHT_NATIVE, e->lm_head, tot_bytes, false);
+            } else if (want_b16_lm) {
+                /* Uneven Block-16 cyclic sharding (e.g. TP=3 on V=129280 -> {43104, 43088, 43088})! */
+                if (ds41_load_lm_head_b16_uneven(ts, head_name, vocab_size, hidden_size,
+                                                 tp_rank, tp_ws, e->lm_head, tot_bytes)) {
+                    e->lm_head_sharded_b16 = true;
+                    head_loaded = true;
+                }
+            }
+            if (!head_loaded) {
+                e->lm_head_sharded_b16 = false;
+                if (!load_matrix(ts, head_name, vocab_size, hidden_size,
+                                 0u, 0u, 1u,
+                                 BE_WEIGHT_NATIVE, e->lm_head, tot_bytes, false)) {
+                    fprintf(stderr, "[ds41] Failed to load LM head %s\n", head_name.c_str());
+                    free_gpu();
+                    return false;
+                }
             }
         } else {
             e->tie_embeddings = true;
@@ -12781,12 +13481,14 @@ struct Ds41Runtime {
             tot_bytes += 2ULL * rb;
         }
 
-        /* 5. Allocate 4 Shared KV Compressor Pools ({L2,L8,L14} ratio=2; {L20} ratio=1) */
+        /* 5. Allocate 4 Shared KV Compressor Pools ({L2,L8,L14} ratio=2; {L20} ratio=1; sharded by dcp_size!) */
         for (int s = 0; s < kNumKvSources; ++s) {
             KvPool& kp = kv_pools[s];
             kp.source_layer = kKvSourceLayers[s];
             kp.ratio        = kKvCompressRatios[s];
-            kp.cap          = (kp.ratio == 2) ? ((max_seq_len + 1u) / 2u + 1u) : max_seq_len;
+            const uint32_t full_cap = (kp.ratio == 2) ? ((max_seq_len + 1u) / 2u + 1u) : max_seq_len;
+            kp.full_cap     = full_cap;
+            kp.cap          = (dcp_size > 1u) ? ((full_cap + dcp_size - 1u) / dcp_size) : full_cap;
             kp.comp_len     = 0u;
             kp.has_carry    = 0u;
             if (kp.source_layer >= static_cast<int>(num_layers)) continue;
@@ -12882,9 +13584,7 @@ struct Ds41Runtime {
             }
         }
 
-        /* Opt-in Strata NVMe Expert Offloading (BE_EXPERT_OFFLOAD=ssd, BE_EXPERT_VRAM_MB, BE_EXPERT_LOOKAHEAD=2) */
-        const char* offload_env = std::getenv("BE_EXPERT_OFFLOAD");
-        const bool want_strata_offload = (offload_env != nullptr && strcmp(offload_env, "ssd") == 0);
+        /* Opt-in Strata NVMe Expert Offloading (want_strata_offload detected above before ep_mode!) */
         strata_doorbell_enabled       = want_strata_offload && ds41_parse_bool_env("BE_STRATA_DOORBELL", true);
         strata_nonuniform_enabled     = want_strata_offload && ds41_parse_bool_env("BE_STRATA_NONUNIFORM", false);
         strata_workspace_loan_enabled = want_strata_offload && ds41_parse_bool_env("BE_STRATA_LOAN_WORKSPACE", true);
@@ -14387,10 +15087,11 @@ struct Ds41Runtime {
 
         tot_bytes += dsp_bytes;
         kv_tot    += dsp_kv_b;
-        dsp_win_last_pos = -1;
-        dsp_win_valid    = 0;
+        dsp_win_last_pos       = -1;
+        dsp_win_valid          = 0;
+        dsp_taps_min_valid_pos = 0;
         dsp_reset_adaptive();
-        dspark_loaded    = true;
+        dspark_loaded          = true;
 
         if (tp_rank == 0u) {
             fprintf(stderr,
@@ -14453,6 +15154,12 @@ struct Ds41Runtime {
         h_start    = static_cast<uint32_t>(h0_i);
         h_loc      = static_cast<uint32_t>(h_loc_i);
         o_group_in = (num_heads / o_groups) * head_dim;
+
+        dcp_size  = ds41_resolve_dcp_size(e->opts, tp_ws);
+        dcp_rank  = (dcp_size > 1u) ? (tp_rank % dcp_size) : 0u;
+        dcp_h_max = (dcp_size > 1u)
+            ? (((o_groups + tp_ws - 1u) / tp_ws) * (num_heads / o_groups))
+            : h_loc;
 
         /* 2. Stream rank{r}.ds41j via 8-thread O_DIRECT into single 256B-aligned GPU slab */
         std::string pack_err;
@@ -14569,20 +15276,26 @@ struct Ds41Runtime {
                 free_gpu();
                 return false;
             }
-            const bool shard_lm = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u) &&
-                                  (head_ent->shape[0] * tp_ws == vocab_size);
-            const uint32_t head_n = shard_lm ? static_cast<uint32_t>(head_ent->shape[0]) : vocab_size;
-            const size_t head_b   = static_cast<size_t>(head_n) * hidden_size * sizeof(__nv_bfloat16);
+            const uint32_t b16_loc_n = ds41_b16_local_rows(vocab_size, tp_rank, tp_ws);
+            const bool pack_even_ag  = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u) &&
+                                       (head_ent->shape[0] * tp_ws == vocab_size);
+            const bool pack_full_b16 = (tp_ws > 1u) && ((vocab_size & 15u) == 0u) &&
+                                       (head_ent->shape[0] == vocab_size);
+            const bool pack_pre_b16  = (tp_ws > 1u) && ((vocab_size & 15u) == 0u) &&
+                                       !pack_even_ag && (head_ent->shape[0] == b16_loc_n);
+            const bool shard_lm      = pack_even_ag || pack_full_b16 || pack_pre_b16;
+            const uint32_t head_n    = shard_lm ? b16_loc_n : vocab_size;
+            const size_t head_b      = static_cast<size_t>(head_n) * hidden_size * sizeof(__nv_bfloat16);
             if (cudaMalloc(&e->lm_head.d_w, head_b) != cudaSuccess) {
                 free_gpu();
                 return false;
             }
-            e->lm_head.kind       = MAT_BF16;
-            e->lm_head.N          = head_n;
-            e->lm_head.K          = hidden_size;
-            e->lm_head.bytes      = head_b;
+            e->lm_head.kind        = MAT_BF16;
+            e->lm_head.N           = head_n;
+            e->lm_head.K           = hidden_size;
+            e->lm_head.bytes       = head_b;
             e->lm_head_sharded_b16 = shard_lm;
-            if (shard_lm) {
+            if (pack_even_ag) {
                 __nv_bfloat16* d_head_full = nullptr;
                 if (cudaMalloc(&d_head_full, full_emb_b) != cudaSuccess ||
                     !e->roce ||
@@ -14598,6 +15311,13 @@ struct Ds41Runtime {
                             head_n, hidden_size, tp_rank, tp_ws);
                 cudaStreamSynchronize(e->stream);
                 cudaFree(d_head_full);
+            } else if (pack_full_b16) {
+                const dim3 rg(((hidden_size >> 3u) + 255u) / 256u, head_n);
+                ds41_rt_pdl(e->stream, rg, dim3(256u), 0u, k_ds41_repack_contig_to_b16_bf16,
+                            reinterpret_cast<const __nv_bfloat16*>(head_src),
+                            reinterpret_cast<__nv_bfloat16*>(e->lm_head.d_w),
+                            head_n, hidden_size, tp_rank, tp_ws);
+                cudaStreamSynchronize(e->stream);
             } else {
                 cudaMemcpyAsync(e->lm_head.d_w, head_src, head_b, cudaMemcpyDeviceToDevice, e->stream);
             }
@@ -14624,7 +15344,9 @@ struct Ds41Runtime {
             KvPool& kp = kv_pools[s];
             kp.source_layer = kKvSourceLayers[s];
             kp.ratio        = kKvCompressRatios[s];
-            kp.cap          = (kp.ratio == 2) ? ((max_seq_len + 1u) / 2u + 1u) : max_seq_len;
+            const uint32_t full_cap = (kp.ratio == 2) ? ((max_seq_len + 1u) / 2u + 1u) : max_seq_len;
+            kp.full_cap     = full_cap;
+            kp.cap          = (dcp_size > 1u) ? ((full_cap + dcp_size - 1u) / dcp_size) : full_cap;
             kp.comp_len     = 0u;
             kp.has_carry    = 0u;
             if (kp.source_layer >= static_cast<int>(num_layers)) continue;
@@ -15183,8 +15905,9 @@ struct Ds41Runtime {
         engram_hist_prev3[2] = static_cast<int32_t>(engram_pad_id);
 
         if (dspark_loaded) {
-            dsp_win_last_pos = -1;
-            dsp_win_valid    = 0;
+            dsp_win_last_pos       = -1;
+            dsp_win_valid          = 0;
+            dsp_taps_min_valid_pos = 0;
             if (d_dsp_win)  cudaMemsetAsync(d_dsp_win,  0, static_cast<size_t>(dsp_num_layers) * kSwaWindow * head_dim * sizeof(__nv_bfloat16), st);
             if (d_dsp_taps) cudaMemsetAsync(d_dsp_taps, 0, static_cast<size_t>(kSwaWindow) * 3ULL * hidden_size * sizeof(__nv_bfloat16), st);
             dsp_reset_adaptive();
@@ -15201,6 +15924,12 @@ struct Ds41Runtime {
             swa.committed_pos = 0u;
         }
         pending_vis_spans.clear();
+        if (live_seat < seat_copies.size()) {
+            seat_copies[live_seat] = SeatCopy{};
+        }
+        if (live_seat < seats.size()) {
+            seat_store();
+        }
         if (batch_rt_ready) {
             for (uint32_t sl = 0u; sl < batch_rt.kv_pool.slot_cap; ++sl) {
                 batch_rt.kv_pool.reset_slot_host(sl);
@@ -15639,7 +16368,10 @@ struct Ds41Runtime {
         weight_pool.free_all();
         vision = bloodengine::spark::ds41_pack::BeDs41VisionWeights{};
         pack_slab.destroy();
-        loaded = false;
+        dcp_size  = 1u;
+        dcp_rank  = 0u;
+        dcp_h_max = 0u;
+        loaded    = false;
     }
 
     /* ========================================================================
@@ -15769,28 +16501,29 @@ struct Ds41Runtime {
         meta.any_img   = any_img_tok ? 1 : 0;
         for (int s = 0; s < kNumKvSources; ++s) {
             const auto& kp = kv_pools[s];
+            const uint32_t log_cap = (kp.full_cap > 0u) ? kp.full_cap : kp.cap;
             if (kp.ratio == 2) {
                 const uint32_t cs = start_pos / 2u;
                 const uint32_t ic = (start_pos & 1u);
                 uint32_t no = (ic + M) / 2u;
-                if (cs >= kp.cap) no = 0u;
-                else if (cs + no > kp.cap) no = kp.cap - cs;
+                if (cs >= log_cap) no = 0u;
+                else if (cs + no > log_cap) no = log_cap - cs;
                 const uint32_t oc = ((start_pos + M) & 1u);
                 meta.kv_comp_start[s] = static_cast<int32_t>(cs);
                 meta.kv_in_carry[s]   = static_cast<int32_t>(ic);
                 meta.kv_n_out[s]      = static_cast<int32_t>(no);
                 meta.kv_out_carry[s]  = static_cast<int32_t>(oc);
-                meta.kv_c_len[s]      = static_cast<int32_t>(std::min<uint32_t>(kp.cap, cs + no));
+                meta.kv_c_len[s]      = static_cast<int32_t>(std::min<uint32_t>(log_cap, cs + no));
             } else {
                 const uint32_t cs = start_pos;
                 uint32_t no = M;
-                if (cs >= kp.cap) no = 0u;
-                else if (cs + no > kp.cap) no = kp.cap - cs;
+                if (cs >= log_cap) no = 0u;
+                else if (cs + no > log_cap) no = log_cap - cs;
                 meta.kv_comp_start[s] = static_cast<int32_t>(cs);
                 meta.kv_in_carry[s]   = 0;
                 meta.kv_n_out[s]      = static_cast<int32_t>(no);
                 meta.kv_out_carry[s]  = 0;
-                meta.kv_c_len[s]      = static_cast<int32_t>(std::min<uint32_t>(kp.cap, cs + no));
+                meta.kv_c_len[s]      = static_cast<int32_t>(std::min<uint32_t>(log_cap, cs + no));
             }
         }
         meta.l20_use_cands = (meta.kv_c_len[3] > kCandidateThreshold) ? 1 : 0;
@@ -15827,8 +16560,9 @@ struct Ds41Runtime {
             engram_hist_prev3[1] = static_cast<int32_t>(engram_pad_id);
             engram_hist_prev3[2] = static_cast<int32_t>(engram_pad_id);
             if (dspark_loaded) {
-                dsp_win_last_pos = -1;
-                dsp_win_valid    = 0;
+                dsp_win_last_pos       = -1;
+                dsp_win_valid          = 0;
+                dsp_taps_min_valid_pos = 0;
             }
         }
 
@@ -15838,8 +16572,21 @@ struct Ds41Runtime {
         for (const auto& L : layers) {
             if (L.d_router_bias_vl != nullptr) { any_vl_bias = true; break; }
         }
-        /* A shared pass holds chats that are writing; staged images belong to a prompt. */
-        const bool has_pending_vis = seat_batch == nullptr && !pending_vis_spans.empty();
+        /* A shared pass holds chats that are writing; staged images belong to a prompt.
+         * Auto-prune already-consumed spans and check actual overlap with [eff_start_pos, eff_start_pos + M)
+         * so post-VL decode & DSpark verify steps keep CUDA Graphs enabled (`want_graph == true`)! */
+        bool has_pending_vis = false;
+        if (seat_batch == nullptr && !pending_vis_spans.empty()) {
+            expire_pending_vision_spans(eff_start_pos);
+            const uint32_t step_end = eff_start_pos + M;
+            for (const PendingVisionSpan& sp : pending_vis_spans) {
+                if (sp.active && sp.span_len > 0u &&
+                    sp.span_start < step_end && (sp.span_start + sp.span_len) > eff_start_pos) {
+                    has_pending_vis = true;
+                    break;
+                }
+            }
+        }
         if ((engram_active || any_vl_bias || has_pending_vis) && tok_host == nullptr) {
             tok_host = stage_host_tokens_pin(e, d_ids, M);
         }
@@ -15883,6 +16630,9 @@ struct Ds41Runtime {
         }
         if (engram_active || any_vl_bias || any_img_tok) {
             if (!ensure_is_img_scratch(alloc_m)) return false;
+        }
+        if (dcp_size > 1u) {
+            if (!ensure_dcp_scratch(alloc_m)) return false;
         }
         if (((M <= 16u || seat_batch != nullptr) && max_seq_len > static_cast<uint32_t>(kCandidateThreshold)) || meta.l20_use_cands != 0) {
             if (!ensure_l20_cand_scratch(alloc_m)) return false;
@@ -16064,6 +16814,16 @@ struct Ds41Runtime {
                 engram_hist_prev3[0] = engram_hist_prev3[1];
                 engram_hist_prev3[1] = engram_hist_prev3[2];
                 engram_hist_prev3[2] = tok_host[0];
+            }
+        }
+
+        /* 8. Auto-expire consumed vision spans and clear seat's pending spans at end of prefill
+         *    so `want_graph` stays `true` on ALL post-VL text decode & DSpark verify steps! */
+        if (seat_batch == nullptr && !pending_vis_spans.empty()) {
+            const uint32_t step_end = eff_start_pos + M;
+            expire_pending_vision_spans(step_end);
+            if (e->prefill_total_len > 0u && step_end >= e->prefill_total_len) {
+                clear_pending_vision_spans(live_seat);
             }
         }
 
@@ -16269,6 +17029,23 @@ struct Ds41Runtime {
 
     void clear_pending_vision_spans() noexcept {
         pending_vis_spans.clear();
+        if (live_seat < seats.size()) seats[live_seat].pending_vis_spans.clear();
+    }
+
+    void clear_pending_vision_spans(uint32_t seat) noexcept {
+        if (seat == live_seat) pending_vis_spans.clear();
+        if (seat < seats.size()) seats[seat].pending_vis_spans.clear();
+    }
+
+    void expire_pending_vision_spans(uint32_t step_end) noexcept {
+        if (pending_vis_spans.empty()) return;
+        pending_vis_spans.erase(
+            std::remove_if(pending_vis_spans.begin(), pending_vis_spans.end(),
+                [step_end](const PendingVisionSpan& sp) noexcept {
+                    return !sp.active || sp.span_len == 0u || step_end >= (sp.span_start + sp.span_len);
+                }),
+            pending_vis_spans.end());
+        if (live_seat < seats.size()) seats[live_seat].pending_vis_spans = pending_vis_spans;
     }
 
     bool ensure_vision_span_slab() {
@@ -16415,6 +17192,7 @@ struct Ds41Runtime {
         sp.d_span_bf16      = vis_digest_cache[slot].d_span_bf16;
         sp.active           = true;
         pending_vis_spans.push_back(sp);
+        if (live_seat < seats.size()) seats[live_seat].pending_vis_spans = pending_vis_spans;
 
         if (out_meta) {
             out_meta->span_start       = sp.span_start;
@@ -17778,11 +18556,12 @@ struct Ds41Runtime {
             cf(d_verify_cgate_save[s]);
         }
 
-        dspark_loaded    = false;
-        dsp_has_markov   = false;
-        dsp_has_conf     = false;
-        dsp_win_last_pos = -1;
-        dsp_win_valid    = 0;
+        dspark_loaded          = false;
+        dsp_has_markov         = false;
+        dsp_has_conf           = false;
+        dsp_win_last_pos       = -1;
+        dsp_win_valid          = 0;
+        dsp_taps_min_valid_pos = 0;
     }
 
     void try_load_dspark(
@@ -18227,10 +19006,11 @@ struct Ds41Runtime {
 
         tot_bytes += dsp_bytes;
         kv_tot    += dsp_kv_b;
-        dsp_win_last_pos = -1;
-        dsp_win_valid    = 0;
+        dsp_win_last_pos       = -1;
+        dsp_win_valid          = 0;
+        dsp_taps_min_valid_pos = 0;
         dsp_reset_adaptive();
-        dspark_loaded    = true;
+        dspark_loaded          = true;
 
         if (tp_rank == 0u) {
             fprintf(stderr,
@@ -18326,14 +19106,16 @@ struct Ds41Runtime {
         dsp_win_last_pos = end_pos;
     }
 
-    /* Lazily sync any uncommitted target taps [max(0, pos-128, last+1) .. pos-1] (eliminates prefill hook!). */
+    /* Lazily sync any uncommitted target taps [max(0, pos-128, last+1, min_valid) .. pos-1]. */
     void dspark_sync_win_from_taps(be_engine* e, uint32_t pos) {
         using namespace bloodengine::spark::ds41;
         if (!e || !dspark_loaded || pos == 0u) return;
         const int32_t want_last = static_cast<int32_t>(pos) - 1;
         if (dsp_win_last_pos >= want_last) return;
         const int32_t min_p = std::max<int32_t>(0, static_cast<int32_t>(pos) - kSwaWindow);
-        const int32_t from  = std::max<int32_t>(min_p, dsp_win_last_pos + 1);
+        const int32_t from  = std::max<int32_t>(
+            std::max<int32_t>(min_p, dsp_win_last_pos + 1),
+            dsp_taps_min_valid_pos);
         if (from <= want_last) {
             dspark_commit_taps(e, static_cast<uint32_t>(from), static_cast<uint32_t>(want_last - from + 1));
         }
@@ -18585,10 +19367,14 @@ struct Ds41Runtime {
                 }
             }
 
-            /* 2f. 128E Top-3 Routed MoE (Phase 2 BF16-Native JANGT Megakernels!) */
+            /* 2f. 128E Top-3 Routed MoE (Phase 2 BF16-Native JANGT Megakernels + VL Router Bias!) */
             emit_ctrl_proj(e, dl.moe_router, nullptr,
                            d_x_norm_bf16, nullptr, nullptr,
                            nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, mq, /*add_bias=*/false);
+
+            const bool use_dsp_vl    = (dl.d_router_bias_vl != nullptr) && (d_is_img != nullptr);
+            const float* dsp_bvl_ptr = use_dsp_vl ? dl.d_router_bias_vl : nullptr;
+            const uint8_t* dsp_img_p = use_dsp_vl ? d_is_img : nullptr;
 
             const bool use_fast_fp4  = dl.fast_mxfp4_moe && (dl.fp4_gate.d_w != nullptr) &&
                                        (dsp_moe_i_len <= moe_i_len) && (dsp_top_k <= top_k) &&
@@ -18601,7 +19387,7 @@ struct Ds41Runtime {
                 const int routes = static_cast<int>(mq * dsp_top_k);
                 if (mq == 1u) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_m1_grp,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18611,7 +19397,7 @@ struct Ds41Runtime {
                 } else if ((dsp_ep_end - dsp_ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) &&
                            dsp_num_experts <= static_cast<uint32_t>(kNumRoutedExperts) && routes <= 16 * kMoeTopK) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_group_m16_fast,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18620,7 +19406,7 @@ struct Ds41Runtime {
                     e->cur_launches++;
                 } else if ((dsp_ep_end - dsp_ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) && routes <= 16 * kMoeTopK) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_group_m16,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18629,7 +19415,7 @@ struct Ds41Runtime {
                     e->cur_launches++;
                 } else {
                     launch_ds41_moe_router_topk(
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         static_cast<int>(mq), static_cast<int>(dsp_num_experts), static_cast<int>(dsp_top_k),
                         routed_scale, e->stream);
@@ -18717,7 +19503,7 @@ struct Ds41Runtime {
 
                 if (mq == 1u) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_m1_grp,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18727,7 +19513,7 @@ struct Ds41Runtime {
                 } else if ((dsp_ep_end - dsp_ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) &&
                            dsp_num_experts <= static_cast<uint32_t>(kNumRoutedExperts) && routes <= 16 * kMoeTopK) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_group_m16_fast,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18736,7 +19522,7 @@ struct Ds41Runtime {
                     e->cur_launches++;
                 } else if ((dsp_ep_end - dsp_ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) && routes <= 16 * kMoeTopK) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_group_m16,
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
                         d_jmoe_num_grps, d_jmoe_tile_ctr,
@@ -18745,7 +19531,7 @@ struct Ds41Runtime {
                     e->cur_launches++;
                 } else {
                     launch_ds41_moe_router_topk(
-                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
                         moe_sc.d_top_ids, moe_sc.d_top_w,
                         static_cast<int>(mq), static_cast<int>(dsp_num_experts), static_cast<int>(dsp_top_k),
                         routed_scale, e->stream);
@@ -18929,14 +19715,30 @@ struct Ds41Runtime {
                 e->cur_launches++;
             } else {
                 k_eng_bf16_to_f32<<<grid_mqd, 256, 0, e->stream>>>(d_x_norm_bf16, d_x_norm_f32, mqD);
-                bloodengine::spark::moe3d::launch_moe3d_forward_m1_16(
-                    dl.exp_gate, dl.exp_up, dl.exp_down,
-                    d_x_norm_f32, e->d_moe_grp_logits, dl.d_router_bias, d_branch_f32, moe_sc,
-                    mq, dsp_num_experts, dsp_top_k,
-                    bloodengine::spark::moe3d::ROUTE_SQRTSOFTPLUS_BIAS_TOPK,
-                    1u, 1u, routed_scale,
-                    bloodengine::spark::moe3d::ACT_PRESILU_CLAMP10, kSwiGluClamp,
-                    dsp_ep_start, dsp_ep_end, /*pre_routed=*/false, /*enable_pdl=*/ds41_pdl_enabled(), e->stream);
+                if (use_dsp_vl) {
+                    launch_ds41_moe_router_topk(
+                        e->d_moe_grp_logits, dl.d_router_bias, dsp_bvl_ptr, dsp_img_p,
+                        moe_sc.d_top_ids, moe_sc.d_top_w,
+                        static_cast<int>(mq), static_cast<int>(dsp_num_experts), static_cast<int>(dsp_top_k),
+                        routed_scale, e->stream);
+                    bloodengine::spark::moe3d::launch_moe3d_forward_m1_16(
+                        dl.exp_gate, dl.exp_up, dl.exp_down,
+                        d_x_norm_f32, nullptr, nullptr, d_branch_f32, moe_sc,
+                        mq, dsp_num_experts, dsp_top_k,
+                        bloodengine::spark::moe3d::ROUTE_SQRTSOFTPLUS_BIAS_TOPK,
+                        1u, 1u, routed_scale,
+                        bloodengine::spark::moe3d::ACT_PRESILU_CLAMP10, kSwiGluClamp,
+                        dsp_ep_start, dsp_ep_end, /*pre_routed=*/true, /*enable_pdl=*/ds41_pdl_enabled(), e->stream);
+                } else {
+                    bloodengine::spark::moe3d::launch_moe3d_forward_m1_16(
+                        dl.exp_gate, dl.exp_up, dl.exp_down,
+                        d_x_norm_f32, e->d_moe_grp_logits, dl.d_router_bias, d_branch_f32, moe_sc,
+                        mq, dsp_num_experts, dsp_top_k,
+                        bloodengine::spark::moe3d::ROUTE_SQRTSOFTPLUS_BIAS_TOPK,
+                        1u, 1u, routed_scale,
+                        bloodengine::spark::moe3d::ACT_PRESILU_CLAMP10, kSwiGluClamp,
+                        dsp_ep_start, dsp_ep_end, /*pre_routed=*/false, /*enable_pdl=*/ds41_pdl_enabled(), e->stream);
+                }
                 if (dl.has_shared_expert) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(grid_mqd), dim3(256), 0, k_ds41_f32_to_bf16_add_inplace, d_branch_f32, d_branch_bf16, mqD);
                 } else {
@@ -19100,6 +19902,20 @@ struct Ds41Runtime {
         cudaMemcpyAsync(d_dsp_prev_tok,  h_dsp_ids_pin + head_off, sizeof(int32_t),                            cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(d_dsp_meta,      h_dsp_meta_pin,           sizeof(Ds41DsparkMeta),                     cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(d_dsp_step_meta, h_dsp_step_meta_pin,      sizeof(Ds41GraphStepMeta),                  cudaMemcpyHostToDevice, e->stream);
+        {
+            bool dsp_any_vl_bias = false;
+            for (const auto& dl : dsp_layers) {
+                if (dl.d_router_bias_vl != nullptr) { dsp_any_vl_bias = true; break; }
+            }
+            if (dsp_any_vl_bias) {
+                if (!ensure_is_img_scratch(16u)) return false;
+                for (uint32_t r = 0u; r < blk; ++r) {
+                    h_is_img_pin[r] = (h_dsp_ids_pin[r] == kImageTokenId) ? 1u : 0u;
+                }
+                cudaMemcpyAsync(d_is_img, h_is_img_pin, static_cast<size_t>(blk) * sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, e->stream);
+            }
+        }
 
         const bool want_graph = dsp_use_graphs && (e->opts.use_cuda_graph != 0) && (!e->prof_enabled || graph_in_prof);
         bool ran_graph = false;

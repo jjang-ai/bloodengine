@@ -1,0 +1,191 @@
+namespace bloodengine.serve
+
+test "vl_prefix_salt_isolates_distinct_images_and_preserves_text_salts" {
+    // 1. Pure text requests (`combined_media_hash == 0u64`) remain bit-identical to pre-fix behavior.
+    assert compute_cache_salt_hash("", 0u64) == 0u64
+    let expected_group = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:tenant-42"))
+    let expected_group_nz = if expected_group == 0u64 { 1u64 } else { expected_group }
+    assert compute_cache_salt_hash("tenant-42", 0u64) == expected_group_nz
+
+    // 2. Two requests with identical tokenized `<|image_pad|>` prompts but DIFFERENT images
+    //    must produce distinct non-zero prefix-cache salts and never collide in SSD/VRAM prefix lookup,
+    //    while repeating Image A produces the identical salt and achieves a prefix cache hit.
+    let img_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    let img_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="
+
+    let body_a = "{\"model\":\"Qwen/Qwen3-VL-8B\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${img_a}\"}},{\"type\":\"text\",\"text\":\"Describe this\"}]}],\"temperature\":0,\"max_tokens\":4}"
+    let body_b = "{\"model\":\"Qwen/Qwen3-VL-8B\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${img_b}\"}},{\"type\":\"text\",\"text\":\"Describe this\"}]}],\"temperature\":0,\"max_tokens\":4}"
+    let body_txt = "{\"model\":\"Qwen/Qwen3-VL-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"Describe this\"}],\"temperature\":0,\"max_tokens\":4}"
+
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-VL-8B",
+        model_arch: "qwen3_vl",
+        max_context: 8192u32,
+        prefix_cache_mode: "ssd",
+        has_vision: true,
+    })
+    st.attach_live_engine(4301u64)
+
+    let .Ok(pa) = extract_inference_request(st, std.bytes.of_str(body_a), false) else { assert false; return }
+    let .Ok(pb) = extract_inference_request(st, std.bytes.of_str(body_b), false) else { assert false; return }
+    let .Ok(pt) = extract_inference_request(st, std.bytes.of_str(body_txt), false) else { assert false; return }
+
+    assert pt.multimodal.combined_media_hash == 0u64
+    assert pa.multimodal.combined_media_hash != 0u64
+    assert pb.multimodal.combined_media_hash != 0u64
+    assert pa.multimodal.combined_media_hash != pb.multimodal.combined_media_hash
+
+    // Direct salt comparison: Image A != Image B, Image A repeated == Image A, salted groups also separated.
+    let salt_a_direct = compute_cache_salt_hash("", pa.multimodal.combined_media_hash)
+    let salt_b_direct = compute_cache_salt_hash("", pb.multimodal.combined_media_hash)
+    let salt_a_repeat = compute_cache_salt_hash("", pa.multimodal.combined_media_hash)
+    assert salt_a_direct != 0u64 && salt_b_direct != 0u64
+    assert salt_a_direct != salt_b_direct
+    assert salt_a_repeat == salt_a_direct
+    assert compute_cache_salt_hash("tenant-42", pa.multimodal.combined_media_hash) != compute_cache_salt_hash("tenant-42", pb.multimodal.combined_media_hash)
+    assert compute_cache_salt_hash("tenant-42", pa.multimodal.combined_media_hash) != salt_a_direct
+
+    // End-to-end live server dispatch verification: identical tokenized prompts for Image A vs Image B!
+    let ssd_keys: Map<str, u32> = Map.new()
+    let ssd_salts: Map<str, u64> = Map.new()
+
+    let a1_ids: Vec<i32> = []
+    let a1_prefill_salt: u64 = 0u64
+    let a1_save_salt: u64 = 0u64
+    let a1_saved_key = ""
+    let ra1 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_a, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, cache_salt_hash, .. } => {
+                if ssd_keys.lookup(cache_key_hex) is .Some(n) && ssd_salts.lookup(cache_key_hex) is .Some(s) && s == cache_salt_hash {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: n, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .Prefill { prompt_ids, cache_salt_hash, .. } => {
+                a1_ids = prompt_ids.clone()
+                a1_prefill_salt = cache_salt_hash
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [10i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { cache_key_hex, cache_salt_hash, .. } => {
+                a1_saved_key = cache_key_hex.clone()
+                a1_save_salt = cache_salt_hash
+                ssd_keys.insert(cache_key_hex.clone(), 4u32)
+                ssd_salts.insert(cache_key_hex.clone(), cache_salt_hash)
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert ra1.status == 200u16
+    assert !a1_ids.is_empty() && !a1_saved_key.is_empty()
+    assert a1_prefill_salt == salt_a_direct && a1_save_salt == salt_a_direct
+
+    // Request 2: Image B with IDENTICAL text & image-placeholder token IDs -> MUST miss, ResetSession, and emit salt_b_direct!
+    let b1_ids: Vec<i32> = []
+    let b1_prefill_salt: u64 = 0u64
+    let b1_reset_before_prefill = false
+    let b1_prefilled = false
+    let b1_hit = false
+    let rb1 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_b, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, cache_salt_hash, .. } => {
+                if ssd_keys.lookup(cache_key_hex) is .Some(n) && ssd_salts.lookup(cache_key_hex) is .Some(s) && s == cache_salt_hash {
+                    b1_hit = true
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: n, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .ResetSession { .. } => {
+                if !b1_prefilled { b1_reset_before_prefill = true }
+                .Reset { code: 0i32 }
+            },
+            .Prefill { prompt_ids, cache_salt_hash, .. } => {
+                b1_prefilled = true
+                b1_ids = prompt_ids.clone()
+                b1_prefill_salt = cache_salt_hash
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 66i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [10i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { cache_key_hex, cache_salt_hash, .. } => {
+                assert cache_key_hex != a1_saved_key
+                ssd_keys.insert(cache_key_hex.clone(), 4u32)
+                ssd_salts.insert(cache_key_hex.clone(), cache_salt_hash)
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert rb1.status == 200u16
+    assert b1_ids == a1_ids
+    assert !b1_hit && b1_reset_before_prefill
+    assert b1_prefill_salt == salt_b_direct && b1_prefill_salt != a1_prefill_salt
+
+    // Request 3: Image A repeated -> identical salt AND 100% prefix cache hit without resetting VRAM!
+    let a2_prefill_salt: u64 = 0u64
+    let a2_hit = false
+    let a2_reset_before_prefill = false
+    let a2_prefilled = false
+    let ra2 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_a, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, cache_salt_hash, .. } => {
+                if ssd_keys.lookup(cache_key_hex) is .Some(n) && ssd_salts.lookup(cache_key_hex) is .Some(s) && s == cache_salt_hash {
+                    a2_hit = true
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: n, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .ResetSession { .. } => {
+                if !a2_prefilled { a2_reset_before_prefill = true }
+                .Reset { code: 0i32 }
+            },
+            .Prefill { cache_salt_hash, .. } => {
+                a2_prefilled = true
+                a2_prefill_salt = cache_salt_hash
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [10i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert ra2.status == 200u16
+    assert a2_hit && !a2_reset_before_prefill && a2_prefill_salt == a1_prefill_salt
+
+    // Request 4: Pure text request -> cache_salt_hash == 0u64!
+    let txt_salt: u64 = 999u64
+    let rtxt = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_txt, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .Prefill { cache_salt_hash, .. } => {
+                txt_salt = cache_salt_hash
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 67i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [10i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert rtxt.status == 200u16 && txt_salt == 0u64
+}

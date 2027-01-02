@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Qwen4 linear-attention models through the engine's C ABI, checked against Hugging Face transformers in FP64.
+
+Needs torch, transformers and safetensors, and a software Vulkan driver (Mesa lavapipe). It picks CPU
+drivers only, so it never touches a graphics card unless BE_VULKAN_CPU_ONLY=0 is set.
+
+    python3 vulkan_qwen4_model_test.py path/to/libbloodengine_vulkan.so [name ...]
+"""
+import ctypes as C
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import warnings
+
+LVP = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
+os.environ.setdefault("BE_VULKAN_CPU_ONLY", "1")
+if os.environ["BE_VULKAN_CPU_ONLY"] == "1" and LVP.exists():
+    os.environ.setdefault("VK_DRIVER_FILES", str(LVP))
+
+import numpy as np
+import torch
+from safetensors.torch import save_file
+from transformers import AutoConfig, AutoModelForCausalLM
+
+warnings.filterwarnings("ignore")
+OK, VULKAN = 0, 4
+BE_ERR_INVALID_ARG = -2
+BE_ERR_UNSUPPORTED = -10
+
+
+class Config(C.Structure):
+    _fields_ = [(n, C.c_uint32) for n in (
+        "abi_version max_context max_batch kv_mode expert_offload_mode expert_offload_pct prefix_cache_mode ram_cache_mb "
+        "ssd_cache_mb engram_mode ple_mode spec_mode draft_k flags r0 r1").split()] + [
+        ("model_dir", C.c_char_p)] + [(f"p{i}", C.c_uint64) for i in range(7)]
+
+
+class Stats(C.Structure):
+    _fields_ = [("emitted", C.c_uint32), ("accepted", C.c_uint32), ("prefix_hit", C.c_uint32), ("status", C.c_int32),
+                ("us", C.c_double)] + [(n, C.c_uint64) for n in "footprint kv ssd_r ssd_w ctx".split()]
+
+
+lib = None
+
+
+class Engine:
+    def __init__(self, path, context=0, batch=1, prefix_mode=0):
+        cfg = Config(abi_version=2, max_context=context, max_batch=batch, prefix_cache_mode=prefix_mode, model_dir=str(path).encode())
+        self.h = C.c_void_p()
+        self.rc = lib.be_engine_v2_create_configured(VULKAN, C.byref(cfg), C.byref(self.h))
+        self.st = Stats()
+
+    def __enter__(self):
+        assert self.rc == OK, f"load failed: {self.rc}"
+        return self
+
+    def __exit__(self, *a):
+        lib.be_engine_v2_destroy(self.h)
+
+    def slots(self):
+        return lib.be_engine_v2_batch_slots(self.h)
+
+    def context_tokens(self):
+        return lib.be_engine_v2_context_tokens(self.h)
+
+    def prefill(self, ids, sid=1):
+        out = C.c_int32()
+        rc = lib.be_engine_v2_prefill_ids(self.h, C.c_uint64(sid), (C.c_int32 * len(ids))(*ids), len(ids), C.byref(out), C.byref(self.st))
+        assert rc == OK, rc
+        return out.value
+
+    def next(self, tok, sid=1, temp=0.0, top_p=1.0, top_k=0, seed=0):
+        out = C.c_int32()
+        rc = lib.be_engine_v2_decode_next(self.h, C.c_uint64(sid), tok, C.c_float(temp), C.c_float(top_p), top_k, C.c_uint64(seed), C.byref(out), 1, C.byref(self.st))
+        assert rc == OK, rc
+        return out.value
+
+    def logits(self, tok, vocab, sid=1):
+        buf, n = np.zeros(vocab, np.float32), C.c_uint32()
+        rc = lib.be_engine_v2_eval_logits(self.h, C.c_uint64(sid), tok, buf.ctypes.data_as(C.c_void_p), vocab, C.byref(n), C.byref(self.st))
+        assert rc == OK and n.value == vocab, rc
+        return buf
+
+    def batch(self, sids, toks):
+        n, out = len(sids), (C.c_int32 * len(sids))()
+        rc = lib.be_engine_v2_decode_batch_v2(self.h, n, (C.c_uint64 * n)(*sids), (C.c_int32 * n)(*toks), out, C.byref(self.st))
+        assert rc == OK, rc
+        return list(out)
+
+    def reset(self, sid=0):
+        assert lib.be_engine_v2_reset_session(self.h, C.c_uint64(sid)) == OK
+
+    def generate(self, ids, n, sid=1):
+        out = [self.prefill(ids, sid)]
+        while len(out) < n:
+            out.append(self.next(out[-1], sid))
+        return out
+
+
+DT = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+NWORDS = 8
+TWO_LAYERS = ["linear_attention", "linear_attention"]
+
+DENSE_BASE = dict(hidden_size=82, num_hidden_layers=2, linear_num_key_heads=2, linear_num_value_heads=4,
+                  linear_key_head_dim=16, linear_value_head_dim=12, hc_count=3, hc_lowrank=17,
+                  vocab_size=91, intermediate_size=76, max_position_embeddings=1024, layer_types=TWO_LAYERS)
+MOE_BASE = dict(hidden_size=82, num_hidden_layers=2, linear_num_key_heads=2, linear_num_value_heads=4,
+                linear_key_head_dim=16, linear_value_head_dim=12, hc_count=3, hc_lowrank=17,
+                vocab_size=91, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32,
+                shared_expert_intermediate_size=24, max_position_embeddings=1024, layer_types=TWO_LAYERS)
+AFFINE_BASE = dict(hidden_size=96, num_hidden_layers=2, linear_num_key_heads=2, linear_num_value_heads=4,
+                   linear_key_head_dim=16, linear_value_head_dim=16, hc_count=3, hc_lowrank=32,
+                   vocab_size=97, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32,
+                   shared_expert_intermediate_size=32, max_position_embeddings=1024, layer_types=TWO_LAYERS)
+
+CASES = {
+    "dense-sigmoid": dict(cfg=dict(DENSE_BASE, output_gate_type="sigmoid"), dtype="BF16"),
+    "dense-silu-default": dict(cfg=dict(DENSE_BASE), dtype="F32", omit_gate=True),
+    "dense-tied-f32": dict(cfg=dict(DENSE_BASE, tie_word_embeddings=True, output_gate_type="sigmoid"), dtype="F32"),
+    "moe-sigmoid": dict(cfg=dict(MOE_BASE, output_gate_type="sigmoid", norm_topk_prob=True), dtype="BF16"),
+    "moe-wrapped-sharded": dict(cfg=dict(MOE_BASE, output_gate_type="sigmoid", norm_topk_prob=True), dtype="BF16",
+                                wrap=True, shards=2, separate_experts=True, extra_visual=True),
+    "moe-affine4": dict(cfg=dict(AFFINE_BASE, output_gate_type="sigmoid", norm_topk_prob=False),
+                        dtype="BF16", bits=4, gs=32),
+}
+
+
+def pack_bits(q, bits):
+    """MLX layout: codes follow each other from the lowest bit of little-endian 32-bit words."""
+    b = ((q[..., None] >> np.arange(bits)) & 1).astype(np.uint8).reshape(q.shape[0], -1)
+    return torch.from_numpy(np.packbits(b, axis=1, bitorder="little").view(np.uint32).copy())
+
+
+def quantize(mat, bits, gs, dtype_t):
+    K = mat.shape[-1]
+    assert K % gs == 0 and (K * bits) % 32 == 0, (mat.shape, bits, gs)
+    flat = mat.reshape(-1, K)
+    G = K // gs
+    groups = flat.reshape(-1, G, gs)
+    lo, hi = groups.amin(-1), groups.amax(-1)
+    s = ((hi - lo) / (2 ** bits - 1)).to(dtype_t).double()
+    b = lo.to(dtype_t).double()
+    q = ((groups - b[..., None]) / s[..., None]).round().clamp(0, 2 ** bits - 1).long()
+    deq = (q.double() * s[..., None] + b[..., None]).reshape(flat.shape)
+    packed = pack_bits(q.reshape(-1, K).numpy(), bits).reshape(*mat.shape[:-1], -1)
+    scales = s.reshape(*mat.shape[:-1], G).to(dtype_t).contiguous()
+    biases = b.reshape(*mat.shape[:-1], G).to(dtype_t).contiguous()
+    return packed.contiguous(), scales, biases, deq.reshape(mat.shape)
+
+
+def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omit_gate=False,
+          separate_experts=False, extra_visual=False, in_proj_bias=False):
+    """Write a Qwen4 model directory and return the FP64 reference that holds exactly the same weights."""
+    kw = dict(cfg)
+    model_type = "qwen4_moe_text" if "num_experts" in kw else "qwen4_text"
+    config = AutoConfig.for_model(model_type, **kw)
+    config._attn_implementation = config._experts_implementation = "eager"
+    model = AutoModelForCausalLM.from_config(config).double()
+    torch.manual_seed(1234)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("linear_attn.A_log"):
+                p.copy_(torch.empty_like(p).uniform_(0.02, 1.5).log().to(DT[dtype]).double())
+            elif n.endswith("linear_attn.dt_bias"):
+                p.copy_((torch.randn_like(p) * 0.3).to(DT[dtype]).double())
+            elif n.endswith("hc_norm.weight"):
+                p.copy_((torch.randn_like(p) * 0.2).to(DT[dtype]).double())
+            elif n.endswith("linear_attn.norm.weight"):
+                p.copy_((1.0 + torch.randn_like(p) * 0.2).to(DT[dtype]).double())
+            elif p.dim() >= 2:
+                p.copy_((torch.randn_like(p) * 0.14).to(DT[dtype]).double())
+            else:
+                p.copy_((1.0 + torch.randn_like(p) * 0.2).to(DT[dtype]).double())
+
+    out, new_vals = {}, {}
+    for n, p in model.state_dict().items():
+        if n == "lm_head.weight" and config.tie_word_embeddings:
+            continue
+        expert3d = n.endswith("mlp.experts.gate_up_proj") or n.endswith("mlp.experts.down_proj")
+        if separate_experts and expert3d:
+            prefix = n[: n.rindex("mlp.experts.")]
+            if n.endswith("gate_up_proj"):
+                half = p.shape[1] // 2
+                for e in range(p.shape[0]):
+                    out[f"{prefix}mlp.experts.{e}.gate_proj.weight"] = p[e, :half].to(DT[dtype]).contiguous()
+                    out[f"{prefix}mlp.experts.{e}.up_proj.weight"] = p[e, half:].to(DT[dtype]).contiguous()
+            else:
+                for e in range(p.shape[0]):
+                    out[f"{prefix}mlp.experts.{e}.down_proj.weight"] = p[e].to(DT[dtype]).contiguous()
+            continue
+        if bits and (p.dim() == 2 or expert3d):
+            packed, scales, biases, deq = quantize(p, bits, gs, DT[dtype])
+            if expert3d and n.endswith("down_proj"):
+                out[n + ".weight"] = packed
+            else:
+                out[n] = packed
+            base = n[:-len(".weight")] if n.endswith(".weight") else n
+            out[base + ".scales"] = scales
+            out[base + ".biases"] = biases
+            new_vals[n] = deq
+        else:
+            out[n] = p.to(DT[dtype]).contiguous()
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n in new_vals:
+                p.copy_(new_vals[n])
+    if in_proj_bias:
+        key = "model.layers.0.linear_attn.in_proj_qkv.weight"
+        out["model.layers.0.linear_attn.in_proj_qkv.bias"] = torch.zeros(out[key].shape[0], dtype=torch.float32)
+
+    text_cfg = config.to_dict()
+    text_cfg["model_type"] = model_type
+    if omit_gate:
+        text_cfg.pop("output_gate_type", None)
+    if bits:
+        text_cfg["quantization"] = dict(bits=bits, group_size=gs)
+    if wrap:
+        saved_cfg = dict(model_type="qwen4_moe", text_config=text_cfg, tie_word_embeddings=False)
+        out = {("model.language_model." + n[len("model."):] if n.startswith("model.") else n): t for n, t in out.items()}
+        if extra_visual:
+            out["model.visual.merger.weight"] = torch.ones(4, dtype=torch.float32)
+    else:
+        saved_cfg = text_cfg
+
+    path.mkdir(parents=True)
+    (path / "config.json").write_text(json.dumps(saved_cfg))
+    names = list(out)
+    if shards == 1:
+        save_file(out, str(path / "model.safetensors"))
+    else:
+        index = {}
+        for i in range(shards):
+            f = f"model-{i + 1:05d}-of-{shards:05d}.safetensors"
+            part = {n: out[n] for n in names[i::shards]}
+            save_file(part, str(path / f))
+            index.update({n: f for n in part})
+        (path / "model.safetensors.index.json").write_text(json.dumps(dict(metadata={}, weight_map=index)))
+    return model.eval(), config.vocab_size
+
+
+def prompt(n, vocab, seed):
+    return np.random.default_rng(seed).integers(0, vocab, n).tolist()
+
+
+def reference(model, ids, n):
+    """Greedy words and the logits behind each of them, recomputing the full sequence without a cache."""
+    toks, rows = [], []
+    cur = list(ids)
+    with torch.no_grad():
+        for _ in range(n):
+            r = model(input_ids=torch.tensor([cur]), use_cache=False)
+            row = r.logits[0, -1].double().numpy()
+            rows.append(row)
+            t = int(np.argmax(row))
+            toks.append(t)
+            cur.append(t)
+    return toks, np.array(rows)
+
+
+def check_case(tmp, name):
+    model, V = build(tmp / name, **CASES[name])
+    limit, worst, words = 2e-3, 0.0, 0
+    for n in (1, 2, 137, 317):
+        ids = prompt(n, V, n * 17 + 3)
+        want, rows = reference(model, ids, NWORDS)
+        with Engine(tmp / name, context=1024) as e:
+            assert e.slots() == 1, f"{name}: Qwen4 must advertise one slot"
+            assert e.context_tokens() == 1024
+            first = e.prefill(ids)
+            assert first == want[0], f"{name} len {n}: prefill returned {first}, want {want[0]}"
+            tok = ids[-1]
+            for i in range(len(want)):
+                got = e.logits(tok, V)
+                off = float(np.abs(got - rows[i]).max())
+                worst = max(worst, off)
+                assert off < limit, f"{name} len {n} step {i}: logits off by {off}"
+                tok = want[i]
+            assert e.generate(ids, len(want)) == want, f"{name} len {n}: other words after a prompt"
+            words += len(want)
+    assert worst < limit, f"{name}: logits off by {worst}, limit {limit}"
+    print(f"ok   {name:22s} {words} words the same, logits within {worst:.1e}", flush=True)
+
+
+def ensure_case(tmp, name):
+    d = tmp / name
+    if not (d / "config.json").exists():
+        build(d, **CASES[name])
+    for cand in (d / "model.safetensors", d / "model-00001-of-00002.safetensors"):
+        if cand.exists():
+            break
+    cfg = json.loads((d / "config.json").read_text())
+    return (cfg.get("text_config") or cfg)["vocab_size"]
+
+
+def check_batch(tmp):
+    name = "dense-sigmoid"
+    V = ensure_case(tmp, name)
+    d = tmp / name
+    p = prompt(9, V, 12345)
+    with Engine(d, context=128, batch=4) as e:
+        assert e.slots() == 1, f"be_engine_v2_batch_slots returned {e.slots()}, want 1"
+        first = e.prefill(p)
+        s1 = e.next(first)
+        s2 = e.next(s1)
+    with Engine(d, context=128, batch=4) as e:
+        assert e.slots() == 1
+        first2 = e.prefill(p)
+        assert first2 == first
+        got = e.batch([1], [first2])
+        assert got == [s1], f"batch=1 returned {got}, decode_next returned {[s1]}"
+        ids2 = (C.c_uint64 * 2)(1, 2)
+        toks2 = (C.c_int32 * 2)(first2, first2)
+        out2 = (C.c_int32 * 2)()
+        rc = lib.be_engine_v2_decode_batch_v2(e.h, 2, ids2, toks2, out2, C.byref(e.st))
+        assert rc == BE_ERR_UNSUPPORTED, f"batch=2 returned {rc}, want {BE_ERR_UNSUPPORTED}"
+        assert e.next(got[0]) == s2, "a refused batch=2 changed the session state"
+    print("ok   single-slot batch=1 matches decode_next, batch=2 refused with BE_ERR_UNSUPPORTED", flush=True)
+
+
+def check_reset(tmp):
+    name = "moe-sigmoid"
+    V = ensure_case(tmp, name)
+    d = tmp / name
+    p1 = prompt(11, V, 222)
+    p2 = prompt(7, V, 333)
+
+    with Engine(d, context=128) as ref:
+        fresh_single = ref.logits(p2[0], V, sid=1)
+    with Engine(d, context=128) as fresh:
+        b_words = fresh.generate(p2, 5)
+
+    with Engine(d, context=128) as e:
+        # Cached eval_logits right after prefill must return the prefill row without rewinding state.
+        first = e.prefill(p1)
+        cached = e.logits(p1[-1], V)
+        assert int(np.argmax(cached)) == first, "cached prefill logits disagree with the returned first token"
+        toks = [first]
+        while len(toks) < 5:
+            toks.append(e.next(toks[-1]))
+        # The cached read must not have shifted the sequence: the list equals a fresh generate.
+        with Engine(d, context=128) as plain:
+            assert plain.generate(p1, 5) == toks, "cached eval_logits changed the decode chain"
+
+        # reset_session(0) zeroes the recurrent state and closes sessions.
+        e.reset(0)
+        rc = lib.be_engine_v2_decode_next(e.h, C.c_uint64(1), first, C.c_float(0), C.c_float(1), 0, C.c_uint64(0),
+                                          C.byref(C.c_int32()), 1, None)
+        assert rc == BE_ERR_INVALID_ARG, f"decode after reset_session returned {rc}"
+        after0 = e.logits(p2[0], V)
+        assert np.array_equal(after0, fresh_single), "reset_session(0) left recurrent state behind"
+        assert e.generate(p2, 5) == b_words, "after reset_session(0) the model gave other words"
+
+        # reset_session(sid) also zeroes the state for a later session.
+        e.prefill(p1)
+        e.reset(1)
+        after1 = e.logits(p2[0], V)
+        assert np.array_equal(after1, fresh_single), "reset_session(sid) left recurrent state behind"
+
+    # A different prefill chunk size must give the same numbers.
+    os.environ["BE_PREFILL_CHUNK"] = "7"
+    try:
+        with Engine(d, context=128) as e:
+            assert e.prefill(p1) == toks[0]
+            chunked = e.logits(p1[-1], V)
+            assert np.allclose(chunked, cached, rtol=0.0, atol=1e-5), "chunked prefill changed the logits"
+            assert e.generate(p1, 5) == toks, "chunked prefill changed the words"
+    finally:
+        os.environ.pop("BE_PREFILL_CHUNK", None)
+    print("ok   cached prefill logits without rewind, session reset zeroes state, chunked prefill matches", flush=True)
+
+
+def check_new_session_state(tmp):
+    name = "dense-sigmoid"
+    V = ensure_case(tmp, name)
+    d = tmp / name
+    p = prompt(13, V, 777)
+    tok = prompt(1, V, 999)[0]
+    with Engine(d, context=128) as e:
+        e.prefill(p)
+        e.next(tok)
+        got = e.logits(tok, V, sid=2)
+    with Engine(d, context=128) as fresh:
+        want = fresh.logits(tok, V, sid=1)
+    diff = float(np.abs(got - want).max())
+    assert diff == 0.0, f"a new session id reused the previous session's recurrent state (maxdiff {diff})"
+    print("ok   eval_logits on a new session id matches a fresh engine (state reset on create)", flush=True)
+
+
+def check_reset_unknown_session(tmp):
+    name = "dense-sigmoid"
+    V = ensure_case(tmp, name)
+    d = tmp / name
+    p = prompt(13, V, 888)
+    with Engine(d, context=128) as base:
+        first = base.prefill(p)
+        want = [first]
+        for _ in range(5):
+            want.append(base.next(want[-1]))
+    with Engine(d, context=128) as e:
+        seq = [e.prefill(p)]
+        for i in range(5):
+            if i == 2:
+                e.reset(9999)
+            seq.append(e.next(seq[-1]))
+        assert seq == want, f"reset_session(9999) changed the active session's decode output: {seq} vs {want}"
+    print("ok   reset_session(unknown id) leaves the active session's decode output intact", flush=True)
+
+
+def check_bias(tmp):
+    name = "dense-sigmoid"
+    V = ensure_case(tmp, name)
+    bias_dir = tmp / "dense-bias"
+    if not (bias_dir / "config.json").exists():
+        _, vb = build(bias_dir, **CASES[name], in_proj_bias=True)
+        assert vb == V
+    p = prompt(17, V, 4242)
+    with Engine(tmp / name, context=128) as plain, Engine(bias_dir, context=128) as biased:
+        plain_first = plain.prefill(p)
+        bias_first = biased.prefill(p)
+        assert bias_first == plain_first, f"optional bias changed the first word: {bias_first} vs {plain_first}"
+        plain_logits = plain.logits(p[-1], V)
+        bias_logits = biased.logits(p[-1], V)
+        diff = float(np.abs(bias_logits - plain_logits).max())
+        assert diff == 0.0, f"optional in_proj_qkv.bias changed the logits by {diff}"
+        plain_seq, bias_seq = [plain_first], [bias_first]
+        for _ in range(5):
+            plain_seq.append(plain.next(plain_seq[-1]))
+            bias_seq.append(biased.next(bias_seq[-1]))
+        assert bias_seq == plain_seq, f"optional bias changed the decode output: {bias_seq} vs {plain_seq}"
+    print("ok   optional in_proj_qkv.bias loads without pool failure and matches the bias-free output", flush=True)
+
+
+def check_refusals(tmp):
+    src = tmp / "dense-sigmoid"
+    if not (src / "config.json").exists():
+        build(src, **CASES["dense-sigmoid"])
+    good_cfg = json.loads((src / "config.json").read_text())
+    blob = (src / "model.safetensors").read_bytes()
+    serial = 0
+
+    def rc_of(cfg_obj=None, data=None, text=None):
+        nonlocal serial
+        serial += 1
+        d = tmp / f"bad-qwen4-{serial}"
+        d.mkdir()
+        (d / "config.json").write_text(text if text is not None else json.dumps(cfg_obj))
+        (d / "model.safetensors").write_bytes(blob if data is None else data)
+        r = Engine(d, context=64)
+        if r.h:
+            lib.be_engine_v2_destroy(r.h)
+        return r.rc
+
+    n = int.from_bytes(blob[:8], "little")
+    head, data = json.loads(blob[8:8 + n]), blob[8 + n:]
+    extra = dict(head, **{"model.layers.0.bogus.weight": dict(dtype="F32", shape=[4], data_offsets=[len(data), len(data) + 16])})
+    bad_extra = len(json.dumps(extra).encode()).to_bytes(8, "little") + json.dumps(extra).encode() + data + b"\0" * 16
+    bad = dict(
+        layer_type=rc_of(dict(good_cfg, layer_types=["linear_attention", "indexed_attention"])),
+        ple=rc_of(dict(good_cfg, ple_layer_ids=[1])),
+        extra=rc_of(good_cfg, data=bad_extra),
+    )
+    assert all(v == BE_ERR_UNSUPPORTED for v in bad.values()), bad
+    print("ok   refusals: non-linear_attention layer, non-empty ple_layer_ids, unknown extra tensor", flush=True)
+
+
+def main():
+    global lib
+    lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
+    t0, only = time.time(), sys.argv[2:]
+    passed = failed = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        jobs = [(n, (lambda n=n: check_case(tmp, n))) for n in CASES]
+        jobs += [("batch", lambda: check_batch(tmp)), ("reset", lambda: check_reset(tmp)),
+                 ("new-session", lambda: check_new_session_state(tmp)),
+                 ("unknown-reset", lambda: check_reset_unknown_session(tmp)),
+                 ("bias", lambda: check_bias(tmp)),
+                 ("refusals", lambda: check_refusals(tmp))]
+        for name, fn in jobs:
+            if only and name not in only:
+                continue
+            try:
+                fn()
+                passed += 1
+            except Exception as exc:
+                failed += 1
+                print(f"FAIL {name}: {exc}", flush=True)
+    print(f"summary: {passed} ok, {failed} FAIL in {time.time() - t0:.0f} s")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -229,43 +229,14 @@
     animWave();
   }
 
-  const hudStream = document.getElementById("hud-stream-tokens");
-  const hudLaneEl = document.getElementById("hud-lane");
-  const hudParityEl = document.getElementById("hud-parity");
-  if (hudStream) {
-    const cycles = [
-      {
-        lane: "4x DGX Spark (Switchless RoCEv2)",
-        parity: "5,914 pp/s / 408.8 tok/s DFlash2",
-        toks: [["TP4", "acc"], ["RoCEv2", "acc"], ["JANGH2", "acc"], ["NVFP4", "acc"], ["0-ULP", "bon"], ["switch", "rej"]],
-      },
-      {
-        lane: "Apple M5 Max + M1-M4 Metal Parity",
-        parity: "12,606 pp/s / 0.67 ms AOT",
-        toks: [["M5-NAX", "acc"], ["M1-M4", "acc"], ["EXL3-412GB/s", "acc"], ["Q8-KV", "acc"], ["444-PASS", "bon"], ["jit", "rej"]],
-      },
-      {
-        lane: "Blackwell GB300 & RTX PRO 6000 / 5090",
-        parity: "5,784 / 1,586 GB/s (88.5%)",
-        toks: [["GB300", "acc"], ["PRO-6000", "acc"], ["RTX-50", "acc"], ["OMMA.SF", "acc"], ["256/256", "bon"], ["spill", "rej"]],
-      },
-      {
-        lane: "Vulkan 4th Engine (AMD / Intel / NV / Android)",
-        parity: "RX 9060 XT / Arc 140T / S23 Ultra",
-        toks: [["RX-7900XTX", "acc"], ["Arc-140T", "acc"], ["A4500", "acc"], ["S23-Ultra", "acc"], ["Q4_K_M", "bon"], ["llvmpipe", "rej"]],
-      },
-    ];
+  const readings = document.querySelectorAll(".hud-reading");
+  if (readings.length && !reducedMotion()) {
     let idx = 0;
-    function tickHud() {
-      const c = cycles[idx++ % cycles.length];
-      if (hudLaneEl) hudLaneEl.textContent = c.lane;
-      if (hudParityEl) hudParityEl.textContent = c.parity;
-      hudStream.innerHTML = c.toks
-        .map(([w, k]) => `<span class="htok htok--${k}">${k === "bon" ? "+ " : ""}${w}</span>`)
-        .join("");
-    }
-    tickHud();
-    if (!reducedMotion()) setInterval(tickHud, 3000);
+    setInterval(() => {
+      readings[idx].classList.remove("active");
+      idx = (idx + 1) % readings.length;
+      readings[idx].classList.add("active");
+    }, 3000);
   }
 
   /* ========================================================================

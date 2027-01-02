@@ -716,9 +716,25 @@ static const char *be_stub_expand_path(const char *path, char *buf, size_t buf_c
             }
         }
     }
+#elif defined(_WIN32)
+    if (strncmp(path, "$ORIGIN", 7u) == 0 && (path[7] == '/' || path[7] == '\0')) {
+        char exe_buf[PATH_MAX];
+        if (be_win32_exe_path(exe_buf, sizeof(exe_buf)) > 0) {
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                if (slash == exe_buf) exe_buf[1] = '\0';
+                else *slash = '\0';
+                int w = snprintf(buf, buf_cap, "%s%s", exe_buf, path + 7);
+                if (w > 0 && (size_t)w < buf_cap) return buf;
+            }
+        }
+    }
 #endif
     if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
         const char *home = getenv("HOME");
+#if defined(_WIN32)
+        if (!home || home[0] == '\0') home = getenv("USERPROFILE");
+#endif
         if (home && home[0] != '\0') {
             int w = snprintf(buf, buf_cap, "%s%s", home, path + 1);
             if (w > 0 && (size_t)w < buf_cap) return buf;
