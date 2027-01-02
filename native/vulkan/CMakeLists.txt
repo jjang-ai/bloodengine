@@ -32,6 +32,7 @@ add_custom_target(be_vulkan_shaders DEPENDS "${BE_VK_SPV_HEADER}")
 add_library(bloodengine_vulkan SHARED
     dense_model.cpp
     qwen4_model.cpp
+    vision_siglip.cpp
     weights.cpp
     vulkan_engine_abi_v2.cpp
 )
@@ -58,7 +59,7 @@ elseif(WIN32)
 endif()
 
 # Runs every shader on its own against FP64 arithmetic.
-add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp weights.cpp)
+add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp vision_siglip.cpp weights.cpp)
 add_dependencies(be_vulkan_ops_test be_vulkan_shaders)
 target_include_directories(be_vulkan_ops_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -111,6 +112,24 @@ else()
 endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(be_vulkan_qwen4_gdn_test PRIVATE dl m)
+endif()
+
+# Vision shaders (LayerNorm, GELU-tanh, bidirectional SDPA, 2D avg-pool, embedding scatter) against FP64 references.
+add_executable(be_vulkan_vision_ops_test tests/vulkan_vision_ops_test.cpp)
+add_dependencies(be_vulkan_vision_ops_test be_vulkan_shaders)
+target_include_directories(be_vulkan_vision_ops_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+if(MSVC)
+    target_compile_options(be_vulkan_vision_ops_test PRIVATE /O2 /W3 /utf-8)
+    target_compile_definitions(be_vulkan_vision_ops_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(be_vulkan_vision_ops_test PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(be_vulkan_vision_ops_test PRIVATE dl m)
 endif()
 
 enable_testing()

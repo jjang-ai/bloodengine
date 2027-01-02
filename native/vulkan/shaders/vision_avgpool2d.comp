@@ -1,0 +1,35 @@
+#version 450
+// 2D spatial average pooling: [grid_h, grid_w, D] -> [out_h, out_w, D] with kernel_size = stride = k.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint grid_h;
+    uint grid_w;
+    uint D;
+    uint k;
+    uint out_w;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint out_idx = gl_WorkGroupID.y;
+    uint out_h = p.grid_h / p.k;
+    if (d >= p.D || out_idx >= out_h * p.out_w) return;
+
+    uint oy = out_idx / p.out_w;
+    uint ox = out_idx - oy * p.out_w;
+    uint y0 = oy * p.k;
+    uint x0 = ox * p.k;
+
+    float sum = 0.0;
+    for (uint ky = 0u; ky < p.k; ++ky) {
+        uint row_base = (y0 + ky) * p.grid_w + x0;
+        for (uint kx = 0u; kx < p.k; ++kx) {
+            sum += x[(row_base + kx) * p.D + d];
+        }
+    }
+    y[out_idx * p.D + d] = sum / float(p.k * p.k);
+}

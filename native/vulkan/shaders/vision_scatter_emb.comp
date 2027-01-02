@@ -1,0 +1,21 @@
+#version 450
+// Overwrite text token embeddings in x[m] with projected image embeddings img[rows[m].w - 1] where rows[m].w > 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InRows { uvec4 rows[]; }; // w = 0 (text) or img_row + 1
+layout(set = 0, binding = 1) readonly buffer InImg { float img[]; };
+layout(set = 0, binding = 2) buffer InOutX { float x[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint H;
+} p;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || k >= p.H) return;
+    uint idx1 = rows[m].w;
+    if (idx1 == 0u) return;
+    x[m * p.H + k] = img[(idx1 - 1u) * p.H + k];
+}

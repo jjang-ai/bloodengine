@@ -42,8 +42,9 @@ void main() {
     if (m >= p.M || hq >= p.Hq) return;
     uint row = p.row0 + m;
     uint hkv = hq / (p.Hq / p.Hkv);
-    uint end = rows[row].y + 1u;
-    uint t0 = (p.window > 0u && end > p.window) ? end - p.window : 0u;
+    uint pos1 = rows[row].y + 1u;
+    uint end = max(pos1, rows[row].z);
+    uint t0 = (p.window > 0u && pos1 > p.window) ? pos1 - p.window : 0u;
     uint qb = (row * p.Hq + hq) * p.Hd;
     uint stride_w = (p.Hkv * p.Hd) >> 1u;
     uint head_w = (hkv * p.Hd) >> 1u;
