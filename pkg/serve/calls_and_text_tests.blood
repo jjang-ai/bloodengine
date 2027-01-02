@@ -85,6 +85,10 @@ test "a streamed Responses reply keeps the text behind a tool call" {
             let done = got[(got.find("event: response.completed") catch { NotFound { .. } => 0u64 })..got.len()]
             assert done.contains("\"text\":\"Before\"")
             assert done.contains("\"text\":\"\\nAfterwards\",\"annotations\"")
+            // Words between two calls stand between them, wherever the pieces are cut.
+            words_between_calls(responses_wire(["<tool_call>", call.clone(), "</tool_call>between words<tool_call>", call.clone(), "</tool_call>"], batched)?)
+            words_between_calls(responses_wire(["<tool_call>", call.clone(), "</tool_call>between words", "<tool_call>", call.clone(), "</tool_call>"], batched)?)
+            words_between_calls(responses_wire(["<tool_call>", call.clone(), "</tool_call>", "between ", "words<tool_call>", call.clone(), "</tool_call>"], batched)?)
             // The same words come out wherever the pieces are cut: white space in front of them isn't lost.
             text_behind_call(responses_wire(["Before", "<tool_call>", call.clone(), "</tool_call>", "    ", "print(x)"], batched)?, "Before")
             text_behind_call(responses_wire(["<tool_call>", call.clone(), "</tool_call>", "    ", "print(x)"], batched)?, "")
@@ -94,6 +98,55 @@ test "a streamed Responses reply keeps the text behind a tool call" {
             text_behind_call(responses_wire(["<tool_call>", call.clone(), "</tool_call>    print(x)"], batched)?, "")
         }
     }
+}
+
+test "a streamed Responses reply loses no letter, whatever size its pieces have" {
+    let call = "{\"name\":\"look\",\"arguments\":{}}"
+    let all = "Before<tool_call>${call}</tool_call>between words<tool_call>${call}</tool_call>    print(x)"
+    provide { std.sys.Net.Live } {
+        for batched in [false, true] {
+            for size in [3u64, 4u64, 5u64, 7u64, 11u64, 16u64, 23u64, 31u64, 47u64, 64u64, 90u64, 200u64] {
+                let pieces: Vec<str> = []
+                let at: u64 = 0u64
+                while at < all.len() {
+                    let to = if at + size < all.len() { at + size } else { all.len() }
+                    pieces.push(all[at..to].clone())
+                    at = to
+                }
+                let wire = responses_wire(pieces, batched)?
+                let sent = ""
+                for line in wire.split("\n") {
+                    if line.contains("\"type\":\"response.output_text.delta\"") {
+                        let from = line.find("\"delta\":\"") catch { NotFound { .. } => 0u64 }
+                        let rest = line[from + 9u64..line.len()]
+                        sent.push(rest[0u64..(rest.find("\"") catch { NotFound { .. } => 0u64 })])
+                    }
+                }
+                assert sent == "Beforebetween words    print(x)"
+                let calls: u64 = 0u64
+                for _ in wire.split("event: response.function_call_arguments.done") { calls += 1u64 }
+                assert calls == 3u64
+                let end = wire[(wire.find("event: response.completed") catch { NotFound { .. } => 0u64 })..wire.len()].clone()
+                let kept = ""
+                for part in end.split("\"type\":\"output_text\",\"text\":\"") {
+                    if !part.contains("event: response.completed") { kept.push(part[0u64..(part.find("\"") catch { NotFound { .. } => 0u64 })]) }
+                }
+                assert kept == "Beforebetween words    print(x)"
+            }
+        }
+    }
+}
+
+/// One call, "between words" as a message of its own, and the second call, in this order.
+priv fn words_between_calls(wire: str) {
+    let end = wire[(wire.find("event: response.completed") catch { NotFound { .. } => 0u64 })..wire.len()].clone()
+    let first = end.find("\"type\":\"function_call\"") catch { NotFound { .. } => { assert false; return } }
+    let words = end.find("\"text\":\"between words\",\"annotations\"") catch { NotFound { .. } => { assert false; return } }
+    let second = end.find_from("\"type\":\"function_call\"", first + 1u64) catch { NotFound { .. } => { assert false; return } }
+    assert first < words && words < second
+    let added: u64 = 0u64
+    for _ in wire.split("event: response.output_item.added") { added += 1u64 }
+    assert added == 4u64
 }
 
 /// `start`, one call, then "    print(x)" as a message of its own, with every letter sent once.
