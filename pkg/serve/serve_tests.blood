@@ -10317,3 +10317,81 @@ test "strict output single TCP and batch loop retain failure and length status" 
         }
     }
 }
+
+
+test "multi-choice chat SSE reconstructs each choice's tool calls" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\"<think>\":20,\"plan\":21,\"</think>\":22,\"Hi\":23,\"<tool_call>\":24,\"{\\\"name\\\":\\\"ping\\\",\\\"arguments\\\":{}}\":25,\"</tool_call>\":26},\"merges\":[\"h i\"]},\"added_tokens\":[{\"id\":100,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":101,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "llama3-live",
+        model_arch: "llama",
+        max_context: 4096u32,
+    })
+    state.attach_live_engine(777u64)
+    state.attach_tokenizer(move tok)
+    let tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    provide { LiveInferenceEngine.Wave13Mock(false) } {
+        let body = "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${tools},\"stream\":true,\"max_tokens\":16,\"n\":2}"
+        let resp = dispatch_http_request_live(mut state, make_test_http_req(.Post, "/v1/chat/completions", body, [], true))
+        assert resp.status == 200u16 && resp.is_sse
+        let wire = std.text.from_utf8_lossy(resp.body)
+        let calls: Vec<u32> = [0u32,0u32]
+        let args: Vec<str> = ["",""]
+        let ids: Vec<str> = ["",""]
+        let finishes: Vec<u32> = [0u32,0u32]
+        for ln in wire.lines() {
+            if !ln.starts_with("data: {") { continue }
+            let cur = std.json.Cursor.new(std.bytes.of_str(ln[6u64..ln.len()]))
+            let .Some(chs) = cur.opt_field("choices") catch { std.json.Bad { .. } => .None } else { continue }
+            let .Ok(c) = try chs.index(0u64) else { continue }
+            let ci = c.u64_or("index", 99u64) catch { std.json.Bad { .. } => 99u64 }
+            assert ci < 2u64
+            if json_str_or_empty(c, "finish_reason") == "tool_calls" { finishes[ci] += 1u32 }
+            let .Some(d) = c.opt_field("delta") catch { std.json.Bad { .. } => .None } else { continue }
+            let .Some(tc) = d.opt_field("tool_calls") catch { std.json.Bad { .. } => .None } else { continue }
+            let .Ok(call) = try tc.index(0u64) else { assert false; continue }
+            assert (call.u64_or("index", 99u64) catch { std.json.Bad { .. } => 99u64 }) == 0u64
+            let .Some(f) = call.opt_field("function") catch { std.json.Bad { .. } => .None } else { assert false; continue }
+            if json_str_or_empty(f, "name") == "ping" {
+                assert json_str_or_empty(call, "type") == "function"
+                ids[ci] = json_str_or_empty(call, "id")
+                assert !ids[ci].is_empty()
+                assert json_str_or_empty(f, "arguments").is_empty()
+                calls[ci] += 1u32
+            } else {
+                assert calls[ci] == 1u32
+                assert json_str_or_empty(call, "id").is_empty()
+                assert json_str_or_empty(call, "type").is_empty()
+                assert json_str_or_empty(f, "name").is_empty()
+            }
+            args[ci].push(json_str_or_empty(f, "arguments"))
+        }
+        assert wire.contains("data: [DONE]\n\n")
+        assert finishes == [1u32,1u32]
+        assert calls == [1u32,1u32]
+        assert args == ["{}","{}"]
+        assert ids[0] != ids[1]
+
+        let nonstream = "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${tools},\"stream\":false,\"max_tokens\":16,\"n\":2}"
+        let ns = dispatch_http_request_live(mut state, make_test_http_req(.Post, "/v1/chat/completions", nonstream, [], true))
+        assert ns.status == 200u16 && !ns.is_sse
+        let ns_cur = std.json.Cursor.new(ns.body)
+        let .Some(ns_choices) = ns_cur.opt_field("choices") catch { std.json.Bad { .. } => .None } else { assert false; return }
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let .Ok(c) = try ns_choices.index(ci) else { assert false; return }
+            assert (c.u64_or("index", 99u64) catch { std.json.Bad { .. } => 99u64 }) == ci
+            assert json_str_or_empty(c, "finish_reason") == "tool_calls"
+            let .Some(m) = c.opt_field("message") catch { std.json.Bad { .. } => .None } else { assert false; return }
+            let .Some(tc) = m.opt_field("tool_calls") catch { std.json.Bad { .. } => .None } else { assert false; return }
+            let .Ok(call) = try tc.index(0u64) else { assert false; return }
+            let .Some(f) = call.opt_field("function") catch { std.json.Bad { .. } => .None } else { assert false; return }
+            assert json_str_or_empty(f, "name") == "ping"
+            assert json_str_or_empty(f, "arguments") == args[ci]
+            assert json_str_or_empty(call,"type") == "function"
+            assert !json_str_or_empty(call,"id").is_empty()
+            ci += 1u64
+        }
+    }
+}

@@ -8189,15 +8189,31 @@ priv fn emit_openai_streaming_tool_call_pair(
     fn_name: str,
     arguments_json: str,
 ) -> str {
+    emit_indexed_openai_streaming_tool_call_pair(req_id, model, 0u32, call_index, call_id, fn_name, arguments_json)
+}
+
+priv fn emit_indexed_openai_streaming_tool_call_pair(
+    req_id: str,
+    model: str,
+    choice_index: u32,
+    call_index: u32,
+    call_id: str,
+    fn_name: str,
+    arguments_json: str,
+) -> str {
     let out = ""
     if build_openai_tool_call_chunk0(req_id, model, call_index, call_id, fn_name, "") is .Some(c0) {
+        c0.choices[0].index = choice_index
         out.push(format_openai_tool_stream_chunk(c0))
         let eff_args = if arguments_json.is_empty() { "{}" } else { arguments_json }
         if build_openai_tool_call_args_delta_chunk(req_id, model, call_index, eff_args) is .Some(cd) {
+            cd.choices[0].index = choice_index
             out.push(format_openai_tool_stream_chunk(cd))
         }
     } else {
-        out.push(format_openai_tool_call_sse_chunk(req_id, model, call_index, call_id, fn_name, arguments_json))
+        let chunk = build_openai_tool_call_chunk(req_id, model, call_index, call_id, fn_name, arguments_json)
+        chunk.choices[0].index = choice_index
+        out.push(format_openai_tool_stream_chunk(chunk))
     }
     out
 }
@@ -8472,6 +8488,15 @@ priv fn handle_chat_completions(
                         let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}}${lp_f},\"finish_reason\":null}]}\n\n"
                         for b in std.bytes.of_str(delta_c) { out.push(b) }
                         vci += 1u64
+                    }
+                    // A secondary choice may also emit tool calls. Its SSE
+                    // choice index is independent of the tool-call index.
+                    let tci: u32 = 0u32
+                    for tc in tr.tool_calls {
+                        let cid = if tc.id.is_empty() { "call_${nonce_hex}_${seq_tag}_${ci}_${tci}" } else { tc.id.clone() }
+                        let tc_wire = emit_indexed_openai_streaming_tool_call_pair(req_id, model, ci, tci, cid, tc.name, tc.arguments_json)
+                        for b in std.bytes.of_str(tc_wire) { out.push(b) }
+                        tci += 1u32
                     }
                     let fin_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(fin_c) { out.push(b) }
