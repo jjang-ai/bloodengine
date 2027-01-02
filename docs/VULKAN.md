@@ -39,7 +39,8 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 | `BE_VULKAN_CPU_ONLY=1` | software drivers only |
 | `BE_PREFILL_CHUNK=N` | prompt tokens per step; without it the engine starts at 32 and goes up to 256 as the measured time allows |
 | `BE_VULKAN_KV_FP16=1` | FP16 chat memory |
-| `BE_VULKAN_COOPMAT=0` | read prompts without `VK_KHR_cooperative_matrix`. Cards that offer it use it by default for prompt steps of 16 tokens or more, which is several times faster. It multiplies in FP16 and adds in FP32, so the numbers differ slightly and can vary with `BE_PREFILL_CHUNK` and with how much of a prompt is reused; inputs and BF16 weights beyond `65,504` are clamped. Writing, and steps with several chats, never use it |
+| `BE_VULKAN_COOPMAT=0` | read prompts without `VK_KHR_cooperative_matrix`. AMD, Intel and NVIDIA cards that offer it use it by default, other makers' with `BE_VULKAN_COOPMAT=1`, for prompt steps of 16 tokens or more, which is several times faster. It multiplies in FP16 and adds in FP32, so the numbers differ slightly and can vary with `BE_PREFILL_CHUNK` and with how much of a prompt is reused; inputs and BF16 weights beyond `65,504` are clamped. Writing, and steps with several chats, never use it |
+| `BE_VULKAN_SDPA_PARTS=N` | attention cuts a chat into up to N pieces (default 32), which run side by side when a step has one token per chat; 0 keeps one workgroup per head |
 | `BE_VULKAN_PLAIN=1` | only the plain shaders, to compare speed or results |
 | `BE_VULKAN_VERBOSE=1` | print how many steps were replayed |
 | `BE_VULKAN_REPLAY=0`, `BE_VULKAN_FORCE_STAGING=1`, `BE_VULKAN_MAX_BUFFER=BYTES` | for tests |

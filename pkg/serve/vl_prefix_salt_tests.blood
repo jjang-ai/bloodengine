@@ -23,6 +23,7 @@ test "vl_prefix_salt_isolates_distinct_images_and_preserves_text_salts" {
         max_context: 8192u32,
         prefix_cache_mode: "ssd",
         has_vision: true,
+        engine_reads_media: true,
     })
     st.attach_live_engine(4301u64)
 

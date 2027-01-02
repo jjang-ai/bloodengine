@@ -66,7 +66,7 @@ struct Buf {
 
 enum PipeId : uint32_t {
     PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_LINEAR_COOPMAT, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
-    PIPE_ROPE_KV_F16, PIPE_SDPA_F16,
+    PIPE_ROPE_KV_F16, PIPE_SDPA_F16, PIPE_SDPA_PARTS, PIPE_SDPA_PARTS_F16, PIPE_SDPA_JOIN,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
     PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_LINEAR_SPLITK, PIPE_EXPERT_ADD,
     PIPE_QWEN4_CONV1D_SILU, PIPE_QWEN4_GDN_RECURRENCE, PIPE_QWEN4_GATED_RMSNORM,
@@ -127,6 +127,7 @@ public:
     };
 
     uint64_t max_buffer = 0;
+    uint32_t sdpa_parts = 0;
     uint32_t max_groups_x() const { return max_groups_[0]; }
     uint64_t device_bytes = 0, host_bytes = 0; /* memory in use, by kind of heap */
     be_device_info_t info{};
@@ -500,7 +501,9 @@ private:
         bool want_cm = false, use_sg_ctrl = false;
         std::vector<const char*> dev_exts;
         const uint32_t eff_api = std::min(inst_ver_, caps.api_version);
-        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 1) != 0 &&
+        /* On by default for AMD, Intel and NVIDIA. Other drivers offer the extension too, but nobody has tested them. */
+        const bool tested_vendor = caps.vendor_id == 0x1002 || caps.vendor_id == 0x8086 || caps.vendor_id == 0x10de;
+        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", tested_vendor ? 1 : 0) != 0 &&
             eff_api >= VK_API_VERSION_1_2 && caps.coop_matrix && caps.shader_fp16 && caps.vulkan_memory_model) {
             for (const auto& c : caps.coop_shapes) {
                 if (c.a_type == VK_COMPONENT_TYPE_FLOAT16_KHR && c.b_type == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -645,9 +648,22 @@ private:
         PIPE(PIPE_ADD_BIAS, add_bias, 2, 8);
         PIPE(PIPE_RMSNORM, rmsnorm, 3, 20);
         PIPE(PIPE_ROPE_KV, rope_kv, 7, 20);
-        PIPE(PIPE_SDPA, sdpa_causal, 5, 28);
         PIPE(PIPE_ROPE_KV_F16, rope_kv_f16, 7, 20);
-        PIPE(PIPE_SDPA_F16, sdpa_causal_f16, 5, 28);
+        /* Attention cuts the context into this many pieces. 0 or 1: one piece, one workgroup per head and row. */
+        sdpa_parts = env_u64("BE_VULKAN_PLAIN", 0) ? 0u : static_cast<uint32_t>(std::min<uint64_t>(env_u64("BE_VULKAN_SDPA_PARTS", 32), 1024));
+        if (sdpa_parts < 2) sdpa_parts = 0;
+        for (const uint32_t split : {0u, 1u}) {
+            if (split && !sdpa_parts) break;
+            const uint32_t vals[2] = {std::max(sdpa_parts, 1u), split};
+            const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+            const VkSpecializationInfo spec{2, entries, sizeof(vals), vals};
+            make_pipe(split ? PIPE_SDPA_PARTS : PIPE_SDPA, spv::k_sdpa_causal, sizeof(spv::k_sdpa_causal), 5, 28, &spec);
+            make_pipe(split ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_F16, spv::k_sdpa_causal_f16, sizeof(spv::k_sdpa_causal_f16), 5, 28, &spec);
+            if (split) {
+                const VkSpecializationInfo join{1, entries, 4, vals};
+                make_pipe(PIPE_SDPA_JOIN, spv::k_sdpa_join, sizeof(spv::k_sdpa_join), 2, 12, &join);
+            }
+        }
         PIPE(PIPE_SWIGLU, swiglu, 3, 4);
         PIPE(PIPE_GEGLU, geglu, 3, 4);
         PIPE(PIPE_RESIDUAL_ADD, residual_add, 2, 8);
@@ -687,8 +703,8 @@ private:
             vkGetPhysicalDeviceProperties(devs[i], &p);
             if (cpu_only && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
             if (p.apiVersion < VK_API_VERSION_1_1) continue;
-            /* Needs: 256 x 1 workgroups, 4,352 bytes of shared memory, 7 storage buffers, 52 bytes of push constants. */
-            if (limit_u32(p, 232) < 256 || limit_u32(p, 236) < 256 || limit_u32(p, 216) < 4352 || limit_u32(p, 76) < 7) continue;
+            /* Needs: 256 x 1 workgroups, 4,384 bytes of shared memory, 7 storage buffers, 52 bytes of push constants. */
+            if (limit_u32(p, 232) < 256 || limit_u32(p, 236) < 256 || limit_u32(p, 216) < 4384 || limit_u32(p, 76) < 7) continue;
             uint32_t qn = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qn, nullptr);
             std::vector<VkQueueFamilyProperties> qf(qn);

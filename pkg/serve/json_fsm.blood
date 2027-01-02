@@ -3376,6 +3376,8 @@ pub struct CompiledFsmLane {
     pub num_len: u32,
     /// `anyOf` node whose number branches are checked together when the number ends, or `SCHEMA_NODE_NONE`.
     pub num_union: u32,
+    // Checking a finished text, not writing one: 50e-1 is a fine 5.
+    pub num_any_spelling: bool,
     pub key_pos: u32,
     pub key_hash: u64,
     pub active_key_mask: BitSet256,
@@ -3423,6 +3425,7 @@ priv fn make_compiled_lane(initial_state: JsonFsmState, root_node: u32) -> Compi
         num_buf: [0u8; 64],
         num_len: 0u32,
         num_union: SCHEMA_NODE_NONE,
+        num_any_spelling: false,
         key_pos: 0u32,
         key_hash: 0u64,
         active_key_mask: BitSet256.zero(),
@@ -3465,6 +3468,7 @@ priv fn clone_compiled_lane(src: CompiledFsmLane) -> CompiledFsmLane {
         num_buf: src.num_buf,
         num_len: src.num_len,
         num_union: src.num_union,
+        num_any_spelling: src.num_any_spelling,
         key_pos: src.key_pos,
         key_hash: src.key_hash,
         active_key_mask: src.active_key_mask,
@@ -3610,64 +3614,88 @@ priv fn can_close_raw_const(lane: CompiledFsmLane, schema: CompiledJsonSchema) -
     false
 }
 
-/// Zero-allocation stack-only RFC-8259 ASCII float parser for `lane.num_buf[0..lane.num_len]`.
+/// A JSON number as far as it is written: `digits * 10^(+-exp - frac_len)`, the digits without zeros in front.
+@derive(Eq, Show)
+priv struct NumText {
+    neg: bool,
+    digits: [u8; 64],
+    n_digits: u64,
+    frac_len: u32,
+    exp_neg: bool,
+    exp: u32,
+}
+
+@inline
+priv fn read_num_text(buf: [u8; 64], len: u32) -> NumText {
+    let t = NumText { neg: false, digits: [0u8; 64], n_digits: 0u64, frac_len: 0u32, exp_neg: false, exp: 0u32 }
+    let in_frac = false
+    let in_exp = false
+    for i in 0u32..len {
+        let b = buf[i.to_u64()]
+        if is_ascii_digit(b) {
+            if in_exp {
+                if t.exp < 1000u32 { t.exp = t.exp * 10u32 + (b - 48u8).to_u32() }
+            } else {
+                if in_frac { t.frac_len += 1u32 }
+                if b != 48u8 || t.n_digits > 0u64 {
+                    t.digits[t.n_digits] = b
+                    t.n_digits += 1u64
+                }
+            }
+        } else if b == 46u8 {
+            in_frac = true
+        } else if b == 101u8 || b == 69u8 {
+            in_exp = true
+        } else if b == 45u8 {
+            if in_exp { t.exp_neg = true } else { t.neg = true }
+        }
+    }
+    t
+}
+
+@inline
+priv fn read_f64(text: [u8]) -> Option<f64> {
+    let s = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => { return .None } }
+    .Some(std.num.parse_f64(s) catch { std.Malformed { .. } => { return .None } })
+}
+
+/// The digits written so far, `nines` more nines behind them, times `10^e`. Read like a finished number, in one
+/// rounding, so a start is never judged by another value than the number it becomes.
+priv fn NumText.value(t: NumText, nines: u64, e: i32) -> f64 {
+    if nines == 0u64 && ((t.n_digits <= 15u64 && e >= -22i32 && e <= 22i32) || (t.n_digits <= 18u64 && e == 0i32)) {
+        // Both sides are exact here, so this is the same single rounding.
+        let v: u64 = 0u64
+        for i in 0u64..t.n_digits { v = v * 10u64 + (t.digits[i] - 48u8).to_u64() }
+        let p: f64 = 1.0
+        let n: i32 = if e < 0i32 { -e } else { e }
+        for _ in 0i32..n { p *= 10.0 }
+        return if e < 0i32 { v.to_f64() / p } else { v.to_f64() * p }
+    }
+    let b: [u8; 96] = [0u8; 96]
+    let n: u64 = 1u64
+    b[0] = 48u8
+    for i in 0u64..t.n_digits { b[n] = t.digits[i]; n += 1u64 }
+    for _ in 0u64..nines { b[n] = 57u8; n += 1u64 }
+    b[n] = 101u8
+    b[n + 1u64] = if e < 0i32 { 45u8 } else { 43u8 }
+    let a = (if e < 0i32 { -e } else { e }).to_u32()
+    b[n + 2u64] = 48u8 + (a / 1000u32 % 10u32).to_u8()
+    b[n + 3u64] = 48u8 + (a / 100u32 % 10u32).to_u8()
+    b[n + 4u64] = 48u8 + (a / 10u32 % 10u32).to_u8()
+    b[n + 5u64] = 48u8 + (a % 10u32).to_u8()
+    read_f64(b[0u64..n + 6u64]) ?? 0.0
+}
+
+/// Zero-allocation stack-only RFC-8259 number parser for `lane.num_buf[0..lane.num_len]`.
 @inline
 priv fn parse_lane_number_f64(buf: [u8; 64], len: u32) -> (bool, f64) {
     if len == 0u32 || len > 64u32 {
         return (false, 0.0)
     }
-    let i: u64 = 0u64
-    let n = len.to_u64()
-    let neg = false
-    if buf[i] == 45u8 {
-        neg = true
-        i += 1u64
+    match read_f64(buf[0u64..len.to_u64()]) {
+        .Some(v) => (true, v),
+        .None => (false, 0.0),
     }
-    if i >= n {
-        return (false, 0.0)
-    }
-    let val: f64 = 0.0
-    while i < n && is_ascii_digit(buf[i]) {
-        val = val * 10.0 + (buf[i] - 48u8).to_f64()
-        i += 1u64
-    }
-    if i < n && buf[i] == 46u8 {
-        i += 1u64
-        let frac: f64 = 0.1
-        while i < n && is_ascii_digit(buf[i]) {
-            val += (buf[i] - 48u8).to_f64() * frac
-            frac *= 0.1
-            i += 1u64
-        }
-    }
-    if i < n && (buf[i] == 101u8 || buf[i] == 69u8) {
-        i += 1u64
-        let exp_neg = false
-        if i < n && (buf[i] == 43u8 || buf[i] == 45u8) {
-            exp_neg = buf[i] == 45u8
-            i += 1u64
-        }
-        let exp_v: i32 = 0i32
-        while i < n && is_ascii_digit(buf[i]) {
-            if exp_v < 400i32 {
-                exp_v = exp_v * 10i32 + (buf[i] - 48u8).to_i32()
-            }
-            i += 1u64
-        }
-        let k: i32 = 0i32
-        while k < exp_v {
-            if exp_neg {
-                val *= 0.1
-            } else {
-                val *= 10.0
-            }
-            k += 1i32
-        }
-    }
-    if neg {
-        val = -val
-    }
-    (true, val)
 }
 
 @inline
@@ -3675,6 +3703,158 @@ priv fn number_within_bounds(v: f64, has_min: bool, min: f64, excl_min: bool, ha
     if has_min && !(if excl_min { v > min } else { v >= min }) { return false }
     if has_max && !(if excl_max { v < max } else { v <= max }) { return false }
     true
+}
+
+/// The range a number has to end up in.
+@derive(Copy, Eq, Show)
+priv struct NumRange {
+    has_min: bool,
+    min: f64,
+    excl_min: bool,
+    has_max: bool,
+    max: f64,
+    excl_max: bool,
+}
+
+@inline
+priv fn NumRange.holds(r: NumRange, v: f64) -> bool {
+    number_within_bounds(v, r.has_min, r.min, r.excl_min, r.has_max, r.max, r.excl_max)
+}
+
+/// True when the range holds a value from `lo` up to `hi`, a whole one if `whole`. For values from zero up.
+priv fn NumRange.meets(r: NumRange, lo: f64, hi: f64, with_hi: bool, whole: bool) -> bool {
+    let c = lo
+    if r.has_min && (r.min > c || (r.min == c && r.excl_min)) {
+        c = if whole { std.f64.ceil(r.min) } else { r.min }
+        if c == r.min && r.excl_min {
+            // The next number above: one more for whole numbers, as long as they can be told apart.
+            c += if whole && c < 9.0e15 { 1.0 } else { c * 1.2e-16 }
+            if c == r.min { c += 5.0e-324 }
+        }
+    }
+    (c < hi || (with_hi && c == hi)) && (!r.has_max || c < r.max || (c == r.max && !r.excl_max))
+}
+
+/// True when the range holds a number that starts with these digits and has `10^e` as the place of the last one.
+priv fn NumRange.meets_digits(r: NumRange, t: NumText, e: i32, whole: bool) -> bool {
+    let lo = t.value(0u64, e)
+    // Up to 15 digits the next number is exact. From 16 on it can't always be told apart, so nines show how far it
+    // goes, up to 18 digits: those reach every value. More would let a start creep along the edge where rounding
+    // turns, without ever getting into the range.
+    if t.n_digits > 15u64 {
+        let nines = if t.n_digits < 18u64 { 18u64 - t.n_digits } else { 0u64 }
+        if whole && nines > e.to_u64() { nines = e.to_u64() }
+        return r.meets(lo, t.value(nines, e - nines.to_i32()), true, whole)
+    }
+    let next: u64 = 0u64
+    for i in 0u64..t.n_digits { next = next * 10u64 + (t.digits[i] - 48u8).to_u64() }
+    next += 1u64
+    let up = NumText { neg: false, digits: [0u8; 64], n_digits: 16u64, frac_len: 0u32, exp_neg: false, exp: 0u32 }
+    for i in 0u64..16u64 {
+        up.digits[15u64 - i] = 48u8 + (next % 10u64).to_u8()
+        next /= 10u64
+    }
+    r.meets(lo, up.value(0u64, e), false, whole)
+}
+
+/// A range this close to zero takes more zeros than a number may have digits, so it is only reached with an exponent.
+@inline
+priv fn NumRange.needs_exponent(r: NumRange) -> bool { r.has_max && r.max > 0.0 && r.max < 1.0e-45 && !r.holds(0.0) }
+
+/// True when the finished number with this exponent is in the range.
+priv fn exponent_fits(r: NumRange, t: NumText, e: i32, near: f64) -> bool {
+    // `near` is the value but for its last digits. Only close to a bound, or to the ends of what a float holds, does
+    // it take the exact one.
+    if near > 1.0e-280 && near < 1.0e280 {
+        let above = !r.has_min || near > r.min + std.f64.abs(r.min) * 1.0e-12
+        let below = !r.has_max || near < r.max - std.f64.abs(r.max) * 1.0e-12
+        if above && below { return true }
+        if r.has_min && near < r.min - std.f64.abs(r.min) * 1.0e-12 { return false }
+        if r.has_max && near > r.max + std.f64.abs(r.max) * 1.0e-12 { return false }
+    }
+    r.holds(t.value(0u64, e - t.frac_len.to_i32()))
+}
+
+/// True when a number that starts like this can still end inside the range. Without it a reply that began with "50"
+/// for "1 to 5 or 100 to 200" could never end its number, and wrote digits up to the token limit. Another spelling
+/// with an exponent (50e-1) doesn't count as a way out while digits are written.
+priv fn num_start_can_fit(buf: [u8; 64], len: u32, state: JsonFsmState, whole: bool, want: NumRange) -> bool {
+    if !want.has_min && !want.has_max { return true }
+    let t = read_num_text(buf, len)
+    // Below zero the range is mirrored, so only sizes are compared.
+    let r = if !t.neg { want } else {
+        NumRange {
+            has_min: want.has_max, min: -want.max, excl_min: want.excl_max,
+            has_max: want.has_min, max: -want.min, excl_max: want.excl_min,
+        }
+    }
+    let place = -t.frac_len.to_i32()
+    if !whole && r.needs_exponent() && (state == .InNumZero || state == .InNumInt || state == .InNumDot || state == .InNumFrac) {
+        if t.n_digits == 0u64 { return t.frac_len < 20u32 }
+        for e in 1i32..400i32 {
+            if r.meets_digits(t, place - e, false) { return true }
+        }
+        return false
+    }
+    match state {
+        .InNumSign => if whole { r.meets(1.0, std.f64.INFINITY, false, true) } else { !r.has_max || r.max > 0.0 || r.holds(0.0) },
+        .InNumZero => if whole { r.holds(0.0) } else { r.meets(0.0, 1.0, false, false) },
+        .InNumInt => {
+            if if whole { r.holds(t.value(0u64, 0i32)) } else { r.meets_digits(t, 0i32, false) } { return true }
+            for k in 1i32..310i32 {
+                if r.has_max && t.value(0u64, k) > r.max { return false }
+                if r.meets_digits(t, k, whole) { return true }
+            }
+            false
+        },
+        .InNumDot | .InNumFrac => r.meets_digits(t, place, false),
+        .InNumExpStart | .InNumExpSign | .InNumExp => {
+            if t.n_digits == 0u64 { return r.holds(0.0) }
+            let up = t.value(0u64, place)
+            let down = up
+            for e in 0u32..400u32 {
+                // Could the exponent become `e`? "1" may still become 12, "0" stays 0.
+                let like = e
+                while like > t.exp && t.exp > 0u32 { like /= 10u32 }
+                if state != .InNumExp || like == t.exp {
+                    if !t.exp_neg && exponent_fits(r, t, e.to_i32(), up) { return true }
+                    if (t.exp_neg || state == .InNumExpStart) && exponent_fits(r, t, -e.to_i32(), down) { return true }
+                }
+                up *= 10.0
+                down /= 10.0
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+@inline
+priv fn bounds_to_range(nb: SchemaNumBounds) -> NumRange {
+    NumRange {
+        has_min: (nb.flags & 1u32) != 0u32, min: nb.minimum, excl_min: (nb.flags & 2u32) != 0u32,
+        has_max: (nb.flags & 4u32) != 0u32, max: nb.maximum, excl_max: (nb.flags & 8u32) != 0u32,
+    }
+}
+
+priv fn lane_number_can_fit(lane: CompiledFsmLane, schema: CompiledJsonSchema) -> bool {
+    if lane.num_union == SCHEMA_NODE_NONE {
+        return num_start_can_fit(lane.num_buf, lane.num_len, lane.state, lane.num_int_only, NumRange {
+            has_min: lane.num_has_min, min: lane.num_min, excl_min: lane.num_excl_min,
+            has_max: lane.num_has_max, max: lane.num_max, excl_max: lane.num_excl_max,
+        })
+    }
+    let whole = lane.state == .InNumSign || lane.state == .InNumZero || lane.state == .InNumInt
+    let un = schema.nodes[lane.num_union.to_u64()]
+    for i in 0u32..un.anyof_len {
+        let nd = schema.nodes[schema.anyof_children[(un.anyof_start + i).to_u64()].to_u64()]
+        if nd.kind != .Number && !(nd.kind == .Integer && whole) { continue }
+        if nd.bounds_idx == SCHEMA_NODE_NONE { return true }
+        if lane.num_len <= 64u32 && num_start_can_fit(
+            lane.num_buf, lane.num_len, lane.state, nd.kind == .Integer, bounds_to_range(schema.num_bounds[nd.bounds_idx.to_u64()]),
+        ) { return true }
+    }
+    false
 }
 
 @inline
@@ -3711,11 +3891,7 @@ priv fn lane_number_fits_union(lane: CompiledFsmLane, schema: CompiledJsonSchema
         first = false
         if !kind_ok { continue }
         if nd.bounds_idx == SCHEMA_NODE_NONE { return true }
-        let nb = schema.num_bounds[nd.bounds_idx.to_u64()]
-        if parsed.0 && number_within_bounds(
-            parsed.1, (nb.flags & 1u32) != 0u32, nb.minimum, (nb.flags & 2u32) != 0u32,
-            (nb.flags & 4u32) != 0u32, nb.maximum, (nb.flags & 8u32) != 0u32,
-        ) { return true }
+        if parsed.0 && bounds_to_range(schema.num_bounds[nd.bounds_idx.to_u64()]).holds(parsed.1) { return true }
     }
     false
 }
@@ -3731,6 +3907,15 @@ priv fn lane_push_num_byte(mut lane: CompiledFsmLane, b: u8) {
         // Too long to compare: in a union only a branch without bounds can still take it.
         lane.num_len = 65u32
     }
+}
+
+/// Take one more byte of a number and go to `next`, or stop where no value in its range starts like this.
+@inline
+priv fn lane_take_num_byte(mut lane: CompiledFsmLane, schema: CompiledJsonSchema, b: u8, next: JsonFsmState) {
+    lane_push_num_byte(mut lane, b)
+    if lane.state == .Error { return }
+    lane.state = next
+    if !lane.num_any_spelling && !lane_number_can_fit(lane, schema) { lane.state = .Error }
 }
 
 @inline
@@ -5224,14 +5409,8 @@ priv fn step_lane_single_byte(
                                 lane.num_max = nb.maximum
                             }
                         }
-                        lane_push_num_byte(mut lane, b)
-                        if b == 45u8 {
-                            lane.state = .InNumSign
-                        } else if b == 48u8 {
-                            lane.state = .InNumZero
-                        } else {
-                            lane.state = .InNumInt
-                        }
+                        let first: JsonFsmState = if b == 45u8 { .InNumSign } else if b == 48u8 { .InNumZero } else { .InNumInt }
+                        lane_take_num_byte(mut lane, schema, b, first)
                     }
                 } else if (b == 116u8 || b == 102u8) && (tbits & TYPE_BIT_BOOLEAN) != 0u32 {
                     let bm = schema_bool_allow_mask(schema, lane.active_node)
@@ -5490,22 +5669,18 @@ priv fn step_lane_single_byte(
         }
         .InNumSign => {
             if b == 48u8 {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumZero }
+                lane_take_num_byte(mut lane, schema, b, .InNumZero)
             } else if b >= 49u8 && b <= 57u8 {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumInt }
+                lane_take_num_byte(mut lane, schema, b, .InNumInt)
             } else {
                 lane.state = .Error
             }
         }
         .InNumZero => {
             if b == 46u8 && !lane.num_int_only {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumDot }
+                lane_take_num_byte(mut lane, schema, b, .InNumDot)
             } else if (b == 101u8 || b == 69u8) && !lane.num_int_only {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExpStart }
+                lane_take_num_byte(mut lane, schema, b, .InNumExpStart)
             } else if is_ascii_digit(b) || b == 46u8 || b == 101u8 || b == 69u8 {
                 lane.state = .Error
             } else {
@@ -5514,13 +5689,11 @@ priv fn step_lane_single_byte(
         }
         .InNumInt => {
             if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
+                lane_take_num_byte(mut lane, schema, b, .InNumInt)
             } else if b == 46u8 && !lane.num_int_only {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumDot }
+                lane_take_num_byte(mut lane, schema, b, .InNumDot)
             } else if (b == 101u8 || b == 69u8) && !lane.num_int_only {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExpStart }
+                lane_take_num_byte(mut lane, schema, b, .InNumExpStart)
             } else if b == 46u8 || b == 101u8 || b == 69u8 {
                 lane.state = .Error
             } else {
@@ -5529,44 +5702,39 @@ priv fn step_lane_single_byte(
         }
         .InNumDot => {
             if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumFrac }
+                lane_take_num_byte(mut lane, schema, b, .InNumFrac)
             } else {
                 lane.state = .Error
             }
         }
         .InNumFrac => {
             if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
+                lane_take_num_byte(mut lane, schema, b, .InNumFrac)
             } else if b == 101u8 || b == 69u8 {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExpStart }
+                lane_take_num_byte(mut lane, schema, b, .InNumExpStart)
             } else {
                 finish_number_delim_compiled(mut lane, lane_idx, schema, b, ov_words, ov_seen)
             }
         }
         .InNumExpStart => {
             if b == 43u8 || b == 45u8 {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExpSign }
+                lane_take_num_byte(mut lane, schema, b, .InNumExpSign)
             } else if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExp }
+                lane_take_num_byte(mut lane, schema, b, .InNumExp)
             } else {
                 lane.state = .Error
             }
         }
         .InNumExpSign => {
             if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
-                if lane.state != .Error { lane.state = .InNumExp }
+                lane_take_num_byte(mut lane, schema, b, .InNumExp)
             } else {
                 lane.state = .Error
             }
         }
         .InNumExp => {
             if is_ascii_digit(b) {
-                lane_push_num_byte(mut lane, b)
+                lane_take_num_byte(mut lane, schema, b, .InNumExp)
             } else {
                 finish_number_delim_compiled(mut lane, lane_idx, schema, b, ov_words, ov_seen)
             }
@@ -5930,6 +6098,7 @@ pub fn validate_json_against_compiled_schema(schema: CompiledJsonSchema, json_by
     // Fast single-lane stack path when no overflow prop words are needed (avoids zeroing 7 unused NFA lanes!):
     if schema.max_overflow_prop_words == 0u32 {
         let lane = make_compiled_lane(.ExpectValue, schema.root_node)
+        lane.num_any_spelling = true
         let tc = ThinkCloseMatcher.default_think()
         let dummy_seen: Vec<u64> = []
         let dummy_act: Vec<u64> = []
@@ -5940,6 +6109,7 @@ pub fn validate_json_against_compiled_schema(schema: CompiledJsonSchema, json_by
             if lane_might_fork_on_byte(lane, schema, b) {
                 // Rare `anyOf` fork: promote cleanly to the full 8-lane NFA starting from byte 0!
                 let fsm = CompiledJsonSchemaFsm.new(schema, false)
+                fsm.lanes[0].num_any_spelling = true
                 let k: u64 = 0u64
                 while k < n {
                     if fsm.step_byte(schema, json_bytes[k]) == .Error {
@@ -5957,6 +6127,7 @@ pub fn validate_json_against_compiled_schema(schema: CompiledJsonSchema, json_by
         return lane_is_complete(lane, schema)
     }
     let fsm = CompiledJsonSchemaFsm.new(schema, false)
+    fsm.lanes[0].num_any_spelling = true
     let i: u64 = 0u64
     while i < json_bytes.len() {
         if fsm.step_byte(schema, json_bytes[i]) == .Error {

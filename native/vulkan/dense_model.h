@@ -77,7 +77,7 @@ private:
     uint64_t steps_replayed_ = 0, steps_recorded_ = 0;
 
     Buf rows_, rope_, rope_local_, out_tok_, logits_back_;
-    Buf x_, norm_, q_, k_, v_, qn_, kn_, attn_, o_, gate_, up_, act_, logits_, router_, expert_ids_, expert_w_;
+    Buf x_, norm_, q_, k_, v_, qn_, kn_, attn_, parts_, o_, gate_, up_, act_, logits_, router_, expert_ids_, expert_w_;
     VkCommandBuffer cb_ = nullptr;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     uint32_t pool_sets_ = 0;
