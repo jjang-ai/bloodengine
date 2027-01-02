@@ -3664,7 +3664,10 @@ struct Qwen4Runtime {
                     M, start_pos, d_start_pos, max_idx_blocks, 0u, idx_block_size, &idx_nl, e->stream);
                 e->cur_launches += idx_nl;
 
-                if (M >= 4u && M <= 16u && !e->exact_prefill_parity && Hd == 256u &&
+                /* Off unless BE_QSA_TC_VERIFY=1. It rounds differently from the one-row step, so in chats of more than about
+                 * 2,050 tokens a greedy answer changed with the number of guesses per step. */
+                static const bool tc_verify = [] { const char* v = std::getenv("BE_QSA_TC_VERIFY"); return v && v[0] == '1'; }();
+                if (tc_verify && M >= 4u && M <= 16u && !e->exact_prefill_parity && Hd == 256u &&
                     kv_fp8_or_bf16 && Hkv_loc > 0u && (Hq_loc / Hkv_loc) <= 16u && d_qsa_pm != nullptr) {
                     /* Wave 28D: QSA BQ=16 Fused Split-KV Sparse Tensor-Core Verify (64x KV reuse!) */
                     const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
