@@ -67,9 +67,8 @@ bool splitk_reads(const Matrix& m) {
 }
 
 bool coopmat_reads(const Context& ctx, const Matrix& m, uint32_t M) {
-    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0;
     static const uint32_t min_m = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_MIN_M", 16));
-    if (!on || !ctx.coopmat_ready || M < min_m || (m.K % 32u) != 0u) return false;
+    if (!ctx.coopmat_ready || !ctx.coopmat_allowed || M < min_m || (m.K % 32u) != 0u) return false;
     if (m.fmt == FMT_BF16 || m.fmt == FMT_F16) return true;
     if (m.fmt == FMT_AFFINE && m.gs > 0 && (m.K % m.gs) == 0u) {
         if (m.bits == 4 && m.gs >= 32 && (m.gs % 32u) == 0u) return true;

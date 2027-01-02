@@ -39,6 +39,7 @@ def main():
     with cfg.model.open("rb") as f:
         require(hashlib.file_digest(f,"sha256").hexdigest()==SHA256,"wrong Q6_K file")
     os.environ.update(BE_VULKAN_CPU_ONLY="0", BE_VULKAN_DEVICE=str(cfg.device), BE_VULKAN_KV_FP16="0")
+    os.environ.setdefault("BE_VULKAN_COOPMAT", "0")  # FP16 products: the limits below are for the exact shaders
     search = os.add_dll_directory(str(cfg.library.resolve().parent)) if os.name=="nt" else None
     libc = C.CDLL(str(cfg.library.resolve()))
     full_reference = None

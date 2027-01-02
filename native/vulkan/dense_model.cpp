@@ -288,8 +288,10 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: room for %zu chats at once, not %u\n", slots_.size(), max_slots);
     }
     cap_ = static_cast<uint32_t>(std::max<uint64_t>(std::min<uint64_t>(cap_, most), slots_.size()));
-    fixed_rows_ = env_u64("BE_PREFILL_CHUNK", 0) != 0;
-    prompt_rows_ = fixed_rows_ ? cap_ : std::min(cap_, 32u);
+    const uint64_t asked_rows = env_u64("BE_PREFILL_CHUNK", 0);
+    fixed_rows_ = asked_rows != 0;
+    /* cap_ has room for a row per chat, which can be more than the prompt step that was asked for. */
+    prompt_rows_ = static_cast<uint32_t>(std::min<uint64_t>(cap_, fixed_rows_ ? asked_rows : 32));
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */
@@ -576,6 +578,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
         if (rope_local_.buf) fill_rope_row(inv_freq_local_, positions[m], reinterpret_cast<float*>(rope_local_.mapped) + static_cast<size_t>(m) * half * 2, rope_local_scale_);
     }
 
+    /* Cooperative matrices round differently. They read prompts, but many chats in one step keep their own words. */
+    ctx_.coopmat_allowed = ng == 1;
     const uint32_t sets = sets_fixed_ + (2 * ng + 1) * L_;
     if (M == 1 && outputs == 1 && replay_) {
         /* Token, position and rotation come from buffers, so one recording serves every later step. */

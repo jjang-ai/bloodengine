@@ -19,6 +19,8 @@ LVP = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
 os.environ.setdefault("BE_VULKAN_CPU_ONLY", "1")
 if os.environ["BE_VULKAN_CPU_ONLY"] == "1" and LVP.exists():
     os.environ.setdefault("VK_DRIVER_FILES", str(LVP))
+# Cooperative matrices multiply in FP16, so the checks for exact numbers run without them. check_fast_reading tests them.
+os.environ.setdefault("BE_VULKAN_COOPMAT", "0")
 
 import numpy as np
 import torch
@@ -306,6 +308,49 @@ def check_long(tmp):
     print("ok   prompt of 4,097 tokens, default context", flush=True)
 
 
+def check_fast_reading(tmp):
+    """Cooperative matrices, where the card uses them: the same words, and many chats in one step don't use them."""
+    before, used = os.environ.get("BE_VULKAN_COOPMAT"), False
+
+    def switch(on):  # "default": as a user gets it, unless the test was started with BE_VULKAN_COOPMAT=1
+        os.environ.pop("BE_VULKAN_COOPMAT", None)
+        if on == "0" or before == "1":
+            os.environ["BE_VULKAN_COOPMAT"] = "0" if on == "0" else "1"
+
+    try:
+        for name in ("llama", "llama-bf16-sharded", "qwen3-affine4", "qwen2-affine8", "gemma3"):
+            model, V = build(tmp / "fast" / name, CASES[name][0], **CASES[name][1])
+            for n in (16, 137, 1025):
+                ids, got = prompt(n, V, n), {}
+                want, rows = reference(model, ids, 8)
+                for on in ("0", "default"):
+                    switch(on)
+                    with Engine(tmp / "fast" / name, context=2048) as e:
+                        e.prefill(ids)
+                        got[on] = e.logits(ids[-1], V)
+                        assert on == "0" or e.generate(ids, len(want)) == want, f"{name}: other words after a prompt of {n}"
+                used |= not np.array_equal(got["0"], got["default"])
+                off = float(np.abs(got["default"] - rows[0]).max())
+                assert off < 0.01 * float(np.ptp(rows[0])), f"{name}: logits are off by {off} after a prompt of {n}"
+        prompts, replies = {s: prompt(5 + s, V, s) for s in range(1, 33)}, []
+        for on in ("0", "default"):  # prompts under 16 tokens and 32 chats in one step: no cooperative matrices, so the same bits
+            switch(on)
+            os.environ["BE_PREFILL_CHUNK"] = "8"
+            with Engine(tmp / "fast" / name, context=300, batch=32) as e:
+                toks = [e.prefill(p, s) for s, p in prompts.items()]
+                for _ in range(4):
+                    toks = e.batch(list(prompts), toks)
+                replies.append([e.logits(t, V, s).tobytes() for s, t in zip(prompts, toks)])
+        assert replies[0] == replies[1], "32 chats in one step gave other numbers with cooperative matrices on"
+    finally:
+        os.environ.pop("BE_PREFILL_CHUNK", None)
+        os.environ.pop("BE_VULKAN_COOPMAT", None)
+        if before is not None:
+            os.environ["BE_VULKAN_COOPMAT"] = before
+    print("ok   prompts read with cooperative matrices: the same words" if used else
+          "ok   this device doesn't use cooperative matrices, so nothing changes", flush=True)
+
+
 def check_sessions(tmp):
     """Several chats at once, prompt reuse, staging and no replay: always the same numbers."""
     d = tmp / "sessions"
@@ -509,7 +554,7 @@ def main():
     t0, only = time.time(), sys.argv[2:]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        more = dict(restarts=check_restarts, long=check_long, split=check_split, sessions=check_sessions, refusals=check_refusals,
+        more = dict(restarts=check_restarts, long=check_long, fast_reading=check_fast_reading, split=check_split, sessions=check_sessions, refusals=check_refusals,
                     fp8_refusals=check_fp8_refusals)
         for name in only or [*CASES, *more]:
             if name in CASES:

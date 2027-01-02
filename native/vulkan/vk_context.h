@@ -105,7 +105,9 @@ public:
         bool vulkan_memory_model = false;
         bool storage_16bit = false, storage_8bit = false;
         bool shader_fp16 = false, shader_int8 = false;
+        bool fp16_nearest = false; /* a shader can ask for FP16 results rounded to the nearest value */
         bool int_dot_product = false;
+        bool int_dot_mixed = false; /* signed times unsigned bytes in hardware. AMD: RDNA3 and newer */
         bool shader_bf16 = false, bf16_dot = false, bf16_coopmat = false;
         bool coop_matrix = false;
         std::vector<CoopMatShape> coop_shapes;
@@ -115,12 +117,12 @@ public:
             std::snprintf(
                 buf, sizeof(buf),
                 "api=%u.%u vendor=0x%04x device=0x%04x subgroup=%u(ctrl=%d,%u..%u) "
-                "fp16=%d int8=%d s16=%d s8=%d dot=%d bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
+                "fp16=%d(nearest=%d) int8=%d s16=%d s8=%d dot=%d(mixed=%d) bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
                 VK_API_VERSION_MAJOR(api_version), VK_API_VERSION_MINOR(api_version),
                 vendor_id & 0xFFFFFFu, device_id & 0xFFFFu,
                 subgroup_size, int(subgroup_size_control), min_subgroup_size, max_subgroup_size,
-                int(shader_fp16), int(shader_int8), int(storage_16bit), int(storage_8bit),
-                int(int_dot_product), int(shader_bf16), int(bf16_dot), int(bf16_coopmat),
+                int(shader_fp16), int(fp16_nearest), int(shader_int8), int(storage_16bit), int(storage_8bit),
+                int(int_dot_product), int(int_dot_mixed), int(shader_bf16), int(bf16_dot), int(bf16_coopmat),
                 int(coop_matrix), coop_shapes.size());
             return buf;
         }
@@ -133,7 +135,8 @@ public:
     be_device_info_t info{};
     Caps caps{};
     uint32_t cm_m = 0, cm_n = 0, cm_k = 0, cm_sg = 0;
-    bool coopmat_ready = false;
+    bool coopmat_ready = false;   /* the card offers cooperative matrices and they aren't switched off */
+    bool coopmat_allowed = false; /* set by a model for a step that only reads a prompt */
 
     explicit Context(bool with_device = true) {
         try { init(with_device); } catch (...) { destroy(); throw; }
@@ -500,7 +503,10 @@ private:
         bool want_cm = false, use_sg_ctrl = false;
         std::vector<const char*> dev_exts;
         const uint32_t eff_api = std::min(inst_ver_, caps.api_version);
-        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0 &&
+        /* On by default for Intel, NVIDIA and AMD RDNA3 or newer. Other drivers offer the extension too, but nobody has tested them. */
+        /* AMD's driver also offers it on RDNA2, which has no matrix hardware: reading is 6 to 7 times slower there. */
+        const bool fast_coopmat = (caps.vendor_id == 0x1002 && caps.int_dot_mixed) || caps.vendor_id == 0x8086 || caps.vendor_id == 0x10de;
+        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", fast_coopmat ? 1 : 0) != 0 &&
             eff_api >= VK_API_VERSION_1_2 && caps.coop_matrix && caps.shader_fp16 && caps.vulkan_memory_model) {
             for (const auto& c : caps.coop_shapes) {
                 if (c.a_type == VK_COMPONENT_TYPE_FLOAT16_KHR && c.b_type == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -625,7 +631,9 @@ private:
             rsg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
             rsg.requiredSubgroupSize = cm_sg;
             try {
-                make_pipe(PIPE_LINEAR_COOPMAT, spv::k_linear_coopmat, sizeof(spv::k_linear_coopmat), 5, 52,
+                const bool rte = caps.fp16_nearest;
+                make_pipe(PIPE_LINEAR_COOPMAT, rte ? spv::k_linear_coopmat_rte : spv::k_linear_coopmat,
+                          rte ? sizeof(spv::k_linear_coopmat_rte) : sizeof(spv::k_linear_coopmat), 5, 52,
                           &spec,
                           use_sg_ctrl ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
                           use_sg_ctrl ? &rsg : nullptr);
@@ -795,16 +803,26 @@ private:
             VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{};
             cmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
 
+            VkPhysicalDeviceFloatControlsProperties fcp{};
+            fcp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            const bool has_fc = props.apiVersion >= VK_API_VERSION_1_2;
+            VkPhysicalDeviceShaderIntegerDotProductProperties dotp{};
+            dotp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+
             void** tail = &p2.pNext;
             *tail = &sg; tail = &sg.pNext;
             if (has_ssc) { *tail = &sscp; tail = &sscp.pNext; }
             if (has_cm) { *tail = &cmp; tail = &cmp.pNext; }
+            if (has_fc) { *tail = &fcp; tail = &fcp.pNext; }
+            if (has_dot) { *tail = &dotp; tail = &dotp.pNext; }
             get_props2(phys_, &p2);
 
             if (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) {
                 caps.subgroup_size = sg.subgroupSize;
                 caps.subgroup_ops = sg.supportedOperations;
             }
+            caps.fp16_nearest = has_fc && fcp.shaderRoundingModeRTEFloat16 != 0 && fcp.roundingModeIndependence != 2;
+            caps.int_dot_mixed = has_dot && dotp.integerDotProduct4x8BitPackedMixedSignednessAccelerated != 0;
             if (has_ssc) {
                 caps.min_subgroup_size = sscp.minSubgroupSize;
                 caps.max_subgroup_size = sscp.maxSubgroupSize;

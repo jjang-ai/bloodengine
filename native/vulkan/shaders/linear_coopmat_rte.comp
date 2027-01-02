@@ -1,0 +1,13 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+
+// linear_coopmat.comp for drivers that can be told to round FP32 to FP16 to the nearest value (RoundingModeRTE).
+// Some round toward zero otherwise: every input and weight gets a little smaller, and the errors add up.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+
+#include "linear_coopmat.glsl"

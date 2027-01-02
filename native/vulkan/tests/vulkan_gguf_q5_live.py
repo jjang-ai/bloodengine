@@ -47,6 +47,7 @@ def main():
         require(rows[6]["ids"]==DECODE_PROMPT and rows[6]["reference"]["tokens"]==DECODE_IDS,
                 "wrong decode reference")
     os.environ.update(BE_VULKAN_CPU_ONLY="0", BE_VULKAN_DEVICE=str(cfg.device), BE_VULKAN_KV_FP16="0")
+    os.environ.setdefault("BE_VULKAN_COOPMAT", "0")  # FP16 products: the limits below are for the exact shaders
     search = os.add_dll_directory(str(cfg.library.resolve().parent)) if os.name=="nt" else None
     libc = C.CDLL(str(cfg.library.resolve()))
     full_reference = None

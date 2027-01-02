@@ -110,6 +110,7 @@ def main():
             digest.update(chunk)
     require(digest.hexdigest() == SHA256, "wrong Q8_0 model file")
     os.environ.update(BE_VULKAN_CPU_ONLY="0", BE_VULKAN_DEVICE=str(cfg.device), BE_VULKAN_KV_FP16="0")
+    os.environ.setdefault("BE_VULKAN_COOPMAT", "0")  # FP16 products: the limits below are for the exact shaders
     # Keep the Windows DLL search handle alive during the run.
     dll_dir = os.add_dll_directory(str(cfg.library.resolve().parent)) if os.name == "nt" else None
     libc = C.CDLL(str(cfg.library.resolve()))
