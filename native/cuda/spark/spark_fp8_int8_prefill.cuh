@@ -1783,9 +1783,17 @@ __global__ __launch_bounds__(256, 3) void k_fp8pf_dequant_gguf(
  *    4c. 0-ULP Multi-SM Shared-KV Split-KV Decode & SpecDec Verify SDPA
  * ============================================================================ */
 
+/* Rows of different chats in one launch. */
+struct PfAttnRows {
+    uint32_t pos[16];
+    uint32_t slot[16];
+    float    theta[16];
+};
+
 /* 4a. Fuses SplitQGate + Q-RMSNorm + K-RMSNorm + RoPE(Q,K) + KV Cache Append (FP8 E4M3 or BF16)!
  *     Grid: dim3(num_q_heads + num_kv_heads, M), Block: 32 threads (1 warp per head-token!) */
-__global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
+__device__ __forceinline__ void mega_qknorm_rope_kv_append_block(
+    uint32_t row_blk,
     float*               __restrict__ d_q,         /* [M, QH, HD] (or unused when fused_q_gate!=0 reads d_qgate) */
     const float*         __restrict__ d_qgate,     /* [M, QH, 2, HD] when fused_q_gate!=0 */
     float*               __restrict__ d_agate,     /* [M, QH, HD] written when fused_q_gate!=0 */
@@ -1805,9 +1813,8 @@ __global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
     float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
     float rope_theta, float rope_scale, float rope_mscale)
 {
-    PfPdlGuard pdl_guard;
     const uint32_t h_idx = blockIdx.x;
-    const uint32_t m     = blockIdx.y;
+    const uint32_t m     = row_blk;
     const uint32_t lane  = threadIdx.x;
     if (m >= M || h_idx >= num_q_heads + num_kv_heads || head_dim > 256u) return;
 
@@ -1999,6 +2006,63 @@ __global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
             }
         }
     }
+}
+
+__global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append(
+    float*               __restrict__ d_q,         /* [M, QH, HD] (or unused when fused_q_gate!=0 reads d_qgate) */
+    const float*         __restrict__ d_qgate,     /* [M, QH, 2, HD] when fused_q_gate!=0 */
+    float*               __restrict__ d_agate,     /* [M, QH, HD] written when fused_q_gate!=0 */
+    const float*         __restrict__ d_k,         /* [M, KVH, HD] */
+    const float*         __restrict__ d_v,         /* [M, KVH, HD] */
+    __nv_bfloat16*       __restrict__ d_q_bf16,    /* [M, QH, HD] optional BF16 Q for TC FlashAttention */
+    const float*         __restrict__ d_q_norm,    /* [HD] nullable */
+    const float*         __restrict__ d_k_norm,    /* [HD] nullable */
+    const float*         __restrict__ d_inv_freq,  /* [rdim/2] nullable */
+    void*                __restrict__ k_cache,
+    float*               __restrict__ k_scale,
+    void*                __restrict__ v_cache,
+    float*               __restrict__ v_scale,
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t rope_dim,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t slot, uint32_t kv_mode,
+    float rms_eps, uint32_t unit_offset, uint32_t apply_rope,
+    float rope_theta, float rope_scale, float rope_mscale)
+{
+    PfPdlGuard pdl_guard;
+    mega_qknorm_rope_kv_append_block(
+        blockIdx.y, d_q, d_qgate, d_agate, d_k, d_v, d_q_bf16, d_q_norm, d_k_norm, d_inv_freq, k_cache, k_scale, v_cache, v_scale, M, num_q_heads, num_kv_heads, head_dim, rope_dim, start_pos, d_start_pos, max_seq, slot, kv_mode, rms_eps, unit_offset, apply_rope, rope_theta, rope_scale, rope_mscale);
+}
+
+/* One launch for several chats: each row has its own position and slot, and the sums of a lone chat's row. */
+__global__ __launch_bounds__(32, 8) void k_mega_qknorm_rope_kv_append_rows(
+    float* __restrict__ d_q,
+    const float* __restrict__ d_k,
+    const float* __restrict__ d_v,
+    const float* __restrict__ d_q_norm,
+    const float* __restrict__ d_k_norm,
+    const float* __restrict__ d_inv_freq,
+    void* __restrict__ k_cache,
+    float* __restrict__ k_scale,
+    void* __restrict__ v_cache,
+    float* __restrict__ v_scale,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t max_seq,
+    uint32_t kv_mode,
+    float rms_eps,
+    uint32_t unit_offset,
+    uint32_t apply_rope,
+    float rope_scale,
+    float rope_mscale,
+    uint32_t B, const __grid_constant__ PfAttnRows rows)
+{
+    PfPdlGuard pdl_guard;
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    mega_qknorm_rope_kv_append_block(
+        0u, d_q + static_cast<size_t>(b) * num_q_heads * head_dim, nullptr, nullptr, d_k + static_cast<size_t>(b) * num_kv_heads * head_dim, d_v + static_cast<size_t>(b) * num_kv_heads * head_dim, nullptr, d_q_norm, d_k_norm, d_inv_freq, k_cache, k_scale, v_cache, v_scale, 1u, num_q_heads, num_kv_heads, head_dim, rope_dim, rows.pos[b], nullptr, max_seq, rows.slot[b], kv_mode, rms_eps, unit_offset, apply_rope, rows.theta[b], rope_scale, rope_mscale);
 }
 
 /* 4b. Blackwell BF16 Tensor Core Multi-Query Prefill FlashAttention (mma.sync.aligned.m16n8k16)
@@ -3105,7 +3169,8 @@ __global__ __launch_bounds__(256, 2) void k_gqa_tc_flash_prefill_d128(
  *          - Block-16 parallel warp exp2f online softmax (16x fewer exp calls, 16x fewer acc rescales!)
  *          - 100% CUDA-Graph safe & 0-ULP M-invariant (M=1 == M=2..16)! */
 template <bool FP8_KV>
-__global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128(
+__device__ __forceinline__ void mega_sdpa_splitkv_part_d128_block(
+    uint32_t row_blk,
     const float* __restrict__ q,
     const void*  __restrict__ k_cache,
     const float* __restrict__ k_scale,
@@ -3117,7 +3182,6 @@ __global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128(
     uint32_t max_seq, uint32_t slot,
     float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
 {
-    PfPdlGuard pdl_guard;
     constexpr int BKV = 16;
     constexpr float kLog2E = 1.4426950408889634f;
     __shared__ __align__(16) float s_k[BKV][132];
@@ -3126,7 +3190,7 @@ __global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128(
 
     const uint32_t sp     = blockIdx.x;
     const uint32_t hg_idx = blockIdx.y;
-    const uint32_t m      = blockIdx.z;
+    const uint32_t m      = row_blk;
     if (sp >= num_splits || m >= M) return;
 
     const uint32_t gqa     = num_q_heads / num_kv_heads;
@@ -3310,15 +3374,8 @@ __global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128(
     }
 }
 
-/* 4b2. Tensor-core SDPA for 1 to 16 rows, 16 query heads per K/V head, HD 128.
- *      Four rows and 16 heads (64 queries) share one read of a part of the K/V cache. k_mega_sdpa_splitkv_part_d128
- *      reads it once per row. Same split_buf records, so k_mega_sdpa_splitkv_merge finishes both.
- *      A tile starts at an absolute position that is a multiple of 4, and the part length depends only on the tile,
- *      so a row gives the same bits alone and in a wider check, also when a CUDA graph is replayed. Queries, K, V and
- *      weights are BF16 with FP32 sums, as in k_gqa_tc_flash_prefill_d128, so the sums differ slightly from the
- *      FP32 kernel's. Grid: (num_splits, K/V heads * (GQA / 16), (M + 6) / 4). */
 template <bool FP8_KV>
-__global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128(
+__global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128(
     const float* __restrict__ q,
     const void*  __restrict__ k_cache,
     const float* __restrict__ k_scale,
@@ -3331,6 +3388,56 @@ __global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128(
     float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
 {
     PfPdlGuard pdl_guard;
+    mega_sdpa_splitkv_part_d128_block<FP8_KV>(
+        blockIdx.z, q, k_cache, k_scale, v_cache, v_scale, split_buf, M, num_q_heads, num_kv_heads, start_pos, d_start_pos, max_seq, slot, attn_scale, softcap, window, num_splits);
+}
+
+/* One launch for several chats: each row has its own position and slot, and the sums of a lone chat's row. */
+template <bool FP8_KV>
+__global__ __launch_bounds__(256, 3) void k_mega_sdpa_splitkv_part_d128_rows(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float* __restrict__ split_buf,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t max_seq,
+    float attn_scale,
+    float softcap,
+    uint32_t window,
+    uint32_t num_splits,
+    uint32_t B, const __grid_constant__ PfAttnRows rows)
+{
+    PfPdlGuard pdl_guard;
+    const uint32_t b = blockIdx.z;
+    if (b >= B) return;
+    mega_sdpa_splitkv_part_d128_block<FP8_KV>(
+        0u, q + static_cast<size_t>(b) * num_q_heads * 128u, k_cache, k_scale, v_cache, v_scale, split_buf + static_cast<size_t>(b) * num_q_heads * num_splits * (2u + 128u), 1u, num_q_heads, num_kv_heads, rows.pos[b], nullptr, max_seq, rows.slot[b], attn_scale, softcap, window, num_splits);
+}
+
+/* 4b2. Tensor-core SDPA for 1 to 16 rows, 16 query heads per K/V head, HD 128.
+ *      Four rows and 16 heads (64 queries) share one read of a part of the K/V cache. k_mega_sdpa_splitkv_part_d128
+ *      reads it once per row. Same split_buf records, so k_mega_sdpa_splitkv_merge finishes both.
+ *      A tile starts at an absolute position that is a multiple of 4, and the part length depends only on the tile,
+ *      so a row gives the same bits alone and in a wider check, also when a CUDA graph is replayed. Queries, K, V and
+ *      weights are BF16 with FP32 sums, as in k_gqa_tc_flash_prefill_d128, so the sums differ slightly from the
+ *      FP32 kernel's. Grid: (num_splits, K/V heads * (GQA / 16), (M + 6) / 4). */
+template <bool FP8_KV>
+__device__ __forceinline__ void tc_sdpa_tiles_part_d128_block(
+    uint32_t row_blk,
+    const float* __restrict__ q,
+    const void*  __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void*  __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float*       __restrict__ split_buf,
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t slot,
+    float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
+{
     constexpr int BKV = 32;
     constexpr float kLog2E = 1.4426950408889634f;
     __shared__ __align__(16) __nv_bfloat16 s_k[BKV][128];
@@ -3352,7 +3459,7 @@ __global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128(
     const int lmat = lane >> 3;
 
     const int pos0 = d_start_pos ? *d_start_pos : static_cast<int>(start_pos);
-    const int row0 = static_cast<int>(blockIdx.z) * 4 - (pos0 & 3); /* pos0 + row0 is a multiple of 4 */
+    const int row0 = static_cast<int>(row_blk) * 4 - (pos0 & 3); /* pos0 + row0 is a multiple of 4 */
     if (row0 >= static_cast<int>(M)) return;
     const int row = row0 + warp;
     const bool ok = row >= 0 && row < static_cast<int>(M);
@@ -3545,12 +3652,56 @@ __global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128(
     }
 }
 
+template <bool FP8_KV>
+__global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128(
+    const float* __restrict__ q,
+    const void*  __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void*  __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float*       __restrict__ split_buf,
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t slot,
+    float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
+{
+    PfPdlGuard pdl_guard;
+    tc_sdpa_tiles_part_d128_block<FP8_KV>(
+        blockIdx.z, q, k_cache, k_scale, v_cache, v_scale, split_buf, M, num_q_heads, num_kv_heads, start_pos, d_start_pos, max_seq, slot, attn_scale, softcap, window, num_splits);
+}
+
+/* One launch for several chats: each row has its own position and slot, and the sums of a lone chat's row. */
+template <bool FP8_KV>
+__global__ __launch_bounds__(128, 2) void k_tc_sdpa_tiles_part_d128_rows(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float* __restrict__ split_buf,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t max_seq,
+    float attn_scale,
+    float softcap,
+    uint32_t window,
+    uint32_t num_splits,
+    uint32_t B, const __grid_constant__ PfAttnRows rows)
+{
+    PfPdlGuard pdl_guard;
+    const uint32_t b = blockIdx.z;
+    if (b >= B) return;
+    tc_sdpa_tiles_part_d128_block<FP8_KV>(
+        0u, q + static_cast<size_t>(b) * num_q_heads * 128u, k_cache, k_scale, v_cache, v_scale, split_buf + static_cast<size_t>(b) * num_q_heads * num_splits * (2u + 128u), 1u, num_q_heads, num_kv_heads, rows.pos[b], nullptr, max_seq, rows.slot[b], attn_scale, softcap, window, num_splits);
+}
+
 /* 4c. 0-ULP Multi-SM Shared-KV Split-KV Decode & SpecDec Verify SDPA (M = 1..16)!
  *     Each CTA (256 threads = 8 warps) processes 1 query token `m`, 1 KV-head `kvh`
  *     (up to 16 Q-heads in 1 CTA!), and 1 deterministic KV split `sp in [0..num_splits)`.
  *     100% CUDA-Graph safe AND mathematically 0-ULP M-invariant (M=1 == M=2..16)! */
 template <bool FP8_KV>
-__global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part(
+__device__ __forceinline__ void mega_sdpa_splitkv_part_block(
+    uint32_t row_blk,
     const float* __restrict__ q,
     const void*  __restrict__ k_cache,
     const float* __restrict__ k_scale,
@@ -3562,7 +3713,6 @@ __global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part(
     uint32_t max_seq, uint32_t slot,
     float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
 {
-    PfPdlGuard pdl_guard;
     if (head_dim > 256u) return;
     constexpr int BKV = 16;
     __shared__ __align__(16) float s_k[BKV][260]; /* bank-free up to HD=256 (33.2 KiB total SMEM) */
@@ -3570,7 +3720,7 @@ __global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part(
 
     const uint32_t sp     = blockIdx.x;
     const uint32_t hg_idx = blockIdx.y;
-    const uint32_t m      = blockIdx.z;
+    const uint32_t m      = row_blk;
     if (sp >= num_splits || m >= M) return;
 
     const uint32_t gqa     = num_q_heads / num_kv_heads;
@@ -3689,6 +3839,50 @@ __global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part(
         #pragma unroll
         for (uint32_t g = 0; g < 8u; ++g) if (g < gph) dst1[2u + g * 32u + lane] = a1[g];
     }
+}
+
+template <bool FP8_KV>
+__global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part(
+    const float* __restrict__ q,
+    const void*  __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void*  __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float*       __restrict__ split_buf, /* [(m * QH + qh) * num_splits + sp] * (2 + HD) */
+    uint32_t M, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
+    uint32_t max_seq, uint32_t slot,
+    float attn_scale, float softcap, uint32_t window, uint32_t num_splits)
+{
+    PfPdlGuard pdl_guard;
+    mega_sdpa_splitkv_part_block<FP8_KV>(
+        blockIdx.z, q, k_cache, k_scale, v_cache, v_scale, split_buf, M, num_q_heads, num_kv_heads, head_dim, start_pos, d_start_pos, max_seq, slot, attn_scale, softcap, window, num_splits);
+}
+
+/* One launch for several chats: each row has its own position and slot, and the sums of a lone chat's row. */
+template <bool FP8_KV>
+__global__ __launch_bounds__(256, 2) void k_mega_sdpa_splitkv_part_rows(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const void* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float* __restrict__ split_buf,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t max_seq,
+    float attn_scale,
+    float softcap,
+    uint32_t window,
+    uint32_t num_splits,
+    uint32_t B, const __grid_constant__ PfAttnRows rows)
+{
+    PfPdlGuard pdl_guard;
+    const uint32_t b = blockIdx.z;
+    if (b >= B) return;
+    mega_sdpa_splitkv_part_block<FP8_KV>(
+        0u, q + static_cast<size_t>(b) * num_q_heads * head_dim, k_cache, k_scale, v_cache, v_scale, split_buf + static_cast<size_t>(b) * num_q_heads * num_splits * (2u + head_dim), 1u, num_q_heads, num_kv_heads, head_dim, rows.pos[b], nullptr, max_seq, rows.slot[b], attn_scale, softcap, window, num_splits);
 }
 
 /* Deterministic Split-KV LSE Merge + Inline Sigmoid Gate + Optional Direct Q8-g64 Quantization

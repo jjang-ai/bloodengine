@@ -15459,8 +15459,8 @@ static bool forward_batched_decode_slots(
 
         bool ran_attn = false;
 #ifdef BE_HAS_CUBLASLT
-        /* Up to 16 chats, like run_linear: the same kernels a lone chat takes, one row each, so the sums run in the
-         * same order and a chat gets the same words in company as alone. */
+        /* Up to 16 chats, like run_linear: the same kernels a lone chat takes, one row each, in one launch
+         * for all rows, so the sums run in the same order and a chat gets the same words in company as alone. */
         if (B <= 16u && HD <= 256u && (HD & 31u) == 0u && !L.interleaved_rope) {
             using namespace bloodengine::spark::prefill;
             const uint32_t QH = e->q_heads_loc, KVH = e->kv_heads_loc;
@@ -15476,31 +15476,29 @@ static bool forward_batched_decode_slots(
                 const uint32_t gqa = QH / KVH;
                 const uint32_t h_tiles = (gqa + 15u) >> 4u;
                 const bool fp8_kv = e->opts.kv_mode == BE_KV_FP8_DEFAULT;
+                PfAttnRows rows{};
                 for (uint32_t b = 0u; b < B; ++b) {
-                    const uint32_t pos = seq_lens[b];
-                    const uint32_t slot = slot_ids ? slot_ids[b] : b;
-                    float* q_row = e->d_q + static_cast<size_t>(b) * QH * HD;
-                    float* s_row = sbuf + b * split_floats;
-                    k_mega_qknorm_rope_kv_append<<<dim3(QH + KVH, 1u), 32, 0, e->stream>>>(
-                        q_row, nullptr, nullptr,
-                        e->d_k + static_cast<size_t>(b) * KVH * HD, e->d_v + static_cast<size_t>(b) * KVH * HD, nullptr,
-                        qn_ptr, kn_ptr, L.d_rope_inv_freq, lk_cache, lk_scale, lv_cache, lv_scale,
-                        1u, QH, KVH, HD, rope_d, pos, nullptr, max_seq, slot, static_cast<uint32_t>(e->opts.kv_mode),
-                        e->rms_eps, uo, apply_rope,
-                        spark_layer_eff_rope_theta(L, rope_d, pos + 1u), L.rope_scale, L.rope_mscale);
-                    if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
-                        (fp8_kv ? k_tc_sdpa_tiles_part_d128<true> : k_tc_sdpa_tiles_part_d128<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 128, 0, e->stream>>>(
-                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, pos, nullptr,
-                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                    } else if (HD == 128u) {
-                        (fp8_kv ? k_mega_sdpa_splitkv_part_d128<true> : k_mega_sdpa_splitkv_part_d128<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 256, 0, e->stream>>>(
-                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, pos, nullptr,
-                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                    } else {
-                        (fp8_kv ? k_mega_sdpa_splitkv_part<true> : k_mega_sdpa_splitkv_part<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 256, 0, e->stream>>>(
-                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, HD, pos, nullptr,
-                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                    }
+                    rows.pos[b] = seq_lens[b];
+                    rows.slot[b] = slot_ids ? slot_ids[b] : b;
+                    rows.theta[b] = spark_layer_eff_rope_theta(L, rope_d, seq_lens[b] + 1u);
+                }
+                k_mega_qknorm_rope_kv_append_rows<<<dim3(QH + KVH, B), 32, 0, e->stream>>>(
+                    e->d_q, e->d_k, e->d_v, qn_ptr, kn_ptr, L.d_rope_inv_freq, lk_cache, lk_scale, lv_cache, lv_scale,
+                    QH, KVH, HD, rope_d, max_seq, static_cast<uint32_t>(e->opts.kv_mode),
+                    e->rms_eps, uo, apply_rope, L.rope_scale, L.rope_mscale, B, rows);
+                const dim3 grid(num_splits, KVH * h_tiles, B);
+                if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                    (fp8_kv ? k_tc_sdpa_tiles_part_d128_rows<true> : k_tc_sdpa_tiles_part_d128_rows<false>)<<<grid, 128, 0, e->stream>>>(
+                        e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf, QH, KVH,
+                        max_seq, attn_scale, e->attn_softcap, win, num_splits, B, rows);
+                } else if (HD == 128u) {
+                    (fp8_kv ? k_mega_sdpa_splitkv_part_d128_rows<true> : k_mega_sdpa_splitkv_part_d128_rows<false>)<<<grid, 256, 0, e->stream>>>(
+                        e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf, QH, KVH,
+                        max_seq, attn_scale, e->attn_softcap, win, num_splits, B, rows);
+                } else {
+                    (fp8_kv ? k_mega_sdpa_splitkv_part_rows<true> : k_mega_sdpa_splitkv_part_rows<false>)<<<grid, 256, 0, e->stream>>>(
+                        e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf, QH, KVH, HD,
+                        max_seq, attn_scale, e->attn_softcap, win, num_splits, B, rows);
                 }
                 k_mega_sdpa_splitkv_merge<<<(B * QH + 7u) >> 3u, 256, 0, e->stream>>>(
                     sbuf, (has_sep_agate || L.fused_q_gate) ? e->d_agate : nullptr, e->d_attn,
