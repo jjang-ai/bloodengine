@@ -1,12 +1,11 @@
 """Exercise batch option parsing, engine load, slot validation and prefill on the CPU."""
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from host_loader import build_loader, dense, shard
+from host_loader import build_loader, cuda_include_dir, dense, io_uring_link_flags, shard
 
 cuda = Path(__file__).resolve().parents[1]
 spark = cuda / "spark"
@@ -29,9 +28,10 @@ with TemporaryDirectory() as directory:
 '''
     (tmp / "cli.cpp").write_text(host + batch + "    return BE_OK;\n}\n" + cli)
     includes = [spark, cuda / "common", cuda.parent / "common", cuda.parent / "include",
-                Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"]
+                cuda_include_dir()]
     subprocess.run(["c++", "-std=c++17", "-Werror", *("-I" + str(d) for d in includes),
-                    tmp / "cli.cpp", tmp / "io.o", "-o", tmp / "cli"], check=True)
+                    tmp / "cli.cpp", tmp / "io.o", *io_uring_link_flags(includes),
+                    "-o", tmp / "cli"], check=True)
     cfg, weights = dense()
     (tmp / "config.json").write_text(json.dumps(cfg))
     shard(tmp / "model.safetensors", weights)

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
@@ -221,7 +220,10 @@ def test_lt_algo_cache_cpp() -> None:
 # =============================================================================
 
 def test_hy41_max_batch_slots_host_loader() -> None:
-    cuda_inc = Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from host_loader import build_loader, cuda_include_dir, dense, forward_source, shard
+
+    cuda_inc = cuda_include_dir()
     if not (cuda_inc / "cuda_bf16.h").exists():
         # macOS / non-CUDA host: verify the exact logic via standalone C++ check + source invariants
         eng = (SPARK_DIR / "spark_engine.cu").read_text(encoding="utf-8")
@@ -230,9 +232,6 @@ def test_hy41_max_batch_slots_host_loader() -> None:
         assert "e->hy41_rt->loaded && e->hy41_rt->supports_multi_slot()" in eng
         assert "return 16u;" in eng
         return
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from host_loader import build_loader, dense, forward_source, shard
 
     def instrument_hy41_multi_slot(source: str) -> str:
         # Make Hy41Runtime report loaded=true & supports_multi_slot()=true in this test

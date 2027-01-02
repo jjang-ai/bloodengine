@@ -1,8 +1,9 @@
 """Compare Ling's two grouped JANGT prefill paths with each other and with an FP64 reference, without a GPU."""
-import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+
+from host_loader import cuda_include_dir
 
 cuda = Path(__file__).resolve().parents[1]
 code = (cuda / "spark/spark_moe_3d.cuh").read_text()
@@ -348,6 +349,6 @@ int main() {
 with TemporaryDirectory() as directory:
     exe = Path(directory) / "mixed"
     subprocess.run(["c++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-fsanitize=alignment,bounds",
-                    "-fno-sanitize-recover=all", "-I" + os.getenv("CUDA_HOME", "/usr/local/cuda") + "/include",
+                    "-fno-sanitize-recover=all", "-I" + str(cuda_include_dir()),
                     "-I" + str(cuda.parent / "common"), "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
     subprocess.run([exe], check=True)
