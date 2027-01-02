@@ -5594,6 +5594,21 @@ test "qwen2 GGUF embedded tokenizer preserves code and whitespace boundaries" {
     }
 }
 
+test "inkling2 GGUF embedded tokenizer preserves O200k code and digit boundaries" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "synthetic-inkling2-gguf",
+        model_arch: "generic",
+        prefix_cache_mode: "off",
+    })
+    assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf("inkling2")) == .Ok(())
+    assert st.tokenizers[0].encode("(a)\n20") == [2i32, 5i32, 8i32]
+    assert st.tokenizers[0].encode("\ta") == [12i32]
+    let resp = dispatch_http_request(mut st, make_test_http_req(
+        .Post, "/tokenize", "{\"content\":\"(a)\\n20\",\"add_special_tokens\":false}", [], true))
+    assert resp.status == 200u16
+    assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,8]")
+}
+
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
     let gguf_bytes = build_w18c_minimal_gguf_v3()
 
