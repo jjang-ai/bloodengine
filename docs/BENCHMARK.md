@@ -34,4 +34,7 @@ Default tier runs `decode_short` (~64 prompt tokens), `decode_med` (~2k) and
   misses and each rep measures a cold prefill.
 - Results are comparable only at the same `--tier`, `--reps`, model and
   serve flags — all of which are printed in the header.
+- Decode tok/s is throttle-sensitive on laptops: let the machine cool
+  (~10 min idle) before a run, and avoid benchmarking right after another
+  GPU-heavy task. Interleaved A/B probes beat single cold runs.
 - Python 3.9+, standard library only.
