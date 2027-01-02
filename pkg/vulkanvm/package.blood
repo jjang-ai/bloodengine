@@ -1,0 +1,8 @@
+/// VulkanVM memory control plane - PR 3: L0 sharded pack format v2 (ported from
+/// XxChonkExX/Vulkan-VM include/vulkan_vm/storage/pack_format.hpp).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}
