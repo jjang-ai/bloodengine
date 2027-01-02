@@ -48,6 +48,10 @@ Pick your machine interactively at **[`bloodengine.ai/install`](https://bloodeng
 curl -fsSL https://bloodengine.ai/install.sh | sh
 export PATH="$HOME/.bloodengine/bin:$PATH"
 
+# Or with a package manager, on a Mac or a Vulkan card (not DGX Spark or Blackwell yet)
+brew install jjang-ai/bloodengine/bloodengine        # Homebrew (macOS / Linux)
+uv tool install bloodengine                          # PyPI (or: pip install bloodengine)
+
 # See what this machine can run, then start the 5-door API server with a small model
 bloodengine discover
 bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080
@@ -58,7 +62,8 @@ bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-cont
 - **More room?** Raise `--max-batch` and `--max-context`. Without them the server plans for 16 chats, which can fill a Mac or a card with little memory.
 - **On a DGX Spark:** use `--max-context 32768`. Without it a chat gets 2,048 tokens, and longer prompts are refused.
 - **Windows:** use WSL for RTX 50 cards. AMD, Intel and older NVIDIA cards can run the [engine checks](docs/VULKAN.md#on-windows) in Windows itself, not the server yet.
-- **Homebrew, PyPI and npm** come later; they aren't available yet.
+- **DGX Spark, RTX 50 and RTX PRO Blackwell:** use the installer. The Homebrew and PyPI packages carry the Metal and Vulkan engines, not CUDA.
+- **npm** comes later; the package doesn't include the program yet.
 
 > Want to test your GPU or pick an open task? Run `python3 scripts/contribute.py` (zero dependencies) or read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

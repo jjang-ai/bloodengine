@@ -34,13 +34,13 @@ done
 
 ### Fastest Path (Prebuilt Binary or Package Manager — Recommended When Available)
 
-> **Homebrew, PyPI and npm aren't available yet** (checked 2 January 2027). Use the shell script, or build from source.
+> **Homebrew and PyPI** carry the Metal and Vulkan engines. On DGX Spark and Blackwell cards use the shell script, which builds from source until there is a CUDA download. **npm isn't ready yet**: the package doesn't include the program (checked 2 January 2027, v0.1.0-beta.4).
 
 | Channel | Command | Best For |
 |---|---|---|
 | **Auto-Detect Shell Script** | `curl -fsSL https://bloodengine.ai/install.sh \| sh` | macOS Apple Silicon, DGX Spark, Linux Blackwell, Linux Vulkan (auto-falls back to source if no release tarball exists for your host yet) |
 | **Homebrew (macOS / Linux)** | `brew install jjang-ai/bloodengine/bloodengine` | Apple Silicon M1–M5 and Linux x86_64/arm64 |
-| **PyPI (`uv` / `pip`)** | `uv tool install bloodengine` or `pip install bloodengine` | Python workflows; run `bloodengine install-backend cuda-spark\|cuda-blackwell` on CUDA hosts |
+| **PyPI (`uv` / `pip`)** | `uv tool install bloodengine` or `pip install bloodengine` | Python workflows on Apple Silicon (macOS 15+) and Linux Vulkan |
 | **npm (`npx` / `bunx`)** | `npm install -g bloodengine` or `npx bloodengine discover` | Node/TypeScript workflows & agent setups |
 | **Docker (GHCR)** | `docker run --gpus all -p 8080:8080 ghcr.io/jjang-ai/bloodengine:spark` | Containerized DGX Spark (`:spark`), Blackwell (`:blackwell`), or Vulkan (`:vulkan`) |
 | **Nix Flake** | `nix develop github:jjang-ai/bloodengine` | Reproducible dev shell with Clang 18, CMake, Ninja, and Vulkan toolchain |
