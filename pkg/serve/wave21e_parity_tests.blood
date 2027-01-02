@@ -1188,13 +1188,12 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_og = 0u32
-                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
             },
             .Decode { .. } => {
                 let nxt = match step_og {
-                    0u32 => 3i32, // `t1`
-                    1u32 => 6i32, // `</think>`
-                    2u32 => 7i32, // `Answer`
+                    0u32 => 6i32, // `</think>` (the prompt opened the block, `t1` came first)
+                    1u32 => 7i32, // `Answer`
                     _ => 99i32,
                 }
                 step_og += 1u32
@@ -1238,13 +1237,12 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_og_ns = 0u32
-                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
             },
             .Decode { .. } => {
                 let nxt = match step_og_ns {
-                    0u32 => 3i32,
-                    1u32 => 6i32,
-                    2u32 => 7i32,
+                    0u32 => 6i32,
+                    1u32 => 7i32,
                     _ => 99i32,
                 }
                 step_og_ns += 1u32

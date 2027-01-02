@@ -4324,8 +4324,12 @@ priv fn extract_inference_request(
     if !instructions.is_empty() {
         messages.push(ChatMessage { role: "system", content: instructions.clone() })
     }
+    // Ollama's `/api/generate` puts `prompt` (and `system`) into the model's chat form, unless `raw` is true or a
+    // `suffix` asks for a middle to be filled in. Then the prompt goes to the model as it is, without `system`.
+    let ollama_raw = is_ollama && (!json_str_or_empty(cur, "suffix").is_empty()
+        || (cur.bool_or("raw", false) catch { std.json.Bad { .. } => false }))
     // Anthropic `system` string OR block array!
-    if (cur.opt_field("system") catch { std.json.Bad { .. } => .None }) is .Some(sysc) {
+    if !ollama_raw && (cur.opt_field("system") catch { std.json.Bad { .. } => .None }) is .Some(sysc) {
         let sys_txt = extract_block_array_text(sysc)
         if !sys_txt.is_empty() {
             messages.push(ChatMessage { role: "system", content: sys_txt })
@@ -4380,6 +4384,10 @@ priv fn extract_inference_request(
                     })
                 }
             }
+        }
+        if is_ollama && !ollama_raw && !prompt_text.is_empty()
+            && (messages.is_empty() || messages[messages.len() - 1u64].role != "user") {
+            messages.push(ChatMessage { role: "user", content: prompt_text.clone() })
         }
     } else if (cur.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
         let ik = ic.kind() catch { std.json.Bad { .. } => .Null }
