@@ -226,6 +226,73 @@ kernel void be_m_mla_absorb_q_nope(
     }
 }
 
+/* Batched M<=8 Absorbed Q_nope (reads W_uk ONCE across M tokens -> 6-8x less DRAM, 0-ULP bit-exact with M=1!) */
+kernel void be_m_mla_absorb_q_nope_m8(
+    device const float *q [[buffer(0)]],       /* [M, QH, nope + pe] */
+    device const uint16_t *w_uk [[buffer(1)]], /* [QH, kl, nope] BF16 */
+    device float *q_abs [[buffer(2)]],         /* [M, QH, kl + pe] */
+    constant FrMlaAbsP &p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint k_idx = tgid.x * 4u + sg;
+    uint h = tgid.y, m0 = tgid.z * 8u;
+    if (h >= p.qh || m0 >= p.M) return;
+    uint mn = min(8u, p.M - m0);
+    uint hd = p.nope + p.pe, astr = p.kl + p.pe;
+    ulong q_mstr = ulong(p.qh) * hd;
+    ulong d_mstr = ulong(p.qh) * astr;
+    device const float *q_base = q + ulong(m0) * q_mstr + ulong(h) * hd;
+    device float *d_base = q_abs + ulong(m0) * d_mstr + ulong(h) * astr;
+    if (k_idx < p.kl) {
+        device const ushort4 *w4 = (device const ushort4 *)(w_uk + (ulong(h) * p.kl + k_idx) * p.nope);
+        uint n4 = p.nope >> 2u;
+        device const float4 *q0 = (device const float4 *)(q_base + 0UL * q_mstr);
+        device const float4 *q1 = (mn > 1u) ? (device const float4 *)(q_base + 1UL * q_mstr) : q0;
+        device const float4 *q2 = (mn > 2u) ? (device const float4 *)(q_base + 2UL * q_mstr) : q0;
+        device const float4 *q3 = (mn > 3u) ? (device const float4 *)(q_base + 3UL * q_mstr) : q0;
+        device const float4 *q4 = (mn > 4u) ? (device const float4 *)(q_base + 4UL * q_mstr) : q0;
+        device const float4 *q5 = (mn > 5u) ? (device const float4 *)(q_base + 5UL * q_mstr) : q0;
+        device const float4 *q6 = (mn > 6u) ? (device const float4 *)(q_base + 6UL * q_mstr) : q0;
+        device const float4 *q7 = (mn > 7u) ? (device const float4 *)(q_base + 7UL * q_mstr) : q0;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint i = lane; i < n4; i += 32u) {
+            ushort4 wu = w4[i];
+            float4 wf = float4(fr_bf16(wu.x), fr_bf16(wu.y), fr_bf16(wu.z), fr_bf16(wu.w));
+            a0 += dot(q0[i], wf);
+            if (mn > 1u) a1 += dot(q1[i], wf);
+            if (mn > 2u) a2 += dot(q2[i], wf);
+            if (mn > 3u) a3 += dot(q3[i], wf);
+            if (mn > 4u) a4 += dot(q4[i], wf);
+            if (mn > 5u) a5 += dot(q5[i], wf);
+            if (mn > 6u) a6 += dot(q6[i], wf);
+            if (mn > 7u) a7 += dot(q7[i], wf);
+        }
+        a0 = simd_sum(a0);
+        if (mn > 1u) a1 = simd_sum(a1);
+        if (mn > 2u) a2 = simd_sum(a2);
+        if (mn > 3u) a3 = simd_sum(a3);
+        if (mn > 4u) a4 = simd_sum(a4);
+        if (mn > 5u) a5 = simd_sum(a5);
+        if (mn > 6u) a6 = simd_sum(a6);
+        if (mn > 7u) a7 = simd_sum(a7);
+        if (lane == 0u) {
+            d_base[0UL * d_mstr + k_idx] = a0;
+            if (mn > 1u) d_base[1UL * d_mstr + k_idx] = a1;
+            if (mn > 2u) d_base[2UL * d_mstr + k_idx] = a2;
+            if (mn > 3u) d_base[3UL * d_mstr + k_idx] = a3;
+            if (mn > 4u) d_base[4UL * d_mstr + k_idx] = a4;
+            if (mn > 5u) d_base[5UL * d_mstr + k_idx] = a5;
+            if (mn > 6u) d_base[6UL * d_mstr + k_idx] = a6;
+            if (mn > 7u) d_base[7UL * d_mstr + k_idx] = a7;
+        }
+    } else if (k_idx < astr && lane == 0u) {
+        uint po = p.nope + (k_idx - p.kl);
+        for (uint m = 0u; m < mn; ++m) d_base[ulong(m) * d_mstr + k_idx] = q_base[ulong(m) * q_mstr + po];
+    }
+}
+
 /* Absorbed Latent MLA SDPA (Split-KV capable for M=1..16 + causal for M>=1!
  *   - Reads ONLY 576 BF16s (1.15 KB) per cached token!
  *   - Handles learned attention sink, sliding window, sparse top-K gather, and single-latent K=V! */
@@ -950,6 +1017,66 @@ kernel void be_m_mla_project_v(
         if (p.gate_mode == 1u) acc *= fr_sigmoid(gate[(ulong(m) * p.qh + h) * p.vd + v_idx]);
         else if (p.gate_mode == 2u) acc *= fr_sigmoid(gate[ulong(m) * p.qh + h]);
         out[(ulong(m) * p.qh + h) * p.vd + v_idx] = acc;
+    }
+}
+
+/* Batched M<=8 MLA V Projection (reads W_uv ONCE across M tokens -> 6-8x less DRAM, 0-ULP bit-exact with M=1!) */
+kernel void be_m_mla_project_v_m8(
+    device const float *lat_out [[buffer(0)]], /* [M, QH, kl] */
+    device const uint16_t *w_uv [[buffer(1)]], /* [QH, vd, kl] BF16 */
+    device const float *gate [[buffer(2)]],    /* [M, QH*vd] (mode=1) or [M, QH] (mode=2) */
+    device float *out [[buffer(3)]],           /* [M, QH, vd] */
+    constant FrMlaVProjP &p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint v_idx = tgid.x * 4u + sg;
+    uint h = tgid.y, m0 = tgid.z * 8u;
+    if (v_idx >= p.vd || h >= p.qh || m0 >= p.M) return;
+    uint mn = min(8u, p.M - m0);
+    ulong l_mstr = ulong(p.qh) * p.kl;
+    device const float *l_base = lat_out + ulong(m0) * l_mstr + ulong(h) * p.kl;
+    device const float4 *l0 = (device const float4 *)(l_base + 0UL * l_mstr);
+    device const float4 *l1 = (mn > 1u) ? (device const float4 *)(l_base + 1UL * l_mstr) : l0;
+    device const float4 *l2 = (mn > 2u) ? (device const float4 *)(l_base + 2UL * l_mstr) : l0;
+    device const float4 *l3 = (mn > 3u) ? (device const float4 *)(l_base + 3UL * l_mstr) : l0;
+    device const float4 *l4 = (mn > 4u) ? (device const float4 *)(l_base + 4UL * l_mstr) : l0;
+    device const float4 *l5 = (mn > 5u) ? (device const float4 *)(l_base + 5UL * l_mstr) : l0;
+    device const float4 *l6 = (mn > 6u) ? (device const float4 *)(l_base + 6UL * l_mstr) : l0;
+    device const float4 *l7 = (mn > 7u) ? (device const float4 *)(l_base + 7UL * l_mstr) : l0;
+    device const ushort4 *w4 = (device const ushort4 *)(w_uv + (ulong(h) * p.vd + v_idx) * p.kl);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    uint kl4 = p.kl >> 2u;
+    for (uint i = lane; i < kl4; i += 32u) {
+        ushort4 wu = w4[i];
+        float4 wf = float4(fr_bf16(wu.x), fr_bf16(wu.y), fr_bf16(wu.z), fr_bf16(wu.w));
+        a0 += dot(l0[i], wf);
+        if (mn > 1u) a1 += dot(l1[i], wf);
+        if (mn > 2u) a2 += dot(l2[i], wf);
+        if (mn > 3u) a3 += dot(l3[i], wf);
+        if (mn > 4u) a4 += dot(l4[i], wf);
+        if (mn > 5u) a5 += dot(l5[i], wf);
+        if (mn > 6u) a6 += dot(l6[i], wf);
+        if (mn > 7u) a7 += dot(l7[i], wf);
+    }
+    a0 = simd_sum(a0);
+    if (mn > 1u) a1 = simd_sum(a1);
+    if (mn > 2u) a2 = simd_sum(a2);
+    if (mn > 3u) a3 = simd_sum(a3);
+    if (mn > 4u) a4 = simd_sum(a4);
+    if (mn > 5u) a5 = simd_sum(a5);
+    if (mn > 6u) a6 = simd_sum(a6);
+    if (mn > 7u) a7 = simd_sum(a7);
+    if (lane == 0u) {
+        float av[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+        for (uint m = 0u; m < mn; ++m) {
+            float v = av[m];
+            ulong gm = ulong(m0 + m);
+            if (p.gate_mode == 1u) v *= fr_sigmoid(gate[(gm * p.qh + h) * p.vd + v_idx]);
+            else if (p.gate_mode == 2u) v *= fr_sigmoid(gate[gm * p.qh + h]);
+            out[(gm * p.qh + h) * p.vd + v_idx] = v;
+        }
     }
 }
 
@@ -5459,11 +5586,13 @@ struct MetalFrontierEngine {
     id<MTLComputePipelineState> p_mla_lat_append = nil;
     id<MTLComputePipelineState> p_mla_lat_append_quant = nil;
     id<MTLComputePipelineState> p_mla_absorb_q = nil;
+    id<MTLComputePipelineState> p_mla_absorb_q_m8 = nil;
     id<MTLComputePipelineState> p_mla_sdpa_part = nil;
     id<MTLComputePipelineState> p_mla_sdpa_fast512 = nil;
     id<MTLComputePipelineState> p_mla_mqa16 = nil;
     id<MTLComputePipelineState> p_mla_sdpa_merge = nil;
     id<MTLComputePipelineState> p_mla_proj_v = nil;
+    id<MTLComputePipelineState> p_mla_proj_v_m8 = nil;
     id<MTLComputePipelineState> p_mla_absorb_q_h8x8 = nil;
     id<MTLComputePipelineState> p_mla_flash_pf_h8x8 = nil;
     id<MTLComputePipelineState> p_mla_flash_pf_mqa = nil;
@@ -5552,11 +5681,13 @@ struct MetalFrontierEngine {
         p_mla_lat_append = mk("be_m_mla_latent_append_bf16");
         p_mla_lat_append_quant = mk("be_m_mla_latent_append_quant");
         p_mla_absorb_q   = mk("be_m_mla_absorb_q_nope");
+        p_mla_absorb_q_m8 = mk("be_m_mla_absorb_q_nope_m8");
         p_mla_sdpa_part    = mk("be_m_mla_absorbed_sdpa_part");
         p_mla_sdpa_fast512 = mk("be_m_mla_absorbed_sdpa_fast512");
         p_mla_mqa16 = mk("be_m5_mla_mqa16_splitkv_fast512");
         p_mla_sdpa_merge   = mk("be_m_mla_absorbed_sdpa_merge");
         p_mla_proj_v     = mk("be_m_mla_project_v");
+        p_mla_proj_v_m8  = mk("be_m_mla_project_v_m8");
         p_mla_absorb_q_h8x8 = mk("be_m3_mla_absorb_q_h8x8");
         p_mla_flash_pf_h8x8 = mk("be_m3_mla_flash_prefill_h8x8");
         p_mla_flash_pf_mqa = mk("be_m5_mla_flash_prefill_mqa16");
