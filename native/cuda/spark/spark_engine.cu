@@ -1406,8 +1406,43 @@ struct GgufPairedRows {
     uint32_t heads;
     bool bias;
     uint32_t rotated; // Leading rows of each head that hold pairs. 0 means all of them.
-    uint32_t fused_q_heads = 0u; // Qwen3.5/4 fused Q+gate: unscramble [Q heads 0..H-1 | gate heads 0..H-1] to [head Q, head gate, ...]
+    /* GDN value heads arrive tiled over key heads (value head v pairs with key head
+     * v % HK); regroup them into the grouped order the kernels expect, where value
+     * head v pairs with key head v / (HV/HK). gdn_hk == 0 disables the regrouping.
+     * gdn_per is the value rows (rows mode) or columns (gdn_cols) per head; the value
+     * block is the last gdn_hv*gdn_per rows/columns of the tensor. */
+    uint32_t gdn_hk = 0u, gdn_hv = 0u, gdn_per = 0u;
+    bool gdn_cols = false;
 };
+
+/* Grouped slot of a tiled GDN value head v: grouped[k*G + j] = tiled[k + j*HK] with
+ * G = HV/HK, i.e. slot(v) = (v % HK) * G + (v / HK). Identity when HV == HK. hk > 0. */
+static inline uint32_t gdn_grouped_slot(uint32_t v, uint32_t hk, uint32_t hv) {
+    return (v % hk) * (hv / hk) + (v / hk);
+}
+
+/* Regroup the value-head slots of a GDN weight vector on the host: download `len`
+ * floats, move the value region (the first hv*per floats when value_first, else the
+ * last hv*per) from tiled to grouped order, and re-upload. sign_a converts
+ * ssm_a = -exp(A_log) into A_log = log(max(-x, 1e-30)). */
+static void gdn_regroup_value_vec(float* d, uint32_t len, uint32_t hk, uint32_t hv,
+                                  uint32_t per, bool value_first, bool sign_a) {
+    if (!d || !len || !hk || !hv || !per || hv % hk || per > len) return;
+    const uint32_t nv = std::min(hv, len / per);          // whole value heads that fit
+    const uint32_t vlen = nv * per;
+    const uint32_t base = value_first ? 0u : len - vlen;
+    std::vector<float> src(len), dst(len);
+    cudaMemcpy(src.data(), d, size_t(len) * 4, cudaMemcpyDeviceToHost);
+    memcpy(dst.data(), src.data(), size_t(len) * 4);
+    for (uint32_t v = 0; v < nv; ++v) {
+        const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+        float* out = dst.data() + base + slot * per;
+        const float* in = src.data() + base + v * per;
+        for (uint32_t j = 0; j < per; ++j)
+            out[j] = sign_a ? std::log(std::max(-in[j], 1e-30f)) : in[j];
+    }
+    cudaMemcpy(d, dst.data(), size_t(len) * 4, cudaMemcpyHostToDevice);
+}
 
 /* Load matrix with optional tensor parallel sharding:
  *   shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols, 3=Block-16 cyclic row shard (lm_head!)
@@ -1482,44 +1517,46 @@ static bool read_matrix(
         }
     };
 
-    // Qwen3.5/4 fused Q+gate: the loader stored rows as [Q heads 0..H-1 | gate heads 0..H-1].
-    // The fused kernels expect [head 0 Q, head 0 gate, head 1 Q, head 1 gate, ...].
-    auto unscramble_fused_q_gate = [&](std::vector<uint8_t>& rows) {
-        if (!pairs.fused_q_heads || rows.empty()) return;
-        const uint32_t nqh = pairs.fused_q_heads;
-        const uint32_t rows_per_half = full_N / 2u;
-        const uint32_t head_dim = rows_per_half / nqh;
-        if (head_dim == 0u || nqh * head_dim != rows_per_half) {
-            return;
-        }
-        // HuggingFace Qwen3.5/4 emits q_proj rows already per-head interleaved:
-        // torch.chunk(q_proj(x).view(B,S,-1,2*head_dim), 2, dim=-1) yields, for each
-        // head, a [head_dim q | head_dim gate] block — i.e. [q_h0, g_h0, q_h1, g_h1, ...].
-        // That is exactly the layout k_eng_split_q_gate_f32 / k_mega_qknorm_rope_kv_append
-        // consume, so for HF-ordered weights the correct transform is the identity.
-        // Only a concatenated [all Q | all gate] source needs the permutation below;
-        // opt in with BE_UNSCRAMBLE_FUSED_QG=concat.
-        const bool do_permute = (std::getenv("BE_UNSCRAMBLE_FUSED_QG") != nullptr &&
-                                 std::string(std::getenv("BE_UNSCRAMBLE_FUSED_QG")) == "concat");
-        if (!do_permute) return;  // rows already interleaved — leave as-is.
-        const size_t width = rows.size() / n_loc;
-        std::vector<uint8_t> new_rows(rows.size());
-        for (uint32_t h = 0u; h < nqh; ++h) {
-            const uint32_t src_q_base = h * head_dim;
-            const uint32_t src_g_base = rows_per_half + h * head_dim;
-            const uint32_t dst_q_base = (h * 2u) * head_dim;
-            const uint32_t dst_g_base = (h * 2u + 1u) * head_dim;
-            if (dst_q_base + head_dim <= n_loc && src_q_base + head_dim <= n_loc &&
-                dst_g_base + head_dim <= n_loc && src_g_base + head_dim <= n_loc) {
-                for (uint32_t j = 0u; j < head_dim; ++j) {
-                    memcpy(new_rows.data() + static_cast<size_t>(dst_q_base + j) * width,
-                           rows.data() + static_cast<size_t>(src_q_base + j) * width, width);
-                    memcpy(new_rows.data() + static_cast<size_t>(dst_g_base + j) * width,
-                           rows.data() + static_cast<size_t>(src_g_base + j) * width, width);
+    // GDN value heads arrive tiled over key heads: tiled value head v pairs with key
+    // head v % HK. The kernels expect grouped order, value head v paired with key head
+    // v / (HV/HK). Regroup the value dimension of a row-major host buffer in place:
+    // grouped[k*G + j] = tiled[k + j*HK] with G = HV/HK; identity when HV == HK.
+    // Rows mode permutes the last hv*per rows (the value region of attn_qkv, attn_gate,
+    // ssm_alpha/ssm_beta); columns mode regroups per-column groups of every row
+    // (ssm_out). Quantized codecs whose bytes-per-column is not uniform (K-quant
+    // family) only regroup exactly when per*row_bytes divides the row evenly.
+    auto reorder_gdn_value_heads = [&](void* rows, size_t bytes) {
+        const uint32_t hk = pairs.gdn_hk, hv = pairs.gdn_hv, per = pairs.gdn_per;
+        if (!hk || !hv || !per || hv % hk || !n_loc || !bytes) return;
+        const size_t width = bytes / n_loc;                 // bytes per row, any codec
+        std::vector<uint8_t> out(bytes);
+        uint8_t* src = static_cast<uint8_t*>(rows);
+        uint8_t* dst = out.data();
+        if (pairs.gdn_cols) {
+            // ssm_out [H, v_dim]: value heads span the columns, `per` per head.
+            if (k_loc % per || per * hv != k_loc || (width * per) % k_loc) return;
+            const size_t chunk = (width * per) / k_loc;     // bytes per value-head column group
+            for (uint32_t r = 0; r < n_loc; ++r) {
+                for (uint32_t v = 0; v < hv; ++v) {
+                    const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+                    memcpy(dst + (size_t(r) * hv + slot) * chunk,
+                           src + (size_t(r) * hv + v) * chunk, chunk);
                 }
             }
+        } else {
+            // Value heads span rows, `per` rows each; the value region is the last
+            // hv*per rows of the local shard (TP row sharding assumes value-head
+            // blocks align with shard boundaries).
+            if (n_loc < hv * per) return;
+            const uint32_t base = n_loc - hv * per;
+            memcpy(dst, src, size_t(base) * width);
+            for (uint32_t v = 0; v < hv; ++v) {
+                const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+                memcpy(dst + size_t(base + slot * per) * width,
+                       src + size_t(base + v * per) * width, size_t(per) * width);
+            }
         }
-        rows = new_rows;
+        memcpy(rows, dst, bytes);
     };
 
     // A partial index can omit an entire shard. Only rescan on a missing
@@ -2303,7 +2340,7 @@ static bool read_matrix(
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
         if (!read_rows(pw, row_bytes, (c0 / qblk) * bsz, (k_loc / qblk) * bsz, hw.data())) return false;
         unpair_rows(hw);
-        unscramble_fused_q_gate(hw);
+        reorder_gdn_value_heads(hw.data(), hw.size());
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
@@ -2324,6 +2361,7 @@ static bool read_matrix(
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         uint8_t* du8 = reinterpret_cast<uint8_t*>(hw.data());
         for (size_t i = 0; i < ri8.size(); ++i) du8[i] = static_cast<uint8_t>(static_cast<int>(ri8[i]) + 128);
+        reorder_gdn_value_heads(hw.data(), hw.size() * 4);
         std::vector<uint16_t> hs, hb;
         ct_scales(ps, static_cast<uint64_t>(pw->shape[0]), 8u, gs, hs, hb);
         out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = 8u; out.gs = gs; out.wpr = loc_words;
@@ -2355,6 +2393,7 @@ static bool read_matrix(
 
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
         if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
+        reorder_gdn_value_heads(hw.data(), hw.size());
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
         uint32_t sn_loc = (n_loc + sub_n - 1u) / sub_n, sk_loc = (k_loc + sub_k - 1u) / sub_k;
@@ -2403,7 +2442,7 @@ static bool read_matrix(
     std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * loc_rb);
     if (!read_rows(pw, row_bytes, size_t(c0) * elem_sz, loc_rb, hw.data())) return false;
     unpair_rows(hw);
-    unscramble_fused_q_gate(hw);
+    reorder_gdn_value_heads(hw.data(), hw.size());
     out.N = n_loc; out.K = k_loc;
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
         __nv_bfloat16* d_tmp = nullptr;
@@ -9560,18 +9599,34 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 const uint32_t conv_dim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
                 const uint32_t v_dim    = L.gdn_hv * L.gdn_dv;
                 if (L.gdn_hk == 0u || L.gdn_hv == 0u || (L.gdn_hv % L.gdn_hk) != 0u) {
-                    fprintf(stderr, "Spark: GDN head config hk=%u hv=%u (hv %% hk must be 0) for %s\n",
+                    fprintf(stderr, "Spark: GDN head config hk=%u hv=%u for %s: hv must be a positive multiple of hk\n",
                             L.gdn_hk, L.gdn_hv, lp.c_str());
+                    throw TensorLoadError{lp + ".ssm_alpha.weight", "hv must be a positive multiple of hk"};
                 }
-                load_shard(lp + ".attn_qkv", conv_dim, H, Rows, L.gdn_qkv);
-                load_shard(lp + ".attn_gate", v_dim,  H, Rows, L.gdn_z);
-                load_shard(lp + ".ssm_alpha", L.gdn_hv, H, Rows, L.gdn_a);
-                load_shard(lp + ".ssm_beta",  L.gdn_hv, H, Rows, L.gdn_b);
-                load_shard(lp + ".ssm_out",   H, v_dim, Rows, L.gdn_out);
-                load_vec_f32(ts, lp + ".ssm_conv1d.weight", &L.d_gdn_conv_w, nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".ssm_a",             &L.d_gdn_a_log,  nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".ssm_dt.bias",       &L.d_gdn_dt_bias, nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".ssm_norm.weight",   &L.d_gdn_norm_w,  nullptr, &tot_bytes);
+                // GGUF tiles value heads over key heads (value head v pairs with key
+                // head v % HK); regroup them into the grouped order the kernels expect.
+                auto gdn_pairs = [&](uint32_t per, bool cols) {
+                    GgufPairedRows p{};
+                    p.gdn_hk = L.gdn_hk; p.gdn_hv = L.gdn_hv; p.gdn_per = per; p.gdn_cols = cols;
+                    return p;
+                };
+                load_shard(lp + ".attn_qkv", conv_dim, H, Rows, L.gdn_qkv, true, 0u, gdn_pairs(L.gdn_dv, false));
+                load_shard(lp + ".attn_gate", v_dim,  H, Rows, L.gdn_z,   true, 0u, gdn_pairs(L.gdn_dv, false));
+                load_shard(lp + ".ssm_alpha", L.gdn_hv, H, Rows, L.gdn_a, true, 0u, gdn_pairs(1u, false));
+                load_shard(lp + ".ssm_beta",  L.gdn_hv, H, Rows, L.gdn_b, true, 0u, gdn_pairs(1u, false));
+                load_shard(lp + ".ssm_out",   H, v_dim, Rows, L.gdn_out, true, 0u, gdn_pairs(L.gdn_dv, true));
+                uint32_t gdn_conv_len = 0, gdn_a_len = 0, gdn_dtb_len = 0;
+                load_vec_f32(ts, lp + ".ssm_conv1d.weight", &L.d_gdn_conv_w,  &gdn_conv_len, &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_a",             &L.d_gdn_a_log,   &gdn_a_len,    &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_dt.bias",       &L.d_gdn_dt_bias, &gdn_dtb_len,  &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_norm.weight",   &L.d_gdn_norm_w,  nullptr,       &tot_bytes);
+                /* Regroup the value heads of the GDN weight vectors from tiled to grouped
+                 * order. ssm_a stores -exp(A_log); the kernels take A_log and apply exp
+                 * themselves, so convert back with A_log = log(max(-x, 1e-30)). */
+                gdn_regroup_value_vec(L.d_gdn_a_log,   gdn_a_len,   L.gdn_hk, L.gdn_hv, 1u, true, true);
+                gdn_regroup_value_vec(L.d_gdn_dt_bias, gdn_dtb_len, L.gdn_hk, L.gdn_hv, 1u, true, false);
+                gdn_regroup_value_vec(L.d_gdn_conv_w,  gdn_conv_len, L.gdn_hk, L.gdn_hv,
+                                      L.gdn_dv * L.gdn_conv_k, false, false);
                 const size_t gc_bytes = static_cast<size_t>(gdn_slots) * conv_dim * (L.gdn_conv_k - 1u) * 4;
                 const size_t gs_bytes = static_cast<size_t>(gdn_slots) * L.gdn_hv * L.gdn_dk * L.gdn_dv * 4;
                 if ((gc_bytes && (cudaMalloc(&L.d_gdn_conv_st, gc_bytes) != cudaSuccess || !L.d_gdn_conv_st)) ||
@@ -9597,7 +9652,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 GgufPairedRows q_pairs;
                 q_pairs.heads = (l_paired_qk && !l_fused_q) ? e->info.num_q_heads : 0u;
                 q_pairs.bias = paired_bias;
-                q_pairs.fused_q_heads = l_fused_q ? e->info.num_q_heads : 0u;
+                // Fused Q+gate rows load as-is: HuggingFace emits per-head
+                // [q_h, gate_h] blocks, which the fused kernels consume directly.
                 load_shard(lp + ".attn_q", q_full, e->info.hidden_size, Rows, L.q_proj, true, 0u, q_pairs);
                 load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {l_paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
                 load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
@@ -10346,7 +10402,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             }
                         }
                         GgufPairedRows q_pairs = {}, k_pairs = {};
-                        if (L.fused_q_gate) q_pairs.fused_q_heads = e->info.num_q_heads;
+                        // Fused Q+gate rows load as-is; L.fused_q_gate stays the kernel switch.
                         if (mt == "glm4") {
                             // GLM-4-0414 rotates adjacent channels. Reorder plain Q and K rows so the
                             // fused kernels can pair halves. Packed rows stay in place and use the slower path.
