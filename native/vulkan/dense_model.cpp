@@ -474,14 +474,19 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: context is %u tokens, not %u: a chat-memory buffer can't be larger on this device\n", max_seq_, max_context);
     }
 
-    slots_.resize(std::min(std::max(max_slots, 1u), 16u));
     cap_ = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(env_u64("BE_PREFILL_CHUNK", 256), 1), 4096));
     /* Vulkan promises 65,535 workgroups and the scratch of one step has to fit in a buffer. */
     const uint64_t out_width = static_cast<uint64_t>(H_) * std::max(chosen_, 1u); /* one row per chosen expert */
     const uint64_t mlp_width = std::max<uint64_t>(inter_, static_cast<uint64_t>(expert_inter_) * chosen_);
     const uint64_t widest = std::max<uint64_t>({out_width, mlp_width, static_cast<uint64_t>(Hq_) * Hd_, experts_});
-    cap_ = static_cast<uint32_t>(std::min<uint64_t>({cap_, 65535u / std::max(Hq_, chosen_), 65535u * 256u / widest, ctx_.max_buffer / (widest * 4)}));
-    cap_ = std::max(cap_, static_cast<uint32_t>(slots_.size()));
+    const uint64_t most = std::min<uint64_t>({65535u / std::max(Hq_, chosen_), 65535u * 256u / widest, ctx_.max_buffer / (widest * 4)});
+    /* One step takes a row and a full set of logits per chat, so the same limits hold for the chats. */
+    const uint64_t chats = std::min<uint64_t>({std::max(max_slots, 1u), 64u, most, ctx_.max_buffer / (static_cast<uint64_t>(V_) * 4)});
+    slots_.resize(std::max<uint64_t>(chats, 1));
+    if (slots_.size() < max_slots) {
+        std::fprintf(stderr, "BloodEngine Vulkan: room for %zu chats at once, not %u\n", slots_.size(), max_slots);
+    }
+    cap_ = static_cast<uint32_t>(std::max<uint64_t>(std::min<uint64_t>(cap_, most), slots_.size()));
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */

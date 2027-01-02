@@ -200,6 +200,11 @@ BE_VK_EXPORT int32_t be_engine_v2_create(uint32_t backend_kind, const char* mode
 
 BE_VK_EXPORT void be_engine_v2_destroy(be_engine_v2_t* engine) { delete engine; }
 
+/* What the engine really has room for, so that a server doesn't admit more chats or longer ones. */
+BE_VK_EXPORT uint32_t be_engine_v2_batch_slots(be_engine_v2_t* engine) { return engine ? engine->model->max_slots() : 0u; }
+
+BE_VK_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t* engine) { return engine ? engine->model->max_context() : 0u; }
+
 BE_VK_EXPORT int32_t be_engine_v2_prefill_ids(be_engine_v2_t* engine, uint64_t session_id, const int32_t* prompt_ids, uint32_t prompt_len,
                                               int32_t* out_first_token, be_session_step_out_v2_t* out_stats) {
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));

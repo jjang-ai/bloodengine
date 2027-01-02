@@ -324,6 +324,23 @@ def check_sessions(tmp):
         first = e.prefill(longer, 12)
         hit = e.st.prefix_hit
         assert hit == len(longer) - 2
+    for asked, places in ((0, 1), (1, 1), (64, 64), (128, 64)):
+        with Engine(d, context=300, batch=asked) as e:
+            assert lib.be_engine_v2_batch_slots(e.h) == places and lib.be_engine_v2_context_tokens(e.h) == 300
+            if asked == 64:  # every one of them keeps its place and its words
+                many = {s: prompt(3 + s % 7, V, s) for s in range(1, 65)}
+                got = {s: [e.prefill(p, s)] for s, p in many.items()}
+                for _ in range(5):
+                    for s, t in zip(many, e.batch(list(many), [got[s][-1] for s in many])):
+                        got[s].append(t)
+        if asked == 1:
+            with Engine(d, context=300) as e:
+                one = {s: e.generate(prompt(3 + s % 7, V, s), 6, s) for s in range(1, 65)}
+        if asked == 64:
+            assert got == one, "64 chats in one step gave other words"
+    with Engine(d) as e:
+        assert lib.be_engine_v2_context_tokens(e.h) == 8192
+    print("ok   64 chats in one step, and the engine reports its places and context", flush=True)
     with Engine(d, context=1024, prefix_mode=1) as e:
         assert e.prefill(longer) == first and e.st.prefix_hit == 0
         base = e.logits(longer[-1], V)

@@ -11,7 +11,7 @@ The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in
 | Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files) | every other `model_type`, GGUF |
 | Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits | block FP8 scales, other quantizations |
 | Positions | default, `linear`, `llama3` and `yarn` rope, sliding windows | other rope types |
-| Running | `run`, `serve`, up to 16 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
+| Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
 
 The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and twice the context a buffer can hold, for small differences in the logits. A model that has tensors the engine doesn't know is refused, because skipping them gives wrong text.
 
