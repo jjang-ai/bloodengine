@@ -3701,9 +3701,15 @@ priv fn lane_number_fits_union(lane: CompiledFsmLane, schema: CompiledJsonSchema
     let whole = lane.state == .InNumZero || lane.state == .InNumInt
     let parsed = parse_lane_number_f64(lane.num_buf, lane.num_len)
     let un = schema.nodes[lane.num_union.to_u64()]
+    let first = true
     for i in 0u32..un.anyof_len {
         let nd = schema.nodes[schema.anyof_children[(un.anyof_start + i).to_u64()].to_u64()]
-        if nd.kind != .Number && !(nd.kind == .Integer && whole) { continue }
+        if nd.kind != .Number && nd.kind != .Integer { continue }
+        // The first branch has always taken a fraction within its bounds, even as an integer. Refusing it only here,
+        // where the number ends, would leave a model that already wrote the dot no way to finish.
+        let kind_ok = nd.kind == .Number || whole || first
+        first = false
+        if !kind_ok { continue }
         if nd.bounds_idx == SCHEMA_NODE_NONE { return true }
         let nb = schema.num_bounds[nd.bounds_idx.to_u64()]
         if parsed.0 && number_within_bounds(

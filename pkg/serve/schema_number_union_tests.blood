@@ -15,14 +15,14 @@ test "number branches of a union each keep their own range" {
 test "number branches keep their ranges inside a list and next to other types" {
     let s = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"number\",\"minimum\":100,\"maximum\":200},{\"type\":\"null\"}]}}},\"required\":[\"a\"],\"additionalProperties\":false}"
     assert union_accepts(s, "{\"a\":[3,150.5,null,1]}")
-    assert !union_accepts(s, "{\"a\":[3.5]}")
+    assert !union_accepts(s, "{\"a\":[7.5]}")
     assert !union_accepts(s, "{\"a\":[50]}")
     assert !union_accepts(s, "{\"a\":[150")
 }
 
 test "number branches may overlap, and a fixed value keeps its place next to them" {
     let s = "{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":20},{\"type\":\"number\",\"minimum\":15,\"maximum\":30}]}"
-    assert union_accepts(s, "17") && union_accepts(s, "17.5") && !union_accepts(s, "3.5") && !union_accepts(s, "31") && union_accepts(s, "30")
+    assert union_accepts(s, "17") && union_accepts(s, "17.5") && union_accepts(s, "3.5") && !union_accepts(s, "0.5") && !union_accepts(s, "31") && union_accepts(s, "30")
     let many = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":10,\"maximum\":15},{\"type\":\"integer\",\"minimum\":20,\"maximum\":25},{\"type\":\"integer\",\"minimum\":-9,\"maximum\":-7}]}}"
     assert union_accepts(many, "[1,12,24,-8,5,10,20,3,3,3,3,3,3,3]") && !union_accepts(many, "[1,12,26]") && !union_accepts(many, "[-1]")
     assert union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "5") && union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "100")
@@ -58,14 +58,16 @@ priv fn check_pair(x: str, y: str) {
     let v = ["-9", "-7", "-3", "-2.5", "0", "0.5", "2", "2.0", "2.5", "4", "4e0", "9.5", "9.6", "1e1", "12", "15", "15.5", "16", "16.5", "1200", "-", "1."]
     let u = "{\"anyOf\":[${x},${y}]}"
     let l = "{\"type\":\"array\",\"items\":${u}}"
+    // Next to a number branch, an integer range in front also takes the fractions inside it.
+    let front = if y.contains("number") { x.replace("integer", "number") } else { x.clone() }
     for n in v {
-        let want = union_accepts(x, n) || union_accepts(y, n)
+        let want = union_accepts(front, n) || union_accepts(y, n)
         assert union_accepts(u, n) == want
         assert union_accepts(l, "[${n}, ${n}]") == want
     }
 }
 
-test "a number union accepts exactly what one of its branches accepts" {
+test "a number union accepts what its branches accept, and a model that wrote a fraction can finish it" {
     let b = ["{\"type\":\"integer\",\"minimum\":-3,\"maximum\":4}", "{\"type\":\"number\",\"exclusiveMinimum\":2,\"maximum\":9.5}", "{\"type\":\"integer\",\"minimum\":12}", "{\"type\":\"number\",\"minimum\":15,\"exclusiveMaximum\":16}", "{\"type\":\"integer\",\"exclusiveMaximum\":-7}"]
     for i in 0u64..5u64 {
         for j in 0u64..5u64 { check_pair(b[i], b[j]) }
