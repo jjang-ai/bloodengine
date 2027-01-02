@@ -2096,19 +2096,49 @@ test "qwen3_non_thinking_2507_model_alias_and_history_only_think_template" {
     let hist_only_tpl = "{%- for message in messages -%}{%- if message.role == 'assistant' -%}{%- if '</think>' in message.content -%}<think>\n</think>\n{%- endif -%}<|im_start|>assistant\n{{ message.content }}<|im_end|>\n{%- else -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
     let thinking_2507_tpl = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}"
     let hybrid_qwen3_tpl = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- if enable_thinking is defined and enable_thinking is false -%}<think>\n\n</think>\n\n{%- endif -%}{%- endif -%}"
+    // Older DeepSeek-R1 / R1-distill template: `<think>`/`</think>` only in history, ends with `<｜Assistant｜>` alone.
+    let r1_hist_only_tpl = "{% for message in messages %}{% if message['role'] == 'user' %}<｜User｜>{{ message['content'] }}{% elif message['role'] == 'assistant' %}{% set content = message['content'] %}{% if '</think>' in content %}{% set content = content.split('</think>')[-1] %}{% endif %}<｜Assistant｜>{{ content }}<｜end▁of▁sentence｜>{% endif %}{% endfor %}{% if add_generation_prompt %}<｜Assistant｜>{% endif %}"
+    // Kimi-K2-Thinking template (llama.cpp copy): `<think>` only in history, no `enable_thinking`, ends with `<|im_assistant|>assistant<|im_middle|>`.
+    let kimi_k2_hist_only_tpl = "{%- for message in messages -%}{%- if message.role == 'assistant' -%}<|im_assistant|>assistant<|im_middle|>{%- if message.reasoning_content -%}<think>{{ message.reasoning_content }}</think>{%- endif -%}{{ message.content }}<|im_end|>{%- else -%}<|im_user|>user<|im_middle|>{{ message.content }}<|im_end|>{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}"
 
-    assert !chat_template_has_reasoning_tags(hist_only_tpl)
-    assert chat_template_has_reasoning_tags(thinking_2507_tpl)
-    assert chat_template_has_reasoning_tags(hybrid_qwen3_tpl)
+    // Default tag-anywhere helper keeps history-only tags truthy for non-Qwen3 / non-ChatML templates.
+    assert chat_template_has_reasoning_tags(hist_only_tpl)
+    assert chat_template_has_reasoning_tags(r1_hist_only_tpl)
+    assert chat_template_has_reasoning_tags(kimi_k2_hist_only_tpl)
     assert chat_template_has_reasoning_tags("<think>\n")
 
+    // Narrow post-add_generation_prompt rule applies ONLY to Qwen3 models with ChatML templates.
+    assert !chat_template_has_reasoning_tags_for_model("qwen3", "my-renamed-qwen3.gguf", hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "my-renamed-qwen3.gguf", thinking_2507_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "my-renamed-qwen3.gguf", hybrid_qwen3_tpl)
+    assert chat_template_has_reasoning_tags_for_model("deepseek2", "deepseek-ai/DeepSeek-R1", r1_hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", r1_hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "my-renamed-r1.gguf", r1_hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("kimi_k2", "moonshotai/Kimi-K2-Thinking", kimi_k2_hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("deepseek2", "moonshotai/Kimi-K2-Thinking", kimi_k2_hist_only_tpl)
+    // DeepSeek / R1 distills and non-Qwen3 models stay out of the narrow Qwen3 ChatML rule even with ChatML history-only tags.
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen3", "my-renamed-r1.gguf", hist_only_tpl)
+    assert chat_template_has_reasoning_tags_for_model("qwen2", "Qwen/QwQ-32B", hist_only_tpl)
+
+    // Auto-detection with template:
+    // - Non-thinking Qwen3 ChatML history-only template -> .None
+    // - Thinking Qwen3 ChatML templates -> .Some(.Qwen3Think)
+    // - History-only DeepSeek-R1 (including Qwen3-arch R1 distill) -> .Some(.DeepSeekThink)
+    // - History-only Kimi-K2-Thinking -> .Some(.KimiThink)
     assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", hist_only_tpl) is .None
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "Qwen/Qwen3-4B-Instruct-2507", hist_only_tpl) is .None
     assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", thinking_2507_tpl) is .Some(.Qwen3Think)
     assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", hybrid_qwen3_tpl) is .Some(.Qwen3Think)
+    assert auto_detect_reasoning_syntax_opt_with_template("deepseek2", "deepseek-ai/DeepSeek-R1", r1_hist_only_tpl) is .Some(.DeepSeekThink)
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", r1_hist_only_tpl) is .Some(.DeepSeekThink)
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-r1.gguf", r1_hist_only_tpl) is .Some(.DeepSeekThink)
+    assert auto_detect_reasoning_syntax_opt_with_template("kimi_k2", "moonshotai/Kimi-K2-Thinking", kimi_k2_hist_only_tpl) is .Some(.KimiThink)
+    assert auto_detect_reasoning_syntax_opt_with_template("deepseek2", "moonshotai/Kimi-K2-Thinking", kimi_k2_hist_only_tpl) is .Some(.KimiThink)
 
     let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<|im_start|>\":1,\"<|im_end|>\":2,\"<think>\":3,\"</think>\":4,\"user\":5,\"assistant\":6,\"hi\":7,\"Paris\":8,\"\\n\":9,\" \":10},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":3,\"content\":\"<think>\",\"special\":false},{\"id\":4,\"content\":\"</think>\",\"special\":false}]}"
 
-    // Case A: loaded model path names Instruct-2507 (no chat_template), request uses alias "test".
+    // Case A: loaded model path names Instruct-2507 (no chat_template), request uses both real name and alias "test".
     // Verifies state.config.model_id disables reasoning even when the request model is an alias.
     let .Ok(tok_a) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
     let st_a = HttpServerState.new(HttpServerConfig {
@@ -2118,6 +2148,7 @@ test "qwen3_non_thinking_2507_model_alias_and_history_only_think_template" {
     })
     st_a.attach_tokenizer(move tok_a)
     st_a.attach_live_engine(2502u64)
+    assert resolve_server_reasoning_syntax_for_state(st_a, "Qwen/Qwen3-4B-Instruct-2507") == .Disabled
     assert resolve_server_reasoning_syntax_for_state(st_a, "test") == .Disabled
 
     // Case B: loaded model file was renamed, request uses alias "test", only hist_only_tpl identifies non-thinking.
@@ -2132,6 +2163,91 @@ test "qwen3_non_thinking_2507_model_alias_and_history_only_think_template" {
     st_b.attach_tokenizer(move tok_b)
     st_b.attach_live_engine(2503u64)
     assert resolve_server_reasoning_syntax_for_state(st_b, "test") == .Disabled
+
+    // Case C: thinking Qwen3 ChatML templates (enable_thinking or <think> after add_generation_prompt) stay .Qwen3Think.
+    let .Ok(tok_c1) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_c1.chat_template = thinking_2507_tpl.clone()
+    let st_c1 = HttpServerState.new(HttpServerConfig {
+        model_id: "/models/Qwen3-4B-Thinking-2507-Q6_K.gguf",
+        model_arch: "qwen3",
+        chat_template: thinking_2507_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_c1.attach_tokenizer(move tok_c1)
+    assert resolve_server_reasoning_syntax_for_state(st_c1, "test") == .Qwen3Think
+
+    let .Ok(tok_c2) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_c2.chat_template = hybrid_qwen3_tpl.clone()
+    let st_c2 = HttpServerState.new(HttpServerConfig {
+        model_id: "/models/Qwen3-8B-Q6_K.gguf",
+        model_arch: "qwen3",
+        chat_template: hybrid_qwen3_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_c2.attach_tokenizer(move tok_c2)
+    assert resolve_server_reasoning_syntax_for_state(st_c2, "test") == .Qwen3Think
+
+    // Case D: history-only DeepSeek-R1 template stays .DeepSeekThink (both deepseek2 and Qwen3-arch R1 distill, including alias "test").
+    let .Ok(tok_d1) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_d1.chat_template = r1_hist_only_tpl.clone()
+    let st_d1 = HttpServerState.new(HttpServerConfig {
+        model_id: "deepseek-ai/DeepSeek-R1",
+        model_arch: "deepseek2",
+        chat_template: r1_hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_d1.attach_tokenizer(move tok_d1)
+    assert resolve_server_reasoning_syntax_for_state(st_d1, "deepseek-ai/DeepSeek-R1") == .DeepSeekThink
+    assert resolve_server_reasoning_syntax_for_state(st_d1, "test") == .DeepSeekThink
+
+    let .Ok(tok_d2) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_d2.chat_template = r1_hist_only_tpl.clone()
+    let st_d2 = HttpServerState.new(HttpServerConfig {
+        model_id: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+        model_arch: "qwen3",
+        chat_template: r1_hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_d2.attach_tokenizer(move tok_d2)
+    assert resolve_server_reasoning_syntax_for_state(st_d2, "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B") == .DeepSeekThink
+    assert resolve_server_reasoning_syntax_for_state(st_d2, "test") == .DeepSeekThink
+
+    let .Ok(tok_d3) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_d3.chat_template = r1_hist_only_tpl.clone()
+    let st_d3 = HttpServerState.new(HttpServerConfig {
+        model_id: "/models/custom-checkpoint.gguf",
+        model_arch: "qwen3",
+        chat_template: r1_hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_d3.attach_tokenizer(move tok_d3)
+    assert resolve_server_reasoning_syntax_for_state(st_d3, "test") == .DeepSeekThink
+
+    // Case E: history-only Kimi-K2-Thinking template (no enable_thinking, ends with <|im_assistant|>assistant<|im_middle|>)
+    // stays thinking (.KimiThink, non-.Disabled) for both kimi_k2 and deepseek2 GGUF archs and alias "test".
+    let .Ok(tok_e1) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_e1.chat_template = kimi_k2_hist_only_tpl.clone()
+    let st_e1 = HttpServerState.new(HttpServerConfig {
+        model_id: "moonshotai/Kimi-K2-Thinking",
+        model_arch: "kimi_k2",
+        chat_template: kimi_k2_hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_e1.attach_tokenizer(move tok_e1)
+    assert resolve_server_reasoning_syntax_for_state(st_e1, "moonshotai/Kimi-K2-Thinking") == .KimiThink
+    assert resolve_server_reasoning_syntax_for_state(st_e1, "test") == .KimiThink
+
+    let .Ok(tok_e2) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_e2.chat_template = kimi_k2_hist_only_tpl.clone()
+    let st_e2 = HttpServerState.new(HttpServerConfig {
+        model_id: "moonshotai/Kimi-K2-Thinking",
+        model_arch: "deepseek2",
+        chat_template: kimi_k2_hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_e2.attach_tokenizer(move tok_e2)
+    assert resolve_server_reasoning_syntax_for_state(st_e2, "moonshotai/Kimi-K2-Thinking") == .KimiThink
+    assert resolve_server_reasoning_syntax_for_state(st_e2, "test") == .KimiThink
 
     let req_bodies: [str; 2] = [
         "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"max_tokens\":2,\"stream\":false}",
