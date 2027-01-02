@@ -11961,7 +11961,9 @@ extern "C" int32_t be_engine_forward_logits(
     }
     e->roce_fault = false;
     if (!check_roce_synced(e, "forward_logits_entry")) return BE_ERR_COMM_FAILED;
-    cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
+    if (cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+        return BE_ERR_DISPATCH_FAILED;
+    }
     // The short list finds the best token without computing the other logits.
     const bool short_list = e->cert_head_ready;
     e->cert_head_ready = false;
@@ -11970,7 +11972,8 @@ extern "C" int32_t be_engine_forward_logits(
     e->cert_head_ready = short_list;
     e->need_all_logits = false;
     if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
-    cudaStreamSynchronize(e->stream);
+    // After a GPU program has failed, every later call fails too and d_logits keeps its old numbers.
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
     if (!check_roce_synced(e, "forward_logits_sync")) return BE_ERR_COMM_FAILED;
     if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
         // Each rank has every tp_world_size-th block of 16 logits. Put them in place and add the ranks up.
@@ -11985,8 +11988,10 @@ extern "C" int32_t be_engine_forward_logits(
         cudaStreamSynchronize(e->stream);
         if (!check_roce_synced(e, "forward_logits_ar_sync")) return BE_ERR_COMM_FAILED;
     }
-    cudaMemcpyAsync(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost, e->stream);
-    cudaStreamSynchronize(e->stream);
+    if (cudaMemcpyAsync(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost, e->stream) != cudaSuccess ||
+        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+        return BE_ERR_DISPATCH_FAILED;
+    }
     return BE_OK;
 }
 
