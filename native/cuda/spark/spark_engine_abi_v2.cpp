@@ -486,6 +486,25 @@ __attribute__((weak)) int32_t be_spark_record_stream_event(be_engine_t *eng, voi
     return BE_OK;
 }
 
+__attribute__((weak)) int32_t be_engine_set_slot_media_digest(
+    be_engine_t *eng, uint32_t slot_idx, uint64_t media_digest, uint32_t prefix_flags)
+{
+    (void)eng; (void)slot_idx; (void)media_digest; (void)prefix_flags;
+    return BE_OK;
+}
+
+__attribute__((weak)) int32_t be_engine_roce_bcast_ctrl(be_engine_t *eng, void *msg_64b) {
+    (void)eng; (void)msg_64b;
+    return BE_OK;
+}
+
+__attribute__((weak)) int32_t be_engine_roce_bcast_host_bytes(
+    be_engine_t *eng, void *host_buf, size_t nbytes, uint32_t root_rank)
+{
+    (void)eng; (void)host_buf; (void)nbytes; (void)root_rank;
+    return BE_OK;
+}
+
 } /* extern "C" */
 #endif
 
@@ -566,6 +585,7 @@ struct SessionRecord {
     uint32_t kv_pos      = 0u;
     uint32_t prefix_hit_tokens = 0u;
     int32_t  last_token  = -1;
+    uint64_t media_digest = 0ULL;
 
     /* Exact token sequence resident in KV rows [0 .. emitted_pos - 1], and generated-only history. */
     std::vector<int32_t> kv_tokens;
@@ -616,6 +636,7 @@ struct SessionRecord {
         kv_pos = 0u;
         prefix_hit_tokens = 0u;
         last_token = -1;
+        media_digest = 0ULL;
         kv_tokens.clear();
         gen_only_tokens.clear();
         just_prefilled = false;
@@ -777,6 +798,9 @@ struct be_engine_v2_s {
     bool has_verified_pool = false;
     bool is_recurrent_arch = false;
     bool is_qwen4 = false;
+    uint64_t req_media_digest = 0ULL;
+    uint32_t bypass_cache_read = 0u;
+    bool worker_loop_active = false;
 
     uint64_t lru_clock = 1ULL;
     std::array<uint64_t, kSparkMaxBatchV2> slot_owners{};
@@ -978,6 +1002,40 @@ static int32_t prefill_session_locked(
         return svrc;
     }
 
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (1ULL << 32u); /* magic="SRV2", op=OP_PREFILL */
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(prompt_len) |
+                  ((explicit_sampling ? 1ULL : 0ULL) << 32u);
+        ctrl[3] = engine->req_media_digest;
+        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        std::vector<int32_t> bcast_toks(prompt_ids, prompt_ids + prompt_len);
+        if (be_engine_roce_bcast_host_bytes(engine->eng, bcast_toks.data(),
+                                            bcast_toks.size() * sizeof(int32_t), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (explicit_sampling) {
+            be_sampling_desc_v2_t wire_s = *explicit_sampling;
+            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
+            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
+            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
+            wire_s.out_sampled_logprobs_ptr = 0ULL;
+            wire_s.out_top_logprobs_ptr = 0ULL;
+            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
+            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    }
+
+    const uint64_t req_media_digest = engine->req_media_digest;
     const auto t0 = std::chrono::steady_clock::now();
 
     SessionRecord *rec_ptr = nullptr;
@@ -1134,11 +1192,13 @@ static int32_t prefill_session_locked(
             }
         }
     } else if (!fresh_slot && still_reading && !rec.append_blocked &&
+               rec.media_digest == req_media_digest &&
                rec.emitted_pos > 0u && rec.kv_pos == rec.emitted_pos &&
                rec.kv_tokens.size() == rec.emitted_pos && prompt_len > rec.emitted_pos &&
                std::memcmp(rec.kv_tokens.data(), prompt_ids,
                            static_cast<size_t>(rec.emitted_pos) * sizeof(int32_t)) == 0 &&
                !(engine->prefix_cache_enabled && engine->has_verified_pool &&
+                 engine->bypass_cache_read == 0u && req_media_digest == 0ULL &&
                  be_engine_longest_saved_prefix(engine->eng, prompt_ids, prompt_len) > rec.emitted_pos)) {
         /* This chat already holds the start of the prompt: read only what is new, unless more of it is saved
          * (loading clears this state first, so look before). The server sends a prompt as [0..512), [0..1024), ...
@@ -1158,8 +1218,12 @@ static int32_t prefill_session_locked(
                 return rrc;
             }
         }
+        (void)be_engine_set_slot_media_digest(
+            engine->eng, rec.slot_idx, req_media_digest,
+            (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
         /* Automatic token-verified longest-prefix match across multi-turn chats when prefix pool is active! */
-        if (engine->prefix_cache_enabled && engine->has_verified_pool && prompt_len >= 2u) {
+        if (engine->prefix_cache_enabled && engine->has_verified_pool &&
+            engine->bypass_cache_read == 0u && prompt_len >= 2u) {
             uint32_t auto_hit = 0u;
             double lms = 0.0;
             const int32_t mrc = be_engine_match_and_restore_prefix_slot(
@@ -1175,15 +1239,15 @@ static int32_t prefill_session_locked(
         }
     }
 
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec.slot_idx, req_media_digest,
+        (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+
     const uint32_t to_run = prompt_len - input_off;
-    const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
-    /* A first token drawn with `be_engine_v2_prefill_sampled` changes nothing in the prompt pass, so the
-     * drafters read the prompt as they do before a greedy reply. */
-    const bool plain_draw = explicit_sampling && eff_samp->want_logprobs == 0u && eff_samp->top_logprobs == 0u &&
-                            (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
+    /* Decouple prefill drafter tap capture from plain_draw/logprobs/FSM: prompt forward is
+     * identical regardless of token-#0 sampling, so VL/logprobs/FSM prefills warm drafter taps! */
     const bool slot_can_guess = (rec.slot_idx == 0u) || (be_engine_slots_share_pass(engine->eng) != 0u);
-    const uint32_t enable_spec =
-        (engine->spec_enabled && (unconstrained_greedy || plain_draw) && slot_can_guess) ? 1u : 0u;
+    const uint32_t enable_spec = (engine->spec_enabled && slot_can_guess) ? 1u : 0u;
     const uint32_t auto_save_m1 = (engine->prefix_cache_enabled && engine->has_verified_pool &&
                                    full_prompt_len_for_cache >= 2u) ? 1u : 0u;
 
@@ -1217,6 +1281,7 @@ static int32_t prefill_session_locked(
         ? (final_ctx_pos - 1u)
         : prefix_hit_tokens;
     rec.last_token = first_tok;
+    rec.media_digest = req_media_digest;
     rec.kv_tokens.assign(full_prompt_for_cache, full_prompt_for_cache + final_ctx_pos);
     rec.gen_only_tokens.clear();
     rec.gen_only_tokens.push_back(first_tok);
@@ -1269,6 +1334,32 @@ static int32_t decode_session_locked(
     if (svrc != BE_OK) {
         if (out_stats) out_stats->status_code = svrc;
         return svrc;
+    }
+
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (2ULL << 32u); /* OP_DECODE */
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(static_cast<uint32_t>(last_token)) |
+                  (static_cast<uint64_t>(max_out_tokens) << 32u);
+        ctrl[3] = eff_samp ? 1ULL : 0ULL;
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (eff_samp) {
+            be_sampling_desc_v2_t wire_s = *eff_samp;
+            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
+            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
+            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
+            wire_s.out_sampled_logprobs_ptr = 0ULL;
+            wire_s.out_top_logprobs_ptr = 0ULL;
+            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
+            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                return BE_ERR_COMM_FAILED;
+            }
+        }
     }
 
     const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
@@ -1753,6 +1844,7 @@ int32_t be_engine_v2_create_configured(
     opts.use_direct_io = ((cfg->flags & BE_CFG_FLAG_DIRECT_IO) != 0u) ? 1u : 0u;
     opts.tp_rank = st->tp_rank;
     opts.tp_world_size = st->tp_world_size;
+    opts.dcp_size = st->dcp_size;
     opts.roce_port = st->roce_port;
     opts.roce_peer_host = st->peer_host.empty() ? nullptr : st->peer_host.c_str();
     opts.load_vision = ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) ? 1u : 0u;
@@ -1768,6 +1860,18 @@ int32_t be_engine_v2_create_configured(
                     std::to_string(static_cast<unsigned long long>(::getuid()));
                 (void)::mkdir(st->prefix_cache_dir.c_str(), 0700);
             }
+        }
+        if (st->tp_world_size > 1u) {
+            const std::string rank_tag =
+                std::string("/tp") + std::to_string(st->tp_world_size) +
+                "_r" + std::to_string(st->tp_rank);
+            if (st->prefix_cache_dir.size() < rank_tag.size() ||
+                st->prefix_cache_dir.compare(
+                    st->prefix_cache_dir.size() - rank_tag.size(), rank_tag.size(), rank_tag) != 0) {
+                (void)::mkdir(st->prefix_cache_dir.c_str(), 0755);
+                st->prefix_cache_dir += rank_tag;
+            }
+            (void)::mkdir(st->prefix_cache_dir.c_str(), 0755);
         }
         opts.ssd_cache_dir = st->prefix_cache_dir.c_str();
         opts.ssd_cache_mb = (cfg->ssd_cache_mb > 0u) ? cfg->ssd_cache_mb : 512u;
@@ -1851,6 +1955,11 @@ void be_engine_v2_destroy(be_engine_v2_t *engine) {
             rs.in_flight = false;
         }
         if (engine->eng) {
+            if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+                uint64_t ctrl[8]{};
+                ctrl[0] = (0x53525632ULL) | (8ULL << 32u); /* OP_SHUTDOWN */
+                (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
+            }
             be_engine_drain_prefix_flusher(engine->eng);
             be_engine_free(engine->eng);
             engine->eng = nullptr;
@@ -2154,6 +2263,9 @@ int32_t be_engine_v2_await_step(
     be_step_result_v2_t *out_result)
 {
     if (!engine || ticket == 0ULL) return BE_ERR_INVALID_ARG;
+    if (ticket == BE_SERVE_WORKER_TICKET) {
+        return be_engine_v2_run_worker_loop(engine);
+    }
 
     std::lock_guard<std::mutex> lock(engine->mu);
     if (!engine->eng) return BE_ERR_UNAVAILABLE;
@@ -2652,6 +2764,9 @@ int32_t be_engine_v2_match_and_restore_prefix(
         }
     }
     rec->reset_inference_state();
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, engine->req_media_digest,
+        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint64_t read_bytes = 0ULL;
@@ -2679,6 +2794,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
     rec->emitted_pos = restored;
     rec->kv_pos = restored;
     rec->prefix_hit_tokens = restored;
+    rec->media_digest = engine->req_media_digest;
     rec->kv_tokens.assign(prompt_ids, prompt_ids + restored);
     rec->restored_prefix_pending = (restored > 0u);
     rec->restored_verified_on_gpu = (restored > 0u);
@@ -2893,6 +3009,9 @@ int32_t be_engine_v2_load_prefix_ssd(
     const uint32_t earlier_len =
         (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
     rec->reset_inference_state();
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, engine->req_media_digest,
+        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint32_t found = 0u;
@@ -2967,6 +3086,13 @@ int32_t be_engine_v2_reset_session(
 
     std::lock_guard<std::mutex> lock(engine->mu);
     if (!engine->eng) return BE_ERR_UNAVAILABLE;
+
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (6ULL << 32u); /* OP_RESET_SESSION */
+        ctrl[1] = session_id;
+        (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
+    }
 
     if (session_id == 0ULL) {
         engine->sessions.clear();
@@ -3649,6 +3775,105 @@ int32_t be_engine_v2_step_batch(
         out_stats->total_tokens_in_ctx = total_ctx;
     }
     return BE_OK;
+}
+
+int32_t be_engine_v2_set_prefix_controls(
+    be_engine_v2_t *engine,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    engine->req_media_digest  = cache_salt_hash;
+    engine->bypass_cache_read = bypass_cache_read;
+    return BE_OK;
+}
+
+int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
+    if (!engine) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->eng) return BE_ERR_UNAVAILABLE;
+    if (engine->tp_world_size <= 1u || engine->tp_rank == 0u) return BE_OK;
+
+    engine->worker_loop_active = true;
+    struct WorkerGuard {
+        bool &flag;
+        ~WorkerGuard() { flag = false; }
+    } wg{ engine->worker_loop_active };
+
+    std::vector<int32_t> prompt_buf;
+    std::vector<int32_t> out_tok_buf(kSparkMaxSpecBurst, -1);
+    for (;;) {
+        uint64_t ctrl[8]{};
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            return BE_ERR_COMM_FAILED;
+        }
+        const uint32_t magic = static_cast<uint32_t>(ctrl[0] & 0xFFFFFFFFULL);
+        const uint32_t op    = static_cast<uint32_t>((ctrl[0] >> 32u) & 0xFFFFFFFFULL);
+        if (magic != 0x53525632u) return BE_ERR_COMM_FAILED;
+
+        const uint64_t sid = ctrl[1];
+        if (op == 8u) { /* OP_SHUTDOWN */
+            return BE_OK;
+        } else if (op == 1u) { /* OP_PREFILL */
+            const uint32_t plen = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+            const bool has_samp = ((ctrl[2] >> 32u) != 0ULL);
+            engine->req_media_digest  = ctrl[3];
+            engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+            if (plen == 0u || plen > engine->max_seq_len) return BE_ERR_INVALID_ARG;
+            prompt_buf.resize(plen);
+            if (be_engine_roce_bcast_host_bytes(engine->eng, prompt_buf.data(),
+                                                prompt_buf.size() * sizeof(int32_t), 0u) != BE_OK) {
+                return BE_ERR_COMM_FAILED;
+            }
+            be_sampling_desc_v2_t wire_s{};
+            if (has_samp) {
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+            }
+            int32_t first_tok = -1;
+            be_session_step_out_v2_t stats{};
+            (void)prefill_session_locked(
+                engine, sid, prompt_buf.data(), plen,
+                has_samp ? &wire_s : nullptr, &first_tok, &stats);
+        } else if (op == 2u) { /* OP_DECODE */
+            const int32_t last_tok = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));
+            const uint32_t max_out = std::max<uint32_t>(1u, static_cast<uint32_t>(ctrl[2] >> 32u));
+            const bool has_samp    = (ctrl[3] != 0ULL);
+            be_sampling_desc_v2_t wire_s{};
+            if (has_samp) {
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+            }
+            if (out_tok_buf.size() < max_out) out_tok_buf.resize(max_out, -1);
+            be_session_step_out_v2_t stats{};
+            (void)decode_session_locked(
+                engine, sid, last_tok, has_samp ? &wire_s : nullptr,
+                out_tok_buf.data(), max_out, &stats);
+        } else if (op == 6u) { /* OP_RESET_SESSION */
+            if (sid == 0ULL) {
+                engine->sessions.clear();
+                engine->slot_occupied.fill(false);
+                engine->slot_owners.fill(0ULL);
+                engine->last_emitted_token = -1;
+                (void)be_engine_reset_state(engine->eng);
+            } else {
+                auto it = engine->sessions.find(sid);
+                if (it != engine->sessions.end()) {
+                    const uint32_t hw_slot = it->second.slot_idx;
+                    engine->sessions.erase(it);
+                    if (hw_slot < engine->num_batch_slots) {
+                        engine->slot_occupied[hw_slot] = false;
+                        engine->slot_owners[hw_slot] = 0ULL;
+                        if (engine->num_batch_slots <= 1u) (void)be_engine_reset_state(engine->eng);
+                        else (void)be_engine_reset_slot_state(engine->eng, hw_slot);
+                    }
+                }
+            }
+        }
+    }
 }
 
 } /* extern "C" */
