@@ -50,6 +50,11 @@ test "discover roofline and model plan reports render cleanly" {
     }
 }
 
+test "--version names the release, or says that it isn't one" {
+    assert format_version_line("v0.1.0-beta.7") == "bloodengine v0.1.0-beta.7"
+    assert format_version_line("dev") == "bloodengine dev (not a release build)"
+}
+
 test "cli serving and diskcache safety selftest passes end to end" {
     let res = verify_serving_and_cache_selftest()
     assert res.is_ok()
