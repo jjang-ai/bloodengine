@@ -16396,6 +16396,12 @@ static int be_metal_run_nemochonk(
                         [e setComputePipelineState:pm3];
                         [e setBuffer:w.w offset:w.w_off atIndex:0]; [e setBuffer:lin.b_iq_grids offset:0 atIndex:1];
                         [e setBuffer:x offset:x_off atIndex:2]; [e setBuffer:y offset:y_off atIndex:3]; [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                    } else if (w.kind == 12u) {
+                        /* This kernel takes GfGemvP; bits != 0 selects the IQ4_NL table instead of Q4_0. */
+                        struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { m_rows, w.N, w.K, 1u, w.gs, w.wpr, 1.0f, 0u };
+                        [e setComputePipelineState:pm3];
+                        [e setBuffer:w.w offset:w.w_off atIndex:0]; [e setBuffer:x offset:x_off atIndex:1];
+                        [e setBuffer:y offset:y_off atIndex:2]; [e setBytes:&fp length:sizeof(fp) atIndex:3];
                     } else {
                         struct { uint32_t M, N, K, wpr, gsh; } h8p = { m_rows, w.N, w.K, 0u, 0u };
                         [e setComputePipelineState:pm3];
@@ -16408,7 +16414,8 @@ static int be_metal_run_nemochonk(
                     return;
                 }
             } else if (m_rows <= 15u) {
-                struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { m_rows, w.N, w.K, w.bits, w.gs, w.wpr, 1.0f, 0u };
+                /* IQ4_NL shares its kernels with Q4_0: bits != 0 selects its table. */
+                struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { m_rows, w.N, w.K, (w.kind == 12u) ? 1u : w.bits, w.gs, w.wpr, 1.0f, 0u };
                 if (w.kind == 8u && m_rows >= 2u && (w.K & 255u) == 0u && lin.gf_eng.p_gguf_verify16_q4k) {
                     [e setComputePipelineState:lin.gf_eng.p_gguf_verify16_q4k];
                     [e setBuffer:w.w offset:w.w_off atIndex:0]; [e setBuffer:x offset:x_off atIndex:1];
@@ -21443,6 +21450,17 @@ kernel void be_m5_nax_bf16_coop(
                 if (dt == "BF16")           { kind_o = 2u;  bsz_row_o = K * 2u;           return true; }
                 return false;
             };
+            /* F16 and F32 experts are turned into BF16 while loading, the one plain format the expert kernels read. */
+            auto gguf_expert_info = [&](const std::string& dt, uint32_t K, uint32_t& kind_o, uint32_t& bsz_row_o, uint32_t& ext_gt_o) -> bool {
+                return gguf_dtype_info((dt == "F16" || dt == "F32") ? std::string("BF16") : dt, K, kind_o, bsz_row_o, ext_gt_o);
+            };
+            auto gguf_experts_to_bf16 = [](const uint8_t* src, const std::string& dt, size_t n, uint16_t* dst) {
+                if (dt == "F16") {
+                    for (size_t i = 0u; i < n; ++i) { __fp16 h; memcpy(&h, src + i * 2u, 2); dst[i] = mtl_f32_to_bf16((float)h); }
+                } else {
+                    for (size_t i = 0u; i < n; ++i) { float v; memcpy(&v, src + i * 4u, 4); dst[i] = mtl_f32_to_bf16(v); }
+                }
+            };
             mla_kv_lora = (uint32_t)gu64[arch + ".attention.kv_lora_rank"];
             mla_q_lora  = (uint32_t)gu64[arch + ".attention.q_lora_rank"];
             if (mla_kv_lora > 0u) {
@@ -22154,6 +22172,20 @@ kernel void be_m5_nax_bf16_coop(
                     const bool is_gg_gptoss = (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss");
                     auto load_gguf_moe_blob = [&](const TensorInfo& t, NSUInteger& out_off, size_t& out_len, bool& out_mmap) -> id<MTLBuffer> {
                         out_len = (size_t)t.len;
+                        if (t.dtype == "F16" || t.dtype == "F32") {
+                            const size_t es = (t.dtype == "F16") ? 2u : 4u, n = (size_t)t.len / es, step = (size_t)1u << 20u;
+                            out_len = n * 2u; out_off = 0u; out_mmap = false;
+                            id<MTLBuffer> bf = mtl_new_buffer_checked(dev, out_len, MTLResourceStorageModeShared, "gguf_experts_bf16");
+                            if (!bf) return nil;
+                            std::vector<uint8_t> part(std::min(n, step) * es);
+                            for (size_t i = 0u; i < n; i += step) {
+                                const size_t c = std::min(step, n - i);
+                                if (!g_mtl_fds.read_at(t.file, t.off + i * es, part.data(), c * es)) return nil;
+                                gguf_experts_to_bf16(part.data(), t.dtype, c, (uint16_t*)[bf contents] + i);
+                            }
+                            tot_bytes += out_len;
+                            return bf;
+                        }
                         if (id<MTLBuffer> mb = load_mtl_buf_mmap(dev, t.file, t.off, t.len, tot_bytes, out_off, out_mmap)) {
                             return mb;
                         }
@@ -22164,8 +22196,13 @@ kernel void be_m5_nax_bf16_coop(
                         const auto& ge_t = ts.at(lp + ".ffn_gate_exps.weight");
                         const auto& ue_t = ts.at(lp + ".ffn_up_exps.weight");
                         if (ge_t.shape.size() == 3u) ly.moe_inter = (uint32_t)ge_t.shape[1];
-                        gguf_dtype_info(ge_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits);
-                        gguf_dtype_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits);
+                        if (!gguf_expert_info(ge_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits) ||
+                            !gguf_expert_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits) ||
+                            (ly.moe_kind == 2u) != (ly.moe_dn_kind == 2u) ||
+                            ue_t.dtype != ge_t.dtype) {
+                            fprintf(stderr, "FATAL: the experts of %s are in a format that can't be read (%s, %s)\n", lp.c_str(), ge_t.dtype.c_str(), de_t.dtype.c_str());
+                            return false;
+                        }
                         const uint32_t ggt = mtl_gguf_kind_to_gt(ly.moe_kind, ly.moe_bits);
                         const uint32_t dgt = mtl_gguf_kind_to_gt(ly.moe_dn_kind, ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits);
                         if (gguf_use_expert_offload && exp_store_ready && !is_mtp_ly &&
@@ -22208,8 +22245,12 @@ kernel void be_m5_nax_bf16_coop(
                     } else {
                         const auto& gue_t = ts.at(lp + ".ffn_gate_up_exps.weight");
                         if (gue_t.shape.size() == 3u && gue_t.shape[1] >= 2u) ly.moe_inter = (uint32_t)(gue_t.shape[1] / 2u);
-                        gguf_dtype_info(gue_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits);
-                        gguf_dtype_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits);
+                        if (!gguf_expert_info(gue_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits) ||
+                            !gguf_expert_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits) ||
+                            (ly.moe_kind == 2u) != (ly.moe_dn_kind == 2u)) {
+                            fprintf(stderr, "FATAL: the experts of %s are in a format that can't be read (%s, %s)\n", lp.c_str(), gue_t.dtype.c_str(), de_t.dtype.c_str());
+                            return false;
+                        }
                         const uint32_t ggt = mtl_gguf_kind_to_gt(ly.moe_kind, ly.moe_bits);
                         const uint32_t dgt = mtl_gguf_kind_to_gt(ly.moe_dn_kind, ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits);
                         size_t one_exp_b = (size_t)ly.moe_inter * ly.moe_gu_bsz_row;
@@ -22247,6 +22288,11 @@ kernel void be_m5_nax_bf16_coop(
                         } else {
                             std::vector<uint8_t> raw_gu(gue_t.len);
                             g_mtl_fds.read_at(gue_t.file, gue_t.off, raw_gu.data(), gue_t.len);
+                            if (gue_t.dtype == "F16" || gue_t.dtype == "F32") {
+                                std::vector<uint8_t> bf((size_t)num_experts * 2u * one_exp_b);
+                                gguf_experts_to_bf16(raw_gu.data(), gue_t.dtype, bf.size() / 2u, (uint16_t*)bf.data());
+                                raw_gu.swap(bf);
+                            }
                             ly.moe_gq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
                             ly.moe_uq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
                             ly.moe_gq_off = 0u; ly.moe_gq_len = (size_t)num_experts * one_exp_b; ly.moe_gq_mmap = false;
@@ -31399,7 +31445,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     BE_ENC_BYTES(&hot_imp, &m2sp, sizeof(m2sp), 4);
                     BE_ENC_THR(&hot_imp, MTLSizeMake(tot_in, M, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                     conc_barrier(enc);
-                    ff_ctx.enc_mamba2_conv1d(enc, b_m2_xbc, ly.m2_cw, ly.m2_cb, ly.m2_cst, b_m2_xbc2, M, cdim, ly.m2_ck, true); cnt_disp();
+                    const NSUInteger m2_slot = is_batch ? batch_meta->slot_id[0] : single_slot;
+                    const NSUInteger m2_div = std::max<uint32_t>(1u, max_batch);
+                    ff_ctx.enc_mamba2_conv1d(enc, b_m2_xbc, ly.m2_cw, ly.m2_cb, ly.m2_cst, b_m2_xbc2, M, cdim, ly.m2_ck, true, false,
+                                             m2_slot * ([ly.m2_cst length] / m2_div)); cnt_disp();
                     conc_barrier(enc);
                     BE_ENC_PSO(&hot_imp, p_m2_split_xbc);
                     BE_ENC_BUF(&hot_imp, b_m2_xbc2, 0, 0); BE_ENC_BUF(&hot_imp, b_m2_x, 0, 1);
@@ -31409,7 +31458,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     conc_barrier(enc);
                     ff_ctx.enc_mamba2_ssd(enc, b_m2_x, b_m2_dt, ly.m2_dtb, ly.m2_a_neg, b_m2_B, b_m2_C,
                                           ly.m2_D, b_m2_z, ly.m2_nw, ly.m2_sst, b_m2_out,
-                                          M, ly.m2_nh, ly.m2_hd, ly.m2_ng, ly.m2_ds, 0.0f, 0.0f, eps, false); cnt_disp();
+                                          M, ly.m2_nh, ly.m2_hd, ly.m2_ng, ly.m2_ds, 0.0f, 0.0f, eps, false, false,
+                                          m2_slot * ([ly.m2_sst length] / m2_div)); cnt_disp();
                     conc_barrier(enc);
                     inv_i8(b_m2_out);
                     enc_lin(enc, ly.m2_out, b_m2_out, 0, b_o, 0, M); cnt_disp();
@@ -41491,6 +41541,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         (d_head.K & 255u) == 0u;
                     const bool use_lm_8r_argmax =
                         !use_lm_q2_short && !all_logits && m_eval == 1u && sample_temp <= 1e-6f &&
+                        run_mode != "rerank" && run_mode != "classify" && /* these read b_log, which the argmax path leaves unwritten */
                         !d_head.signs && (v2_bridge == nullptr || allow_fused_lm8r) &&
                         nax_eng.p_batched_argmax_s2 != nil && b_argm_val != nil && b_argm_idx != nil &&
                         (lm8r_aff_ok || lm8r_fp_ok || lm8r_gguf_ok) &&
@@ -45554,6 +45605,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
              * chat and mix the chats' states: those models take their steps one chat at a time. */
             bool v2_shared_step_ok = true;
             for (const auto& ly : layers) {
+                if (ly.kind == 5) v2_shared_step_ok = false; /* Mamba-2 has no shared kernels: its step binds one chat's state */
                 if (ly.gdn_hv == 0u) continue;
                 const uint32_t cd = 2u * ly.gdn_hk * ly.gdn_dk + ly.gdn_hv * ly.gdn_dv;
                 v2_shared_step_ok = v2_shared_step_ok && nax_eng.p_gdn_rag_conv_qk && nax_eng.p_gdn_rag_recur && nax_eng.p_gdn_m1_ng &&
