@@ -693,7 +693,15 @@ static void test_exact_retry() {
     samp.temperature = 0.7f;
     assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
     assert(g_mock.forward_logits_calls == 2u && stats.prefix_hit_tokens == 0u);
+    // Native sampling can lower top-k=1 to greedy. Keep positive temperature
+    // calls on their usual path even in this case.
+    samp.top_k = 1u;
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 0u);
+    samp.top_k = 0u;
     samp.temperature = 0.f;
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 0u);
     samp.cancel_cb_ptr = reinterpret_cast<uintptr_t>(+[](void*) { return true; });
     assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_ERR_CANCELLED);
 
@@ -737,6 +745,13 @@ static void test_exact_retry() {
     assert(g_mock.retry_allocations == allocations);
     be_engine_v2_destroy(e);
     g_mock.batch_slots = 1u;
+    for (const char *arch : {"mamba", "Mamba2", "falcon_h1", "Falcon-H1", "gguf:nemotron_h_moe", "Nemotron-H"}) {
+        e = make_engine(arch, 4097u, BE_SPEC_MODE_OFF, 1u);
+        prefill(1, false);
+        prefill(1, false);
+        be_engine_v2_destroy(e);
+    }
+    assert(g_mock.retry_allocations == allocations);
     g_mock.verified_pool = false;
     std::printf("[PASS] test_exact_retry\n");
 }

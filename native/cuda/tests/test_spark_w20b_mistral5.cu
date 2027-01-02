@@ -2046,6 +2046,48 @@ static void test_suite5_end_to_end_checkpoints() {
         opts.use_cuda_graph = 1u;
         opts.use_direct_io  = 0u;
 
+        // Recover GDP (including the Mamba-2 output gate) and sparse attention
+        // after clearing the entire slot. Check both resume points independently.
+        be_engine_t *retry = nullptr;
+        M5_CHECK(be_engine_load(&opts, &retry, nullptr) == BE_OK && retry, "5C retry engine");
+        std::vector<float> after_first(V), after_second(V), resumed(V);
+        constexpr uint32_t n = 137u;
+        std::vector<int32_t> ids(n);
+        for (uint32_t i = 0; i < n; ++i) ids[i] = static_cast<int32_t>((i * 13u + 5u) % V);
+        const size_t full = be_engine_retry_bytes(retry, n, false);
+        const size_t row = be_engine_retry_bytes(retry, n + 1u, true);
+        uint8_t *saved = be_engine_retry_storage(retry, full + row);
+        M5_CHECK(full && row && saved, "5C retry storage missing");
+        M5_CHECK(be_engine_reset_state(retry) == BE_OK, "5C retry reset");
+        // Build the reference one token at a time, independent of the
+        // batch-vs-AR comparison below.
+        for (uint32_t i = 0; i < n; ++i) {
+            M5_CHECK(be_engine_forward_logits(retry, &ids[i], 1u, i, after_first.data()) == BE_OK,
+                     "5C reference at %u", i);
+        }
+        const int32_t first = static_cast<int32_t>(std::max_element(after_first.begin(), after_first.end()) - after_first.begin());
+        M5_CHECK(be_engine_copy_retry(retry, n, false, saved, full, false) == BE_OK, "5C save prompt");
+        M5_CHECK(be_engine_forward_logits(retry, &first, 1u, n, after_first.data()) == BE_OK, "5C first");
+        M5_CHECK(be_engine_copy_retry(retry, n + 1u, true, saved + full, row, false) == BE_OK, "5C save row");
+        const int32_t second = static_cast<int32_t>(std::max_element(after_first.begin(), after_first.end()) - after_first.begin());
+        M5_CHECK(be_engine_forward_logits(retry, &second, 1u, n + 1u, after_second.data()) == BE_OK, "5C second");
+        for (bool opening : {false, true}) {
+            M5_CHECK(be_engine_reset_state(retry) == BE_OK, "5C clear");
+            M5_CHECK(be_engine_copy_retry(retry, n, false, saved, full, true) == BE_OK, "5C restore prompt");
+            if (opening) {
+                M5_CHECK(be_engine_copy_retry(retry, n + 1u, true, saved + full, row, true) == BE_OK, "5C restore row");
+            }
+            const auto &reference = opening ? after_second : after_first;
+            M5_CHECK(be_engine_forward_logits(retry, opening ? &second : &first, 1u, n + opening, resumed.data()) == BE_OK,
+                     "5C resume");
+            for (uint32_t i = 0u; i < V; ++i) {
+                M5_CHECK(std::isfinite(resumed[i]) && f32_bits(resumed[i]) == f32_bits(reference[i]),
+                         "5C retry logit %u (opening=%d)", i, opening);
+            }
+        }
+        be_engine_free(retry);
+        std::printf("  [PASS] 5C NemoChonk prompt and opening checkpoints: all logits 0-ULP\n");
+
         be_engine_t *eng_g = nullptr, *eng_ng = nullptr;
         be_engine_info_t info{};
         M5_CHECK(be_engine_load(&opts, &eng_g, &info) == BE_OK && eng_g != nullptr, "official NemoChonk load failed");

@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <iterator>
 #include <list>
 #include <map>
@@ -679,7 +680,7 @@ struct SessionRecord {
     }
 };
 
-static bool is_recurrent_arch_name(const char *arch) noexcept {
+static bool arch_has_tag(const char *arch, std::initializer_list<const char *> tags) noexcept {
     if (!arch || arch[0] == '\0') return false;
     char lower[64]{};
     size_t n = 0u;
@@ -688,14 +689,17 @@ static bool is_recurrent_arch_name(const char *arch) noexcept {
         lower[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
     }
     lower[n] = '\0';
-    static constexpr const char *kRecurrentTags[] = {
-        "lfm2", "qwen3_5", "qwen35", "qwen4", "mamba", "falcon_h1",
-        "bailing", "ling33", "kimi", "hybrid", "gdn", "shortconv", "rwkv"
-    };
-    for (const char *tag : kRecurrentTags) {
+    for (const char *tag : tags) {
         if (std::strstr(lower, tag) != nullptr) return true;
     }
     return false;
+}
+
+static bool is_recurrent_arch_name(const char *arch) noexcept {
+    return arch_has_tag(arch, {
+        "lfm2", "qwen3_5", "qwen35", "qwen4", "mamba", "falcon_h1",
+        "bailing", "ling33", "kimi", "hybrid", "gdn", "shortconv", "rwkv"
+    });
 }
 
 static const char *ptr_to_cstr(uint64_t raw_ptr) noexcept {
@@ -1094,8 +1098,11 @@ static int32_t prefill_session_locked(
     const bool allow_read = !engine->bypass_read && !engine->salted;
     // A prior explicit GPU restore can be followed by a *suffix* rather than a full
     // prompt. A deferred file-key probe, on the other hand, always receives all IDs.
-    const bool retryable = engine->retries.limit && allow_read && unconstrained_greedy &&
-        (!eff_samp || !eff_samp->cancel_cb_ptr) && !rec.restored_verified_on_gpu;
+    // The sampled API can request a greedy seed before drawing from logits.
+    // Even in that case, preserve its usual disk-prefix and sampling path.
+    const bool retryable = engine->retries.limit && allow_read && !explicit_sampling && unconstrained_greedy &&
+        (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr)) &&
+        !rec.restored_verified_on_gpu;
     const std::string_view key(reinterpret_cast<const char *>(prompt_ids), sizeof(*prompt_ids) * prompt_len);
     RetryCache::Entry *retry = retryable ? engine->retries.find(key) : nullptr;
     if (retry || (!allow_read && !rec.restored_verified_on_gpu)) {
@@ -1376,7 +1383,8 @@ static int32_t decode_session_locked(
     SessionRecord &rec = sit->second;
     rec.lru_tick = ++engine->lru_clock;
     const bool opening = rec.just_prefilled && rec.retry_opening && last_token == rec.last_token &&
-                         !engine->bypass_read && !engine->salted && (!eff_samp || !eff_samp->cancel_cb_ptr);
+                         !engine->bypass_read && !engine->salted &&
+                         (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr));
     rec.just_prefilled = false;
     rec.retry_opening = false;
 
@@ -1906,8 +1914,11 @@ int32_t be_engine_v2_create_configured(
         kSparkMaxBatchV2);
     st->spec_enabled = (cfg->spec_mode != BE_SPEC_MODE_OFF);
     st->has_verified_pool = (be_engine_has_verified_prefix_pool(st->eng) != 0u);
+    // Standalone Mamba-2 has no state-tail serializer. Mistral 5's mamba2
+    // output gate is part of GDP and uses the Mistral 5 checkpoint instead.
     if (cfg->ram_cache_mb && st->prefix_cache_enabled && st->has_verified_pool && !st->spec_enabled &&
         st->num_batch_slots == 1u && st->tp_world_size == 1u &&
+        !arch_has_tag(st->info.arch_name, {"mamba", "falcon_h1", "falcon-h1", "nemotron_h", "nemotron-h"}) &&
         !(cfg->flags & (BE_CFG_FLAG_PURE_SSD_ZERO_RAM | BE_CFG_FLAG_VISION_ON))) {
         st->retries.init(st->eng, static_cast<size_t>(cfg->ram_cache_mb) << 20u);
     }

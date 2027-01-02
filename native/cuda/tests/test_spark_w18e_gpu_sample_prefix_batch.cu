@@ -820,6 +820,7 @@ static void test_live_v2_token0_and_prefix_cache() {
         W18E_CHECK(be_engine_v2_create_configured(BE_BACKEND_CUDA_SPARK, &hcfg, &heng) == BE_OK && heng,
                    "hybrid retry create failed");
         int32_t expected[4]{};
+        std::vector<float> reference(V), logits(V);
         for (uint64_t sid : {1ULL, 2ULL}) {
             int32_t word = -1;
             W18E_CHECK(be_engine_v2_prefill_ids(heng, sid, chat317.data(), 137u, &word, &hst) == BE_OK,
@@ -836,6 +837,15 @@ static void test_live_v2_token0_and_prefix_cache() {
                     W18E_CHECK(be_engine_v2_save_prefix_ssd(heng, sid, "hyb_opening", nullptr) == BE_OK,
                                "hybrid opening save failed");
                 }
+            }
+            // Matching argmax IDs alone can hide a damaged recurrent state.
+            uint32_t len = 0u;
+            W18E_CHECK(be_engine_v2_eval_logits(heng, sid, word, logits.data(), V, &len, &hst) == BE_OK && len == V,
+                       "hybrid continuation logits unavailable");
+            if (sid == 1u) reference = logits;
+            for (uint32_t i = 0u; i < V; ++i) {
+                W18E_CHECK(std::isfinite(logits[i]) && std::memcmp(&reference[i], &logits[i], sizeof(float)) == 0,
+                           "hybrid continuation diverged at logit %u", i);
             }
         }
         be_engine_v2_destroy(heng);

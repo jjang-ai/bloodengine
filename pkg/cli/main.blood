@@ -2021,7 +2021,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
         },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens, first_draw } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens, first_draw, sampled_request } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
             if prefix_save_cutoff_tokens > 0u32 {
@@ -2030,7 +2030,14 @@ priv fn dispatch_metal_v2_serve_cmd(
                     .Err(_) => (),
                 }
             }
-            match try prefill_and_draw_first(h, session_id, prompt_ids, first_draw) {
+            // When Blood will sample from logits, ask for the usual greedy
+            // seed explicitly. Spark keeps explicit draws out of retry RAM.
+            let draw: Option<bloodengine.serve.LiveFirstTokenDraw> = if sampled_request && first_draw.is_none() {
+                .Some(bloodengine.serve.LiveFirstTokenDraw {
+                    temperature: 0.0f32, top_p: 1.0f32, top_k: 0u32, min_p: 0.0f32, rng_seed: 0u64,
+                })
+            } else { first_draw }
+            match try prefill_and_draw_first(h, session_id, prompt_ids, draw) {
                 .Ok((first_tok, st)) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
                         ok: true,
