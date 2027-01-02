@@ -271,13 +271,34 @@ pub fn Core.alloc(mut c: Core, size: u64) -> Option<(Ptr, u64)> needs { BlockPro
         BlockProvider.destroy_block(handle)
         return .None
     }
-    c.blocks.push(Block {
-        handle,
-        size: bsize,
-        live_bytes: aligned,
-        free_chunks: Vec.new(),
-    })
-    let idx = c.blocks.len() - 1
+    // Reuse a tombstone slot (size == 0) if one exists, otherwise append.
+    let idx: u64 = 0
+    let found_tombstone = false
+    let bi: u64 = 0
+    while bi < c.blocks.len() {
+        if c.blocks[bi].size == 0 {
+            idx = bi
+            found_tombstone = true
+            break
+        }
+        bi += 1
+    }
+    if !found_tombstone {
+        c.blocks.push(Block {
+            handle,
+            size: bsize,
+            live_bytes: aligned,
+            free_chunks: Vec.new(),
+        })
+        idx = c.blocks.len() - 1
+    } else {
+        c.blocks[idx] = Block {
+            handle,
+            size: bsize,
+            live_bytes: aligned,
+            free_chunks: Vec.new(),
+        }
+    }
     put_live(mut c, Ptr { blk: idx, off: 0 }, aligned)
     if bsize > aligned {
         c.blocks[idx].free_chunks = [(aligned, bsize - aligned)]

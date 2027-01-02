@@ -330,3 +330,132 @@ test "probe: max_blocks holds" {
         assert c.check_invariants(true)
     }
 }
+
+test "debug: first alloc with max_blocks=2" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got = c.alloc(CMB)
+        assert got is .Some(_)
+        match got { .Some((p, g)) => assert p.blk == 0 && g == CMB, .None => () }
+    }
+}
+
+test "debug: two allocs with max_blocks=2" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got1 = c.alloc(CMB)
+        assert got1 is .Some(_)
+        match got1 { .Some((p, g)) => assert p.blk == 0 && g == CMB, .None => () }
+        let got2 = c.alloc(CMB)
+        assert got2 is .Some(_)
+        match got2 { .Some((p, g)) => assert p.blk == 1 && g == CMB, .None => () }
+        assert c.block_count() == 2
+    }
+}
+
+test "debug: alloc, free, release, alloc" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let got1 = c.alloc(CMB)
+        assert got1 is .Some(_)
+        let (a, asz): (Ptr, u64) = match got1 { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got2 = c.alloc(CMB)
+        assert got2 is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got2 { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.blocks[0].size == 0
+        let got3 = c.alloc(CMB)
+        assert got3 is .Some(_)
+        match got3 { .Some((p, g)) => assert p.blk == 0, .None => () }
+    }
+}
+
+test "debug: one alloc with max_blocks=2 via must_alloc" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)
+        let (a, asz) = must_alloc(mut c, CMB)
+        assert a.blk == 0
+    }
+}
+
+test "probe: tombstone slots are reused on new allocation" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)  // unlimited max_blocks to test growth and reuse
+        // Alloc A, B (blocks 0, 1)
+        let got_a = c.alloc(CMB)
+        assert got_a is .Some(_)
+        let (a, asz): (Ptr, u64) = match got_a { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got_b = c.alloc(CMB)
+        assert got_b is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got_b { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        // Free A, release empty blocks -> block 0 becomes tombstone
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.blocks[0].size == 0  // tombstone
+        assert c.blocks[1].size > 0   // B's block still active
+        // New alloc C should reuse block 0's tombstone slot
+        let got_c = c.alloc(CMB)
+        assert got_c is .Some(_)
+        let (c_ptr, csz): (Ptr, u64) = match got_c { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c_ptr.blk == 0
+        assert c.blocks[0].size > 0
+        assert c.blocks[0].live_bytes == csz
+        assert c.block_count() == 2
+        // D should use block 2 (append, since no tombstones available)
+        let got_d = c.alloc(CMB)
+        assert got_d is .Some(_)
+        let (d_ptr, dsz): (Ptr, u64) = match got_d { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert d_ptr.blk == 2
+        assert c.block_count() == 3
+        // Free B, release -> block 1 becomes tombstone
+        c.free(b, bsz)
+        let n2 = c.release_empty_blocks(0)
+        assert n2 == 1
+        // Free C, release -> block 0 becomes tombstone
+        c.free(c_ptr, csz)
+        let n3 = c.release_empty_blocks(0)
+        assert n3 == 1
+        // New alloc should reuse block 0's tombstone (first available)
+        let got_e = c.alloc(CMB)
+        assert got_e is .Some(_)
+        let (e_ptr, _): (Ptr, u64) = match got_e { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert e_ptr.blk == 0
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: max_blocks limit respects tombstone reuse" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 2, 0)  // max 2 active blocks
+        let got_a = c.alloc(CMB)
+        assert got_a is .Some(_)
+        let (a, asz): (Ptr, u64) = match got_a { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        let got_b = c.alloc(CMB)
+        assert got_b is .Some(_)
+        let (b, bsz): (Ptr, u64) = match got_b { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c.block_count() == 2
+        // At max_blocks: third alloc should fail (no empty blocks to release)
+        assert c.alloc(CMB) is .None
+        // Free A, release -> block 0 becomes tombstone
+        c.free(a, asz)
+        let n = c.release_empty_blocks(0)
+        assert n == 1
+        assert c.block_count() == 1
+        // Now third alloc should succeed by reusing tombstone
+        let got_c = c.alloc(CMB)
+        assert got_c is .Some(_)
+        let (c_ptr, csz): (Ptr, u64) = match got_c { .Some((p, g)) => (p, g), .None => (Ptr { blk: 0u64, off: 0u64 }, 0u64) }
+        assert c_ptr.blk == 0
+        assert c.block_count() == 2
+        // At max_blocks again: fourth alloc should fail
+        assert c.alloc(CMB) is .None
+        assert c.check_invariants(true)
+    }
+}
