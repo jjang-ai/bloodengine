@@ -9270,13 +9270,26 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         tot_bytes += bytes;
     };
     enum Split { Rows, Columns, KvHeads };
-    auto load_shard = [&](const std::string& name, uint32_t n, uint32_t k, Split split,
-                          BeMatrix& out, bool bias = true, uint32_t sub = 0, GgufPairedRows pairs = {}) {
+    auto check_gguf_shape = [&](const std::string& name, uint32_t n, uint32_t k) {
         const TensorEntry* t_chk = is_gguf ? ts.get(name + ".weight") : nullptr;
         if (t_chk && t_chk->shape.size() == 2 && (t_chk->shape[0] != n || t_chk->shape[1] != k)) { // GGUF lists the logical shape.
             throw TensorLoadError{name + ".weight", "[" + std::to_string(t_chk->shape[0]) + ", " + std::to_string(t_chk->shape[1]) +
                                   "], expected [" + std::to_string(n) + ", " + std::to_string(k) + "]"};
         }
+    };
+    /* load_matrix for a GGUF weight: a missing, unreadable or odd-shaped one stops the load with its name. */
+    auto load_checked = [&](const std::string& name, uint32_t n, uint32_t k, uint32_t shard_mode, uint32_t rank,
+                            uint32_t parts, uint32_t wm, BeMatrix& out, uint64_t& bytes, bool bias, uint32_t sub_r0 = 0,
+                            GgufPairedRows pairs = {}, uint32_t sub_c0 = 0, uint32_t sub_k = 0, uint32_t sub_n = 0,
+                            bool cols = false) {
+        check_gguf_shape(name, n, k);
+        if (!load_matrix(ts, name, n, k, shard_mode, rank, parts, wm, out, bytes, bias, sub_r0, pairs, sub_c0, sub_k, sub_n, cols)) {
+            throw TensorLoadError{name + ".weight"};
+        }
+    };
+    auto load_shard = [&](const std::string& name, uint32_t n, uint32_t k, Split split,
+                          BeMatrix& out, bool bias = true, uint32_t sub = 0, GgufPairedRows pairs = {}) {
+        check_gguf_shape(name, n, k);
         const uint32_t wm = is_gguf ? 0u : e->opts.weight_mode;
         const uint32_t rk = e->opts.tp_rank;
         bool ok = false;
@@ -9908,7 +9921,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.ep_start = use_ep ? ep_s : 0u;
                 L.ep_count = use_ep ? ep_c : e->info.num_experts;
                 L.down_needs_allreduce = use_ep;
-                load_matrix(ts, lp + ".ffn_gate_inp", e->info.num_experts, e->info.hidden_size, 0, 0, 1, 0, L.moe_router, tot_bytes, true);
+                load_checked(lp + ".ffn_gate_inp", e->info.num_experts, e->info.hidden_size, 0, 0, 1, 0, L.moe_router, tot_bytes, true);
                 load_vec_f32(ts, lp + ".exp_probs_b.bias", &L.d_expert_bias, nullptr, &tot_bytes);
                 L.moe_use_sigmoid = (gguf_gating_fn == 2u) || (L.d_expert_bias != nullptr) || is_gguf_lfm2;
                 L.exp_gate.resize(L.ep_count);
@@ -9916,9 +9929,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.exp_down.resize(L.ep_count);
                 for (uint32_t le = 0; le < L.ep_count; ++le) {
                     const uint32_t ex = L.ep_start + le;
-                    load_matrix(ts, lp + ".ffn_gate_exps", gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_gate[le], tot_bytes, false, ex * gguf_moe_inter);
-                    load_matrix(ts, lp + ".ffn_up_exps",   gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_up[le],   tot_bytes, false, ex * gguf_moe_inter);
-                    load_matrix(ts, lp + ".ffn_down_exps", e->info.hidden_size, gguf_moe_inter, 0, 0, 1, 0, L.exp_down[le], tot_bytes, false, ex * e->info.hidden_size);
+                    load_checked(lp + ".ffn_gate_exps", gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_gate[le], tot_bytes, false, ex * gguf_moe_inter);
+                    load_checked(lp + ".ffn_up_exps",   gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_up[le],   tot_bytes, false, ex * gguf_moe_inter);
+                    load_checked(lp + ".ffn_down_exps", e->info.hidden_size, gguf_moe_inter, 0, 0, 1, 0, L.exp_down[le], tot_bytes, false, ex * e->info.hidden_size);
                 }
                 build_gpu_moe_tables(L, L.ep_count);
                 if (!L.gpu_moe_gguf) e->can_graph_decode = false;
@@ -9932,29 +9945,29 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     uint32_t sh_r0 = 0u, sh_loc = sh_inter;
                     if (use_ep && be_tp_split_aligned(sh_inter, e->opts.tp_rank, ws, sh_al, &sh_r0, &sh_loc)) {
                         L.shared_expert_unsharded = false;
-                        load_matrix(ts, lp + ".ffn_gate_shexp", sh_inter, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.shared_gate, tot_bytes, false, sh_r0, {}, 0u, 0u, sh_loc, false);
-                        load_matrix(ts, lp + ".ffn_up_shexp",   sh_inter, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.shared_up,   tot_bytes, false, sh_r0, {}, 0u, 0u, sh_loc, false);
-                        load_matrix(ts, lp + ".ffn_down_shexp", e->info.hidden_size, sh_inter, 0, e->opts.tp_rank, ws, 0, L.shared_down, tot_bytes, false, 0u, {}, sh_r0, sh_loc, 0u, true);
+                        load_checked(lp + ".ffn_gate_shexp", sh_inter, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.shared_gate, tot_bytes, false, sh_r0, {}, 0u, 0u, sh_loc, false);
+                        load_checked(lp + ".ffn_up_shexp",   sh_inter, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.shared_up,   tot_bytes, false, sh_r0, {}, 0u, 0u, sh_loc, false);
+                        load_checked(lp + ".ffn_down_shexp", e->info.hidden_size, sh_inter, 0, e->opts.tp_rank, ws, 0, L.shared_down, tot_bytes, false, 0u, {}, sh_r0, sh_loc, 0u, true);
                     } else {
                         L.shared_expert_unsharded = true;
-                        load_matrix(ts, lp + ".ffn_gate_shexp", sh_inter, e->info.hidden_size, 0, 0, 1, 0, L.shared_gate, tot_bytes, false);
-                        load_matrix(ts, lp + ".ffn_up_shexp",   sh_inter, e->info.hidden_size, 0, 0, 1, 0, L.shared_up,   tot_bytes, false);
-                        load_matrix(ts, lp + ".ffn_down_shexp", e->info.hidden_size, sh_inter, 0, 0, 1, 0, L.shared_down, tot_bytes, false);
+                        load_checked(lp + ".ffn_gate_shexp", sh_inter, e->info.hidden_size, 0, 0, 1, 0, L.shared_gate, tot_bytes, false);
+                        load_checked(lp + ".ffn_up_shexp",   sh_inter, e->info.hidden_size, 0, 0, 1, 0, L.shared_up,   tot_bytes, false);
+                        load_checked(lp + ".ffn_down_shexp", e->info.hidden_size, sh_inter, 0, 0, 1, 0, L.shared_down, tot_bytes, false);
                     }
                     if (ts.has(lp + ".ffn_gate_inp_shexp.weight")) {
-                        load_matrix(ts, lp + ".ffn_gate_inp_shexp", 1u, e->info.hidden_size, 0, 0, 1, 0, L.shared_expert_gate, tot_bytes, true);
+                        load_checked(lp + ".ffn_gate_inp_shexp", 1u, e->info.hidden_size, 0, 0, 1, 0, L.shared_expert_gate, tot_bytes, true);
                     }
                 }
             } else if (gguf_ffn_sharded) {
                 L.down_needs_allreduce = true;
-                load_matrix(ts, lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.gate_proj, tot_bytes, true, ffn_r0, {}, 0u, 0u, ffn_n_loc, false);
-                load_matrix(ts, lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.up_proj,   tot_bytes, true, ffn_r0, {}, 0u, 0u, ffn_n_loc, false);
-                load_matrix(ts, lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 0, e->opts.tp_rank, ws, 0, L.down_proj, tot_bytes, e->opts.tp_rank == 0u, 0u, {}, ffn_r0, ffn_n_loc, 0u, true);
+                load_checked(lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.gate_proj, tot_bytes, true, ffn_r0, {}, 0u, 0u, ffn_n_loc, false);
+                load_checked(lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, 0, e->opts.tp_rank, ws, 0, L.up_proj,   tot_bytes, true, ffn_r0, {}, 0u, 0u, ffn_n_loc, false);
+                load_checked(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 0, e->opts.tp_rank, ws, 0, L.down_proj, tot_bytes, e->opts.tp_rank == 0u, 0u, {}, ffn_r0, ffn_n_loc, 0u, true);
             } else {
                 L.down_needs_allreduce = false;
-                load_matrix(ts, lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 0, 0, 1, 0, L.gate_proj, tot_bytes, true);
-                load_matrix(ts, lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, 0, 0, 1, 0, L.up_proj,   tot_bytes, true);
-                load_matrix(ts, lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 0, 0, 1, 0, L.down_proj, tot_bytes, true);
+                load_checked(lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 0, 0, 1, 0, L.gate_proj, tot_bytes, true);
+                load_checked(lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, 0, 0, 1, 0, L.up_proj,   tot_bytes, true);
+                load_checked(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 0, 0, 1, 0, L.down_proj, tot_bytes, true);
             }
         }
             if (is_gemma)
