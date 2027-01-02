@@ -1,0 +1,74 @@
+namespace bloodengine.serve
+
+test "launch_hardening_stalled_slow_reader_times_out_and_frees_fd" {
+  provide { std.sys.Net.Live } {
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "slow-reader-test",
+        max_context: 4096u32,
+        max_batch_slots: 4u32,
+        keepalive_idle_timeout_ms: 80u64,
+        prefix_cache_mode: "off",
+    })
+    let srv = ConcurrentBatchServerLoop.bind(st.config) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let port = srv.bound_port
+    let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => {
+            srv.close()
+            assert false
+            return
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(cli, true)
+
+    // Send a 6 MiB prompt to `/v1/chat/apply-template` so the server builds a >6 MiB JSON response
+    // exceeding Linux loopback TCP buffers and stays in `.WritingResponse` with WouldBlock when client never reads.
+    let big_msg = std.bytes.Bytes.with_capacity(6_000_000u64)
+    let bi: u64 = 0u64
+    while bi < 6_000_000u64 {
+        big_msg.push_byte(65u8)
+        bi += 1u64
+    }
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"${std.text.from_utf8_lossy(big_msg.view_of())}\"}]}"
+    let req_buf = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    req_buf.push_str("POST /v1/chat/apply-template HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    req_buf.push_str(body)
+    let req_off: u64 = 0u64
+
+    // Client intentionally NEVER reads a single byte from `cli`.
+    // Pump the server loop until the write-stall timeout (80 ms) evicts the stalled peer.
+    let start_ns = std.perf.now_ns()
+    let saw_writing = false
+    while std.perf.now_ns() - start_ns < 2_000_000_000u64 {
+        if req_off < req_buf.len() {
+            if (try std.sys.Net.send_from(cli, req_buf, req_off)) is .Ok(sent) {
+                req_off += sent
+            }
+        }
+        let _ = srv.poll_and_step(
+            mut st,
+            { _ => .Avail { ok: false } },
+            { mcmd => default_media_runner(mcmd) },
+        )
+        if !srv.peers.is_empty() && srv.peers[0].phase == .WritingResponse {
+            saw_writing = true
+        }
+        if saw_writing && srv.active_connections() == 0u32 {
+            break
+        }
+    }
+
+    let final_active = srv.active_connections()
+    let final_closed = srv.total_closed_connections
+    std.sys.Net.close_quiet(move cli)
+    srv.close()
+    assert saw_writing
+    assert final_active == 0u32 && final_closed >= 1u64
+  }
+}

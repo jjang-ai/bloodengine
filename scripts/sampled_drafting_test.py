@@ -29,7 +29,6 @@ SAMPLER = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
 DEFAULT_RATIO = 0.85   # sampled speed over greedy speed. Set between builds with and without sampled drafting; override with --ratio for other models or hardware
 DEFAULT_TOKENS = 400
 DEFAULT_REPEATS = 3
-WINDOW = 4096          # server_test.py's window, so the prompt and the answer fit
 
 
 def median_tokens_per_second(samples):
@@ -99,6 +98,9 @@ def main():
         except Failed as e:
             failed = True
             print(f"FAIL  {e}")
+        except Exception as e:
+            failed = True
+            print(f"FAIL  {type(e).__name__}: {e}")
         except SystemExit:
             print(f"Interrupted. The server log is {log.name}")
             raise

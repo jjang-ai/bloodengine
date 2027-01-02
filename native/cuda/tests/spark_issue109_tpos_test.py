@@ -64,6 +64,8 @@ def test_source_invariants() -> None:
     assert "ple_mode_is_auto" in qwen4 and "be_engram_should_auto_pin_vram(ple_table_bytes, avail_b)" in qwen4
     assert "mode_is_auto" in hy41 and "be_engram_should_auto_pin_vram(total_local_engram_bytes" in hy41
 
+    assert all("avail_b = gpu_avail_bytes();" in s for s in (qwen4, hy41))
+
     # 5. Persisting L2 cache max_l2 == 0 guard + BE_DEBUG=1 silent path
     assert "cudaGetDevice(&dev)" in fp8_pf
     assert "cudaDevAttrMaxPersistingL2CacheSize, dev" in fp8_pf
@@ -584,6 +586,37 @@ int main() {
         subprocess.run([str(exe)], check=True)
 
 
+def test_free_memory_is_the_cards_own() -> None:
+    """A table goes onto a graphics card by the card's free memory, not by the computer's."""
+    helper = extract_between((SPARK / "spark_engine.cu").read_text(), "static uint64_t gpu_avail_bytes() {", "\n}\n") + "\n}\n"
+    cpp = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include "be_engram.h"
+enum { cudaSuccess = 0, cudaDevAttrIntegrated = 18 };
+static int g_shared = 0, g_mem_rc = 0;
+static int cudaDeviceGetAttribute(int* v, int, int) { *v = g_shared; return 0; }
+static int cudaMemGetInfo(size_t* f, size_t* t) { *f = 12ULL << 30; *t = 24ULL << 30; return g_mem_rc; }
+static uint64_t read_memavailable_kb() { return 60ULL << 20; }
+""" + helper + r"""
+int main() {
+    const uint64_t table = 10ULL << 30;
+    assert(gpu_avail_bytes() == 12ULL << 30 && !be_engram_should_auto_pin_vram(table, gpu_avail_bytes()));
+    g_shared = 1;
+    assert(gpu_avail_bytes() == 60ULL << 30 && be_engram_should_auto_pin_vram(table, gpu_avail_bytes()));
+    g_shared = 0; g_mem_rc = 1;
+    assert(gpu_avail_bytes() == 60ULL << 30);
+}
+"""
+    with TemporaryDirectory() as tmp:
+        src, exe = Path(tmp) / "free_memory.cpp", Path(tmp) / "free_memory"
+        src.write_text(cpp)
+        subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{INC}", str(src), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
 if __name__ == "__main__":
     test_source_invariants()
     test_compiled_cpp_suite()
+    test_free_memory_is_the_cards_own()

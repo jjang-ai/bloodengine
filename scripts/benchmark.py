@@ -158,9 +158,9 @@ class Server:
 
     def start(self):
         logf = open(self.log_path, "w")
-        # cwd=REPO_ROOT: the native engine dylib/.so is discovered relative
-        # to the working directory (./native/metal/build, ./native/cuda/build),
-        # so serve must run from a source checkout root to find it.
+        # The engine library is looked for next to the program, also in
+        # native/metal/build and native/cuda/build there. A program built
+        # somewhere else needs BLOODENGINE_ENGINE_LIB.
         self.proc = subprocess.Popen(self.argv, stdout=logf,
                                      stderr=subprocess.STDOUT,
                                      cwd=REPO_ROOT)
@@ -375,6 +375,13 @@ def make_prompt(base, target):
     return text
 
 
+def bench_prefix(run_nonce, test, rep):
+    """Opening text of one request. The test name is in it because every base
+    is the same paragraph repeated: without it a longer test starts with the
+    whole text of a shorter one, and the prefix cache can skip that part."""
+    return "[bench %s %s %s] " % (run_nonce, test, rep)
+
+
 def median_or_none(vals):
     vals = [v for v in vals if v is not None]
     return statistics.median(vals) if vals else None
@@ -382,6 +389,17 @@ def median_or_none(vals):
 
 def fmt(v, nd=1):
     return ("%.*f" % (nd, v)) if v is not None else "-"
+
+
+def split_serve_args(text):
+    """Split --serve-args, keeping backslashes in Windows paths."""
+    if os.name != "nt":
+        return shlex.split(text)
+    args = shlex.split(text, posix=False)
+    for i, arg in enumerate(args):
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
+            args[i] = arg[1:-1]
+    return args
 
 
 def main():
@@ -432,7 +450,7 @@ def main():
     serve_tail = ["serve", "--model", args.model, "--port", str(port),
                   "--max-context", max_ctx, "--max-batch", "1"]
     if args.serve_args:
-        serve_tail += shlex.split(args.serve_args)
+        serve_tail += split_serve_args(args.serve_args)
     serve_argv = [engine] + serve_tail
 
     log_path = os.path.join(tempfile.gettempdir(),
@@ -473,7 +491,7 @@ def main():
             # discarded, >=3 probes, median reported).
             try:
                 chat(srv.base,
-                     "[bench %s warm] " % run_nonce + bases[name],
+                     bench_prefix(run_nonce, name, "warm") + bases[name],
                      max_tokens, args.request_timeout)
                 log("  %-12s warmup done" % name)
             except Exception as e:
@@ -481,7 +499,7 @@ def main():
                 log("  %-12s warmup ERROR: %s" % (name, e))
             reps = []
             for rep in range(args.reps):
-                prompt = "[bench %s r%d] " % (run_nonce, rep) + bases[name]
+                prompt = bench_prefix(run_nonce, name, "r%d" % rep) + bases[name]
                 try:
                     r = chat(srv.base, prompt, max_tokens,
                              args.request_timeout)

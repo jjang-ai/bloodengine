@@ -591,6 +591,32 @@ void k_k31rt_bf16_moe_down_combine(
  *    and Ragged JANGT / 3D / BF16 MoE Loaders
  * ============================================================================ */
 
+static inline size_t k31_roce_shard_cap(size_t chunk_elems, uint32_t tp_ws) noexcept {
+    const size_t ws = std::max<size_t>(tp_ws, 1u);
+    const size_t raw = (chunk_elems + ws - 1u) / ws;
+    return (raw + 31u) & ~static_cast<size_t>(31u);
+}
+
+static inline std::string k31_resolve_moe_experts_prefix(
+    const TensorStore& ts, const std::string& mp, uint32_t ep_start)
+{
+    const std::string sw = mp + ".switch_mlp";
+    const std::string sw0 = sw + "." + std::to_string(ep_start);
+    if (ts.has(sw + ".gate_proj.jt_packed") || ts.has(sw + ".gate_proj.tq2_packed") ||
+        ts.has(sw + ".gate_proj.weight") || ts.has(sw + ".gate_proj.weight_packed") ||
+        ts.has(sw + ".gate_proj.trellis") ||
+        ts.has(sw + ".gate_up_proj.jt_packed") || ts.has(sw + ".gate_up_proj.tq2_packed") ||
+        ts.has(sw + ".gate_up_proj.weight") || ts.has(sw + ".gate_up_proj.trellis") ||
+        ts.has(sw + ".w1.jt_packed") || ts.has(sw + ".w1.tq2_packed") ||
+        ts.has(sw + ".w1.weight") || ts.has(sw + ".w1.trellis") ||
+        ts.has(sw0 + ".w1.jt_packed") || ts.has(sw0 + ".w1.weight") || ts.has(sw0 + ".w1.trellis") ||
+        ts.has(sw0 + ".gate_proj.weight") || ts.has(sw0 + ".gate_proj.weight_packed") ||
+        ts.has(sw0 + ".gate_proj.trellis")) {
+        return sw;
+    }
+    return mp + ".experts";
+}
+
 static inline bool k31_tp_partition(
     uint32_t total, uint32_t align, uint32_t rank, uint32_t ws,
     uint32_t& out_start, uint32_t& out_count)
@@ -978,6 +1004,17 @@ static inline void k31_run_linear(
 {
     if (!e || !w.valid() || M == 0u) return;
     if (w.kind == K31Linear::KIND_BE) {
+        if (M == 1u && w.be.kind == MAT_BF16 && w.be.d_w != nullptr &&
+            w.be.d_bias == nullptr && w.be.d_signs == nullptr &&
+            (w.be.K & 7u) == 0u &&
+            ((reinterpret_cast<uintptr_t>(w.be.d_w) & 15ULL) == 0ULL) &&
+            ((reinterpret_cast<uintptr_t>(d_x)      & 15ULL) == 0ULL)) {
+            k31_pdl_launch(e->stream, dim3((w.be.N + 7u) / 8u), dim3(128u), frontier_pdl_enabled(),
+                           k_k31_bf16_gemv_2r_m1,
+                           reinterpret_cast<const __nv_bfloat16*>(w.be.d_w), d_x, d_y, w.be.N, w.be.K);
+            e->cur_launches++;
+            return;
+        }
 #ifdef BE_HAS_CUBLASLT
         if (M >= 16u && w.be.kind == MAT_EXL3 && !e->exact_prefill_parity &&
             e->lt_handle != nullptr && exl3_pf_sc != nullptr &&
@@ -1079,13 +1116,41 @@ static inline void k31_run_linear(
 
     if (!ran_tc) {
         if (w.kind == K31Linear::KIND_Q8) {
-            k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, M), dim3(128u), use_pdl,
-                           k_k31_q8_gemv,
-                           w.d_q8_w, w.d_q8_s, d_x, d_y, M, w.N, w.K);
+            if (M == 1u) {
+                if ((w.K & 15u) == 0u &&
+                    ((reinterpret_cast<uintptr_t>(w.d_q8_w) & 15ULL) == 0ULL) &&
+                    ((reinterpret_cast<uintptr_t>(d_x)      & 15ULL) == 0ULL)) {
+                    k31_pdl_launch(e->stream, dim3((w.N + 7u) / 8u), dim3(128u), use_pdl,
+                                   k_k31_q8_gemv_2r_m1,
+                                   w.d_q8_w, w.d_q8_s, d_x, d_y, w.N, w.K);
+                } else {
+                    k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, 1u), dim3(128u), use_pdl,
+                                   k_k31_q8_gemv,
+                                   w.d_q8_w, w.d_q8_s, d_x, d_y, 1u, w.N, w.K);
+                }
+            } else if (M <= 4u) {
+                k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, 1u), dim3(128u), use_pdl,
+                               k_k31_q8_gemv_multi<4u>,
+                               w.d_q8_w, w.d_q8_s, d_x, d_y, M, w.N, w.K);
+            } else {
+                k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, (M + 7u) / 8u), dim3(128u), use_pdl,
+                               k_k31_q8_gemv_multi<8u>,
+                               w.d_q8_w, w.d_q8_s, d_x, d_y, M, w.N, w.K);
+            }
         } else {
-            k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, M), dim3(128u), use_pdl,
-                           k_k31_q6_gemv,
-                           w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, M, w.N, w.K);
+            if (M == 1u) {
+                k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, 1u), dim3(128u), use_pdl,
+                               k_k31_q6_gemv,
+                               w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, 1u, w.N, w.K);
+            } else if (M <= 4u) {
+                k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, 1u), dim3(128u), use_pdl,
+                               k_k31_q6_gemv_multi<4u>,
+                               w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, M, w.N, w.K);
+            } else {
+                k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, (M + 7u) / 8u), dim3(128u), use_pdl,
+                               k_k31_q6_gemv_multi<8u>,
+                               w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, M, w.N, w.K);
+            }
         }
         e->cur_launches++;
     }
@@ -2758,6 +2823,18 @@ struct Kimi31Runtime {
     size_t                strata_active_le_cap       = 0u;
     uint64_t*             h_strata_ptrs_pin          = nullptr;
     size_t                strata_ptrs_pin_cap        = 0u;
+    /* Wave 31D Router-Weight L+1 Overlapped Lookahead + Online EMA Logit-Delta Calibration */
+    float*                d_strata_l1_norm           = nullptr; /* [16, H] */
+    float*                d_strata_l1_logits         = nullptr; /* [16, moe_num_experts] */
+    int32_t*              d_strata_l1_ids            = nullptr; /* [16, 32] */
+    float*                d_strata_l1_w              = nullptr; /* [16, 32] (keys when renorm==2) */
+    int32_t*              h_strata_l1_ids_pin        = nullptr; /* [16 * 32] */
+    float*                d_strata_l1_ema            = nullptr; /* [strata_num_layers, moe_num_experts] (~322 KB) */
+    float*                d_strata_l1_pred_prev      = nullptr; /* [moe_num_experts] (3.5 KB) */
+    std::vector<uint8_t>  strata_l1_ema_seen;
+    bool                  strata_l1_pred_valid       = false;
+    uint32_t              strata_l1_pred_target      = 0u;
+    cudaEvent_t           ev_strata_router           = nullptr;
 
     bool fill_strata_telemetry(be_strata_telemetry_v2_t* out_tel) const {
         if (!out_tel || !strata_active || !strata_pool) return false;
@@ -2804,32 +2881,84 @@ struct Kimi31Runtime {
             }
             strata_ptrs_pin_cap = cap;
         }
+        if (!d_strata_l1_norm && H > 0u && moe_num_experts > 0u && strata_num_layers > 0u) {
+            const size_t ema_el = static_cast<size_t>(strata_num_layers) * moe_num_experts;
+            if (cudaMalloc(&d_strata_l1_norm,      16ULL * H * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_strata_l1_logits,    16ULL * moe_num_experts * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_strata_l1_ids,       16ULL * 32ULL * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_strata_l1_w,         16ULL * 32ULL * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_strata_l1_ema,       ema_el * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_strata_l1_pred_prev, static_cast<size_t>(moe_num_experts) * sizeof(float)) != cudaSuccess ||
+                cudaHostAlloc(&h_strata_l1_ids_pin,  16ULL * 32ULL * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                if (d_strata_l1_norm)      { cudaFree(d_strata_l1_norm);      d_strata_l1_norm      = nullptr; }
+                if (d_strata_l1_logits)    { cudaFree(d_strata_l1_logits);    d_strata_l1_logits    = nullptr; }
+                if (d_strata_l1_ids)       { cudaFree(d_strata_l1_ids);       d_strata_l1_ids       = nullptr; }
+                if (d_strata_l1_w)         { cudaFree(d_strata_l1_w);         d_strata_l1_w         = nullptr; }
+                if (d_strata_l1_ema)       { cudaFree(d_strata_l1_ema);       d_strata_l1_ema       = nullptr; }
+                if (d_strata_l1_pred_prev) { cudaFree(d_strata_l1_pred_prev); d_strata_l1_pred_prev = nullptr; }
+                if (h_strata_l1_ids_pin)   { cudaFreeHost(h_strata_l1_ids_pin);  h_strata_l1_ids_pin  = nullptr; }
+            } else {
+                cudaMemset(d_strata_l1_ema, 0, ema_el * sizeof(float));
+                strata_l1_ema_seen.assign(strata_num_layers, 0u);
+                strata_l1_pred_valid = false;
+            }
+        }
+        if (!ev_strata_router) {
+            if (cudaEventCreateWithFlags(&ev_strata_router, cudaEventDisableTiming) != cudaSuccess) {
+                ev_strata_router = nullptr;
+            }
+        }
         return true;
     }
 
-    void strata_fill_lookahead(uint32_t target_sli, const uint32_t* /*cur_les*/, uint32_t /*cur_n*/,
-                               uint32_t* dst, uint32_t& out_c) const
+    /* Pad `dst[out_c..want)` with already-VRAM-resident expert IDs for `target_sli` so
+     * SparkStrataGpuPool::enqueue_lookahead_stage hits `eff_top_k_` (suppressing low-hit Markov
+     * backfill) while issuing ZERO NVMe reads for the resident padding IDs! */
+    void strata_fill_resident_pad(uint32_t target_sli, uint32_t* dst, uint32_t& out_c, uint32_t want) const {
+        if (!strata_pool || target_sli >= strata_num_layers || strata_e_loc == 0u || out_c >= want) return;
+        const int32_t* stbl = strata_pool->host_slot_table();
+        if (!stbl) return;
+        const size_t base = static_cast<size_t>(target_sli) * strata_e_loc;
+        for (uint32_t ex = 0u; ex < strata_e_loc && out_c < want; ++ex) {
+            if (stbl[base + ex] < 0) continue;
+            bool dup = false;
+            for (uint32_t q = 0u; q < out_c; ++q) {
+                if (dst[q] == ex) { dup = true; break; }
+            }
+            if (!dup) dst[out_c++] = ex;
+        }
+    }
+
+    /* Build Router-Weight L+1 lookahead hint list: up to `max_cold` unique COLD experts predicted
+     * by layer L+1's calibrated VRAM-resident router, padded to `moe_top_k` with already-resident
+     * L+1 IDs to suppress low-hit Markov backfill. */
+    void strata_build_router_l1_lookahead(
+        uint32_t target_sli, const int32_t* pred_ids,
+        uint32_t mc, uint32_t pred_k, uint32_t max_cold,
+        uint32_t* dst, uint32_t& out_c) const
     {
         out_c = 0u;
-        if (target_sli >= strata_num_layers || strata_e_loc == 0u) return;
+        if (!strata_pool || !pred_ids || target_sli >= strata_num_layers || strata_e_loc == 0u) return;
+        const int32_t* stbl = strata_pool->host_slot_table();
+        if (!stbl) return;
         const uint32_t max_pred = std::min<uint32_t>(moe_top_k, 16u);
-        /* Only hint from observed prefill histogram for target_sli (never copy uncorrelated same-ID
-         * experts from layer L into L+1/L+2; let SparkStrataGpuPool's online corouted-next &
-         * Markov transition tables supply learned cross-layer predictions cleanly!). */
-        if (strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
-            const uint32_t* th = strata_prefill_hist.data() + static_cast<size_t>(target_sli) * strata_e_loc;
-            for (uint32_t p = 0u; p < max_pred; ++p) {
-                uint32_t best_c = 0u, best_e = strata_e_loc;
-                for (uint32_t ex = 0u; ex < strata_e_loc; ++ex) {
-                    if (th[ex] <= best_c) continue;
-                    bool dup = false;
-                    for (uint32_t q = 0u; q < out_c; ++q) if (dst[q] == ex) { dup = true; break; }
-                    if (!dup) { best_c = th[ex]; best_e = ex; }
+        const uint32_t cold_cap = std::min<uint32_t>(max_cold, max_pred);
+        const size_t base = static_cast<size_t>(target_sli) * strata_e_loc;
+        /* Rank-major scan across mc rows so highest-confidence predicted cold experts go first. */
+        for (uint32_t k = 0u; k < pred_k && out_c < cold_cap; ++k) {
+            for (uint32_t m = 0u; m < mc && out_c < cold_cap; ++m) {
+                const int32_t gid = pred_ids[static_cast<size_t>(m) * pred_k + k];
+                if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) continue;
+                const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
+                if (le >= strata_e_loc || stbl[base + le] >= 0) continue; /* already resident in VRAM */
+                bool dup = false;
+                for (uint32_t q = 0u; q < out_c; ++q) {
+                    if (dst[q] == le) { dup = true; break; }
                 }
-                if (best_e < strata_e_loc) dst[out_c++] = best_e;
-                else break;
+                if (!dup) dst[out_c++] = le;
             }
         }
+        strata_fill_resident_pad(target_sli, dst, out_c, max_pred);
     }
 
     /* Opt-In BePageKinds Fast-Page Weight Arena (`BE_PAGE_KINDS=1`), Wave 20C EXL3 Tiled TC Scratch,
@@ -2839,9 +2968,10 @@ struct Kimi31Runtime {
     bool cert_head_checked = false;
 
     static constexpr size_t kRoceRelayFreeChunk = 1048576ULL; /* 4 x 262144 */
-    float*         d_roce_rs_f32       = nullptr; /* [262144] */
-    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [262144] */
-    __nv_bfloat16* d_roce_ag_full_bf16 = nullptr; /* [1048576] */
+    size_t         roce_shard_cap      = 0u;      /* >= ceil(kRoceRelayFreeChunk / tp_ws), 32-aligned */
+    float*         d_roce_rs_f32       = nullptr; /* [roce_shard_cap] */
+    __nv_bfloat16* d_roce_ag_loc_bf16  = nullptr; /* [roce_shard_cap] */
+    __nv_bfloat16* d_roce_ag_full_bf16 = nullptr; /* [kRoceRelayFreeChunk] */
 
     /* EXL3 MoE Prefill Scratch (allocated lazily only for MOE3D_EXL3 on M >= 17) */
     float*   d_exl3_moe_x    = nullptr;
@@ -3450,18 +3580,22 @@ struct Kimi31Runtime {
             rows, rows, cols, 1.0f, 1e-6f, next_eps, 0u, 0u, e->stream), tag);
     }
 
-    /* Fused `Combine+RS4` MXFP8 prefill wire compression (M >= 64 -> 1.94x less wire; M <= 16 -> 0-ULP FP32/BF16) */
+    /* Fused `Combine+RS4` MXFP8 prefill wire compression (M >= 64 -> 1.94x less wire; M <= 16 -> 0-ULP FP32/BF16).
+     * Sizes chunks strictly against `roce_shard_cap * tp_ws` (overflow-free for TP=2, 3, 4) and routes any
+     * non-multiple-of-(32*tp_ws) odd-shape tail cleanly through `k31_allreduce_f32`. */
     bool k31_combine_rs4_mxfp8(be_engine* e, float* d_buf, size_t count, uint32_t M, const char* tag) {
         if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
-        if (M >= 64u && (count % (32ULL * tp_ws)) == 0ULL &&
-            d_roce_ag_loc_bf16 && d_roce_ag_full_bf16 &&
+        if (M >= 64u && d_roce_ag_loc_bf16 && d_roce_ag_full_bf16 && roce_shard_cap > 0u &&
             !bloodengine::spark::moe3d::moe3d_stream_is_capturing(e->stream)) {
             const size_t align_c = 32ULL * tp_ws;
-            const size_t max_ck  = (kRoceRelayFreeChunk / align_c) * align_c;
-            if (max_ck > 0u) {
-                for (size_t off = 0u; off < count; off += max_ck) {
-                    const size_t ck = std::min(max_ck, count - off);
+            const size_t cap_ck  = std::min(kRoceRelayFreeChunk, roce_shard_cap * static_cast<size_t>(tp_ws));
+            const size_t max_ck  = (cap_ck / align_c) * align_c;
+            const size_t aligned_count = (count / align_c) * align_c;
+            if (max_ck > 0u && aligned_count > 0u) {
+                for (size_t off = 0u; off < aligned_count; off += max_ck) {
+                    const size_t ck = std::min(max_ck, aligned_count - off);
                     const size_t sh = ck / tp_ws;
+                    if (sh > roce_shard_cap) return k31_allreduce_f32(e, d_buf + off, count - off, tag);
                     const unsigned b_ch = static_cast<unsigned>((ck + 255ULL) / 256ULL);
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3(b_ch), dim3(256u), 0u, frontier_pdl_enabled(),
@@ -3482,6 +3616,9 @@ struct Kimi31Runtime {
                         e->stream, dim3(b_ch), dim3(256u), 0u, frontier_pdl_enabled(),
                         k_eng_bf16_to_f32, d_roce_ag_full_bf16, d_buf + off, ck);
                     e->cur_launches += 4u;
+                }
+                if (aligned_count < count) {
+                    return k31_allreduce_f32(e, d_buf + aligned_count, count - aligned_count, tag);
                 }
                 return true;
             }
@@ -3798,7 +3935,10 @@ struct Kimi31Runtime {
             for (uint32_t i = 0u; i < kDf2NumTaps; ++i) df2_tap_layers.push_back(kDf2TapLayers[i]);
         }
 
-        if (!k31_tp_partition(df2_num_heads, 1u, tp_rank, tp_ws, df2_head_start, df2_h_loc)) return false;
+        const uint32_t df2_h_align = ((df2_num_heads % 2u) == 0u) ? 2u : 1u;
+        if (!k31_tp_partition(df2_num_heads, df2_h_align, tp_rank, tp_ws, df2_head_start, df2_h_loc)) {
+            if (!k31_tp_partition(df2_num_heads, 1u, tp_rank, tp_ws, df2_head_start, df2_h_loc)) return false;
+        }
         if (!k31_tp_partition(df2_inter, 128u, tp_rank, tp_ws, df2_inter_start, df2_inter_loc)) {
             if (!k31_tp_partition(df2_inter, 1u, tp_rank, tp_ws, df2_inter_start, df2_inter_loc)) return false;
         }
@@ -4059,8 +4199,11 @@ struct Kimi31Runtime {
             }
         }
 
-        /* 3. TP=1/2/3/4 Sharding Geometry */
-        if (!k31_tp_partition(num_heads, 1u, tp_rank, tp_ws, head_start, H_loc)) return false;
+        /* 3. TP=1/2/3/4 Sharding Geometry (align=2 on even num_heads keeps q_b_proj H_loc*192 128-aligned for EXL3 on TP=3!) */
+        const uint32_t head_align = ((num_heads % 2u) == 0u) ? 2u : 1u;
+        if (!k31_tp_partition(num_heads, head_align, tp_rank, tp_ws, head_start, H_loc)) {
+            if (!k31_tp_partition(num_heads, 1u, tp_rank, tp_ws, head_start, H_loc)) return false;
+        }
         dim_loc = H_loc * kKdaHeadDim;
         if (!k31_tp_partition(dense_inter, 128u, tp_rank, tp_ws, dense_inter_start, dense_inter_loc)) {
             if (!k31_tp_partition(dense_inter, 1u, tp_rank, tp_ws, dense_inter_start, dense_inter_loc)) return false;
@@ -4149,10 +4292,10 @@ struct Kimi31Runtime {
             free_gpu();
             return false;
         }
-        if (tp_ws >= 3u) {
-            const size_t shard_cap = kRoceRelayFreeChunk >> 2u;
-            if (cudaMalloc(&d_roce_rs_f32,       shard_cap * sizeof(float))         != cudaSuccess ||
-                cudaMalloc(&d_roce_ag_loc_bf16,  shard_cap * sizeof(__nv_bfloat16)) != cudaSuccess ||
+        if (tp_ws >= 2u) {
+            roce_shard_cap = k31_roce_shard_cap(kRoceRelayFreeChunk, tp_ws);
+            if (cudaMalloc(&d_roce_rs_f32,       roce_shard_cap * sizeof(float))         != cudaSuccess ||
+                cudaMalloc(&d_roce_ag_loc_bf16,  roce_shard_cap * sizeof(__nv_bfloat16)) != cudaSuccess ||
                 cudaMalloc(&d_roce_ag_full_bf16, kRoceRelayFreeChunk * sizeof(__nv_bfloat16)) != cudaSuccess) {
                 free_gpu();
                 return false;
@@ -4187,10 +4330,11 @@ struct Kimi31Runtime {
                 const std::string lp = pfx + "layers." + std::to_string(li);
                 const std::string mp = k31_has_linear(ts, lp + ".block_sparse_moe.gate")
                                      ? (lp + ".block_sparse_moe") : (lp + ".mlp");
-                const std::string ep = mp + ".experts." + std::to_string(ep_start);
+                const std::string ep_base = k31_resolve_moe_experts_prefix(ts, mp, ep_start);
+                const std::string ep = ep_base + "." + std::to_string(ep_start);
                 if (!ts.has(ep + ".w1.jt_packed")) continue;
                 for (uint32_t le = 0u; le < e_cnt_p; ++le) {
-                    const std::string eep = mp + ".experts." + std::to_string(ep_start + le);
+                    const std::string eep = ep_base + "." + std::to_string(ep_start + le);
                     if (const TensorEntry* t = ts.get(eep + ".w1.jt_packed")) est_ragged_bytes += t->byte_len;
                     if (const TensorEntry* t = ts.get(eep + ".w2.jt_packed")) est_ragged_bytes += t->byte_len;
                     if (const TensorEntry* t = ts.get(eep + ".w3.jt_packed")) est_ragged_bytes += t->byte_len;
@@ -4454,7 +4598,7 @@ struct Kimi31Runtime {
                 }
 
                 /* Routed Experts: 1) Ragged JANGT (Strata NVMe or Full-VRAM) -> 1b) Wave 20C Native 3D EXL3 -> 2) 3D Stacked/Per-Expert -> 3) 3D BF16 */
-                const std::string ep = mp + ".experts";
+                const std::string ep = k31_resolve_moe_experts_prefix(ts, mp, ep_start);
                 const uint32_t e_cnt = ep_end - ep_start;
                 if (use_ragged_strata) {
                     const uint32_t sli = static_cast<uint32_t>(strata_pending_descs.size());
@@ -4501,9 +4645,12 @@ struct Kimi31Runtime {
                     }
                     /* 2b. Stacked 3D separate gate/up/down or w1/w3/w2 */
                     if (!loaded_3d &&
-                        load_moe3d_stacked_proj(ts, ep + ".gate_proj", ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_gate, tot_bytes) &&
-                        load_moe3d_stacked_proj(ts, ep + ".up_proj",   ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_up,   tot_bytes) &&
-                        load_moe3d_stacked_proj(ts, ep + ".down_proj", ep_start, e_cnt, exp_k_in,  0u, exp_k_in,  moe_inter, 0u, moe_inter, L.moe_down, tot_bytes)) {
+                        ((load_moe3d_stacked_proj(ts, ep + ".gate_proj", ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_gate, tot_bytes) &&
+                          load_moe3d_stacked_proj(ts, ep + ".up_proj",   ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_up,   tot_bytes) &&
+                          load_moe3d_stacked_proj(ts, ep + ".down_proj", ep_start, e_cnt, exp_k_in,  0u, exp_k_in,  moe_inter, 0u, moe_inter, L.moe_down, tot_bytes)) ||
+                         (load_moe3d_stacked_proj(ts, ep + ".w1", ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_gate, tot_bytes) &&
+                          load_moe3d_stacked_proj(ts, ep + ".w3", ep_start, e_cnt, moe_inter, 0u, moe_inter, exp_k_in, 0u, exp_k_in, L.moe_up,   tot_bytes) &&
+                          load_moe3d_stacked_proj(ts, ep + ".w2", ep_start, e_cnt, exp_k_in,  0u, exp_k_in,  moe_inter, 0u, moe_inter, L.moe_down, tot_bytes)))) {
                         loaded_3d = true;
                         ++cnt_3d;
                     }
@@ -4616,7 +4763,7 @@ struct Kimi31Runtime {
                 const uint64_t avail_kb = read_memavailable_kb();
                 uint64_t avail_b = (free_b > 0u) ? static_cast<uint64_t>(free_b) : (avail_kb * 1024ULL);
                 if (avail_kb > 0ULL && avail_kb * 1024ULL < avail_b) avail_b = avail_kb * 1024ULL;
-                const uint64_t headroom = std::min<uint64_t>(16ULL << 30, avail_b / 3ULL);
+                const uint64_t headroom = std::min<uint64_t>(10ULL << 30, avail_b / 3ULL);
                 vram_budget = (avail_b > headroom) ? (avail_b - headroom) : 0ULL;
                 if (vram_budget > strata_tot_exp_bytes) vram_budget = strata_tot_exp_bytes;
             }
@@ -4694,10 +4841,60 @@ struct Kimi31Runtime {
      *              dequant bounce on PF2048!
      * ======================================================================== */
 
+    void run_shared_experts_to_o(be_engine* e, const Layer& L, const float* d_in, uint32_t M, bool use_pdl) {
+        using namespace bloodengine::spark::kimi31;
+        using namespace bloodengine::spark::kimi31_rt;
+        k31_invalidate_fp8_x(e);
+        if (M <= 16u && L.shared_exl3_same_su && situ_beta == 1.0f && situ_linear_beta <= 0.0f &&
+            L.shared_gate.kind == K31Linear::KIND_BE && L.shared_up.kind == K31Linear::KIND_BE &&
+            L.shared_gate.be.kind == MAT_EXL3 && L.shared_up.be.kind == MAT_EXL3 &&
+            L.shared_gate.be.bits == L.shared_up.be.bits &&
+            L.shared_gate.be.exl3_variant == L.shared_up.be.exl3_variant &&
+            L.shared_gate.be.exl3_n_pad == L.shared_up.be.exl3_n_pad &&
+            e->d_xhad != nullptr) {
+            bloodengine::spark::exl3::launch_exl3_fwht128_scale(
+                d_in, L.shared_gate.be.d_exl3_su, e->d_xhad, M, L.shared_gate.be.K,
+                1.0f, true, e->stream, frontier_pdl_enabled(), L.shared_gate.be.K, L.shared_gate.be.K);
+            bloodengine::spark::exl3::launch_exl3_fused_gu_swiglu(
+                reinterpret_cast<const uint16_t*>(L.shared_gate.be.d_w), L.shared_gate.be.d_exl3_sv,
+                reinterpret_cast<const uint16_t*>(L.shared_up.be.d_w),   L.shared_up.be.d_exl3_sv,
+                e->d_xhad, e->d_act, M, L.shared_gate.be.exl3_n_pad, L.shared_gate.be.K,
+                L.shared_gate.be.bits, L.shared_gate.be.exl3_variant,
+                0u, 0.0f, e->stream, frontier_pdl_enabled(), L.shared_gate.be.N);
+            e->cur_launches += 2u;
+        } else if (M == 1u &&
+                   L.shared_gate.kind == K31Linear::KIND_Q6 && L.shared_up.kind == K31Linear::KIND_Q6 &&
+                   L.shared_gate.N == moe_sh_loc && L.shared_up.N == moe_sh_loc &&
+                   L.shared_gate.K == L.shared_up.K && (L.shared_gate.K & 63u) == 0u &&
+                   !L.shared_gate.d_bias && !L.shared_up.d_bias &&
+                   ((reinterpret_cast<uintptr_t>(L.shared_gate.d_q6_p) & 15ULL) == 0ULL) &&
+                   ((reinterpret_cast<uintptr_t>(L.shared_up.d_q6_p)   & 15ULL) == 0ULL) &&
+                   ((reinterpret_cast<uintptr_t>(d_in)                 & 15ULL) == 0ULL)) {
+            k31_pdl_launch(e->stream, dim3((moe_sh_loc + 3u) / 4u), dim3(128u), use_pdl,
+                           k_k31_q6_gemv_gu_situ_m1,
+                           L.shared_gate.d_q6_p, L.shared_gate.d_q6_s, L.shared_gate.d_q6_b,
+                           L.shared_up.d_q6_p,   L.shared_up.d_q6_s,   L.shared_up.d_q6_b,
+                           d_in, e->d_act, moe_sh_loc, L.shared_gate.K, situ_beta, situ_linear_beta);
+            e->cur_launches++;
+        } else {
+            k31_rt_linear(e, L.shared_gate, d_in, e->d_gate, M, true);
+            k31_rt_linear(e, L.shared_up,   d_in, e->d_up,   M, true);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3((moe_sh_loc + 255u) / 256u, M), dim3(256u), 0u, use_pdl,
+                k_k31_situ_glu,
+                static_cast<const float*>(e->d_gate), static_cast<const float*>(e->d_up),
+                e->d_act, M, moe_sh_loc, situ_beta, situ_linear_beta);
+            e->cur_launches++;
+        }
+        k31_invalidate_fp8_x(e);
+        k31_rt_linear(e, L.shared_down, e->d_act, e->d_o, M, true);
+    }
+
     void run_ragged_jangt_moe(
         be_engine* e, const Layer& L,
         const float* d_router_in, const float* d_lat_x, float* d_lat_y,
-        uint32_t M, bool graph_mode)
+        uint32_t M, bool graph_mode,
+        uint32_t li, uint32_t cur_nvb, bool has_lat, bool overlap_lat_shared)
     {
         using namespace bloodengine::spark::kimi31;
         using namespace bloodengine::spark::kimi31_rt;
@@ -4707,17 +4904,17 @@ struct Kimi31Runtime {
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
             spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
         }
-        k31_run_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
-
         const bool use_strata_rm = rm.strata_offloaded && strata_active && strata_pool;
 
-        /* Warm hottest prefill experts into Strata GPU pool right before Decode Token 0! */
-        if (use_strata_rm && M == 1u && strata_prefill_dirty && rm.strata_layer_idx == 0u) {
+        /* Warm hottest prefill experts into Strata GPU pool right before Decode / Verify Step 0! */
+        if (use_strata_rm && M <= 16u && strata_prefill_dirty && rm.strata_layer_idx == 0u) {
             const auto wres = strata_pool->warm_from_prefill(
                 strata_prefill_hist.data(), strata_prefill_hist.size(), e->stream);
             strata_prefill_warmed_tot += wres.warmed_slots;
             strata_prefill_dirty = false;
         }
+
+        k31_run_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
 
 #ifdef BE_HAS_CUBLASLT
         const uint32_t max_gate_cols = std::max(e->inter_loc, e->info.hidden_size);
@@ -4844,8 +5041,9 @@ struct Kimi31Runtime {
                     uint32_t l1_pred[32]{}, l2_pred[32]{};
                     uint32_t l1_cnt = 0u, l2_cnt = 0u;
                     if (is_last_wave) {
-                        strata_fill_lookahead(rm.strata_layer_idx + 1u, active_les.data() + w0, w_cnt, l1_pred, l1_cnt);
-                        strata_fill_lookahead(rm.strata_layer_idx + 2u, active_les.data() + w0, w_cnt, l2_pred, l2_cnt);
+                        const uint32_t max_pred = std::min<uint32_t>(moe_top_k, 16u);
+                        strata_fill_resident_pad(rm.strata_layer_idx + 1u, l1_pred, l1_cnt, max_pred);
+                        strata_fill_resident_pad(rm.strata_layer_idx + 2u, l2_pred, l2_cnt, max_pred);
                     }
                     const auto sres = strata_pool->resolve_layer_batch(
                         rm.strata_layer_idx, active_les.data() + w0, w_cnt, 1u, e->stream,
@@ -5107,6 +5305,30 @@ struct Kimi31Runtime {
             active_le.reserve(std::min<uint32_t>(rm.E_loc, max_vslots));
         }
 
+        /* Router-Weight L+1 Overlapped Lookahead + Online EMA Logit-Delta Calibration constants:
+         *   - Window-matched cap of <=6 cold experts/layer (~24 MB fits GB10's ~2.5 ms compute window @ 9 GB/s NVMe)
+         *   - Online EMA (decay=0.70) tracks layer-specific (delta_mlp_{L-1} + delta_attn_L) logit shift in 322 KiB */
+        constexpr uint32_t kLaMaxCold   = 6u;
+        constexpr float    kLaEmaDecay  = 0.70f;
+        constexpr float    kLaEmaScale  = 1.0f;
+
+        /* Online EMA Logit-Delta Update: compare THIS layer's true router logits against raw prediction
+         * made at layer L-1 (~2.5 ms ago!) to learn layer-specific (delta_mlp_{L-1} + delta_attn_L) shift! */
+        if (use_strata_rm && strata_l1_pred_valid && strata_l1_pred_target == rm.strata_layer_idx &&
+            d_strata_l1_ema != nullptr && d_strata_l1_pred_prev != nullptr &&
+            rm.strata_layer_idx < strata_l1_ema_seen.size()) {
+            const uint32_t is_first = (strata_l1_ema_seen[rm.strata_layer_idx] == 0u) ? 1u : 0u;
+            k31_pdl_launch(e->stream, dim3(1u), dim3(256u), use_pdl,
+                           k_k31_strata_l1_ema_update,
+                           static_cast<const float*>(e->d_moe_grp_logits),
+                           static_cast<const float*>(d_strata_l1_pred_prev),
+                           d_strata_l1_ema + static_cast<size_t>(rm.strata_layer_idx) * moe_num_experts,
+                           moe_num_experts, M - 1u, kLaEmaDecay, is_first);
+            e->cur_launches++;
+            strata_l1_ema_seen[rm.strata_layer_idx] = 1u;
+        }
+        strata_l1_pred_valid = false;
+
         for (uint32_t m0 = 0u; m0 < M; ) {
             uint32_t mc = std::min(chunk_m, M - m0);
             if (use_strata_rm) {
@@ -5121,7 +5343,89 @@ struct Kimi31Runtime {
                 if (!ensure_strata_staging(full_slots, rm.E_loc)) return;
                 cudaMemcpyAsync(h_strata_ids_pin, d_rj_top_ids, static_cast<size_t>(full_slots) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, e->stream);
-                cudaStreamSynchronize(e->stream);
+
+                /* Wave 31D Router-Weight L+1 Overlapped Lookahead + Online EMA Calibration:
+                 * evaluate L+1's VRAM-resident router in the SAME GPU batch before single event sync! */
+                const bool can_router_l1 =
+                    (m0 + mc >= M) && (mc <= 16u) &&
+                    (static_cast<uint32_t>(mc) * moe_top_k <= max_vslots) &&
+                    (li + 1u < num_layers) && layers[li + 1u].is_moe &&
+                    (layers[li + 1u].moe_kind == MOE_RAGGED) &&
+                    (rm.strata_layer_idx + 1u < strata_num_layers) &&
+                    (d_strata_l1_norm != nullptr) && (d_strata_l1_logits != nullptr) &&
+                    (d_strata_l1_ids != nullptr) && (d_strata_l1_w != nullptr) &&
+                    (h_strata_l1_ids_pin != nullptr);
+                const uint32_t pred_k = std::min<uint32_t>(std::min<uint32_t>(moe_top_k, 16u), moe_num_experts);
+                if (can_router_l1) {
+                    const Layer& L_next = layers[li + 1u];
+                    const uint32_t next_sli = rm.strata_layer_idx + 1u;
+                    const float* x_l1_in = d_router_in + static_cast<size_t>(m0) * H;
+                    if (L_next.d_post_attn_norm != nullptr) {
+                        /* Read-only Block-AttnRes + L+1 post_attention_layernorm (does not mutate banks/prefix!) */
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(mc), dim3(256u), 0u, use_pdl,
+                            k_k31_attn_res_step_f32,
+                            static_cast<const float*>(d_res_prefix + static_cast<size_t>(m0) * H),
+                            static_cast<const float*>(nullptr),
+                            static_cast<float*>(nullptr),
+                            has_attn_res ? d_res_bank_f32 : static_cast<float*>(nullptr),
+                            static_cast<const float*>(L_next.d_mlp_res_cw),
+                            static_cast<const float*>(L_next.d_post_attn_norm),
+                            d_strata_l1_norm,
+                            mc, H, attn_res_max_banks, cur_nvb, 0u, rms_eps, rms_eps);
+                        e->cur_launches++;
+                        x_l1_in = d_strata_l1_norm;
+                    }
+                    k31_run_linear(e, L_next.moe_router, x_l1_in, d_strata_l1_logits, mc, true);
+                    if (d_strata_l1_ema != nullptr && d_strata_l1_pred_prev != nullptr &&
+                        next_sli < strata_l1_ema_seen.size()) {
+                        const uint32_t apply_ema = (strata_l1_ema_seen[next_sli] != 0u) ? 1u : 0u;
+                        k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
+                                       k_k31_strata_l1_add_ema_save_prev,
+                                       d_strata_l1_logits, d_strata_l1_pred_prev,
+                                       static_cast<const float*>(d_strata_l1_ema + static_cast<size_t>(next_sli) * moe_num_experts),
+                                       mc, moe_num_experts, kLaEmaScale, apply_ema);
+                        e->cur_launches++;
+                        strata_l1_pred_valid  = true;
+                        strata_l1_pred_target = next_sli;
+                    }
+                    k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
+                                   k_k31_moe_router_sigmoid_bias,
+                                   static_cast<const float*>(d_strata_l1_logits),
+                                   static_cast<const float*>(L_next.d_expert_bias),
+                                   d_strata_l1_ids, d_strata_l1_w,
+                                   mc, moe_num_experts, pred_k, moe_route_scale, 2u);
+                    e->cur_launches++;
+                    cudaMemcpyAsync(h_strata_l1_ids_pin, d_strata_l1_ids,
+                                    static_cast<size_t>(mc) * pred_k * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, e->stream);
+                }
+
+                /* Wave 31D Overlap: record event after router+D2H, then IMMEDIATELY enqueue Layer L's
+                 * moe_lat_down + shared_experts on GPU while CPU syncs only the router event and runs
+                 * Strata NVMe demand reads IN PARALLEL! */
+                if (m0 == 0u && overlap_lat_shared && ev_strata_router != nullptr) {
+                    cudaEventRecord(ev_strata_router, e->stream);
+                    if (has_lat) {
+                        k31_invalidate_fp8_x(e);
+                        k31_rt_linear(e, L.moe_lat_down, d_router_in, d_lat_in, M, true);
+                    }
+                    if (L.has_shared) {
+                        run_shared_experts_to_o(e, L, d_router_in, M, use_pdl);
+                    }
+                    cudaEventSynchronize(ev_strata_router);
+                } else {
+                    if (m0 == 0u && overlap_lat_shared) {
+                        if (has_lat) {
+                            k31_invalidate_fp8_x(e);
+                            k31_rt_linear(e, L.moe_lat_down, d_router_in, d_lat_in, M, true);
+                        }
+                        if (L.has_shared) {
+                            run_shared_experts_to_o(e, L, d_router_in, M, use_pdl);
+                        }
+                    }
+                    cudaStreamSynchronize(e->stream);
+                }
 
                 active_le.clear();
                 uint32_t fit_m = 0u;
@@ -5152,7 +5456,7 @@ struct Kimi31Runtime {
                 if (fit_m == 0u) return;
                 mc = fit_m;
 
-                if (M > 1u && strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
+                if (M > 16u && strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
                     uint32_t* lhist = strata_prefill_hist.data() + static_cast<size_t>(rm.strata_layer_idx) * strata_e_loc;
                     for (uint32_t s = 0u; s < mc * moe_top_k; ++s) {
                         const int32_t gid = h_strata_ids_pin[s];
@@ -5169,8 +5473,17 @@ struct Kimi31Runtime {
                     uint32_t l1_pred[32]{}, l2_pred[32]{};
                     uint32_t l1_cnt = 0u, l2_cnt = 0u;
                     if (is_last) {
-                        strata_fill_lookahead(rm.strata_layer_idx + 1u, active_le.data(), n_act, l1_pred, l1_cnt);
-                        strata_fill_lookahead(rm.strata_layer_idx + 2u, active_le.data(), n_act, l2_pred, l2_cnt);
+                        const uint32_t max_pred = std::min<uint32_t>(moe_top_k, 16u);
+                        if (can_router_l1) {
+                            strata_build_router_l1_lookahead(
+                                rm.strata_layer_idx + 1u, h_strata_l1_ids_pin,
+                                mc, pred_k, kLaMaxCold, l1_pred, l1_cnt);
+                            /* Suppress wasted ~1%-hit L+2 NVMe reads via resident-ID padding! */
+                            strata_fill_resident_pad(rm.strata_layer_idx + 2u, l2_pred, l2_cnt, max_pred);
+                        } else {
+                            strata_fill_resident_pad(rm.strata_layer_idx + 1u, l1_pred, l1_cnt, max_pred);
+                            strata_fill_resident_pad(rm.strata_layer_idx + 2u, l2_pred, l2_cnt, max_pred);
+                        }
                     }
                     const auto sres = strata_pool->resolve_layer_batch(
                         rm.strata_layer_idx, active_le.data(), n_act, 1u, e->stream,
@@ -5413,10 +5726,35 @@ struct Kimi31Runtime {
             if (!L.is_dsa) {
                 /* ---- KDA Block (69 layers) ---- */
                 e->prof_mark(be_engine::PB_QKV);
-                k31_rt_linear(e, L.kda_q_proj, e->d_norm, d_kda_q, M, true);
-                k31_rt_linear(e, L.kda_k_proj, e->d_norm, d_kda_k, M, true);
-                k31_rt_linear(e, L.kda_v_proj, e->d_norm, d_kda_v, M, true);
-                k31_rt_linear(e, L.kda_g_proj, e->d_norm, d_kda_g, M, true);
+                if (M == 1u &&
+                    L.kda_q_proj.kind == K31Linear::KIND_Q8 && L.kda_k_proj.kind == K31Linear::KIND_Q8 &&
+                    L.kda_v_proj.kind == K31Linear::KIND_Q8 && L.kda_g_proj.kind == K31Linear::KIND_Q8 &&
+                    L.kda_q_proj.N == dim_loc && L.kda_k_proj.N == dim_loc &&
+                    L.kda_v_proj.N == dim_loc && L.kda_g_proj.N == dim_loc &&
+                    L.kda_q_proj.K == H && L.kda_k_proj.K == H &&
+                    L.kda_v_proj.K == H && L.kda_g_proj.K == H &&
+                    (H & 15u) == 0u &&
+                    !L.kda_q_proj.d_bias && !L.kda_k_proj.d_bias &&
+                    !L.kda_v_proj.d_bias && !L.kda_g_proj.d_bias &&
+                    ((reinterpret_cast<uintptr_t>(L.kda_q_proj.d_q8_w) & 15ULL) == 0ULL) &&
+                    ((reinterpret_cast<uintptr_t>(L.kda_k_proj.d_q8_w) & 15ULL) == 0ULL) &&
+                    ((reinterpret_cast<uintptr_t>(L.kda_v_proj.d_q8_w) & 15ULL) == 0ULL) &&
+                    ((reinterpret_cast<uintptr_t>(L.kda_g_proj.d_q8_w) & 15ULL) == 0ULL) &&
+                    ((reinterpret_cast<uintptr_t>(e->d_norm)           & 15ULL) == 0ULL)) {
+                    k31_pdl_launch(e->stream, dim3((dim_loc + 3u) / 4u), dim3(128u), use_pdl,
+                                   k_k31_q8_gemv_qkvg_m1,
+                                   L.kda_q_proj.d_q8_w, L.kda_q_proj.d_q8_s, d_kda_q,
+                                   L.kda_k_proj.d_q8_w, L.kda_k_proj.d_q8_s, d_kda_k,
+                                   L.kda_v_proj.d_q8_w, L.kda_v_proj.d_q8_s, d_kda_v,
+                                   L.kda_g_proj.d_q8_w, L.kda_g_proj.d_q8_s, d_kda_g,
+                                   static_cast<const float*>(e->d_norm), dim_loc, H);
+                    e->cur_launches++;
+                } else {
+                    k31_rt_linear(e, L.kda_q_proj, e->d_norm, d_kda_q, M, true);
+                    k31_rt_linear(e, L.kda_k_proj, e->d_norm, d_kda_k, M, true);
+                    k31_rt_linear(e, L.kda_v_proj, e->d_norm, d_kda_v, M, true);
+                    k31_rt_linear(e, L.kda_g_proj, e->d_norm, d_kda_g, M, true);
+                }
                 k31_rt_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
                 if (L.kda_f_a_proj.valid()) {
                     k31_rt_linear(e, L.kda_f_a_proj, e->d_norm, d_kda_fa, M, true);
@@ -5658,14 +5996,21 @@ struct Kimi31Runtime {
                 const float* exp_in = e->d_norm;
                 float* exp_out      = has_lat ? d_lat_out : e->d_down;
                 const uint32_t exp_dim = has_lat ? moe_latent_dim : H;
+                const bool overlap_lat_shared =
+                    !graph_mode && (M <= 16u) &&
+                    (L.moe_kind == MOE_RAGGED) && L.ragged_moe.strata_offloaded &&
+                    strata_active && strata_pool;
 
                 if (has_lat) {
-                    k31_rt_linear(e, L.moe_lat_down, e->d_norm, d_lat_in, M, true);
+                    if (!overlap_lat_shared) {
+                        k31_rt_linear(e, L.moe_lat_down, e->d_norm, d_lat_in, M, true);
+                    }
                     exp_in = d_lat_in;
                 }
 
                 if (L.moe_kind == MOE_RAGGED) {
-                    run_ragged_jangt_moe(e, L, e->d_norm, exp_in, exp_out, M, graph_mode);
+                    run_ragged_jangt_moe(e, L, e->d_norm, exp_in, exp_out, M, graph_mode,
+                                         li, nvb, has_lat, overlap_lat_shared);
                 } else if (L.moe_kind == MOE_3D) {
                     if (L.moe_gate.kind == MOE3D_EXL3 || L.moe_up.kind == MOE3D_EXL3 || L.moe_down.kind == MOE3D_EXL3) {
                         if (M <= 16u) {
@@ -5775,36 +6120,9 @@ struct Kimi31Runtime {
 
                 /* Shared Experts (2x I=3072 -> I=6144, Q6/BeMatrix, SiTU) summed locally into e->d_down */
                 if (L.has_shared) {
-                    k31_invalidate_fp8_x(e);
-                    if (M <= 16u && L.shared_exl3_same_su && situ_beta == 1.0f && situ_linear_beta <= 0.0f &&
-                        L.shared_gate.kind == K31Linear::KIND_BE && L.shared_up.kind == K31Linear::KIND_BE &&
-                        L.shared_gate.be.kind == MAT_EXL3 && L.shared_up.be.kind == MAT_EXL3 &&
-                        L.shared_gate.be.bits == L.shared_up.be.bits &&
-                        L.shared_gate.be.exl3_variant == L.shared_up.be.exl3_variant &&
-                        L.shared_gate.be.exl3_n_pad == L.shared_up.be.exl3_n_pad &&
-                        e->d_xhad != nullptr) {
-                        bloodengine::spark::exl3::launch_exl3_fwht128_scale(
-                            e->d_norm, L.shared_gate.be.d_exl3_su, e->d_xhad, M, L.shared_gate.be.K,
-                            1.0f, true, e->stream, frontier_pdl_enabled(), L.shared_gate.be.K, L.shared_gate.be.K);
-                        bloodengine::spark::exl3::launch_exl3_fused_gu_swiglu(
-                            reinterpret_cast<const uint16_t*>(L.shared_gate.be.d_w), L.shared_gate.be.d_exl3_sv,
-                            reinterpret_cast<const uint16_t*>(L.shared_up.be.d_w),   L.shared_up.be.d_exl3_sv,
-                            e->d_xhad, e->d_act, M, L.shared_gate.be.exl3_n_pad, L.shared_gate.be.K,
-                            L.shared_gate.be.bits, L.shared_gate.be.exl3_variant,
-                            0u, 0.0f, e->stream, frontier_pdl_enabled(), L.shared_gate.be.N);
-                        e->cur_launches += 2u;
-                    } else {
-                        k31_rt_linear(e, L.shared_gate, e->d_norm, e->d_gate, M, true);
-                        k31_rt_linear(e, L.shared_up,   e->d_norm, e->d_up,   M, true);
-                        bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3((moe_sh_loc + 255u) / 256u, M), dim3(256u), 0u, use_pdl,
-                            k_k31_situ_glu,
-                            static_cast<const float*>(e->d_gate), static_cast<const float*>(e->d_up),
-                            e->d_act, M, moe_sh_loc, situ_beta, situ_linear_beta);
-                        e->cur_launches++;
+                    if (!overlap_lat_shared) {
+                        run_shared_experts_to_o(e, L, e->d_norm, M, use_pdl);
                     }
-                    k31_invalidate_fp8_x(e);
-                    k31_rt_linear(e, L.shared_down, e->d_act, e->d_o, M, true);
                     const size_t tot_h = static_cast<size_t>(M) * H;
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u, use_pdl,
@@ -6406,6 +6724,12 @@ struct Kimi31Runtime {
         df2_last_tap_M = 0u;
         step_snap_armed = step_snap_valid = step_snap_restored = false;
         if (df2_loaded) spec_ctrl.reset((df2_block_size > 1u) ? (df2_block_size - 1u) : 4u);
+        strata_l1_pred_valid = false;
+        if (!strata_l1_ema_seen.empty()) std::fill(strata_l1_ema_seen.begin(), strata_l1_ema_seen.end(), 0u);
+        if (d_strata_l1_ema && strata_num_layers > 0u && moe_num_experts > 0u) {
+            cudaMemsetAsync(d_strata_l1_ema, 0,
+                            static_cast<size_t>(strata_num_layers) * moe_num_experts * sizeof(float), e->stream);
+        }
     }
 
     /* -------- B=4..16 Continuous Batching (Ragged KV, WIDE_CSR MoE, Graph B-Buckets, Law-7 0-ULP)
@@ -6594,6 +6918,7 @@ struct Kimi31Runtime {
         weight_pool.free_all();
         exl3_pf_sc.free_gpu();
         cf(d_roce_rs_f32); cf(d_roce_ag_loc_bf16); cf(d_roce_ag_full_bf16);
+        roce_shard_cap = 0u;
         cf(d_exl3_moe_x); cf(d_exl3_moe_g); cf(d_exl3_moe_u); cf(d_exl3_moe_y);
         cf(d_exl3_moe_toks); cf(d_exl3_moe_wts);
         exl3_moe_x_cap = exl3_moe_g_cap = exl3_moe_u_cap = exl3_moe_y_cap = exl3_moe_tok_cap = 0u;
@@ -6619,6 +6944,12 @@ struct Kimi31Runtime {
         if (h_strata_ids_pin)   { cudaFreeHost(h_strata_ids_pin);  h_strata_ids_pin   = nullptr; strata_ids_pin_cap   = 0u; }
         if (h_strata_ptrs_pin)  { cudaFreeHost(h_strata_ptrs_pin); h_strata_ptrs_pin  = nullptr; strata_ptrs_pin_cap  = 0u; }
         if (d_strata_active_le) { cudaFree(d_strata_active_le);    d_strata_active_le = nullptr; strata_active_le_cap = 0u; }
+        cf(d_strata_l1_norm); cf(d_strata_l1_logits); cf(d_strata_l1_ids); cf(d_strata_l1_w);
+        cf(d_strata_l1_ema); cf(d_strata_l1_pred_prev);
+        if (h_strata_l1_ids_pin)  { cudaFreeHost(h_strata_l1_ids_pin);  h_strata_l1_ids_pin  = nullptr; }
+        if (ev_strata_router)     { cudaEventDestroy(ev_strata_router); ev_strata_router     = nullptr; }
+        strata_l1_ema_seen.clear();
+        strata_l1_pred_valid = false;
         strata_prefill_hist.clear();
         strata_active = false; strata_num_layers = 0u; strata_e_loc = 0u; strata_num_vram_slots = 0u;
         strata_prefill_dirty = false; strata_prefill_warmed_tot = 0ULL;

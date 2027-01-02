@@ -44,6 +44,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -370,6 +371,21 @@ static inline std::vector<std::string> be_metal_resolve_aot_dirs(const char *ove
         push_unique(exe_dir + "/metallib");
         push_unique(exe_dir + "/../metallib");
         push_unique(exe_dir + "/../share/bloodengine/metallib");
+    }
+    Dl_info dli;
+    if (::dladdr(reinterpret_cast<const void *>(&be_metal_resolve_aot_dirs), &dli) != 0 &&
+        dli.dli_fname && dli.dli_fname[0]) {
+        char resolved[PATH_MAX];
+        const char *p = ::realpath(dli.dli_fname, resolved) ? resolved : dli.dli_fname;
+        std::string s(p);
+        size_t slash = s.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string dylib_dir = s.substr(0, slash);
+            if (!dylib_dir.empty()) {
+                push_unique(dylib_dir);
+                push_unique(dylib_dir + "/metallib");
+            }
+        }
     }
     if (const char *be_home = std::getenv("BLOODENGINE_HOME"); be_home && be_home[0]) {
         push_unique(std::string(be_home) + "/metallib");

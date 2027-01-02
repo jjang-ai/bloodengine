@@ -62,6 +62,7 @@ pub struct DetailedModelConfig {
     pub is_nemochonk_bg4_v3: bool = false,
     pub has_jangtq2_expert_widths: bool = false,
     pub mtp_depth: u32 = 0u32,
+    pub model_id_hint: str = "",
 }
 
 priv fn j_checked_u32(c: std.json.Cursor, key: str, fallback: u32) -> u32 fails { FormatError } {
@@ -713,6 +714,7 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
         is_nemochonk_bg4_v3: is_nemochonk_bg4_v3,
         has_jangtq2_expert_widths: has_jangtq2_expert_widths,
         mtp_depth: mtp_depth,
+        model_id_hint: id_hint,
     }
 }
 

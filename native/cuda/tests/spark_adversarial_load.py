@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 from pathlib import Path
 import struct
 from struct import pack
@@ -296,6 +297,8 @@ template<class T> static cudaError_t nth_alloc(T** ptr, size_t bytes) {
 #undef cudaHostAlloc
 #undef cudaMemcpy
 #undef cudaMemset
+#undef cudaMemGetInfo
+#define cudaMemGetInfo(f,t) (*(f)=(7u<<20)+5u, *(t)=15u<<20, cudaSuccess)
 #define cudaMalloc nth_alloc
 #define cudaHostAlloc(p,n,f) nth_alloc(p,n)
 #define cudaMemcpy(a,b,n,k) ((a) ? (memcpy(a,b,n), cudaSuccess) : cudaErrorInvalidValue)
@@ -323,6 +326,7 @@ template<class T> static cudaError_t nth_alloc(T** ptr, size_t bytes) {
         # Every single one (weights, affine scales/biases, norms, KV caches, KV scales,
         # pinned host buffers, and every device scratch buffer) MUST fail cleanly with
         # BE_ERR_ALLOC_FAILED (rc == 2) and never return BE_OK (rc == 0) or crash!
+        numbers = set()
         for nth in range(1, total_allocs + 1):
             p = subprocess.run([tmp / "loader", tmp, "buffered"],
                                env=dict(os.environ, FAIL_NTH=str(nth)),
@@ -331,6 +335,13 @@ template<class T> static cudaError_t nth_alloc(T** ptr, size_t bytes) {
                 f"OOM at alloc #{nth}/{total_allocs} was not caught cleanly: "
                 f"rc={p.returncode}, stdout={p.stdout!r}, stderr={p.stderr!r}"
             )
+            if "scratch buffers" in p.stderr:
+                found = re.search(r"not enough memory for scratch buffers( in the computer's own memory)? \((\d+) MiB asked, "
+                                  r"7 of 15 MiB free on CUDA device 0: cudaErrorMemoryAllocation\)\n", p.stderr)
+                assert found, p.stderr
+                numbers.add((found[1] is not None, int(found[2])))
+        # Graphics memory and pinned memory are told apart, and a small size still counts as 1 MiB.
+        assert {own for own, _ in numbers} == {False, True} and min(asked for _, asked in numbers) >= 1, numbers
 
 
 def test_drafter_zero_fields():

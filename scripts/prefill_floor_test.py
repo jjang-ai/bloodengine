@@ -79,7 +79,8 @@ def main():
                     if not line.startswith("data:") or line == "data: [DONE]":
                         continue
                     data = json.loads(line[5:])
-                    if first is None and data.get("choices") and (data["choices"][0].get("delta") or {}).get("content"):
+                    delta = (data["choices"][0].get("delta") or {}) if data.get("choices") else {}
+                    if first is None and (delta.get("content") or delta.get("reasoning_content")):
                         first = time.monotonic() - began
                     usage = data.get("usage") or usage
             check(first is not None and usage, "the stream had no text or no usage")
@@ -91,6 +92,9 @@ def main():
         except Failed as e:
             failed = True
             print(f"FAIL  {e}")
+        except Exception as e:
+            failed = True
+            print(f"FAIL  {type(e).__name__}: {e}")
         except SystemExit:
             print(f"Interrupted. The server log is {log.name}")
             raise

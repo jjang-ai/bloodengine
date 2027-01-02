@@ -33,9 +33,10 @@ header block plus a median table.
   `--max-batch 1` so small machines don't exhaust memory); no manual server
   needed. Serve logs go to the system temp dir as
   `bloodengine-bench-serve.log` (`$TMPDIR` on macOS).
-- Each request has a unique nonce prefix, preventing reuse of the entire
-  prompt. Fixed chat-template tokens can still be cached; `cached_tok`
-  in JSON reports the median server-reported cached token count.
+- Each request starts with its own text (run, test and repetition), so no
+  request can reuse another one's prompt, also not across sizes. Fixed
+  chat-template tokens can still be cached; `cached_tok` in JSON reports the
+  median server-reported cached token count.
 - `ttft_s` measures time until the client receives its first content or
   reasoning SSE delta, not necessarily engine prefill. `wall_s` measures
   request start through the completed SSE turn; `completion_e2e_tps` is
@@ -68,8 +69,8 @@ header block plus a median table.
 - Decode tok/s is throttle-sensitive on laptops: let the machine cool
   (~10 min idle) before a run, and avoid benchmarking right after another
   GPU-heavy task. Interleaved A/B probes beat single cold runs.
-- Serve is launched with the repo root as working directory so the native
-  engine library is found; for non-standard installs pass e.g.
+- The engine library is found next to the program, also in the repo's build
+  folders; for a program built somewhere else pass e.g.
   `--serve-args "--engine-lib /path/to/libbloodengine_metal.dylib"`.
 - Python 3.9+, standard library only. Host-only regression tests:
   `python3 -m unittest discover -s scripts -p test_benchmark.py`.

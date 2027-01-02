@@ -393,7 +393,7 @@ static inline bool l33_is_affine8_g64(const BeMatrix& m) {
 }
 
 static inline void l33_add_affine8_proj(
-    bloodengine::spark::ling33::L33Affine8MultiParams& mp, const BeMatrix& m, float* y)
+    bloodengine::spark::ling33::L33Affine8MultiParams& mp, const BeMatrix& m, float* y, uint32_t accum_y = 0u)
 {
     auto& d = mp.p[mp.num_proj++];
     d.w        = reinterpret_cast<const uint32_t*>(m.d_w);
@@ -402,6 +402,7 @@ static inline void l33_add_affine8_proj(
     d.y        = y;
     d.N        = m.N;
     d.row_base = mp.total_N;
+    d.accum_y  = accum_y;
     mp.total_N += m.N;
 }
 
@@ -457,7 +458,7 @@ static inline bool l33_is_affine_any_nobias(const BeMatrix& m) {
 }
 
 static inline void l33_add_kda6_aff8_proj(
-    bloodengine::spark::ling33::L33Kda6Affine8Bf16Params& mp, const BeMatrix& m, float* y)
+    bloodengine::spark::ling33::L33Kda6Affine8Bf16Params& mp, const BeMatrix& m, float* y, uint32_t accum_y = 0u)
 {
     auto& d = mp.a[mp.num_affine++];
     d.w        = reinterpret_cast<const uint32_t*>(m.d_w);
@@ -466,8 +467,43 @@ static inline void l33_add_kda6_aff8_proj(
     d.y        = y;
     d.N        = m.N;
     d.row_base = mp.affine_total_N;
+    d.accum_y  = accum_y;
     mp.affine_total_N += m.N;
     mp.total_N        += m.N;
+}
+
+/* Prune all-sentinel (-1) JANGT outlier tables at load time (recovers ~1.5 GiB VRAM on Ling-3.3 JANGT1.5
+ * AND eliminates 8x redundant per-slot H128 rotations + outlier branch checks across 59/68 GU & 68/68 Down!). */
+static inline bool l33_prune_dead_jangt_ocol(
+    bloodengine::spark::moe3d::Moe3DProj& p,
+    uint64_t& tot_bytes,
+    bloodengine::spark::moe3d::Moe3DProj* shared_peer = nullptr)
+{
+    using namespace bloodengine::spark::moe3d;
+    if (p.kind != MOE3D_JANGT || p.O == 0u || p.d_ocol == nullptr) return false;
+    const size_t n_oc = static_cast<size_t>(p.E) * p.O;
+    std::vector<int32_t> hoc(n_oc);
+    if (cudaMemcpy(hoc.data(), p.d_ocol, n_oc * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (int32_t idx : hoc) {
+        if (idx >= 0 && static_cast<uint32_t>(idx) < p.K) return false;
+    }
+    const uint64_t oc_b = static_cast<uint64_t>(n_oc) * sizeof(int32_t);
+    const uint64_t wo_b = static_cast<uint64_t>(p.E) * p.eff_stride_n() * p.O * sizeof(uint16_t);
+    cudaFree(const_cast<int32_t*>(p.d_ocol));
+    p.d_ocol = nullptr;
+    if (p.d_b != nullptr) {
+        cudaFree(const_cast<void*>(p.d_b));
+        p.d_b = nullptr;
+    }
+    p.O = 0u;
+    const uint64_t freed = oc_b + wo_b;
+    tot_bytes = (tot_bytes >= freed) ? (tot_bytes - freed) : 0ULL;
+    if (shared_peer != nullptr) {
+        shared_peer->d_ocol = nullptr;
+        shared_peer->d_b    = nullptr;
+        shared_peer->O      = 0u;
+    }
+    return true;
 }
 
 template <typename ParamsT>
@@ -2416,6 +2452,29 @@ struct Ling33Runtime {
     /* MoE 3D scratch */
     bloodengine::spark::moe3d::Moe3DScratch moe_sc{};
     size_t moe_cap_rg = 0u, moe_cap_ru = 0u, moe_cap_act = 0u, moe_cap_ar = 0u, moe_cap_ut = 0u, moe_cap_ids = 0u;
+    float* d_pf_mu_g = nullptr;
+    float* d_pf_mu_u = nullptr;
+    float* d_pf_mu_d = nullptr;
+    size_t cap_pf_mu = 0u;
+
+    bool ensure_pf_mu(size_t n_mk) {
+        if (n_mk <= cap_pf_mu && d_pf_mu_g != nullptr && d_pf_mu_u != nullptr && d_pf_mu_d != nullptr) return true;
+        if (d_pf_mu_g) { cudaFree(d_pf_mu_g); d_pf_mu_g = nullptr; }
+        if (d_pf_mu_u) { cudaFree(d_pf_mu_u); d_pf_mu_u = nullptr; }
+        if (d_pf_mu_d) { cudaFree(d_pf_mu_d); d_pf_mu_d = nullptr; }
+        cap_pf_mu = 0u;
+        const size_t cap = std::max<size_t>(n_mk, 1024ULL);
+        if (cudaMalloc(&d_pf_mu_g, cap * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_pf_mu_u, cap * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_pf_mu_d, cap * sizeof(float)) != cudaSuccess) {
+            if (d_pf_mu_g) { cudaFree(d_pf_mu_g); d_pf_mu_g = nullptr; }
+            if (d_pf_mu_u) { cudaFree(d_pf_mu_u); d_pf_mu_u = nullptr; }
+            if (d_pf_mu_d) { cudaFree(d_pf_mu_d); d_pf_mu_d = nullptr; }
+            return false;
+        }
+        cap_pf_mu = cap;
+        return true;
+    }
 
     /* Opt-In Live Strata NVMe Expert Offloading (`BE_EXPERT_OFFLOAD=ssd`, `0 B` UMA RAM tier!) */
     bool     strata_enabled       = false;
@@ -2566,9 +2625,11 @@ struct Ling33Runtime {
         uint32_t cur_depth = 5u;
         uint32_t consec_zero = 0u;
 
-        /* Cost-model state (calibrated from live step timings + 512E coupon-collector prior) */
+        /* Cost-model state (calibrated from live step timings + actual active MoE byte fraction prior) */
         uint32_t num_experts = 512u;
         uint32_t top_k       = 8u;
+        double   f_moe_prior = 0.12;
+        bool     has_real_ar = false;
         double   ema_ar_ms   = 0.0;
         double   ema_draft_ms_per_blk = 0.0;
         double   ema_verify_ms[kMaxLadder + 2u]{}; /* indexed by W = K + 1 (2..16) */
@@ -2581,11 +2642,15 @@ struct Ling33Runtime {
             num_experts = (n_exp > 0u) ? n_exp : 512u;
             top_k       = (tk > 0u) ? tk : 8u;
         }
+        void set_moe_prior(double f) noexcept {
+            if (std::isfinite(f)) f_moe_prior = std::clamp(f, 0.03, 0.85);
+        }
         void reset(uint32_t seed_k) {
             for (uint32_t i = 0u; i < kMaxLadder; ++i) { pos_acc[i] = 0.0; pos_obs[i] = 0.0; }
             for (uint32_t i = 0u; i <= kMaxLadder + 1u; ++i) ema_verify_ms[i] = 0.0;
             cur_depth   = std::clamp<uint32_t>(seed_k, 1u, kMaxLadder);
             consec_zero = 0u;
+            has_real_ar = false;
             ema_ar_ms   = 0.0;
             ema_draft_ms_per_blk = 0.0;
             obs_steps   = 0u;
@@ -2605,14 +2670,14 @@ struct Ling33Runtime {
         double expected_accepted(uint32_t K) const noexcept {
             double e_acc   = 0.0;
             double surv    = 1.0;
-            double last_pj = 0.55;
+            double last_pj = 0.60;
             for (uint32_t j = 0u; j < K && j < kMaxLadder; ++j) {
                 double pj = 0.0;
-                if (pos_obs[j] > 0.25) {
-                    pj = (pos_acc[j] + 0.15) / (pos_obs[j] + 0.25);
+                if (pos_obs[j] > 0.50) {
+                    pj = (pos_acc[j] + 0.90) / (pos_obs[j] + 1.50);
                     last_pj = pj;
                 } else {
-                    pj = std::max(0.15, last_pj * 0.96);
+                    pj = std::max(0.20, last_pj * 0.96);
                     last_pj = pj;
                 }
                 surv  *= std::clamp(pj, 0.0, 1.0);
@@ -2628,8 +2693,8 @@ struct Ling33Runtime {
             if (W <= kMaxLadder + 1u && ema_verify_ms[W] > 0.0) {
                 return d_ms + ema_verify_ms[W];
             }
-            double f_moe = 0.55;
-            if (ema_ar_ms > 0.0) {
+            double f_moe = f_moe_prior;
+            if (ema_ar_ms > 0.0 && has_real_ar) {
                 for (uint32_t w = kMaxLadder + 1u; w >= 2u; --w) {
                     if (ema_verify_ms[w] > 0.0) {
                         const double r = unique_expert_ratio(w);
@@ -2646,7 +2711,8 @@ struct Ling33Runtime {
 
         void observe_ar_ms(double ar_ms) noexcept {
             if (ar_ms > 0.05 && ar_ms < 5000.0) {
-                ema_ar_ms = (ema_ar_ms > 0.0) ? (0.80 * ema_ar_ms + 0.20 * ar_ms) : ar_ms;
+                ema_ar_ms = has_real_ar ? (0.80 * ema_ar_ms + 0.20 * ar_ms) : ar_ms;
+                has_real_ar = true;
             }
         }
 
@@ -2660,7 +2726,7 @@ struct Ling33Runtime {
             if (verify_ms > 0.05 && verify_ms < 5000.0 && W <= kMaxLadder + 1u) {
                 ema_verify_ms[W] = (ema_verify_ms[W] > 0.0) ? (0.75 * ema_verify_ms[W] + 0.25 * verify_ms) : verify_ms;
                 if (ema_ar_ms <= 0.0) {
-                    const double ratio = (1.0 - 0.55) + 0.55 * unique_expert_ratio(W);
+                    const double ratio = (1.0 - f_moe_prior) + f_moe_prior * unique_expert_ratio(W);
                     ema_ar_ms = verify_ms / std::max(1.0, ratio);
                 }
             }
@@ -2674,7 +2740,7 @@ struct Ling33Runtime {
                 --park_rem;
                 return 0u;
             }
-            if (cost_gate_on && obs_steps >= 2u && ema_ar_ms > 0.0) {
+            if (cost_gate_on && obs_steps >= 3u && ema_ar_ms > 0.0) {
                 uint32_t best_k = 0u;
                 double best_ms_per_tok = 0.98 * ema_ar_ms;
                 for (uint32_t k = 1u; k <= lim; ++k) {
@@ -2693,13 +2759,16 @@ struct Ling33Runtime {
         void observe(uint32_t K, uint32_t accepted) {
             constexpr double kDecay = 0.90;
             ++obs_steps;
+            for (uint32_t j = 0u; j < kMaxLadder; ++j) {
+                pos_acc[j] *= kDecay;
+                pos_obs[j] *= kDecay;
+            }
             for (uint32_t j = 0u; j < K && j < kMaxLadder; ++j) {
                 if (j < accepted) {
-                    pos_acc[j] = pos_acc[j] * kDecay + 1.0;
-                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                    pos_acc[j] += 1.0;
+                    pos_obs[j] += 1.0;
                 } else if (j == accepted) {
-                    pos_acc[j] = pos_acc[j] * kDecay;
-                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                    pos_obs[j] += 1.0;
                     break;
                 }
             }
@@ -2716,7 +2785,7 @@ struct Ling33Runtime {
                     cur_depth = std::max<uint32_t>(2u, accepted + 2u);
                 }
             }
-            if (cost_gate_on && obs_steps >= 2u && ema_ar_ms > 0.0) {
+            if (cost_gate_on && obs_steps >= 3u && ema_ar_ms > 0.0) {
                 bool any_win = false;
                 for (uint32_t k = 1u; k <= kMaxLadder; ++k) {
                     if (predict_step_ms(k) / (1.0 + expected_accepted(k)) < 0.98 * ema_ar_ms) {
@@ -3430,7 +3499,8 @@ struct Ling33Runtime {
         bloodengine::spark::moe3d::Moe3DRouteKind route_kind,
         uint32_t n_group, uint32_t topk_group, float route_scale,
         bloodengine::spark::moe3d::Moe3DActKind act_kind, float clamp_limit,
-        uint32_t ep_start, uint32_t ep_end)
+        uint32_t ep_start, uint32_t ep_end,
+        bool pre_routed_logits = false)
     {
         using namespace bloodengine::spark::moe3d;
         using namespace bloodengine::spark::ling33;
@@ -3501,9 +3571,11 @@ struct Ling33Runtime {
                   (gate.K & 7u) == 0u && (down.K & 7u) == 0u) ||
                  (all_nvfp4 && (gate.K & 31u) == 0u && (down.K & 31u) == 0u)))
             {
-                const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
-                if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
-                run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
+                if (!pre_routed_logits) {
+                    const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
+                    if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
+                    run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
+                }
 
                 const bool need_rot = all_jangt;
                 frontier_ensure_moe3d_scratch(
@@ -3539,36 +3611,63 @@ struct Ling33Runtime {
                     const L33MoeJangtProj jg = pack_jangt(gate);
                     const L33MoeJangtProj ju = pack_jangt(up);
                     const L33MoeJangtProj jd = pack_jangt(down);
-                    bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3((gate.K + 127u) >> 7u, n_mk), dim3(32u), 0u, pdl_on,
-                        k_moe3d_jangt_rot128_batch,
-                        d_x_in, gate.d_su, gate.d_cs, gate.d_ocol, sc.d_top_ids, sc.d_x_rot_g,
-                        M, top_k, gate.K, gate.O, ep_start, eff_ep_end, 0u);
-                    e->cur_launches++;
-                    const bool same_rot = (up.d_su == gate.d_su && up.d_cs == gate.d_cs &&
-                                           up.d_ocol == gate.d_ocol && up.O == gate.O);
-                    const float* x_rot_u = sc.d_x_rot_g;
-                    if (!same_rot) {
+                    const bool g_per_slot = (gate.d_cs != nullptr) || (gate.d_ocol != nullptr && gate.O > 0u);
+                    const bool u_per_slot = (up.d_cs   != nullptr) || (up.d_ocol   != nullptr && up.O   > 0u);
+                    const bool same_rot   = (up.d_su == gate.d_su && up.d_cs == gate.d_cs &&
+                                             up.d_ocol == gate.d_ocol && up.O == gate.O);
+                    const float* x_rot_u  = same_rot ? sc.d_x_rot_g : sc.d_x_rot_u;
+                    if (!g_per_slot && !u_per_slot) {
                         bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3((up.K + 127u) >> 7u, n_mk), dim3(32u), 0u, pdl_on,
-                            k_moe3d_jangt_rot128_batch,
-                            d_x_in, up.d_su, up.d_cs, up.d_ocol, sc.d_top_ids, sc.d_x_rot_u,
-                            M, top_k, up.K, up.O, ep_start, eff_ep_end, 0u);
+                            e->stream, dim3((gate.K + 127u) >> 7u, M), dim3(32u), 0u, pdl_on,
+                            k_l33_jangt_rot128_gu_pdl,
+                            d_x_in, gate.d_su, same_rot ? static_cast<const float*>(nullptr) : up.d_su,
+                            sc.d_x_rot_g, same_rot ? static_cast<float*>(nullptr) : sc.d_x_rot_u,
+                            M, gate.K);
                         e->cur_launches++;
-                        x_rot_u = sc.d_x_rot_u;
+                    } else {
+                        if (!g_per_slot) {
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3((gate.K + 127u) >> 7u, M), dim3(32u), 0u, pdl_on,
+                                k_l33_jangt_rot128_gu_pdl,
+                                d_x_in, gate.d_su, static_cast<const float*>(nullptr),
+                                sc.d_x_rot_g, static_cast<float*>(nullptr), M, gate.K);
+                        } else {
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3((gate.K + 127u) >> 7u, n_mk), dim3(32u), 0u, pdl_on,
+                                k_moe3d_jangt_rot128_batch,
+                                d_x_in, gate.d_su, gate.d_cs, gate.d_ocol, sc.d_top_ids, sc.d_x_rot_g,
+                                M, top_k, gate.K, gate.O, ep_start, eff_ep_end, 0u);
+                        }
+                        e->cur_launches++;
+                        if (!same_rot) {
+                            if (!u_per_slot) {
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3((up.K + 127u) >> 7u, M), dim3(32u), 0u, pdl_on,
+                                    k_l33_jangt_rot128_gu_pdl,
+                                    d_x_in, up.d_su, static_cast<const float*>(nullptr),
+                                    sc.d_x_rot_u, static_cast<float*>(nullptr), M, up.K);
+                            } else {
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3((up.K + 127u) >> 7u, n_mk), dim3(32u), 0u, pdl_on,
+                                    k_moe3d_jangt_rot128_batch,
+                                    d_x_in, up.d_su, up.d_cs, up.d_ocol, sc.d_top_ids, sc.d_x_rot_u,
+                                    M, top_k, up.K, up.O, ep_start, eff_ep_end, 0u);
+                            }
+                            e->cur_launches++;
+                        }
                     }
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3((gate.N + 31u) >> 5u, y_grid), dim3(128u), 0u, pdl_on,
                         k_l33_moe_gu_jangt_ldg128_pdl,
                         jg, ju, uniq_p, nu_p, sc.d_top_ids, d_x_in, sc.d_x_rot_g, x_rot_u, sc.d_act,
-                        top_k, sw_lim, ep_start, eff_ep_end);
+                        top_k, sw_lim, ep_start, eff_ep_end, g_per_slot ? 1u : 0u, u_per_slot ? 1u : 0u);
                     bloodengine::cuda_math::be_launch_pdl(
                         e->stream, dim3((down.K + 127u) >> 7u, n_mk), dim3(32u), 0u, pdl_on,
                         k_moe3d_jangt_rot128_batch,
                         sc.d_act, down.d_su, down.d_cs, down.d_ocol, sc.d_top_ids, sc.d_act_rot,
                         M, top_k, down.K, down.O, ep_start, eff_ep_end, 1u);
                     bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3((down.N + 31u) >> 5u, dn_y), dim3(128u), 0u, pdl_on,
+                        e->stream, dim3((down.N + 63u) >> 6u, dn_y), dim3(128u), 0u, pdl_on,
                         k_l33_moe_down_jangt_ldg128_pdl,
                         jd, uniq_p, nu_p, sc.d_top_ids, sc.d_top_w, sc.d_act, sc.d_act_rot, dn_dst,
                         top_k, ep_start, eff_ep_end);
@@ -3601,36 +3700,70 @@ struct Ling33Runtime {
                 }
             }
 
-            /* Path 2: Ling-3.3 Adaptive BM=16 / BM=64 Grouped TC Prefill (M >= 17, JANGT & NVFP4, 0 syncs/allocs!) */
+            /* Path 2: Ling-3.3 Adaptive BM=16 / BM=64 Grouped TC Prefill with N-Strip Down Streaming
+             * (M >= 17 including M=4096/4097/8192+, Native FP16 JANGT & NVFP4, <=256 MiB down slab, 0 syncs/atomics!) */
             if (bm16_pf_on && act_ok && M >= 17u && E_loc > 0u && E_loc <= 1024u && !sc.pf_mixed_jangt &&
-                ((all_jangt && gate.jp.b2 <= 6u && up.jp.b2 <= 6u && down.jp.b2 <= 6u) ||
+                ((all_jangt && gate.jp.b2 <= 6u && up.jp.b2 <= 6u && down.jp.b2 <= 6u &&
+                  gate.K <= 4096u && (gate.K & 127u) == 0u && down.K <= 4096u && (down.K & 127u) == 0u) ||
                  (all_nvfp4 && (gate.K & 31u) == 0u && (down.K & 31u) == 0u)))
             {
-                const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
-                if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
-                run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
+                if (!pre_routed_logits) {
+                    const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
+                    if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
+                    run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
+                }
 
-                const uint32_t n_mk = M * top_k;
-                if (!frontier_ensure_moe3d_top_ids(sc, cap_ids, n_mk)) return;
                 const bool xg_per_slot = all_jangt && (gate.d_cs != nullptr || (gate.d_ocol != nullptr && gate.O > 0u));
                 const bool xu_per_slot = all_jangt && (up.d_cs   != nullptr || (up.d_ocol   != nullptr && up.O   > 0u));
                 const bool same_rot    = (!all_jangt) || (up.d_su == gate.d_su && up.d_cs == gate.d_cs &&
                                                           up.d_ocol == gate.d_ocol && up.O == gate.O);
-                /* Ensure d_pf_counters always has 4 u32s ([0]=n_big, [1]=total_loc, [2]=n_sml) before moe3d_ensure_prefill_scratch! */
+                const bool same_jp     = (!all_jangt) || (gate.jp.inv_sd0 == up.jp.inv_sd0 && gate.jp.inv_sd1 == up.jp.inv_sd1 &&
+                                                          gate.jp.mu0 == up.jp.mu0 && gate.jp.mu1 == up.jp.mu1);
+                const bool same_x_gu   = same_rot && same_jp;
                 if (!sc.d_pf_counters) {
                     cudaMalloc(&sc.d_pf_counters, 4u * sizeof(uint32_t));
                 }
-                moe3d_ensure_prefill_scratch(sc, M, E_loc, top_k, gate.K, gate.N,
-                                             xg_per_slot, !same_rot, xu_per_slot, all_jangt, false, down.N);
-                if (sc.d_pf_down_f32 != nullptr && sc.cap_pf_down >= static_cast<size_t>(n_mk) * down.N &&
-                    sc.d_pf_pair_to_slot != nullptr)
-                {
+
+                auto run_pf_chunk = [&](uint32_t m_off, uint32_t mc) -> bool {
+                    const uint32_t n_mk = mc * top_k;
+                    if (!frontier_ensure_moe3d_top_ids(sc, cap_ids, n_mk)) return false;
+                    if (all_jangt && !ensure_pf_mu(n_mk)) return false;
+
+                    constexpr size_t kMaxDownFloats = 64ULL * 1024ULL * 1024ULL; /* 256 MiB */
+                    const size_t max_down_elems = all_jangt ? (kMaxDownFloats * 2ULL) : kMaxDownFloats;
+                    uint32_t down_n_strip = down.N;
+                    if (static_cast<size_t>(n_mk) * down_n_strip > max_down_elems) {
+                        const size_t raw_s = max_down_elems / static_cast<size_t>(n_mk);
+                        down_n_strip = (raw_s >= 128ULL) ? static_cast<uint32_t>(raw_s & ~127ULL)
+                                                         : static_cast<uint32_t>(std::max<size_t>(1ULL, raw_s));
+                        if (down_n_strip > down.N) down_n_strip = down.N;
+                    }
+                    auto alloc_n_f32 = [&](uint32_t ns) -> uint32_t {
+                        return all_jangt ? ((ns + 1u) >> 1u) : ns;
+                    };
+                    moe3d_ensure_prefill_scratch(sc, mc, E_loc, top_k, gate.K, gate.N,
+                                                 xg_per_slot, !same_x_gu, xu_per_slot, all_jangt, false, alloc_n_f32(down_n_strip));
+                    while ((sc.d_pf_down_f32 == nullptr || sc.cap_pf_down < static_cast<size_t>(n_mk) * alloc_n_f32(down_n_strip)) &&
+                           down_n_strip > 128u) {
+                        down_n_strip = std::max<uint32_t>(128u, (down_n_strip >> 1u) & ~127u);
+                        moe3d_ensure_prefill_scratch(sc, mc, E_loc, top_k, gate.K, gate.N,
+                                                     xg_per_slot, !same_x_gu, xu_per_slot, all_jangt, false, alloc_n_f32(down_n_strip));
+                    }
+                    if (sc.d_pf_down_f32 == nullptr || sc.cap_pf_down < static_cast<size_t>(n_mk) * alloc_n_f32(down_n_strip) ||
+                        sc.d_pf_pair_to_slot == nullptr) {
+                        return false;
+                    }
+
+                    const float* lg_chunk = e->d_moe_grp_logits + static_cast<size_t>(m_off) * E_global;
+                    const float* x_chunk  = d_x_in  + static_cast<size_t>(m_off) * gate.K;
+                    float*       y_chunk  = d_y_out + static_cast<size_t>(m_off) * down.N;
+
                     /* Launch 1: Batched Exact FP32 Router */
                     bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3(M), dim3(256u), 0u, pdl_on,
+                        e->stream, dim3(mc), dim3(256u), 0u, pdl_on,
                         k_moe3d_route_batch,
-                        e->d_moe_grp_logits, d_router_bias, sc.d_top_ids, sc.d_top_w,
-                        M, E_global, top_k, static_cast<uint32_t>(route_kind),
+                        lg_chunk, d_router_bias, sc.d_top_ids, sc.d_top_w,
+                        mc, E_global, top_k, static_cast<uint32_t>(route_kind),
                         n_group, topk_group, route_scale);
                     /* Launch 2: Adaptive BM=16 (1..16 tok experts) + BM=64 (17..64 tok experts) Tile Builder */
                     L33MoeTileDesc* tiles_p = reinterpret_cast<L33MoeTileDesc*>(sc.d_pf_tiles);
@@ -3640,46 +3773,71 @@ struct Ling33Runtime {
                         sc.d_top_ids, sc.d_top_w,
                         sc.d_pf_slot_tok, sc.d_pf_slot_wt, sc.d_pf_slot_le,
                         tiles_p, sc.d_pf_counters, sc.d_pf_pair_to_slot,
-                        M, top_k, E_loc, ep_start, eff_ep_end);
-                    /* Launch 3: Fused Gather + H128/BF16 Prep */
-                    const uint32_t nr_g = xg_per_slot ? n_mk : M;
-                    bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3((nr_g + 3u) >> 2u), dim3(128u), 0u, pdl_on,
-                        k_moe3d_gather_all_bf16,
-                        d_x_in, sc.d_pf_slot_tok, sc.d_pf_slot_le, sc.d_pf_counters,
-                        gate.d_su, gate.d_cs, gate.d_ocol, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g,
-                        M, gate.K, gate.O, static_cast<uint32_t>(gate.kind), xg_per_slot ? 1u : 0u);
-                    const __nv_bfloat16* d_xu_bf = sc.d_pf_x_bf16_g;
-                    const float*         d_xu_sc = sc.d_pf_x_scale_g;
-                    e->cur_launches += 3u;
-                    if (!same_rot) {
-                        const uint32_t nr_u = xu_per_slot ? n_mk : M;
-                        bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3((nr_u + 3u) >> 2u), dim3(128u), 0u, pdl_on,
-                            k_moe3d_gather_all_bf16,
-                            d_x_in, sc.d_pf_slot_tok, sc.d_pf_slot_le, sc.d_pf_counters,
-                            up.d_su, up.d_cs, up.d_ocol, sc.d_pf_x_bf16_u, sc.d_pf_x_scale_u,
-                            M, up.K, up.O, static_cast<uint32_t>(up.kind), xu_per_slot ? 1u : 0u);
-                        d_xu_bf = sc.d_pf_x_bf16_u;
-                        d_xu_sc = sc.d_pf_x_scale_u;
-                        e->cur_launches++;
-                    }
+                        mc, top_k, E_loc, ep_start, eff_ep_end);
+                    e->cur_launches += 2u;
 
                     const uint32_t max_sml = (E_loc < n_mk) ? E_loc : n_mk;
                     const uint32_t max_big = n_mk / 17u;
                     const uint32_t gu_nx   = (gate.N + 63u) >> 6u;
-                    const uint32_t dn_nx   = (down.N + 127u) >> 7u;
 
                     if (all_jangt) {
                         const L33MoeJangtProj jg = pack_jangt(gate);
                         const L33MoeJangtProj ju = pack_jangt(up);
                         const L33MoeJangtProj jd = pack_jangt(down);
-                        /* Launch 4: BM=16 (4 CTAs/SM) + optional BM=64 Grouped TC Gate+Up+ClampedSwiGLU */
-                        if (same_rot) {
+                        uint16_t* const d_xg_fp16 = reinterpret_cast<uint16_t*>(sc.d_pf_x_bf16_g);
+                        uint16_t* const d_xu_fp16 = same_x_gu ? d_xg_fp16 : reinterpret_cast<uint16_t*>(sc.d_pf_x_bf16_u);
+                        const float* const d_xu_sc = same_x_gu ? sc.d_pf_x_scale_g : sc.d_pf_x_scale_u;
+                        const float* const d_xu_mu = same_x_gu ? d_pf_mu_g : d_pf_mu_u;
+
+                        /* Launch 3: Fused Gather + H128 + Pre-Scaled Native FP16 + Exact Mu Bias (1 launch for dual GU!) */
+                        if (!xg_per_slot && !xu_per_slot) {
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(mc), dim3(128u), 0u, pdl_on,
+                                k_l33_moe_pf_gather_jangt_fp16_pdl,
+                                x_chunk, static_cast<const int32_t*>(nullptr), static_cast<const uint16_t*>(nullptr),
+                                static_cast<const uint32_t*>(nullptr),
+                                gate.d_su, static_cast<const float*>(nullptr), static_cast<const int32_t*>(nullptr),
+                                jg.jp, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                up.d_su, ju.jp,
+                                same_x_gu ? static_cast<uint16_t*>(nullptr) : d_xu_fp16,
+                                same_x_gu ? static_cast<float*>(nullptr)    : sc.d_pf_x_scale_u,
+                                same_x_gu ? static_cast<float*>(nullptr)    : d_pf_mu_u,
+                                mc, gate.K, 0u, 0u);
+                            e->cur_launches++;
+                        } else {
+                            const uint32_t nr_g = xg_per_slot ? n_mk : mc;
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(nr_g), dim3(128u), 0u, pdl_on,
+                                k_l33_moe_pf_gather_jangt_fp16_pdl,
+                                x_chunk, sc.d_pf_slot_tok, sc.d_pf_slot_le, sc.d_pf_counters,
+                                gate.d_su, gate.d_cs, gate.d_ocol,
+                                jg.jp, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                static_cast<const float*>(nullptr), ju.jp,
+                                static_cast<uint16_t*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
+                                mc, gate.K, gate.O, xg_per_slot ? 1u : 0u);
+                            e->cur_launches++;
+                            if (!same_x_gu) {
+                                const uint32_t nr_u = xu_per_slot ? n_mk : mc;
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(nr_u), dim3(128u), 0u, pdl_on,
+                                    k_l33_moe_pf_gather_jangt_fp16_pdl,
+                                    x_chunk, sc.d_pf_slot_tok, sc.d_pf_slot_le, sc.d_pf_counters,
+                                    up.d_su, up.d_cs, up.d_ocol,
+                                    ju.jp, d_xu_fp16, sc.d_pf_x_scale_u, d_pf_mu_u,
+                                    static_cast<const float*>(nullptr), ju.jp,
+                                    static_cast<uint16_t*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
+                                    mc, up.K, up.O, xu_per_slot ? 1u : 0u);
+                                e->cur_launches++;
+                            }
+                        }
+
+                        /* Launch 4: BM=16 (4 CTAs/SM) + optional BM=64 Native FP16 Grouped TC Gate+Up+ClampedSwiGLU */
+                        if (same_x_gu) {
                             bloodengine::cuda_math::be_launch_pdl(
                                 e->stream, dim3(gu_nx, max_sml), dim3(128u), 0u, pdl_on,
                                 k_l33_moe_pf_gu_jangt_bm16_pdl<true>,
-                                jg, ju, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g, d_xu_bf, d_xu_sc, d_x_in,
+                                jg, ju, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                d_xu_fp16, d_xu_sc, d_xu_mu, x_chunk,
                                 sc.d_pf_slot_tok, tiles_p, sc.d_pf_counters, sc.d_pf_act_bf16,
                                 sw_lim, xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                             e->cur_launches++;
@@ -3687,7 +3845,8 @@ struct Ling33Runtime {
                                 bloodengine::cuda_math::be_launch_pdl(
                                     e->stream, dim3(gu_nx, max_big), dim3(256u), 0u, pdl_on,
                                     k_l33_moe_pf_gu_jangt_bm64_pdl<true>,
-                                    jg, ju, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g, d_xu_bf, d_xu_sc, d_x_in,
+                                    jg, ju, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                    d_xu_fp16, d_xu_sc, d_xu_mu, x_chunk,
                                     sc.d_pf_slot_tok, tiles_p, sc.d_pf_counters, sc.d_pf_act_bf16,
                                     sw_lim, xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                                 e->cur_launches++;
@@ -3696,7 +3855,8 @@ struct Ling33Runtime {
                             bloodengine::cuda_math::be_launch_pdl(
                                 e->stream, dim3(gu_nx, max_sml), dim3(128u), 0u, pdl_on,
                                 k_l33_moe_pf_gu_jangt_bm16_pdl<false>,
-                                jg, ju, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g, d_xu_bf, d_xu_sc, d_x_in,
+                                jg, ju, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                d_xu_fp16, d_xu_sc, d_xu_mu, x_chunk,
                                 sc.d_pf_slot_tok, tiles_p, sc.d_pf_counters, sc.d_pf_act_bf16,
                                 sw_lim, xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                             e->cur_launches++;
@@ -3704,43 +3864,39 @@ struct Ling33Runtime {
                                 bloodengine::cuda_math::be_launch_pdl(
                                     e->stream, dim3(gu_nx, max_big), dim3(256u), 0u, pdl_on,
                                     k_l33_moe_pf_gu_jangt_bm64_pdl<false>,
-                                    jg, ju, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g, d_xu_bf, d_xu_sc, d_x_in,
+                                    jg, ju, d_xg_fp16, sc.d_pf_x_scale_g, d_pf_mu_g,
+                                    d_xu_fp16, d_xu_sc, d_xu_mu, x_chunk,
                                     sc.d_pf_slot_tok, tiles_p, sc.d_pf_counters, sc.d_pf_act_bf16,
                                     sw_lim, xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                                 e->cur_launches++;
                             }
                         }
-                        /* Launch 5: Down H128 Rotation on BF16 Slots */
+
+                        /* Launch 5: Down H128 + Pre-Scaled Native FP16 + Mu Bias (runs ONCE across all N-strips!) */
                         bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3((n_mk + 3u) >> 2u), dim3(128u), 0u, pdl_on,
-                            k_moe3d_rot128_bf16_slots,
+                            e->stream, dim3(n_mk), dim3(128u), 0u, pdl_on,
+                            k_l33_moe_pf_rot128_down_fp16_pdl,
                             sc.d_pf_act_bf16, sc.d_pf_slot_le, sc.d_pf_counters,
-                            down.d_su, down.d_cs, down.d_ocol, sc.d_pf_act_rot_bf16, sc.d_pf_act_scale, down.K, down.O);
-                        /* Launch 6: BM=16 + optional BM=64 Grouped TC Down (BN=128 deterministic slot write!) */
-                        bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3(dn_nx, max_sml), dim3(128u), 0u, pdl_on,
-                            k_l33_moe_pf_down_jangt_bm16_pdl,
-                            jd, sc.d_pf_act_rot_bf16, sc.d_pf_act_scale, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
-                            tiles_p, sc.d_pf_counters, sc.d_pf_down_f32);
-                        e->cur_launches += 2u;
-                        if (max_big > 0u) {
-                            bloodengine::cuda_math::be_launch_pdl(
-                                e->stream, dim3(dn_nx, max_big), dim3(256u), 0u, pdl_on,
-                                k_l33_moe_pf_down_jangt_bm64_pdl,
-                                jd, sc.d_pf_act_rot_bf16, sc.d_pf_act_scale, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
-                                tiles_p, sc.d_pf_counters, sc.d_pf_down_f32);
-                            e->cur_launches++;
-                        }
+                            down.d_su, down.d_cs, down.d_ocol, jd.jp,
+                            reinterpret_cast<uint16_t*>(sc.d_pf_act_rot_bf16), sc.d_pf_act_scale, d_pf_mu_d,
+                            down.K, down.O);
+                        e->cur_launches++;
                     } else {
+                        /* NVFP4: Gather + BF16 Prep + BM=16/BM=64 Grouped TC Gate+Up+ClampedSwiGLU */
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3((mc + 3u) >> 2u), dim3(128u), 0u, pdl_on,
+                            k_moe3d_gather_all_bf16,
+                            x_chunk, sc.d_pf_slot_tok, sc.d_pf_slot_le, sc.d_pf_counters,
+                            gate.d_su, gate.d_cs, gate.d_ocol, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g,
+                            mc, gate.K, gate.O, static_cast<uint32_t>(gate.kind), 0u);
                         const L33MoeFp4Proj fg = pack_fp4(gate);
                         const L33MoeFp4Proj fu = pack_fp4(up);
-                        const L33MoeFp4Proj fd = pack_fp4(down);
                         bloodengine::cuda_math::be_launch_pdl(
                             e->stream, dim3(gu_nx, max_sml), dim3(128u), 0u, pdl_on,
                             k_l33_moe_pf_gu_fp4_bm16_pdl,
                             fg, fu, sc.d_pf_x_bf16_g, sc.d_pf_x_scale_g, sc.d_pf_slot_tok,
                             tiles_p, sc.d_pf_counters, sc.d_pf_act_bf16, sw_lim);
-                        e->cur_launches++;
+                        e->cur_launches += 2u;
                         if (max_big > 0u) {
                             bloodengine::cuda_math::be_launch_pdl(
                                 e->stream, dim3(gu_nx, max_big), dim3(256u), 0u, pdl_on,
@@ -3750,29 +3906,102 @@ struct Ling33Runtime {
                                 static_cast<uint32_t>(act_kind), clamp_limit, 0u);
                             e->cur_launches++;
                         }
-                        bloodengine::cuda_math::be_launch_pdl(
-                            e->stream, dim3(dn_nx, max_sml), dim3(128u), 0u, pdl_on,
-                            k_l33_moe_pf_down_fp4_bm16_pdl,
-                            fd, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
-                            tiles_p, sc.d_pf_counters, sc.d_pf_down_f32);
-                        e->cur_launches++;
-                        if (max_big > 0u) {
+                    }
+
+                    /* Launch 6+7: Deterministic N-Strip Grouped TC Down + Coalesced 0-Atomic Strip Combine */
+                    for (uint32_t n0 = 0u; n0 < down.N; n0 += down_n_strip) {
+                        const uint32_t nc    = std::min<uint32_t>(down_n_strip, down.N - n0);
+                        const uint32_t dn_nx = (nc + 127u) >> 7u;
+                        if (all_jangt) {
+                            L33MoeJangtProj jd_sub = pack_jangt(down);
+                            jd_sub.row_offset += n0;
+                            jd_sub.N           = nc;
+                            const uint16_t* const d_act_rot_fp16 = reinterpret_cast<const uint16_t*>(sc.d_pf_act_rot_bf16);
+                            __nv_bfloat16* const d_down_bf16 = reinterpret_cast<__nv_bfloat16*>(sc.d_pf_down_f32);
                             bloodengine::cuda_math::be_launch_pdl(
-                                e->stream, dim3(dn_nx, max_big), dim3(256u), 0u, pdl_on,
-                                k_moe3d_grp_single_nvfp4_tc<true>,
-                                down, sc.d_pf_act_bf16, static_cast<const float*>(nullptr),
-                                sc.d_pf_slot_tok, sc.d_pf_slot_wt,
-                                sc.d_pf_tiles, sc.d_pf_counters, sc.d_pf_down_f32, 2u);
+                                e->stream, dim3(dn_nx, max_sml), dim3(128u), 0u, pdl_on,
+                                k_l33_moe_pf_down_jangt_bm16_pdl,
+                                jd_sub, d_act_rot_fp16, sc.d_pf_act_scale, d_pf_mu_d, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
+                                tiles_p, sc.d_pf_counters, d_down_bf16);
+                            e->cur_launches++;
+                            if (max_big > 0u) {
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(dn_nx, max_big), dim3(256u), 0u, pdl_on,
+                                    k_l33_moe_pf_down_jangt_bm64_pdl,
+                                    jd_sub, d_act_rot_fp16, sc.d_pf_act_scale, d_pf_mu_d, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
+                                    tiles_p, sc.d_pf_counters, d_down_bf16);
+                                e->cur_launches++;
+                            }
+                            const bool comb_v8 = ((nc & 7u) == 0u) && ((n0 & 7u) == 0u) && ((down.N & 7u) == 0u) &&
+                                                 ((reinterpret_cast<uintptr_t>(d_down_bf16) & 15ULL) == 0ULL) &&
+                                                 ((reinterpret_cast<uintptr_t>(y_chunk) & 15ULL) == 0ULL);
+                            const uint32_t comb_gx = comb_v8 ? ((nc + 2047u) >> 11u) : ((nc + 255u) >> 8u);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(comb_gx, mc), dim3(256u), 0u, pdl_on,
+                                k_l33_moe_pf_combine_strip_bf16_pdl,
+                                d_down_bf16, sc.d_pf_pair_to_slot, y_chunk, mc, top_k, down.N, n0, nc);
+                            e->cur_launches++;
+                        } else {
+                            L33MoeFp4Proj fd_sub = pack_fp4(down);
+                            fd_sub.row_offset += n0;
+                            fd_sub.N           = nc;
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(dn_nx, max_sml), dim3(128u), 0u, pdl_on,
+                                k_l33_moe_pf_down_fp4_bm16_pdl,
+                                fd_sub, sc.d_pf_act_bf16, sc.d_pf_slot_wt,
+                                tiles_p, sc.d_pf_counters, sc.d_pf_down_f32);
+                            e->cur_launches++;
+                            if (max_big > 0u) {
+                                Moe3DProj dn_sub  = down;
+                                dn_sub.stride_n   = down.eff_stride_n();
+                                dn_sub.row_offset = down.row_offset + n0;
+                                dn_sub.N          = nc;
+                                bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(dn_nx, max_big), dim3(256u), 0u, pdl_on,
+                                    k_moe3d_grp_single_nvfp4_tc<true>,
+                                    dn_sub, sc.d_pf_act_bf16, static_cast<const float*>(nullptr),
+                                    sc.d_pf_slot_tok, sc.d_pf_slot_wt,
+                                    sc.d_pf_tiles, sc.d_pf_counters, sc.d_pf_down_f32, 2u);
+                                e->cur_launches++;
+                            }
+                            const bool comb_v4 = ((nc & 3u) == 0u) && ((n0 & 3u) == 0u) && ((down.N & 3u) == 0u) &&
+                                                 ((reinterpret_cast<uintptr_t>(sc.d_pf_down_f32) & 15ULL) == 0ULL) &&
+                                                 ((reinterpret_cast<uintptr_t>(y_chunk) & 15ULL) == 0ULL);
+                            const uint32_t comb_gx = comb_v4 ? ((nc + 1023u) >> 10u) : ((nc + 255u) >> 8u);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(comb_gx, mc), dim3(256u), 0u, pdl_on,
+                                k_l33_moe_pf_combine_strip_pdl,
+                                sc.d_pf_down_f32, sc.d_pf_pair_to_slot, y_chunk, mc, top_k, down.N, n0, nc);
                             e->cur_launches++;
                         }
                     }
+                    return true;
+                };
 
-                    /* Launch 7: Exact Deterministic 0-Atomic Slot Combine */
-                    bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3((down.N + 255u) >> 8u, M), dim3(256u), 0u, pdl_on,
-                        k_moe3d_pf_combine_det,
-                        sc.d_pf_down_f32, sc.d_pf_pair_to_slot, d_y_out, M, top_k, down.N);
-                    e->cur_launches++;
+                /* Single pass up to 8192 tokens (4096/4097 run in ONE chunk via 2-3 N-strips!),
+                 * safe 4096-token outer chunking for M > 8192 so scratch stays bounded. */
+                uint32_t m_done = 0u;
+                bool pf_ok = true;
+                while (m_done < M) {
+                    const uint32_t rem = M - m_done;
+                    uint32_t mc = (rem <= 8192u) ? rem : 4096u;
+                    if (rem > mc && (rem - mc) < 17u) mc = rem / 2u;
+                    if (!run_pf_chunk(m_done, mc)) {
+                        pf_ok = false;
+                        break;
+                    }
+                    m_done += mc;
+                }
+                if (pf_ok) return;
+                if (m_done > 0u) {
+                    run_moe3d_forward(
+                        e, router, d_router_bias, gate, up, down,
+                        d_x_in + static_cast<size_t>(m_done) * gate.K,
+                        d_router_in + static_cast<size_t>(m_done) * router.K,
+                        d_y_out + static_cast<size_t>(m_done) * down.N,
+                        sc, cap_rg, cap_ru, cap_act, cap_ar, cap_ut, cap_ids,
+                        M - m_done, E_global, top_k, route_kind, n_group, topk_group, route_scale,
+                        act_kind, clamp_limit, ep_start, ep_end);
                     return;
                 }
             }
@@ -3785,9 +4014,11 @@ struct Ling33Runtime {
             return;
         }
 
-        const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
-        if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
-        l33_run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, true);
+        if (!pre_routed_logits) {
+            const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
+            if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
+            l33_run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, true);
+        }
 
         const uint32_t K_pad = gate.eff_exl3_k_pad();
         const uint32_t I_pad = gate.eff_exl3_n_pad();
@@ -4814,6 +5045,15 @@ struct Ling33Runtime {
                     free_dspark_gpu();
                     return false;
                 }
+                if (!dl.moe_is_bf16) {
+                    if (dl.shared_gu_3d) {
+                        (void)l33_prune_dead_jangt_ocol(dl.moe_gate, dsp_w_bytes, &dl.moe_up);
+                    } else {
+                        (void)l33_prune_dead_jangt_ocol(dl.moe_gate, dsp_w_bytes);
+                        (void)l33_prune_dead_jangt_ocol(dl.moe_up,   dsp_w_bytes);
+                    }
+                    (void)l33_prune_dead_jangt_ocol(dl.moe_down, dsp_w_bytes);
+                }
 
                 /* Optional shared expert (TP-sharded when aligned on 64-col boundary, else rank-0 owned before AllReduce) */
                 const std::string sp = has_any_matrix(dts, mp + ".shared_experts.gate_proj")
@@ -5207,6 +5447,8 @@ struct Ling33Runtime {
         uint32_t cnt_mxfp8_layers = 0u;
         uint32_t cnt_nvfp4_layers = 0u;
         uint32_t cnt_exl3_layers  = 0u;
+        uint32_t cnt_pruned_ocol  = 0u;
+        uint64_t pruned_ocol_bytes = 0ULL;
         bool     has_fp8_pb_attn  = false;
 
         /* Opt-in Strata NVMe Expert Offloading (BE_EXPERT_OFFLOAD=ssd, BE_EXPERT_VRAM_MB=..., BE_EXPERT_LOOKAHEAD=2) */
@@ -5600,6 +5842,17 @@ struct Ling33Runtime {
                     free_gpu();
                     return false;
                 }
+                if (!L.strata_offloaded && !L.moe_is_bf16) {
+                    const uint64_t before_b = tot_bytes;
+                    if (L.shared_gu_3d) {
+                        if (l33_prune_dead_jangt_ocol(L.moe_gate, tot_bytes, &L.moe_up)) ++cnt_pruned_ocol;
+                    } else {
+                        if (l33_prune_dead_jangt_ocol(L.moe_gate, tot_bytes)) ++cnt_pruned_ocol;
+                        if (l33_prune_dead_jangt_ocol(L.moe_up,   tot_bytes)) ++cnt_pruned_ocol;
+                    }
+                    if (l33_prune_dead_jangt_ocol(L.moe_down, tot_bytes)) ++cnt_pruned_ocol;
+                    if (before_b > tot_bytes) pruned_ocol_bytes += (before_b - tot_bytes);
+                }
 
                 /* Shared expert (I=1280; TP-sharded when aligned, else rank-0 owned before single AllReduce!) */
                 const std::string sp = has_any_matrix(ts, mp + ".shared_experts.gate_proj")
@@ -5789,6 +6042,58 @@ struct Ling33Runtime {
                          has_fp8_pb_attn ? "FP8-PB128+" : "");
             } else {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Native");
+            }
+        }
+
+        if (cnt_pruned_ocol > 0u && tp_rank == 0u) {
+            fprintf(stderr, "[spark_ling33] pruned %u dead JANGT outlier tables (freed %.2f GiB VRAM)\n",
+                    cnt_pruned_ocol, static_cast<double>(pruned_ocol_bytes) / (1024.0 * 1024.0 * 1024.0));
+        }
+
+        /* Calibrate Rule-0 AdaptiveCtrl active MoE weight fraction prior from loaded model bytes */
+        {
+            double active_non_moe_b = static_cast<double>(e->tie_embeddings ? e->embed_tokens.bytes : e->lm_head.bytes);
+            double active_moe_b     = 0.0;
+            auto mat_b = [](const BeMatrix& m) -> double { return static_cast<double>(m.bytes); };
+            auto moe_proj_exp_b = [](const Moe3DProj& p) -> double {
+                if (p.kind == MOE3D_JANGT) {
+                    return static_cast<double>(p.N) * (static_cast<double>(p.eff_wpr()) * 4.0 + 4.0 + static_cast<double>(p.O) * 2.0);
+                } else if (p.kind == MOE3D_NVFP4) {
+                    return static_cast<double>(p.N) * static_cast<double>(p.K) * (9.0 / 16.0);
+                } else if (p.kind == MOE3D_MXFP8) {
+                    return static_cast<double>(p.N) * static_cast<double>(p.K) * (33.0 / 32.0);
+                } else if (p.kind == MOE3D_EXL3) {
+                    return static_cast<double>(p.eff_exl3_expert_u16_stride()) * 2.0;
+                } else if (p.kind == MOE3D_AFFINE || p.kind == MOE3D_JANGH2) {
+                    return static_cast<double>(p.N) * static_cast<double>(p.wpr) * 4.0;
+                }
+                return 0.0;
+            };
+            for (const auto& L : layers) {
+                if (!L.is_mla) {
+                    active_non_moe_b += mat_b(L.kda_q_proj) + mat_b(L.kda_k_proj) + mat_b(L.kda_v_proj)
+                                      + mat_b(L.kda_f_proj) + mat_b(L.kda_g_proj) + mat_b(L.kda_b_proj)
+                                      + mat_b(L.kda_o_proj) + mat_b(L.kda_f_a_proj) + mat_b(L.kda_g_a_proj);
+                } else {
+                    active_non_moe_b += mat_b(L.mla_q_a_proj) + mat_b(L.mla_q_b_proj) + mat_b(L.mla_kv_a_proj)
+                                      + mat_b(L.mla_g_proj) + mat_b(L.mla_dense)
+                                      + static_cast<double>(H_loc) * kMlaQkNope * kMlaKvLora * 4.0;
+                }
+                if (!L.is_moe) {
+                    active_non_moe_b += mat_b(L.dense_gate) + mat_b(L.dense_up) + mat_b(L.dense_down);
+                } else {
+                    active_non_moe_b += mat_b(L.moe_router) + mat_b(L.shared_gate) + mat_b(L.shared_up) + mat_b(L.shared_down);
+                    const double tk_eff = static_cast<double>(moe_top_k) / static_cast<double>(tp_ws);
+                    if (L.moe_is_bf16) {
+                        active_moe_b += tk_eff * static_cast<double>(L.moe_gate_bf16.N) * L.moe_gate_bf16.K * 6.0;
+                    } else if (!L.strata_offloaded) {
+                        active_moe_b += static_cast<double>(moe_top_k) *
+                            (moe_proj_exp_b(L.moe_gate) + moe_proj_exp_b(L.moe_up) + moe_proj_exp_b(L.moe_down));
+                    }
+                }
+            }
+            if (active_non_moe_b + active_moe_b > 0.0) {
+                spec_ctrl.set_moe_prior(active_moe_b / (active_non_moe_b + active_moe_b));
             }
         }
 
@@ -6630,12 +6935,24 @@ struct Ling33Runtime {
                 if (!l33_allreduce_f32(e, e->d_o, static_cast<size_t>(M) * H, "l33_mla_o_ar")) return false;
             }
 
-            /* Residual #1 + Post-Attention RMSNorm -> e->d_norm [M, H] */
+            /* Residual #1 + Post-Attention RMSNorm (+ fused Q8-g64 quant when MLP/shared/router uses Affine8!) */
             e->prof_mark(be_engine::PB_NORM_HC);
-            bloodengine::cuda_math::be_launch_pdl(
-                e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
-                k_eng_add_rmsnorm_rows,
-                e->d_x, e->d_o, L.d_post_attn_norm, e->d_norm, M, H, 1.0f, rms_eps, 0u);
+            const bool dense_q8_ok = (!L.is_moe && can_q8_h &&
+                                      l33_is_affine8_g64(L.dense_gate) && l33_is_affine8_g64(L.dense_up));
+            const bool moe_sh_q8_ok = (L.is_moe && can_q8_h && !L.strata_offloaded && !L.moe_is_bf16 &&
+                                       L.has_shared && (!L.shared_owner_only || tp_rank == 0u) &&
+                                       l33_is_affine8_g64(L.shared_gate) && l33_is_affine8_g64(L.shared_up));
+            const bool post_q8 = (dense_q8_ok || moe_sh_q8_ok);
+            if (post_q8) {
+                launch_l33_rmsnorm_q8_g64_pdl(
+                    e->d_x, e->d_o, L.d_post_attn_norm, e->d_norm,
+                    e->d_xq8, e->d_xsc, e->d_xsum, M, H, rms_eps, e->stream, true);
+            } else {
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_add_rmsnorm_rows,
+                    e->d_x, e->d_o, L.d_post_attn_norm, e->d_norm, M, H, 1.0f, rms_eps, 0u);
+            }
             e->cur_launches++;
             l33_invalidate_fp8_x(e);
 
@@ -6645,15 +6962,12 @@ struct Ling33Runtime {
                 /* L0..3 Dense MLP (I=10240, unclamped SwiGLU) */
                 if (!l33_run_exl3_mlp_m16(e, L.dense_gate, L.dense_up, L.dense_down, L.exl3_dense_same_su,
                                           e->d_norm, e->d_down, M, L.swiglu_limit)) {
-                    if (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
-                        l33_is_affine8_g64(L.dense_gate) && l33_is_affine8_g64(L.dense_up)) {
-                        bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                            e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                    if (dense_q8_ok) {
                         L33Affine8MultiParams mgu{};
                         l33_add_affine8_proj(mgu, L.dense_gate, e->d_gate);
                         l33_add_affine8_proj(mgu, L.dense_up,   e->d_up);
-                        launch_l33_affine8_g64_multi_q8(mgu, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream);
-                        e->cur_launches += 2u;
+                        launch_l33_affine8_g64_multi_q8(mgu, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream, true);
+                        e->cur_launches += 1u;
                     } else if (M <= 16u && l33_is_block_fp8(L.dense_gate) && l33_is_block_fp8(L.dense_up)) {
                         L33Fp8Pb128MultiParams mgu{};
                         l33_add_fp8_pb128_proj(mgu, L.dense_gate, e->d_gate);
@@ -6664,32 +6978,56 @@ struct Ling33Runtime {
                         l33_run_linear(e, L.dense_gate, e->d_norm, e->d_gate, M, false, &L.dense_up);
                         l33_run_linear(e, L.dense_up,   e->d_norm, e->d_up,   M, false);
                     }
-                    bloodengine::cuda_math::be_launch_pdl(
-                        e->stream, dim3((dense_inter_loc + 255u) / 256u, M), dim3(256u), 0u, frontier_pdl_enabled(),
-                        k_l33_clamped_swiglu, e->d_gate, e->d_up, e->d_act, M, dense_inter_loc, L.swiglu_limit);
-                    e->cur_launches++;
                     l33_invalidate_fp8_x(e);
                     if (M <= 16u && e->d_xq8 != nullptr && dense_inter_loc <= e->xq8_max_k &&
-                        l33_is_affine8_g64(L.dense_down)) {
-                        bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                            e->d_act, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, dense_inter_loc, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                        (dense_inter_loc & 63u) == 0u && l33_is_affine8_g64(L.dense_down)) {
+                        launch_l33_clamped_swiglu_q8_g64_pdl(
+                            e->d_gate, e->d_up, e->d_xq8, e->d_xsc, e->d_xsum, M, dense_inter_loc, L.swiglu_limit, e->stream, true);
                         L33Affine8MultiParams mdn{};
                         l33_add_affine8_proj(mdn, L.dense_down, e->d_down);
-                        launch_l33_affine8_g64_multi_q8(mdn, e->d_xq8, e->d_xsc, e->d_xsum, M, dense_inter_loc, e->stream);
+                        launch_l33_affine8_g64_multi_q8(mdn, e->d_xq8, e->d_xsc, e->d_xsum, M, dense_inter_loc, e->stream, true);
                         e->cur_launches += 2u;
-                    } else if (M <= 16u && l33_is_block_fp8(L.dense_down)) {
-                        L33Fp8Pb128MultiParams mdn{};
-                        l33_add_fp8_pb128_proj(mdn, L.dense_down, e->d_down);
-                        launch_l33_fp8_pb128_multi(mdn, e->d_act, M, dense_inter_loc, e->stream);
-                        e->cur_launches += 1u;
                     } else {
-                        l33_run_linear(e, L.dense_down, e->d_act, e->d_down, M, false);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3((dense_inter_loc + 255u) / 256u, M), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_l33_clamped_swiglu, e->d_gate, e->d_up, e->d_act, M, dense_inter_loc, L.swiglu_limit);
+                        e->cur_launches++;
+                        if (M <= 16u && l33_is_block_fp8(L.dense_down)) {
+                            L33Fp8Pb128MultiParams mdn{};
+                            l33_add_fp8_pb128_proj(mdn, L.dense_down, e->d_down);
+                            launch_l33_fp8_pb128_multi(mdn, e->d_act, M, dense_inter_loc, e->stream);
+                            e->cur_launches += 1u;
+                        } else {
+                            l33_run_linear(e, L.dense_down, e->d_act, e->d_down, M, false);
+                        }
                     }
                 }
                 if (!l33_allreduce_f32(e, e->d_down, static_cast<size_t>(M) * H, "l33_dense_down_ar")) return false;
             } else {
                 /* L4..71 Sparse MoE: 512E top-8 (8G/4G scale=2.5) + 1 Shared Expert */
                 const Moe3DActKind act_k = (L.swiglu_limit > 0.0f) ? ACT_POSTSILU_CLAMP10 : ACT_SWIGLU;
+                bool sh_gu_done      = false;
+                bool router_in_fused = false;
+                if (moe_sh_q8_ok) {
+                    /* Fuse [shared_gate, shared_up, (Affine8 or BF16) moe_router] into 1 zero-SMEM PDL launch
+                     * directly reusing Post-Attn Norm's Q8-g64 activation! */
+                    L33Kda6Affine8Bf16Params msh{};
+                    l33_add_kda6_aff8_proj(msh, L.shared_gate, e->d_gate);
+                    l33_add_kda6_aff8_proj(msh, L.shared_up,   e->d_up);
+                    const bool r_aff8 = l33_is_affine8_g64(L.moe_router);
+                    const bool r_bf16 = (!r_aff8 && l33_is_bf16_nobias(L.moe_router));
+                    if (r_aff8 || r_bf16) {
+                        const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
+                        if (graph_mode || spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) {
+                            if (r_aff8) l33_add_kda6_aff8_proj(msh, L.moe_router, e->d_moe_grp_logits);
+                            else        l33_add_kda6_bf16_tail(msh, L.moe_router, e->d_moe_grp_logits);
+                            router_in_fused = true;
+                        }
+                    }
+                    launch_l33_kda6_affine8_bf16_pdl(msh, e->d_xq8, e->d_xsc, e->d_xsum, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    sh_gu_done = true;
+                }
                 if (L.strata_offloaded) {
                     if (!run_strata_moe_layer(e, L, M)) return false;
                 } else if (!L.moe_is_bf16) {
@@ -6700,13 +7038,15 @@ struct Ling33Runtime {
                         moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
                         M, moe_num_experts, moe_top_k,
                         ROUTE_SIGMOID_GROUP_TOPK, moe_n_group, moe_topk_group, moe_route_scale,
-                        act_k, L.swiglu_limit, L.ep_start, L.ep_end);
+                        act_k, L.swiglu_limit, L.ep_start, L.ep_end, router_in_fused);
                 } else {
                     if (!graph_mode) {
                         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                         if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return false;
                     }
-                    run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
+                    if (!router_in_fused) {
+                        run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
+                    }
                     if (!graph_mode) {
                         frontier_ensure_moe3d_scratch(
                             e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
@@ -6734,56 +7074,65 @@ struct Ling33Runtime {
                     e->cur_launches += 3u;
                 }
 
-                /* Shared expert (run AFTER run_l33_moe3d_forward since M>=17 MoE prefill reuses e->d_gate/up/act/o!) */
+                /* Shared expert completion (fused SwiGLU->Q8 + accum_y directly into e->d_down when Affine8!) */
                 if (L.has_shared && (!L.shared_owner_only || tp_rank == 0u)) {
                     const uint32_t sh_loc = L.shared_gate.N;
+                    bool sh_accum_done = false;
                     l33_invalidate_fp8_x(e);
-                    if (!l33_run_exl3_mlp_m16(e, L.shared_gate, L.shared_up, L.shared_down, L.exl3_sh_same_su,
-                                              e->d_norm, e->d_o, M, L.swiglu_limit)) {
-                        if (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
-                            l33_is_affine8_g64(L.shared_gate) && l33_is_affine8_g64(L.shared_up)) {
-                            bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                                e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
-                            L33Affine8MultiParams msh{};
-                            l33_add_affine8_proj(msh, L.shared_gate, e->d_gate);
-                            l33_add_affine8_proj(msh, L.shared_up,   e->d_up);
-                            launch_l33_affine8_g64_multi_q8(msh, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream);
-                            e->cur_launches += 2u;
-                        } else if (M <= 16u && l33_is_block_fp8(L.shared_gate) && l33_is_block_fp8(L.shared_up)) {
-                            L33Fp8Pb128MultiParams msh{};
-                            l33_add_fp8_pb128_proj(msh, L.shared_gate, e->d_gate);
-                            l33_add_fp8_pb128_proj(msh, L.shared_up,   e->d_up);
-                            launch_l33_fp8_pb128_multi(msh, e->d_norm, M, H, e->stream);
-                            e->cur_launches += 1u;
-                        } else {
-                            l33_run_linear(e, L.shared_gate, e->d_norm, e->d_gate, M, false, &L.shared_up);
-                            l33_run_linear(e, L.shared_up,   e->d_norm, e->d_up,   M, false);
+                    if (sh_gu_done || !l33_run_exl3_mlp_m16(e, L.shared_gate, L.shared_up, L.shared_down, L.exl3_sh_same_su,
+                                                            e->d_norm, e->d_o, M, L.swiglu_limit)) {
+                        if (!sh_gu_done) {
+                            if (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
+                                l33_is_affine8_g64(L.shared_gate) && l33_is_affine8_g64(L.shared_up)) {
+                                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                                    e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                                L33Affine8MultiParams msh{};
+                                l33_add_affine8_proj(msh, L.shared_gate, e->d_gate);
+                                l33_add_affine8_proj(msh, L.shared_up,   e->d_up);
+                                launch_l33_affine8_g64_multi_q8(msh, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream, true);
+                                e->cur_launches += 2u;
+                            } else if (M <= 16u && l33_is_block_fp8(L.shared_gate) && l33_is_block_fp8(L.shared_up)) {
+                                L33Fp8Pb128MultiParams msh{};
+                                l33_add_fp8_pb128_proj(msh, L.shared_gate, e->d_gate);
+                                l33_add_fp8_pb128_proj(msh, L.shared_up,   e->d_up);
+                                launch_l33_fp8_pb128_multi(msh, e->d_norm, M, H, e->stream);
+                                e->cur_launches += 1u;
+                            } else {
+                                l33_run_linear(e, L.shared_gate, e->d_norm, e->d_gate, M, false, &L.shared_up);
+                                l33_run_linear(e, L.shared_up,   e->d_norm, e->d_up,   M, false);
+                            }
                         }
-                        k_l33_clamped_swiglu<<<dim3((sh_loc + 255u) / 256u, M), 256, 0, e->stream>>>(
-                            e->d_gate, e->d_up, e->d_act, M, sh_loc, L.swiglu_limit);
-                        e->cur_launches++;
                         l33_invalidate_fp8_x(e);
                         if (M <= 16u && e->d_xq8 != nullptr && sh_loc <= e->xq8_max_k &&
-                            l33_is_affine8_g64(L.shared_down)) {
-                            bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                                e->d_act, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, sh_loc, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                            (sh_loc & 63u) == 0u && l33_is_affine8_g64(L.shared_down)) {
+                            launch_l33_clamped_swiglu_q8_g64_pdl(
+                                e->d_gate, e->d_up, e->d_xq8, e->d_xsc, e->d_xsum, M, sh_loc, L.swiglu_limit, e->stream, true);
                             L33Affine8MultiParams msd{};
-                            l33_add_affine8_proj(msd, L.shared_down, e->d_o);
-                            launch_l33_affine8_g64_multi_q8(msd, e->d_xq8, e->d_xsc, e->d_xsum, M, sh_loc, e->stream);
+                            l33_add_affine8_proj(msd, L.shared_down, e->d_down, /*accum_y=*/1u);
+                            launch_l33_affine8_g64_multi_q8(msd, e->d_xq8, e->d_xsc, e->d_xsum, M, sh_loc, e->stream, true);
                             e->cur_launches += 2u;
-                        } else if (M <= 16u && l33_is_block_fp8(L.shared_down)) {
-                            L33Fp8Pb128MultiParams msd{};
-                            l33_add_fp8_pb128_proj(msd, L.shared_down, e->d_o);
-                            launch_l33_fp8_pb128_multi(msd, e->d_act, M, sh_loc, e->stream);
-                            e->cur_launches += 1u;
+                            sh_accum_done = true;
                         } else {
-                            l33_run_linear(e, L.shared_down, e->d_act, e->d_o, M, false);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3((sh_loc + 255u) / 256u, M), dim3(256u), 0u, frontier_pdl_enabled(),
+                                k_l33_clamped_swiglu, e->d_gate, e->d_up, e->d_act, M, sh_loc, L.swiglu_limit);
+                            e->cur_launches++;
+                            if (M <= 16u && l33_is_block_fp8(L.shared_down)) {
+                                L33Fp8Pb128MultiParams msd{};
+                                l33_add_fp8_pb128_proj(msd, L.shared_down, e->d_o);
+                                launch_l33_fp8_pb128_multi(msd, e->d_act, M, sh_loc, e->stream);
+                                e->cur_launches += 1u;
+                            } else {
+                                l33_run_linear(e, L.shared_down, e->d_act, e->d_o, M, false);
+                            }
                         }
                     }
-                    const size_t tot_h = static_cast<size_t>(M) * H;
-                    k_eng_add_f32<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                        e->d_down, e->d_o, tot_h);
-                    e->cur_launches++;
+                    if (!sh_accum_done) {
+                        const size_t tot_h = static_cast<size_t>(M) * H;
+                        k_eng_add_f32<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                            e->d_down, e->d_o, tot_h);
+                        e->cur_launches++;
+                    }
                 }
 
                 /* ONE single AllReduce for routed_local + shared_local! */
@@ -7968,6 +8317,8 @@ struct Ling33Runtime {
         l33_cuda_free_null(d_roce_rs_tmp); l33_cuda_free_null(d_roce_ag_tmp); cap_roce_tmp = 0u;
         frontier_free_moe3d_scratch(moe_sc);
         moe_cap_rg = moe_cap_ru = moe_cap_act = moe_cap_ar = moe_cap_ut = moe_cap_ids = 0u;
+        l33_cuda_free_null(d_pf_mu_g); l33_cuda_free_null(d_pf_mu_u); l33_cuda_free_null(d_pf_mu_d);
+        cap_pf_mu = 0u;
         weight_pool.free_all();
         pool_ptrs.clear();
         l33_destroy_cost_events();

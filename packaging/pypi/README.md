@@ -10,16 +10,19 @@ pip install bloodengine
 uv tool install bloodengine
 ```
 
+The wheels carry the Metal engine (Apple Silicon, macOS 15+) and the Vulkan engine (Linux). There is no CUDA or Windows download yet. On DGX Spark and Blackwell cards under Linux or WSL2, use the install script, which builds from source:
+
+```sh
+curl -fsSL https://bloodengine.ai/install.sh | sh
+```
+
+On Windows, build from source: [https://bloodengine.ai/install.md](https://bloodengine.ai/install.md)
+
 ## Quick Start
 
 ```sh
 bloodengine discover
 bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --port 8080
-
-# On NVIDIA DGX Spark or Blackwell Linux hosts, install the matching CUDA backend library:
-bloodengine install-backend cuda-spark
-# or
-bloodengine install-backend cuda-blackwell
 
 # Analyze your machine & get matching open contributor tasks:
 bloodengine doctor

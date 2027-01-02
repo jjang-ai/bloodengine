@@ -1065,7 +1065,10 @@ struct BeMetalVitEncoder {
             }
         }
 
-        /* 3. Allocate ViT scratch + output buffers and run ALL 24 layers + Merger in ONE Metal CB! */
+        /* 3. Allocate ViT scratch + output buffers inside an autoreleasepool so all per-image temporary
+         *    MTLBuffers (~350 MiB at 1024x1024) and command buffers are reclaimed immediately on return. */
+        b_vis_emb = nil;
+        @autoreleasepool {
         const uint32_t merge_dim = hidden * merge_size * merge_size;
         id<MTLBuffer> b_patch = [dev newBufferWithBytes:patch_in.data() length:patch_in.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_x     = [dev newBufferWithBytes:pos_add.data()  length:pos_add.size() * 4  options:MTLResourceStorageModeShared];
@@ -1081,6 +1084,8 @@ struct BeMetalVitEncoder {
         id<MTLBuffer> b_sin   = [dev newBufferWithBytes:sin_t.data() length:sin_t.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_dum   = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         b_vis_emb = [dev newBufferWithLength:(size_t)vis_toks * out_hidden * 4 options:MTLResourceStorageModeShared];
+        /* Release CPU staging vectors once uploaded into b_patch/b_x/b_cos/b_sin. */
+        { std::vector<float>().swap(patch_in); std::vector<float>().swap(pos_add); std::vector<float>().swap(cos_t); std::vector<float>().swap(sin_t); }
 
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1213,6 +1218,7 @@ struct BeMetalVitEncoder {
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        } /* @autoreleasepool: immediately reclaim per-image ViT scratch buffers */
         out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
         cur_vis_tokens = vis_toks;

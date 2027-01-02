@@ -2229,6 +2229,8 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
                 "../lib/bloodengine/libbloodengine_metal.dylib",
                 "../native/metal/build/libbloodengine_metal.dylib",
                 "../build/libbloodengine_metal.dylib",
+                "native/metal/build/libbloodengine_metal.dylib", /* the program in the source folder */
+                "build/libbloodengine_metal.dylib",
             };
             for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
                 snprintf(cand, sizeof(cand), "%s/%s", exe_dir, kExeSuffixes[i]);
@@ -2240,7 +2242,7 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         }
     }
 
-    /* 4. User install dir ($BLOODENGINE_HOME/lib, ~/.bloodengine/lib), CWD, Homebrew, and system fallback paths */
+    /* 4. User install dir ($BLOODENGINE_HOME/lib, ~/.bloodengine/lib), Homebrew, and system fallback paths */
     const char *be_home = getenv("BLOODENGINE_HOME");
     if (be_home && be_home[0] != '\0') {
         char home_cand[PATH_MAX];
@@ -2260,9 +2262,6 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         }
     }
     static const char *kFallbackPaths[] = {
-        "./native/metal/build/libbloodengine_metal.dylib",
-        "./build/libbloodengine_metal.dylib",
-        "./libbloodengine_metal.dylib",
         "/opt/homebrew/lib/libbloodengine_metal.dylib",
         "/usr/local/lib/libbloodengine_metal.dylib",
     };

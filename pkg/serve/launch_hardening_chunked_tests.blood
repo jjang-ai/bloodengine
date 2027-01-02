@@ -1,0 +1,21 @@
+namespace bloodengine.serve
+
+test "launch_hardening_chunked_u64_overflow_returns_413_without_trap" {
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n"
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let res = try_extract_http1_frame_from_buf(mut rx, MAX_HTTP_BODY_BYTES)
+    assert res is .Err(.PayloadTooLarge)
+
+    // Also test single 16-hex-digit chunk when max_body_bytes is custom small cap.
+    let rx2 = std.bytes.Bytes.with_capacity(256u64)
+    rx2.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n")
+    let res2 = try_extract_http1_frame_from_buf(mut rx2, 1024u64)
+    assert res2 is .Err(.PayloadTooLarge)
+
+    // Valid chunked frame still extracts cleanly.
+    let rx3 = std.bytes.Bytes.with_capacity(256u64)
+    rx3.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    let res3 = try_extract_http1_frame_from_buf(mut rx3, 1024u64)
+    assert res3 is .Ok(.Some(_))
+}

@@ -5868,13 +5868,13 @@ struct Hy41Runtime {
         }
         if (!want_vram && mode_is_auto && total_local_engram_bytes > 0ULL) {
             if (is_tp1) {
-                const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+                const uint64_t avail_b = gpu_avail_bytes();
                 if (be_engram_should_auto_pin_vram(total_local_engram_bytes, avail_b)) {
                     want_vram = true;
                     auto_pinned_vram = true;
                     if (tp_rank == 0u) {
                         fprintf(stderr,
-                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM (%.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM (%.2f GiB free, 8.0 GiB headroom)\n",
                                 static_cast<double>(total_local_engram_bytes) / (1024.0 * 1024.0 * 1024.0),
                                 static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0));
                     }
@@ -7532,7 +7532,8 @@ struct Hy41Runtime {
                         const bool ok_v = run_mx_bf16(L.w_uv_unabs_dw, d_swa_ckv_bf16, d_swa_v_bf16,     kv_n, /*act_q=*/true);
                         if (!ok_k || !ok_v) { ran_swa_unabs = false; swa_o_act_q = false; swa_o_done = false; break; }
 
-                        if (swa_fused_mx) {
+                        /* o_proj reads 1 to 16 rows as BF16, not as the FP8 copy, so a short last piece needs them written. */
+                        if (swa_fused_mx && mc > 16u) {
                             const uint32_t K_o      = L.h_loc * hy::kVHeadDim;
                             const uint32_t m_pad16  = (mc + 15u) & ~15u;
                             const uint32_t m_pad128 = (mc + 127u) & ~127u;
@@ -7567,6 +7568,10 @@ struct Hy41Runtime {
                                 d_attn_out_b + static_cast<size_t>(m0) * L.h_loc * hy::kVHeadDim,
                                 mc, L.h_loc, cur_p - k_beg, kv_n, hy::kSlidingWindow, hy::kMlaScale, qkvl_n);
                             e->cur_launches++;
+                            if (swa_o_done) {
+                                run_mx_bf16(L.o_proj_dw, d_attn_out_b + static_cast<size_t>(m0) * L.h_loc * hy::kVHeadDim,
+                                            d_branch_local_bf16 + static_cast<size_t>(m0) * D, mc);
+                            }
                         }
                         ran_swa_unabs = true;
                     }

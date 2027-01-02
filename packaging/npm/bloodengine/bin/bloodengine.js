@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-const { spawnSync } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -71,5 +71,17 @@ if (fs.existsSync(metallibDir) && !env.BLOODENGINE_AOT_DIR) {
   env.BLOODENGINE_AOT_DIR = metallibDir;
 }
 
-const res = spawnSync(found.bin, args, { stdio: "inherit", env });
-process.exit(res.status ?? 1);
+const child = spawn(found.bin, args, { stdio: "inherit", env });
+// A stop signal to this process must reach the engine. Ctrl-C reaches it twice, and the first one ends it.
+const signals = ["SIGTERM", "SIGHUP", "SIGINT"];
+for (const sig of signals) process.on(sig, () => child.kill(sig));
+child.on("error", (err) => {
+  console.error(`[bloodengine] ${err.message}`);
+  process.exit(1);
+});
+child.on("exit", (code, sig) => {
+  if (!sig) process.exit(code ?? 1);
+  // End by the same signal, so the caller sees a stop and not a crash.
+  for (const s of signals) process.removeAllListeners(s);
+  process.kill(process.pid, sig);
+});

@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -238,6 +239,10 @@ def main(argv: list[str] | None = None) -> int:
     bundled = bundled_bin_dir()
     if bundled.is_dir():
         env.setdefault("BLOODENGINE_AOT_DIR", str(bundled / "metallib"))
+    if os.name != "nt":
+        for sig in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these, and the engine would inherit that
+            signal.signal(sig, signal.SIG_DFL)
+        os.execve(str(binary), [str(binary), *args], env)  # become the engine: a stop signal to this process reaches it
     return subprocess.call([str(binary), *args], env=env)
 
 

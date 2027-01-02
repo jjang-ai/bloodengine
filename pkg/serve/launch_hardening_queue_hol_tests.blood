@@ -1,0 +1,13 @@
+namespace bloodengine.serve
+
+test "launch_hardening_nonchat_post_routes_bypass_full_chat_queue" {
+    // 1. Direct unit check on `needs_chat_place`
+    assert !needs_chat_place(make_test_http_req(.Post, "/v1/chat/apply-template", "{}", [], true))
+    assert !needs_chat_place(make_test_http_req(.Post, "/v1/messages/count_tokens", "{}", [], true))
+    assert !needs_chat_place(make_test_http_req(.Post, "/api/show", "{}", [], true))
+    assert !needs_chat_place(make_test_http_req(.Post, "/v1/responses/compact", "{}", [], true))
+    assert !needs_chat_place(make_test_http_req(.Post, "/v1/does-not-exist", "{}", [], true))
+    assert needs_chat_place(make_test_http_req(.Post, "/v1/chat/completions", "{}", [], true))
+    assert needs_chat_place(make_test_http_req(.Post, "/v1/messages", "{}", [], true))
+    assert needs_chat_place(make_test_http_req(.Post, "/api/chat", "{}", [], true))
+}

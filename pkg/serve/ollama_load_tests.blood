@@ -1,0 +1,18 @@
+namespace bloodengine.serve
+
+test "Ollama's load request answers load and writes no text" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "qwen3:8b", model_arch: "qwen3", max_context: 8192u32 })
+    st.attach_live_engine(2707u64)
+    for req in [
+        ("/api/generate", "{\"model\":\"qwen3:8b\"}"),
+        ("/api/generate", "{\"model\":\"qwen3:8b\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"10m\"}"),
+        ("/api/chat", "{\"model\":\"qwen3:8b\",\"messages\":[]}"),
+    ] {
+        let r = dispatch_http_request(mut st, make_test_http_req(.Post, req.0, req.1, [], true))
+        let body = std.text.from_utf8_lossy(r.body)
+        assert r.status == 200u16
+        assert body.contains("\"done_reason\":\"load\"") && body.contains("\"done\":true")
+    }
+    let un = dispatch_http_request(mut st, make_test_http_req(.Post, "/api/generate", "{\"model\":\"qwen3:8b\",\"keep_alive\":0}", [], true))
+    assert std.text.from_utf8_lossy(un.body).contains("\"done_reason\":\"unload\"")
+}

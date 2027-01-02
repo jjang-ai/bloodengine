@@ -2112,7 +2112,8 @@ pub fn handle_image_generations(
         if si.to_u64() < req_seeds.len() {
             effective_seeds.push(req_seeds[si.to_u64()])
         } else {
-            effective_seeds.push(base_seed + si.to_u64())
+            // Wraps past the end of the range, so the first picture keeps the seed it was asked for.
+            effective_seeds.push(std.u64.wrapping_add(base_seed, si.to_u64()))
         }
         si += 1u32
     }
@@ -3092,6 +3093,9 @@ pub fn handle_load_model(mut state: HttpServerState, req: HttpRequest) -> HttpRe
 
 /// Handle `POST /v1/unload-model` marking active model unloaded and setting `/health` state to `"unloaded"`.
 pub fn handle_unload_model(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if state.active_requests > 1u64 {
+        return json_response(409u16, "{\"error\":{\"type\":\"conflict\",\"code\":\"model_busy\",\"message\":\"cannot unload model while other requests are active\"}}")
+    }
     let target = ""
     if !req.body.is_empty() {
         let cur = std.json.Cursor.new(req.body)

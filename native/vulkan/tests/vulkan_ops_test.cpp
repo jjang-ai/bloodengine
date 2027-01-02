@@ -432,6 +432,86 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
     t.clear();
 }
 
+/* Direct VK_KHR_cooperative_matrix (F16*F16+F32) check against FP64: exercises interior direct coopMatStore (M=64, N=64, y_scale=1), sC_tail edge/scaled tiles, all 5 weight formats, BF16/FP16/FP32 affine scale formats, and non-zero row0/y_stride part splits. */
+static void coopmat_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t M, uint32_t N, uint32_t K, uint32_t gs, float y_scale, uint32_t sb_fmt = FMT_BF16, uint32_t row0 = 0, uint32_t y_stride = 0) {
+    if (!t.ctx.coopmat_ready) return;
+    if (y_stride == 0) y_stride = row0 + N;
+    const auto x = noise(size_t(M + 1) * K);
+    std::vector<double> w(size_t(N) * K);
+    std::vector<uint32_t> packed;
+    std::vector<uint16_t> half, s16, b16;
+    std::vector<float> s32, b32;
+    Matrix m;
+    m.N = N; m.K = K; m.fmt = fmt; m.bits = bits;
+    size_t row_bytes = 0;
+    if (fmt == FMT_AFFINE) {
+        m.gs = gs; m.gpr = K / gs; m.wpr = K * bits / 32; m.sb_fmt = sb_fmt;
+        packed.assign(size_t(N) * m.wpr, 0);
+        std::vector<double> sd(size_t(N) * m.gpr), bd(size_t(N) * m.gpr);
+        for (size_t i = 0; i < sd.size(); ++i) {
+            const float sv = float(rnd() * 0.05), bv = float(rnd() * 0.25);
+            if (sb_fmt == FMT_F32) { s32.push_back(sv); b32.push_back(bv); sd[i] = sv; bd[i] = bv; }
+            else if (sb_fmt == FMT_F16) {
+                const uint32_t sf = uint32_t((rnd() + 1.0) * 511.0), bf = uint32_t((rnd() + 1.0) * 511.0);
+                const uint16_t sh = uint16_t((10u << 10) | sf), bh = uint16_t(((i & 1) << 15) | (12u << 10) | bf);
+                s16.push_back(sh); b16.push_back(bh);
+                sd[i] = std::ldexp(1024.0 + sf, -15);
+                bd[i] = ((i & 1) ? -1.0 : 1.0) * std::ldexp(1024.0 + bf, -13);
+            } else {
+                const uint16_t sh = to_bf16(sv), bh = to_bf16(bv);
+                s16.push_back(sh); b16.push_back(bh);
+                sd[i] = from_bf16(sh); bd[i] = from_bf16(bh);
+            }
+        }
+        for (uint32_t n = 0; n < N; ++n) for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t q = uint32_t((rnd() + 1.0) * (1u << (bits - 1))) & ((1u << bits) - 1u), bit = k * bits, at = n * m.wpr + bit / 32;
+            packed[at] |= q << (bit % 32);
+            if (bit % 32 + bits > 32) packed[at + 1] |= q >> (32 - bit % 32);
+            const uint32_t g = n * m.gpr + k / gs;
+            w[size_t(n) * K + k] = double(q) * sd[g] + bd[g];
+        }
+        row_bytes = m.wpr * 4;
+    } else {
+        const auto full = noise(w.size());
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (fmt == FMT_BF16) { half.push_back(to_bf16(full[i])); w[i] = from_bf16(half[i]); }
+            else {
+                const uint32_t f = uint32_t((full[i] + 1.0f) * 511.0f), sign = i & 1, sub = i % 7 == 0;
+                half.push_back(uint16_t(sign << 15 | (sub ? 0u : 14u << 10) | f));
+                w[i] = (sign ? -1.0 : 1.0) * (sub ? std::ldexp(double(f), -24) : std::ldexp(1024.0 + f, -11));
+            }
+        }
+        row_bytes = K * 2;
+    }
+    const uint8_t* src = fmt == FMT_AFFINE ? reinterpret_cast<const uint8_t*>(packed.data()) : reinterpret_cast<const uint8_t*>(half.data());
+    Matrix::Part part;
+    part.row0 = row0; part.rows = N;
+    part.w = t.in(std::vector<uint8_t>(src, src + size_t(N) * row_bytes));
+    if (fmt == FMT_AFFINE) {
+        if (sb_fmt == FMT_F32) { part.s = t.in(s32); part.b = t.in(b32); }
+        else { part.s = t.in(s16); part.b = t.in(b16); }
+    }
+    std::vector<float> y_init(size_t(M) * y_stride, -7.5f);
+    const Buf bx = t.in(x), by = t.in(y_init);
+    const Buf& bs = fmt == FMT_AFFINE ? part.s : part.w;
+    const Buf& bb = fmt == FMT_AFFINE ? part.b : part.w;
+    const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
+        M, N, K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, y_stride, row0, 1, y_scale};
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&bx, &part.w, &bs, &bb, &by}, &pc, sizeof(pc), (N + 63u) / 64u, (M + 63u) / 64u);
+    });
+    std::vector<double> want(size_t(M) * y_stride, -7.5);
+    for (uint32_t i = 0; i < M; ++i) for (uint32_t n = 0; n < N; ++n) {
+        double a = 0.0;
+        for (uint32_t k = 0; k < K; ++k) a += w[size_t(n) * K + k] * x[(i + 1) * K + k];
+        want[size_t(i) * y_stride + row0 + n] = a * double(y_scale);
+    }
+    const char* names[] = {"bf16", "fp16", "fp32", "affine", "fp8"};
+    const double tol = fmt == FMT_AFFINE && bits == 8 ? 5e-2 : 2e-2;
+    check(std::string("coopmat ") + names[fmt] + (bits ? std::to_string(bits) : "") + " " + std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K), t.read(by, want.size()), want, tol);
+    t.clear();
+}
+
 static void small_ones(Bench& t) {
     const uint32_t n = 777;
     const auto g = noise(n, 9.0), u = noise(n);
@@ -466,6 +546,11 @@ static void small_ones(Bench& t) {
 
 int main() {
     try {
+#if defined(_WIN32)
+        if (!std::getenv("BE_VULKAN_COOPMAT")) _putenv_s("BE_VULKAN_COOPMAT", "1");
+#else
+        setenv("BE_VULKAN_COOPMAT", "1", 0);
+#endif
         Bench t;
         std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
         std::printf("caps:   %s\n", t.ctx.caps.summary().c_str());
@@ -522,6 +607,18 @@ int main() {
         attention(t, 2, 2, 128, 2100, 0);
         attention(t, 2, 1, 32, 2100, 1025);
         fp16_memory(t);
+        if (t.ctx.coopmat_ready) {
+            std::printf("coopmat: %ux%ux%u sg=%u\n", t.ctx.cm_m, t.ctx.cm_n, t.ctx.cm_k, t.ctx.cm_sg);
+            coopmat_linear(t, FMT_BF16,   0, 64, 64, 128,  0, 1.0f);  /* interior direct coopMatStore */
+            coopmat_linear(t, FMT_BF16,   0, 64, 64, 128,  0, 1.0f, FMT_BF16, 1, 67); /* full 64x64 tile with unaligned row0/y_stride -> sC_tail */
+            coopmat_linear(t, FMT_BF16,   0, 71, 67, 160,  0, 0.5f);  /* boundary + y_scale != 1 */
+            coopmat_linear(t, FMT_F16,    0, 71, 67, 160,  0, 1.0f);
+            coopmat_linear(t, FMT_AFFINE, 4, 71, 67, 192, 32, 1.0f);
+            coopmat_linear(t, FMT_AFFINE, 6, 71, 67, 192, 16, 1.0f);
+            coopmat_linear(t, FMT_AFFINE, 8, 71, 67, 192, 32, 1.0f);
+            coopmat_linear(t, FMT_AFFINE, 4, 71, 67, 192, 32, 1.0f, FMT_F32);           /* GGUF Q4_K_M fp32 scales */
+            coopmat_linear(t, FMT_AFFINE, 8, 16, 33,  32, 16, 1.0f, FMT_F16, 13, 75);   /* pure edge tile + non-zero row0/y_stride */
+        }
         small_ones(t);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

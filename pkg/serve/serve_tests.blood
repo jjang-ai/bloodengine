@@ -2839,11 +2839,12 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool prop
     let folded = fold_strict_alternation_messages(.Gemma34, gemma_msgs)
     assert folded.len() == 1u64 && folded[0].role == "user"
     assert folded[0].content.contains("Be precise.") && folded[0].content.contains("Keep short.") && folded[0].content.contains("Second user msg")
-    assert folded[0].parts.len() == 4u64 // folded system text + Image + Audio + user Text!
+    assert folded[0].parts.len() == 5u64 // folded system text + Image + Audio + user Text + second user text!
 
     let gcache = RenderMemoCache.new(16u32)
     let gr = gcache.render_incremental(.Gemma34, gemma_msgs, [], ChatRenderOptions {})
     assert gr.prompt.contains("<start_of_image>") && gr.prompt.contains("<start_of_audio>") && gr.prompt.contains("<|channel>thought\n")
+    assert gr.prompt.contains("Second user msg")
 
     // 4. DeepSeek-V4.1 `<｜System｜>Reasoning Effort: 3` + `drop_thinking_with_context_count = 1` (`APPLE-MACOS-5NQ`)
     let ds_msgs: Vec<ChatMessage> = [
@@ -4313,6 +4314,11 @@ test "wave14i2-p3: audio STT/TTS WAV/voices/voice turn, images gen/edit, video g
     let r_h_un = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
     let b_h_un = std.text.from_utf8_lossy(r_h_un.body)
     assert r_h_un.status == 200u16 && b_h_un.contains("\"state\":\"unloaded\"") && b_h_un.contains("\"capabilities\":{") && b_h_un.contains("\"video_generation\":true")
+    // Chat counts as a capability only while an engine is attached.
+    assert b_h_un.contains("\"live_engine\":false") && b_h_un.contains("\"capabilities\":{\"chat\":false,\"completions\":false,")
+    let with_engine = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16 })
+    with_engine.attach_live_engine(159u64)
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut with_engine, make_test_http_req(.Get, "/health", "", [], true)).body).contains("\"capabilities\":{\"chat\":true,\"completions\":true,")
     assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Get, "/api/ps", "", [], true)).body) == "{\"models\":[]}"
 
     let r_rescan = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/models/rescan", "{\"models\":[\"org/model-a\",\"org/model-b\"]}", [], true))

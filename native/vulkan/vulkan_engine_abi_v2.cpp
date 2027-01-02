@@ -122,7 +122,7 @@ void feed(be_engine_v2_s& e, Session& s, const int32_t* tok, uint32_t n, bool wa
     DenseModel& m = *e.model;
     std::vector<uint32_t> pos(m.max_rows());
     for (uint32_t done = 0; done < n;) {
-        const uint32_t rows = std::min(m.max_rows(), n - done);
+        const uint32_t rows = std::min(m.prompt_rows(), n - done);
         const uint32_t start = static_cast<uint32_t>(s.tokens.size());
         for (uint32_t i = 0; i < rows; ++i) pos[i] = start + i;
         const DenseModel::Group g{s.slot, 0, rows};
@@ -261,7 +261,7 @@ BE_VK_EXPORT int32_t be_engine_v2_decode_next(be_engine_v2_t* engine, uint64_t s
         s.just_prefilled = false;
         const bool greedy = !(std::isfinite(temperature) && temperature > 0.0f) || top_k == 1;
         feed(*engine, s, &last_token, 1, !greedy);
-        out_tokens[0] = greedy ? checked_token(m, 0) : sample(m.logits(0), m.vocab(), temperature, top_p, top_k, rng_seed);
+        out_tokens[0] = greedy ? checked_token(m, 0) : sample(m.logits(0), m.vocab(), temperature, top_p, top_k, rng_seed + s.tokens.size());
         fill_stats(out_stats, *engine, t0, 1, 0, s.tokens.size());
         return BE_OK;
     });

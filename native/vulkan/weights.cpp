@@ -66,10 +66,24 @@ bool splitk_reads(const Matrix& m) {
     return false;
 }
 
+bool coopmat_reads(const Context& ctx, const Matrix& m, uint32_t M) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0;
+    static const uint32_t min_m = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_MIN_M", 16));
+    if (!on || !ctx.coopmat_ready || M < min_m || (m.K % 32u) != 0u) return false;
+    if (m.fmt == FMT_BF16 || m.fmt == FMT_F16) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && (m.K % m.gs) == 0u) {
+        if (m.bits == 4 && m.gs >= 32 && (m.gs % 32u) == 0u) return true;
+        if (m.bits == 6 && m.gs >= 16 && (m.gs % 16u) == 0u && (m.K % 64u) == 0u) return true;
+        if (m.bits == 8 && m.gs >= 16 && (m.gs % 16u) == 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
+    const bool use_cm = coopmat_reads(ctx, m, M);
     const bool wide = wide_reads(m);
     const bool splitk = splitk_reads(m);
     for (const auto& p : m.parts) {
@@ -78,8 +92,11 @@ void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, cons
         /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
         const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
         const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
+        const uint32_t gx_cm = (p.rows + 63u) / 64u;
         const uint32_t gx_sk = (p.rows + 3u) / 4u;
-        if (splitk && gx_sk <= ctx.max_groups_x()) {
+        if (use_cm && gx_cm <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_cm, (M + 63u) / 64u);
+        } else if (splitk && gx_sk <= ctx.max_groups_x()) {
             ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
         } else {
             ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);

@@ -39,6 +39,8 @@
  */
 #pragma once
 
+#include "spark_m5_expert_major.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -6041,6 +6043,445 @@ void k_m5_strata_mxfp4_down_pdl(
             acc = warp_reduce_sum(acc);
             if (lane == 0u) {
                 down_out[static_cast<size_t>(sl) * lay.L + row] = acc;
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Experimental expert-major paged MXFP4. One tile contains 1..4 original
+ * route slots of a single resolved expert. Reuses the resident exact grouped
+ * FP32 weight-decode/FMA pattern, keeping current paged load semantics.
+ * Compact gate rows are tile-local; down results scatter to original slots
+ * for the unchanged weighted reduction. Caller guarantees valid tile and
+ * resident pointer lifetime for its entire expert wave. */
+__global__ __launch_bounds__(128, 4)
+void k_m5_strata_expertmajor_w1_relu2_pdl(
+    const uint8_t* const* __restrict__ d_active_ptrs,
+    M5StrataMxfp4Layout lay,
+    const M5ExpertMajorTile* __restrict__ tiles,
+    const float* __restrict__ x_in,
+    float* __restrict__ act_out,
+    uint32_t tile_count, uint32_t top_k, float clamp_scale, float inv_clamp_scale)
+{
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t qw = threadIdx.x >> 3u;
+    const uint32_t l8 = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 16u + qw;
+    if (u < tile_count && lay.I > 0u && (lay.L & 31u) == 0u) {
+        const M5ExpertMajorTile& tile = tiles[u];
+        const uint32_t safe_row = (row < lay.I) ? row : (lay.I - 1u);
+        const uint32_t c = tile.count;
+        const uint32_t K = lay.L;
+        const uint32_t n4 = K >> 5u;
+        const uint8_t* base = d_active_ptrs[tile.ptr_idx];
+        const uint4* w4 = reinterpret_cast<const uint4*>(base + lay.w1_w_off + static_cast<size_t>(safe_row) * (K >> 1u));
+        const uint8_t* sw = base + lay.w1_s_off + static_cast<size_t>(safe_row) * (K >> 5u);
+        if (c == 1u) {
+            const uint32_t sl  = tile.slots[0];
+            const uint32_t tok = sl / top_k;
+            const float4*  x4  = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(tok) * K);
+            float acc = 0.0f;
+            for (uint32_t i4 = l8; i4 < n4; i4 += 8u) {
+                const uint4 vw = load_u4_l1_noalloc(w4, i4);
+                const float sc = decode_ue8m0_f32(__ldg(&sw[i4]));
+                const uint32_t x0 = i4 << 3u;
+                acc += m5_dot_fp4_u32_8(vw.x, __ldg(&x4[x0 + 0u]), __ldg(&x4[x0 + 1u]), sc);
+                acc += m5_dot_fp4_u32_8(vw.y, __ldg(&x4[x0 + 2u]), __ldg(&x4[x0 + 3u]), sc);
+                acc += m5_dot_fp4_u32_8(vw.z, __ldg(&x4[x0 + 4u]), __ldg(&x4[x0 + 5u]), sc);
+                acc += m5_dot_fp4_u32_8(vw.w, __ldg(&x4[x0 + 6u]), __ldg(&x4[x0 + 7u]), sc);
+            }
+            acc = m5_qwarp_reduce_sum(acc);
+            if (l8 == 0u && row < lay.I) {
+                act_out[static_cast<size_t>(u * 4u) * lay.I + row] = m5_clamped_relu2(acc, clamp_scale, inv_clamp_scale);
+            }
+        } else {
+            {
+                constexpr uint32_t p0 = 0u;
+                const uint32_t pc = c;
+                const uint32_t sl0 = tile.slots[p0 + 0u];
+                const uint32_t sl1 = (pc > 1u) ? tile.slots[p0 + 1u] : sl0;
+                const uint32_t sl2 = (pc > 2u) ? tile.slots[p0 + 2u] : sl0;
+                const uint32_t sl3 = (pc > 3u) ? tile.slots[p0 + 3u] : sl0;
+                const float4* x4_0 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl0 / top_k) * K);
+                const float4* x4_1 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl1 / top_k) * K);
+                const float4* x4_2 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl2 / top_k) * K);
+                const float4* x4_3 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl3 / top_k) * K);
+
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint32_t i4 = l8; i4 < n4; i4 += 8u) {
+                    const uint4 vw = load_u4_l1_noalloc(w4, i4);
+                    const float sc = decode_ue8m0_f32(__ldg(&sw[i4]));
+                    #pragma unroll 1
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint32_t wd = (q == 0u) ? vw.x : ((q == 1u) ? vw.y : ((q == 2u) ? vw.z : vw.w));
+                        const float2 f01 = m5_cvt_e2m1x2_f32x2( wd         & 0xFFu);
+                        const float2 f23 = m5_cvt_e2m1x2_f32x2((wd >>  8u) & 0xFFu);
+                        const float2 f45 = m5_cvt_e2m1x2_f32x2((wd >> 16u) & 0xFFu);
+                        const float2 f67 = m5_cvt_e2m1x2_f32x2((wd >> 24u) & 0xFFu);
+                        const float f0 = f01.x, f1 = f01.y, f2 = f23.x, f3 = f23.y;
+                        const float f4 = f45.x, f5 = f45.y, f6 = f67.x, f7 = f67.y;
+                        const uint32_t xo = (i4 << 3u) + (q << 1u);
+                        a0 += m5_dot_fp4_pre8(f0, f1, f2, f3, f4, f5, f6, f7, __ldg(&x4_0[xo]), __ldg(&x4_0[xo + 1u]), sc);
+                        if (pc > 1u) a1 += m5_dot_fp4_pre8(f0, f1, f2, f3, f4, f5, f6, f7, __ldg(&x4_1[xo]), __ldg(&x4_1[xo + 1u]), sc);
+                        if (pc > 2u) a2 += m5_dot_fp4_pre8(f0, f1, f2, f3, f4, f5, f6, f7, __ldg(&x4_2[xo]), __ldg(&x4_2[xo + 1u]), sc);
+                        if (pc > 3u) a3 += m5_dot_fp4_pre8(f0, f1, f2, f3, f4, f5, f6, f7, __ldg(&x4_3[xo]), __ldg(&x4_3[xo + 1u]), sc);
+                    }
+                }
+                a0 = m5_qwarp_reduce_sum(a0); a1 = m5_qwarp_reduce_sum(a1);
+                a2 = m5_qwarp_reduce_sum(a2); a3 = m5_qwarp_reduce_sum(a3);
+                if (l8 == 0u && row < lay.I) {
+                    act_out[static_cast<size_t>(u * 4u + p0 + 0u) * lay.I + row] = m5_clamped_relu2(a0, clamp_scale, inv_clamp_scale);
+                    if (pc > 1u) act_out[static_cast<size_t>(u * 4u + p0 + 1u) * lay.I + row] = m5_clamped_relu2(a1, clamp_scale, inv_clamp_scale);
+                    if (pc > 2u) act_out[static_cast<size_t>(u * 4u + p0 + 2u) * lay.I + row] = m5_clamped_relu2(a2, clamp_scale, inv_clamp_scale);
+                    if (pc > 3u) act_out[static_cast<size_t>(u * 4u + p0 + 3u) * lay.I + row] = m5_clamped_relu2(a3, clamp_scale, inv_clamp_scale);
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(128, 4)
+void k_m5_strata_expertmajor_gu_swiglu_pdl(
+    const uint8_t* const* __restrict__ d_active_ptrs,
+    M5StrataMxfp4Layout lay,
+    const M5ExpertMajorTile* __restrict__ tiles,
+    const float* __restrict__ x_in,
+    float* __restrict__ act_out,
+    uint32_t tile_count, uint32_t top_k)
+{
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    if (u < tile_count && row < lay.I && (lay.L & 31u) == 0u) {
+        const M5ExpertMajorTile& tile = tiles[u];
+        const uint32_t c = tile.count;
+        const uint32_t K = lay.L;
+        const uint32_t n4 = K >> 5u;
+        const uint8_t* base = d_active_ptrs[tile.ptr_idx];
+        const uint4* wg4 = reinterpret_cast<const uint4*>(base + lay.w1_w_off + static_cast<size_t>(row) * (K >> 1u));
+        const uint4* wu4 = reinterpret_cast<const uint4*>(base + lay.up_w_off + static_cast<size_t>(row) * (K >> 1u));
+        const uint8_t* sg = base + lay.w1_s_off + static_cast<size_t>(row) * (K >> 5u);
+        const uint8_t* su = base + lay.up_s_off + static_cast<size_t>(row) * (K >> 5u);
+        if (c == 1u) {
+            const uint32_t sl  = tile.slots[0];
+            const uint32_t tok = sl / top_k;
+            const float4*  x4  = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(tok) * K);
+            float ag = 0.0f, au = 0.0f;
+            for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                const uint4 vg = load_u4_l1_noalloc(wg4, i4);
+                const uint4 vu = load_u4_l1_noalloc(wu4, i4);
+                const float scg = decode_ue8m0_f32(__ldg(&sg[i4]));
+                const float scu = decode_ue8m0_f32(__ldg(&su[i4]));
+                const uint32_t x0 = i4 << 3u;
+                const float4 a0 = __ldg(&x4[x0 + 0u]), a1 = __ldg(&x4[x0 + 1u]);
+                const float4 a2 = __ldg(&x4[x0 + 2u]), a3 = __ldg(&x4[x0 + 3u]);
+                const float4 a4 = __ldg(&x4[x0 + 4u]), a5 = __ldg(&x4[x0 + 5u]);
+                const float4 a6 = __ldg(&x4[x0 + 6u]), a7 = __ldg(&x4[x0 + 7u]);
+                ag += m5_dot_fp4_u32_8(vg.x, a0, a1, scg);
+                ag += m5_dot_fp4_u32_8(vg.y, a2, a3, scg);
+                ag += m5_dot_fp4_u32_8(vg.z, a4, a5, scg);
+                ag += m5_dot_fp4_u32_8(vg.w, a6, a7, scg);
+                au += m5_dot_fp4_u32_8(vu.x, a0, a1, scu);
+                au += m5_dot_fp4_u32_8(vu.y, a2, a3, scu);
+                au += m5_dot_fp4_u32_8(vu.z, a4, a5, scu);
+                au += m5_dot_fp4_u32_8(vu.w, a6, a7, scu);
+            }
+            ag = warp_reduce_sum(ag);
+            au = warp_reduce_sum(au);
+            if (lane == 0u) {
+                act_out[static_cast<size_t>(u * 4u) * lay.I + row] = silu_f32(ag) * au;
+            }
+        } else {
+            /* Process up to four same-expert routed slots with independent accumulators. */
+            {
+                constexpr uint32_t p0 = 0u;
+                const uint32_t pc = c;
+                const uint32_t sl0 = tile.slots[p0 + 0u];
+                const uint32_t sl1 = (pc > 1u) ? tile.slots[p0 + 1u] : sl0;
+                const uint32_t sl2 = (pc > 2u) ? tile.slots[p0 + 2u] : sl0;
+                const uint32_t sl3 = (pc > 3u) ? tile.slots[p0 + 3u] : sl0;
+                const float4* x4_0 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl0 / top_k) * K);
+                const float4* x4_1 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl1 / top_k) * K);
+                const float4* x4_2 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl2 / top_k) * K);
+                const float4* x4_3 = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(sl3 / top_k) * K);
+
+                float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+                float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+                for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                    const uint4 vg = load_u4_l1_noalloc(wg4, i4);
+                    const uint4 vu = load_u4_l1_noalloc(wu4, i4);
+                    const float scg = decode_ue8m0_f32(__ldg(&sg[i4]));
+                    const float scu = decode_ue8m0_f32(__ldg(&su[i4]));
+                    #pragma unroll 1
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint32_t wdg = (q == 0u) ? vg.x : ((q == 1u) ? vg.y : ((q == 2u) ? vg.z : vg.w));
+                        const uint32_t wdu = (q == 0u) ? vu.x : ((q == 1u) ? vu.y : ((q == 2u) ? vu.z : vu.w));
+                        const float2 g01 = m5_cvt_e2m1x2_f32x2( wdg         & 0xFFu);
+                        const float2 g23 = m5_cvt_e2m1x2_f32x2((wdg >>  8u) & 0xFFu);
+                        const float2 g45 = m5_cvt_e2m1x2_f32x2((wdg >> 16u) & 0xFFu);
+                        const float2 g67 = m5_cvt_e2m1x2_f32x2((wdg >> 24u) & 0xFFu);
+                        const float2 u01 = m5_cvt_e2m1x2_f32x2( wdu         & 0xFFu);
+                        const float2 u23 = m5_cvt_e2m1x2_f32x2((wdu >>  8u) & 0xFFu);
+                        const float2 u45 = m5_cvt_e2m1x2_f32x2((wdu >> 16u) & 0xFFu);
+                        const float2 u67 = m5_cvt_e2m1x2_f32x2((wdu >> 24u) & 0xFFu);
+                        const float g0 = g01.x, g1 = g01.y, g2 = g23.x, g3 = g23.y;
+                        const float g4 = g45.x, g5 = g45.y, g6 = g67.x, g7 = g67.y;
+                        const float u0 = u01.x, u1 = u01.y, u2 = u23.x, u3 = u23.y;
+                        const float u4 = u45.x, u5 = u45.y, u6 = u67.x, u7 = u67.y;
+                        const uint32_t xo = (i4 << 3u) + (q << 1u);
+                        {
+                            const float4 a0 = __ldg(&x4_0[xo]), a1 = __ldg(&x4_0[xo + 1u]);
+                            ag0 += m5_dot_fp4_pre8(g0, g1, g2, g3, g4, g5, g6, g7, a0, a1, scg);
+                            au0 += m5_dot_fp4_pre8(u0, u1, u2, u3, u4, u5, u6, u7, a0, a1, scu);
+                        }
+                        if (pc > 1u) {
+                            const float4 a0 = __ldg(&x4_1[xo]), a1 = __ldg(&x4_1[xo + 1u]);
+                            ag1 += m5_dot_fp4_pre8(g0, g1, g2, g3, g4, g5, g6, g7, a0, a1, scg);
+                            au1 += m5_dot_fp4_pre8(u0, u1, u2, u3, u4, u5, u6, u7, a0, a1, scu);
+                        }
+                        if (pc > 2u) {
+                            const float4 a0 = __ldg(&x4_2[xo]), a1 = __ldg(&x4_2[xo + 1u]);
+                            ag2 += m5_dot_fp4_pre8(g0, g1, g2, g3, g4, g5, g6, g7, a0, a1, scg);
+                            au2 += m5_dot_fp4_pre8(u0, u1, u2, u3, u4, u5, u6, u7, a0, a1, scu);
+                        }
+                        if (pc > 3u) {
+                            const float4 a0 = __ldg(&x4_3[xo]), a1 = __ldg(&x4_3[xo + 1u]);
+                            ag3 += m5_dot_fp4_pre8(g0, g1, g2, g3, g4, g5, g6, g7, a0, a1, scg);
+                            au3 += m5_dot_fp4_pre8(u0, u1, u2, u3, u4, u5, u6, u7, a0, a1, scu);
+                        }
+                    }
+                }
+                ag0 = warp_reduce_sum(ag0); au0 = warp_reduce_sum(au0);
+                ag1 = warp_reduce_sum(ag1); au1 = warp_reduce_sum(au1);
+                ag2 = warp_reduce_sum(ag2); au2 = warp_reduce_sum(au2);
+                ag3 = warp_reduce_sum(ag3); au3 = warp_reduce_sum(au3);
+                if (lane == 0u) {
+                    act_out[static_cast<size_t>(u * 4u + p0 + 0u) * lay.I + row] = silu_f32(ag0) * au0;
+                    if (pc > 1u) act_out[static_cast<size_t>(u * 4u + p0 + 1u) * lay.I + row] = silu_f32(ag1) * au1;
+                    if (pc > 2u) act_out[static_cast<size_t>(u * 4u + p0 + 2u) * lay.I + row] = silu_f32(ag2) * au2;
+                    if (pc > 3u) act_out[static_cast<size_t>(u * 4u + p0 + 3u) * lay.I + row] = silu_f32(ag3) * au3;
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(128, 4)
+void k_m5_strata_expertmajor_down_pdl(
+    const uint8_t* const* __restrict__ d_active_ptrs,
+    M5StrataMxfp4Layout lay,
+    const M5ExpertMajorTile* __restrict__ tiles,
+    const float* __restrict__ act_in,
+    float* __restrict__ down_out,
+    uint32_t tile_count)
+{
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    if (u < tile_count && row < lay.L && (lay.I & 31u) == 0u) {
+        const M5ExpertMajorTile& tile = tiles[u];
+        const uint32_t c = tile.count;
+        const uint32_t K = lay.I;
+        const uint32_t n4 = K >> 5u;
+        const uint8_t* base = d_active_ptrs[tile.ptr_idx];
+        const uint4* wd4 = reinterpret_cast<const uint4*>(base + lay.down_w_off + static_cast<size_t>(row) * (K >> 1u));
+        const uint8_t* sd = base + lay.down_s_off + static_cast<size_t>(row) * (K >> 5u);
+        if (c == 1u) {
+            const uint32_t sl = tile.slots[0];
+            const float4*  x4 = reinterpret_cast<const float4*>(act_in + static_cast<size_t>(u * 4u) * K);
+            float acc = 0.0f;
+            for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                const uint4 vd = load_u4_l1_noalloc(wd4, i4);
+                const float sc = decode_ue8m0_f32(__ldg(&sd[i4]));
+                const uint32_t x0 = i4 << 3u;
+                acc += m5_dot_fp4_u32_8(vd.x, __ldg(&x4[x0 + 0u]), __ldg(&x4[x0 + 1u]), sc);
+                acc += m5_dot_fp4_u32_8(vd.y, __ldg(&x4[x0 + 2u]), __ldg(&x4[x0 + 3u]), sc);
+                acc += m5_dot_fp4_u32_8(vd.z, __ldg(&x4[x0 + 4u]), __ldg(&x4[x0 + 5u]), sc);
+                acc += m5_dot_fp4_u32_8(vd.w, __ldg(&x4[x0 + 6u]), __ldg(&x4[x0 + 7u]), sc);
+            }
+            acc = warp_reduce_sum(acc);
+            if (lane == 0u) down_out[static_cast<size_t>(sl) * lay.L + row] = acc;
+        } else {
+            {
+                constexpr uint32_t p0 = 0u;
+                const uint32_t pc = c;
+                const uint32_t sl0 = tile.slots[p0 + 0u];
+                const uint32_t sl1 = (pc > 1u) ? tile.slots[p0 + 1u] : sl0;
+                const uint32_t sl2 = (pc > 2u) ? tile.slots[p0 + 2u] : sl0;
+                const uint32_t sl3 = (pc > 3u) ? tile.slots[p0 + 3u] : sl0;
+                const float4* x4_0 = reinterpret_cast<const float4*>(act_in + static_cast<size_t>(u * 4u + p0 + 0u) * K);
+                const float4* x4_1 = reinterpret_cast<const float4*>(act_in + static_cast<size_t>(u * 4u + p0 + 1u) * K);
+                const float4* x4_2 = reinterpret_cast<const float4*>(act_in + static_cast<size_t>(u * 4u + p0 + 2u) * K);
+                const float4* x4_3 = reinterpret_cast<const float4*>(act_in + static_cast<size_t>(u * 4u + p0 + 3u) * K);
+
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                    const uint4 vd = load_u4_l1_noalloc(wd4, i4);
+                    const float sc = decode_ue8m0_f32(__ldg(&sd[i4]));
+                    #pragma unroll 1
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint32_t wd = (q == 0u) ? vd.x : ((q == 1u) ? vd.y : ((q == 2u) ? vd.z : vd.w));
+                        const float2 w01 = m5_cvt_e2m1x2_f32x2( wd         & 0xFFu);
+                        const float2 w23 = m5_cvt_e2m1x2_f32x2((wd >>  8u) & 0xFFu);
+                        const float2 w45 = m5_cvt_e2m1x2_f32x2((wd >> 16u) & 0xFFu);
+                        const float2 w67 = m5_cvt_e2m1x2_f32x2((wd >> 24u) & 0xFFu);
+                        const float w0 = w01.x, w1 = w01.y, w2 = w23.x, w3 = w23.y;
+                        const float w4 = w45.x, w5 = w45.y, w6 = w67.x, w7 = w67.y;
+                        const uint32_t xo = (i4 << 3u) + (q << 1u);
+                        a0 += m5_dot_fp4_pre8(w0, w1, w2, w3, w4, w5, w6, w7, __ldg(&x4_0[xo]), __ldg(&x4_0[xo + 1u]), sc);
+                        if (pc > 1u) a1 += m5_dot_fp4_pre8(w0, w1, w2, w3, w4, w5, w6, w7, __ldg(&x4_1[xo]), __ldg(&x4_1[xo + 1u]), sc);
+                        if (pc > 2u) a2 += m5_dot_fp4_pre8(w0, w1, w2, w3, w4, w5, w6, w7, __ldg(&x4_2[xo]), __ldg(&x4_2[xo + 1u]), sc);
+                        if (pc > 3u) a3 += m5_dot_fp4_pre8(w0, w1, w2, w3, w4, w5, w6, w7, __ldg(&x4_3[xo]), __ldg(&x4_3[xo + 1u]), sc);
+                    }
+                }
+                a0 = warp_reduce_sum(a0); a1 = warp_reduce_sum(a1);
+                a2 = warp_reduce_sum(a2); a3 = warp_reduce_sum(a3);
+                if (lane == 0u) {
+                    down_out[static_cast<size_t>(sl0) * lay.L + row] = a0;
+                    if (pc > 1u) down_out[static_cast<size_t>(sl1) * lay.L + row] = a1;
+                    if (pc > 2u) down_out[static_cast<size_t>(sl2) * lay.L + row] = a2;
+                    if (pc > 3u) down_out[static_cast<size_t>(sl3) * lay.L + row] = a3;
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Alternative compile-time expert-major widths (discrete Nano ReLU2 only).
+ * Keep one per-reference FP32 accumulator, original i4/q FMA and reduction
+ * order, original weight load policy, and compact stride R. Tile4 retains
+ * the separately tested original kernels above. Host planner supplies
+ * valid slots (including inactive padding), count <= R, and pointer lifetime. */
+template<uint32_t R>
+__global__ __launch_bounds__(128, 4)
+void k_m5_strata_expertmajor_w1_relu2_tile_pdl(
+    const uint8_t* const* __restrict__ d_active_ptrs,
+    M5StrataMxfp4Layout lay,
+    const M5ExpertMajorTileT<R>* __restrict__ tiles,
+    const float* __restrict__ x_in,
+    float* __restrict__ act_out,
+    uint32_t tile_count, uint32_t top_k, float clamp_scale, float inv_clamp_scale)
+{
+    static_assert(R == 1u || R == 2u || R == 8u);
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t qw = threadIdx.x >> 3u;
+    const uint32_t l8 = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 16u + qw;
+    if (u < tile_count && lay.I > 0u && (lay.L & 31u) == 0u) {
+        const auto& tile = tiles[u];
+        const uint32_t safe_row = (row < lay.I) ? row : (lay.I - 1u);
+        const uint32_t K = lay.L;
+        const uint32_t n4 = K >> 5u;
+        const uint8_t* base = d_active_ptrs[tile.ptr_idx];
+        const uint4* w4 = reinterpret_cast<const uint4*>(base + lay.w1_w_off + static_cast<size_t>(safe_row) * (K >> 1u));
+        const uint8_t* sw = base + lay.w1_s_off + static_cast<size_t>(safe_row) * (K >> 5u);
+        const float4* x4[R];
+        float acc[R];
+        #pragma unroll
+        for (uint32_t p = 0u; p < R; ++p) {
+            x4[p] = reinterpret_cast<const float4*>(x_in + static_cast<size_t>(tile.slots[p] / top_k) * K);
+            acc[p] = 0.0f;
+        }
+        for (uint32_t i4 = l8; i4 < n4; i4 += 8u) {
+            const uint4 v = load_u4_l1_noalloc(w4, i4);
+            const float sc = decode_ue8m0_f32(__ldg(&sw[i4]));
+            #pragma unroll 1
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t wd = (q == 0u) ? v.x : ((q == 1u) ? v.y : ((q == 2u) ? v.z : v.w));
+                const float2 f01 = m5_cvt_e2m1x2_f32x2( wd         & 0xFFu);
+                const float2 f23 = m5_cvt_e2m1x2_f32x2((wd >>  8u) & 0xFFu);
+                const float2 f45 = m5_cvt_e2m1x2_f32x2((wd >> 16u) & 0xFFu);
+                const float2 f67 = m5_cvt_e2m1x2_f32x2((wd >> 24u) & 0xFFu);
+                const uint32_t xo = (i4 << 3u) + (q << 1u);
+                #pragma unroll
+                for (uint32_t p = 0u; p < R; ++p) {
+                    if (p < tile.count) {
+                        acc[p] += m5_dot_fp4_pre8(f01.x, f01.y, f23.x, f23.y,
+                            f45.x, f45.y, f67.x, f67.y,
+                            __ldg(&x4[p][xo]), __ldg(&x4[p][xo + 1u]), sc);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t p = 0u; p < R; ++p) {
+            acc[p] = m5_qwarp_reduce_sum(acc[p]);
+            if (l8 == 0u && row < lay.I && p < tile.count) {
+                act_out[(static_cast<size_t>(u) * R + p) * lay.I + row] =
+                    m5_clamped_relu2(acc[p], clamp_scale, inv_clamp_scale);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+template<uint32_t R>
+__global__ __launch_bounds__(128, 4)
+void k_m5_strata_expertmajor_down_tile_pdl(
+    const uint8_t* const* __restrict__ d_active_ptrs,
+    M5StrataMxfp4Layout lay,
+    const M5ExpertMajorTileT<R>* __restrict__ tiles,
+    const float* __restrict__ act_in,
+    float* __restrict__ down_out,
+    uint32_t tile_count)
+{
+    static_assert(R == 1u || R == 2u || R == 8u);
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    if (u < tile_count && row < lay.L && (lay.I & 31u) == 0u) {
+        const auto& tile = tiles[u];
+        const uint32_t K = lay.I;
+        const uint32_t n4 = K >> 5u;
+        const uint8_t* base = d_active_ptrs[tile.ptr_idx];
+        const uint4* wd4 = reinterpret_cast<const uint4*>(base + lay.down_w_off + static_cast<size_t>(row) * (K >> 1u));
+        const uint8_t* sd = base + lay.down_s_off + static_cast<size_t>(row) * (K >> 5u);
+        const float4* x4[R];
+        float acc[R];
+        #pragma unroll
+        for (uint32_t p = 0u; p < R; ++p) {
+            x4[p] = reinterpret_cast<const float4*>(act_in + (static_cast<size_t>(u) * R + p) * K);
+            acc[p] = 0.0f;
+        }
+        for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+            const uint4 v = load_u4_l1_noalloc(wd4, i4);
+            const float sc = decode_ue8m0_f32(__ldg(&sd[i4]));
+            #pragma unroll 1
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t wd = (q == 0u) ? v.x : ((q == 1u) ? v.y : ((q == 2u) ? v.z : v.w));
+                const float2 f01 = m5_cvt_e2m1x2_f32x2( wd         & 0xFFu);
+                const float2 f23 = m5_cvt_e2m1x2_f32x2((wd >>  8u) & 0xFFu);
+                const float2 f45 = m5_cvt_e2m1x2_f32x2((wd >> 16u) & 0xFFu);
+                const float2 f67 = m5_cvt_e2m1x2_f32x2((wd >> 24u) & 0xFFu);
+                const uint32_t xo = (i4 << 3u) + (q << 1u);
+                #pragma unroll
+                for (uint32_t p = 0u; p < R; ++p) {
+                    if (p < tile.count) {
+                        acc[p] += m5_dot_fp4_pre8(f01.x, f01.y, f23.x, f23.y,
+                            f45.x, f45.y, f67.x, f67.y,
+                            __ldg(&x4[p][xo]), __ldg(&x4[p][xo + 1u]), sc);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t p = 0u; p < R; ++p) {
+            acc[p] = warp_reduce_sum(acc[p]);
+            if (lane == 0u && p < tile.count) {
+                down_out[static_cast<size_t>(tile.slots[p]) * lay.L + row] = acc[p];
             }
         }
     }

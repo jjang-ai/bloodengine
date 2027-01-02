@@ -184,6 +184,13 @@ static void *load_spark_lib(void) {
         void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
     }
+    /* `serve` reads this variable too. It can name a Metal or Vulkan library, so check before keeping it. */
+    env_path = getenv("BLOODENGINE_ENGINE_LIB");
+    if (env_path && env_path[0] != '\0') {
+        void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (h && dlsym(h, "be_engine_load")) { g_spark_lib = h; return h; }
+        if (h) dlclose(h);
+    }
     char exe_dir[4096];
     if (be_spark_exe_dir(exe_dir, sizeof(exe_dir))) {
         static const char *kExeSuffixes[] = {
@@ -191,6 +198,8 @@ static void *load_spark_lib(void) {
             "../lib/" BE_SPARK_LIB,
             "../lib/bloodengine/" BE_SPARK_LIB,
             "../native/cuda/build/" BE_SPARK_LIB,
+            "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+            "build/" BE_SPARK_LIB,
         };
         char cand[4352];
         for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
@@ -206,26 +215,23 @@ static void *load_spark_lib(void) {
         void *h = dlopen(user_cand, RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
     }
+    /* Only fixed places, not the folder the program is started from. */
     const char *candidates[] = {
 #if defined(_WIN32)
-        "./bloodengine_cuda_spark.dll",
-        "./build/bloodengine_cuda_spark.dll",
         "bloodengine_cuda_spark.dll",
-        "./native/cuda/build/bloodengine_cuda_spark.dll",
-        "../../native/cuda/build/bloodengine_cuda_spark.dll",
 #else
-        "./libbloodengine_cuda_spark.so",
-        "./build/libbloodengine_cuda_spark.so",
-        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
         "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
-        "./native/cuda/build/libbloodengine_cuda_spark.so",
-        "../../native/cuda/build/libbloodengine_cuda_spark.so",
 #endif
     };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
         void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
+    }
+    static int reported = 0;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "Spark: " BE_SPARK_LIB " wasn't found; set BLOODENGINE_SPARK_SO or BLOODENGINE_ENGINE_LIB to its path\n");
     }
     return NULL;
 }
@@ -956,6 +962,8 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
             "../lib/bloodengine/" BE_SPARK_LIB,
             "../native/cuda/build/" BE_SPARK_LIB,
             "../build/" BE_SPARK_LIB,
+            "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+            "build/" BE_SPARK_LIB,
         };
         char cand[4352];
         for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
@@ -986,20 +994,13 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
         }
     }
 
-    /* 4. Standard search locations for libbloodengine_cuda_spark.so */
+    /* 4. System locations. Only fixed places, not the folder the program is started from. */
     static const char *kFallbackPaths[] = {
 #if defined(_WIN32)
-        "./bloodengine_cuda_spark.dll",
-        "./build/bloodengine_cuda_spark.dll",
         "bloodengine_cuda_spark.dll",
-        "./native/cuda/build/bloodengine_cuda_spark.dll",
 #else
-        "./libbloodengine_cuda_spark.so",
-        "./build/libbloodengine_cuda_spark.so",
-        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
         "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
-        "./native/cuda/build/libbloodengine_cuda_spark.so",
 #endif
     };
     for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {

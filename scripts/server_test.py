@@ -227,6 +227,17 @@ def interrupted(signum, frame):
     raise SystemExit(128 + signum)  # so that main() still stops the server
 
 
+def split_serve_args(text):
+    """Split --serve-args, keeping backslashes in Windows paths."""
+    if os.name != "nt":
+        return shlex.split(text)
+    args = shlex.split(text, posix=False)
+    for i, arg in enumerate(args):
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
+            args[i] = arg[1:-1]
+    return args
+
+
 def main():
     parser = argparse.ArgumentParser(description="Test the chat server with a small real model.")
     parser.add_argument("--model", required=True, help=".gguf file or model folder")
@@ -246,7 +257,7 @@ def main():
         if hasattr(signal, name):  # Windows has no SIGHUP
             signal.signal(getattr(signal, name), interrupted)
     with tempfile.NamedTemporaryFile("w", prefix="bloodengine-server-test-", suffix=".log", delete=False) as log:
-        server = Server(os.path.abspath(engine), os.path.abspath(args.model), shlex.split(args.serve_args), args.timeout, log)
+        server = Server(os.path.abspath(engine), os.path.abspath(args.model), split_serve_args(args.serve_args), args.timeout, log)
         failed = 0
         try:
             for name, step in STEPS:

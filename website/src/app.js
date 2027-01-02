@@ -280,7 +280,7 @@
       receipt: "Qwen4-35B: 5,596 pp/s, 112.6 AR, 202.6 DFlash2 · MiniCPM5: 12,606 pp/s",
       jobs: ["A4", "M3", "M6", "A5"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nbloodengine discover",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
         brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine discover",
         pypi: "uv tool install bloodengine   # or: pip install bloodengine\nbloodengine discover",
         npm: "npm install -g bloodengine\nbloodengine discover",
@@ -295,7 +295,7 @@
       receipt: "Gemma-4-26B MXFP4: 132.5 tok/s · Qwen3-VL-2B: 390.9 tok/s · M3 Q8_0 Direct-X +17.5%",
       jobs: ["A4", "T6", "M3", "X11"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nbloodengine discover",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
         brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine discover",
         pypi: "uv tool install bloodengine\nbloodengine discover",
         npm: "npm install -g bloodengine\nbloodengine discover",
@@ -310,26 +310,26 @@
       receipt: "4x 30B: 5,914 pp/s & 408.8 tok/s DFlash2 · 2x Hy4.1: 95.3 tok/s · 1x Qwen4: 75.6 tok/s",
       jobs: ["A4", "T8", "M1", "M7", "N4"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nbloodengine discover",
-        brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine install-backend cuda-spark",
-        pypi: "pip install bloodengine\nbloodengine install-backend cuda-spark",
-        npm: "npm install -g bloodengine\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-spark",
-        source: "git clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF\ncmake --build native/cuda/build -j\n./bloodengine serve --model /path/to/model --port 8080",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
+        brew: "# No prebuilt CUDA Spark bottle yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        pypi: "# No prebuilt CUDA Spark wheel yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        npm: "# No prebuilt CUDA Spark npm package yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        source: "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF\ncmake --build native/cuda/build -j\n./bloodengine serve --model /path/to/model --max-context 32768 --port 8080",
       },
     },
     "blackwell-rtx": {
       label: "RTX 50 Series & RTX PRO 6000",
       dot: "hot",
-      status: "Live-verified on RTX PRO 6000 (96 GB), RTX 5090, 5080, 5070 Ti, 5060 Ti & 5080 Laptop (Linux / WSL2, CUDA 13).",
+      status: "Live-verified on RTX PRO 6000 (96 GB), RTX 5090, 5080, 5070 Ti, 5060 Ti & 5080 Laptop (Linux, WSL2, and native Windows 11, CUDA 13).",
       model: "Qwen3-1.7B-Q8_0.gguf (smoke) or Qwen4-35B-A3B (~2b EXL3 fits 16 GB @ ~84 tok/s, #241)",
       receipt: "RTX PRO 6000: 1,585.8 GB/s (88.5% peak), 144.7 TF NVFP4, 256/256 0-ULP AR==MTP",
       jobs: ["A4", "M9", "N2", "X3"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nbloodengine discover",
-        brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine install-backend cuda-blackwell",
-        pypi: "pip install bloodengine\nbloodengine install-backend cuda-blackwell",
-        npm: "npm install -g bloodengine\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell",
-        source: "git clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a\ncmake --build native/cuda/build -j\n./bloodengine serve --model /path/to/model --max-batch 1 --max-context 4096 --port 8080",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
+        brew: "# No prebuilt CUDA Blackwell bottle yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        pypi: "# No prebuilt CUDA Blackwell wheel yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        npm: "# No prebuilt CUDA Blackwell npm package yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        source: "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a\ncmake --build native/cuda/build -j\n./bloodengine serve --model /path/to/model --max-batch 1 --max-context 4096 --port 8080",
       },
     },
     "blackwell-dc": {
@@ -340,11 +340,11 @@
       receipt: "GB300 HBM3e: 5,784 GB/s BF16 GEMV · 119.4 us 2,048-route MoE · 256/256 0-ULP",
       jobs: ["N3", "A4", "N2"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell",
-        brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine install-backend cuda-blackwell",
-        pypi: "pip install bloodengine\nbloodengine install-backend cuda-blackwell",
-        npm: "npm install -g bloodengine\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell",
-        source: "git clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=103a -DBE_BLACKWELL_ARCHS=103a\ncmake --build native/cuda/build -j\n./bloodengine discover && ./bloodengine selftest",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
+        brew: "# No prebuilt CUDA Blackwell bottle yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        pypi: "# No prebuilt CUDA Blackwell wheel yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        npm: "# No prebuilt CUDA Blackwell npm package yet: use the shell script (builds from source):\ncurl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend cuda-blackwell\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        source: "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=103a -DBE_BLACKWELL_ARCHS=103a\ncmake --build native/cuda/build -j\n./bloodengine discover && ./bloodengine selftest",
       },
     },
     "amd-vulkan": {
@@ -355,11 +355,11 @@
       receipt: "Verified exact words on RX 7900 XTX (Win11 #178), RX 9060 XT (#255), BC-250 (Linux #157)",
       jobs: ["V9", "V5", "V6", "V4", "X10"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nbloodengine discover",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
         brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine discover",
         pypi: "pip install bloodengine\nbloodengine discover",
         npm: "npm install -g bloodengine\nbloodengine discover",
-        source: "sudo apt install -y cmake g++ glslang-tools spirv-tools vulkan-tools mesa-vulkan-drivers\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\n./bloodengine serve --backend vulkan --model /path/to/Qwen3-0.6B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080",
+        source: "sudo apt install -y git curl clang cmake g++ glslang-tools spirv-tools vulkan-tools mesa-vulkan-drivers\ncurl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\n./bloodengine serve --backend vulkan --model /path/to/Qwen3-0.6B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080",
       },
     },
     "intel-vulkan": {
@@ -370,11 +370,11 @@
       receipt: "Intel Arc 140T: all Vulkan ops & Qwen2/Qwen3 server checks PASS (#201, #234)",
       jobs: ["V9", "V5", "V6", "V4"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nbloodengine discover",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
         brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine discover",
         pypi: "pip install bloodengine\nbloodengine discover",
         npm: "npm install -g bloodengine\nbloodengine discover",
-        source: "sudo apt install -y cmake g++ glslang-tools spirv-tools vulkan-tools mesa-vulkan-drivers\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nBE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test",
+        source: "sudo apt install -y git curl clang cmake g++ glslang-tools spirv-tools vulkan-tools mesa-vulkan-drivers\ncurl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nBE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test",
       },
     },
     "nvidia-vulkan": {
@@ -385,11 +385,11 @@
       receipt: "RTX A4500 (Linux) & Quadro RTX 4000 (Win11): 100% Vulkan shader & model checks PASS",
       jobs: ["V9", "V5", "V6", "V4"],
       cmds: {
-        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nbloodengine discover",
+        script: "curl -fsSL https://bloodengine.ai/install.sh | sh -s -- --backend vulkan\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"\nbloodengine discover",
         brew: "brew install jjang-ai/bloodengine/bloodengine\nbloodengine discover",
         pypi: "pip install bloodengine\nbloodengine discover",
         npm: "npm install -g bloodengine\nbloodengine discover",
-        source: "git clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\n./bloodengine serve --backend vulkan --model /path/to/Qwen3-0.6B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080",
+        source: "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30\nexport PATH=\"$HOME/.blood/bin:$PATH\"\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\nblood build bloodengine.cli.main -o ./bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\n./bloodengine serve --backend vulkan --model /path/to/Qwen3-0.6B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080",
       },
     },
     "android": {
@@ -400,26 +400,26 @@
       receipt: "Galaxy S23 Ultra (Adreno 740): Vulkan checks & Qwen model execution verified (#242/#243)",
       jobs: ["V9", "V4", "V5"],
       cmds: {
-        script: "# Run inside Termux on Android (Vulkan source build today):\npkg install -y git cmake clang glslang spirv-tools vulkan-headers vulkan-loader-android",
+        script: "# Run inside Termux on Android (Vulkan source build today):\npkg install -y git clang cmake ninja glslang spirv-tools",
         brew: "# Use Termux pkg on Android (see From Source tab)",
         pypi: "# Use Termux pkg + native/vulkan build on Android (see From Source tab)",
         npm: "# Use Termux pkg + native/vulkan build on Android (see From Source tab)",
-        source: "pkg install -y git cmake clang glslang spirv-tools vulkan-headers vulkan-loader-android\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\ncmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nBE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test",
+        source: "pkg install -y git clang cmake ninja glslang spirv-tools\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\ncmake -G Ninja -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j 4\nBE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test",
       },
     },
     "windows-wsl": {
-      label: "Windows 11 (Native Vulkan / WSL2 CUDA)",
+      label: "Windows 11 (Native RTX 50 / Vulkan or WSL2)",
       dot: "cyan",
-      status: "Vulkan native checks pass on Win11 (RX 7900 XTX, RX 9060 XT, Quadro RTX 4000). RTX 50 runs via WSL2 today; native Windows CLI PR #224 in review.",
-      model: "Qwen3-0.6B-Q8_0.gguf (Vulkan) or Qwen3-1.7B-Q8_0.gguf (WSL2 RTX 50)",
-      receipt: "RTX 5070 Ti WSL2 (#235), RX 7900 XTX Win11 (#178), RX 9060 XT Win11 (#255) verified",
+      status: "No prebuilt Windows binary yet: build from source. Native Windows 11 works for RTX 50 CUDA and Vulkan (RX 7900 XTX, RX 9060 XT, Quadro RTX 4000, RTX 4070 Laptop), or use WSL2 Ubuntu 24.04.",
+      model: "Qwen3-0.6B-Q8_0.gguf (Vulkan) or Qwen3-1.7B-Q8_0.gguf (RTX 50)",
+      receipt: "RTX 5070 Ti Win11 (#235/#305), RTX 4070 Laptop Vulkan (#290), RX 7900 XTX (#178), RX 9060 XT (#255)",
       jobs: ["X3", "V9", "A4"],
       cmds: {
-        script: "# PowerShell helper (auto-routes Blackwell -> WSL2 or AMD/Intel/NV -> Vulkan):\nirm https://bloodengine.ai/install.ps1 | iex",
-        brew: "# Inside WSL2 Ubuntu 24.04:\nbrew install jjang-ai/bloodengine/bloodengine",
-        pypi: "# Inside WSL2 Ubuntu 24.04:\npip install bloodengine && bloodengine install-backend auto",
-        npm: "# Inside WSL2 Ubuntu 24.04:\nnpm install -g bloodengine",
-        source: "# Native Windows 11 Vulkan (x64 Native Tools Command Prompt + Vulkan SDK):\ncmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release\ncmake --build native/vulkan/build\nset BE_VULKAN_CPU_ONLY=0 && set BE_VULKAN_DEVICE=0 && native\\vulkan\\build\\be_vulkan_ops_test.exe",
+        script: "# PowerShell helper (probes your GPU and prints exact native Windows / WSL2 steps):\nirm https://bloodengine.ai/install.ps1 | iex",
+        brew: "# No native Windows Homebrew package: inside WSL2 Ubuntu 24.04 (Vulkan only):\nbrew install jjang-ai/bloodengine/bloodengine",
+        pypi: "# No prebuilt Windows or CUDA wheel yet: build from source (From Source tab) or use install.sh inside WSL2:\ncurl -fsSL https://bloodengine.ai/install.sh | sh\nexport PATH=\"$HOME/.bloodengine/bin:$PATH\"",
+        npm: "# No prebuilt Windows npm package yet: inside WSL2 Ubuntu 24.04 (Vulkan only):\nnpm install -g bloodengine",
+        source: "# Native Windows 11 Vulkan (x64 Native Tools Command Prompt + Vulkan SDK):\ngit clone https://github.com/jjang-ai/bloodengine.git && cd bloodengine\ncmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release\ncmake --build native/vulkan/build\nset BE_VULKAN_CPU_ONLY=0 && set BE_VULKAN_DEVICE=0 && native\\vulkan\\build\\be_vulkan_ops_test.exe\n# For native RTX 50 CUDA or bloodengine.exe, see https://bloodengine.ai/install.md",
       },
     },
   };
@@ -512,20 +512,20 @@
           picked = "apple-m5";
           note = pickerRoot.dataset.appleNote || "Apple Silicon macOS — M5 & M1-M4 share the universal installer";
         }
+      } else if (/win/.test(plat.toLowerCase())) {
+        picked = "windows-wsl";
       } else if (/gb10|dgx spark/.test(blob)) {
         picked = "dgx-spark";
       } else if (/gb300|b300|b200/.test(blob)) {
         picked = "blackwell-dc";
       } else if (/rtx\s*50\d0|pro\s*[56]000|blackwell/.test(blob)) {
-        picked = /win/.test(plat.toLowerCase()) ? "windows-wsl" : "blackwell-rtx";
+        picked = "blackwell-rtx";
       } else if (/amd|radeon|rx\s*\d|navi|rdna/.test(blob)) {
         picked = "amd-vulkan";
       } else if (/intel|arc\s|iris|xe/.test(blob)) {
         picked = "intel-vulkan";
       } else if (/nvidia|geforce|quadro|rtx\s*[234]0/.test(blob)) {
         picked = "nvidia-vulkan";
-      } else if (/win/.test(plat.toLowerCase())) {
-        picked = "windows-wsl";
       } else if (/linux/.test(blob)) {
         picked = /aarch64|arm64/.test(blob) ? "dgx-spark" : "amd-vulkan";
       }

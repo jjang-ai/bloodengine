@@ -1498,14 +1498,14 @@ test "w24b_mixed_greedy_and_sampled_chats_batch_into_single_sampled_step" {
                             let saw_s1 = false
                             let saw_s2 = false
                             for sp in slot_params {
-                                if sp.temperature <= 0.0f32 && sp.rng_seed >= 101u64 && sp.rng_seed < 120u64 {
+                                if sp.temperature <= 0.0f32 && sp.rng_seed == 101u64 {
                                     saw_g = true
                                 }
                                 if sp.temperature > 0.65f32 && sp.temperature < 0.75f32
                                     && sp.top_p > 0.85f32 && sp.top_p < 0.95f32
                                     && sp.top_k == 40u32
                                     && sp.min_p > 0.04f32 && sp.min_p < 0.06f32
-                                    && sp.rng_seed >= 202u64 && sp.rng_seed < 220u64
+                                    && sp.rng_seed == 202u64
                                 {
                                     saw_s1 = true
                                 }
@@ -1513,7 +1513,7 @@ test "w24b_mixed_greedy_and_sampled_chats_batch_into_single_sampled_step" {
                                     && sp.top_p > 0.94f32 && sp.top_p < 0.96f32
                                     && sp.top_k == 0u32
                                     && sp.min_p > 0.015f32 && sp.min_p < 0.025f32
-                                    && sp.rng_seed >= 303u64 && sp.rng_seed < 320u64
+                                    && sp.rng_seed == 303u64
                                 {
                                     saw_s2 = true
                                 }

@@ -116,8 +116,11 @@ extern "C" {
 #define BE_CFG_FLAG_METAL_AOT         (1u << 2)
 #define BE_CFG_FLAG_EMULATE_NO_NAX    (1u << 3)
 #define BE_CFG_FLAG_VISION_ON         (1u << 4)
-#define BE_CFG_FLAG_SPEC_PARITY       (1u << 5)
-#define BE_CFG_FLAG_PURE_SSD_ZERO_RAM (1u << 6)
+#define BE_CFG_FLAG_SPEC_PARITY        (1u << 5)
+#define BE_CFG_FLAG_PURE_SSD_ZERO_RAM  (1u << 6)
+/* Bits 7..8 reserved for CLI_CFG_FLAG_SSD_SYNC_FLUSH / CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2 */
+#define BE_CFG_FLAG_VISION_OFF         (1u << 9)
+#define BE_CFG_FLAG_MAX_BATCH_EXPLICIT (1u << 10)
 
 /* Opaque native engine handle and linear flight/activity tokens */
 typedef struct be_engine_v2_s be_engine_v2_t;
@@ -221,7 +224,7 @@ typedef struct be_runtime_config_v2_t {
     uint64_t prefix_cache_dir_ptr;
     uint64_t expert_ssd_dir_ptr;
     uint64_t engram_dir_ptr;
-    uint64_t reserved_ptrs[3];
+    uint64_t reserved_ptrs[3]; /* CUDA: [0] = peer host string, [1] = prompt tokens per pass (0 = auto) */
 } be_runtime_config_v2_t;
 
 /*
