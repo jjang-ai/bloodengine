@@ -45587,6 +45587,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             uint64_t v2_active_sess = 0ULL;
             uint64_t v2_sess_eff_tag = 0ULL;
             uint32_t v2_sess_pos = 0u;
+            /* Can slot 0 still give its state as it was after n_tok tokens? Running state only after the last one. Plain K/V
+             * rows stay, but a sliding window's ring writes over its oldest ones. */
+            auto v2_live_state_has = [&](uint32_t n_tok) -> bool {
+                if (n_tok == v2_sess_pos) return true;
+                if (v2_has_rec || n_tok > v2_sess_pos) return false;
+                for (const auto& ly : layers) {
+                    const uint32_t lo = (n_tok > ly.window) ? (n_tok - ly.window) : 0u;
+                    if (ly.kv_ring_len > 0u && v2_sess_pos > lo + ly.kv_ring_len) return false;
+                }
+                return true;
+            };
             uint32_t v2_save_pos = 0u;
             uint32_t v2_last_lcp_saved_pos = 0u;
             bool v2_explicit_saved_this_turn = false;
@@ -47223,7 +47234,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 /* BUG-MEM-01: Pure-SSD 0.0 MiB RAM invariant — stream zero-copy directly from live GPU
                                  * StorageModeShared buffers via scatter/gather F_NOCACHE I/O without packing into RAM! */
                                 if (has_mflash_async) mflash_async.drain_all();
-                                if (save_sl == 0u && v2_has_rec && n_tok != v2_sess_pos) {
+                                if (save_sl == 0u && !v2_live_state_has(n_tok)) {
                                     n_tok = v2_sess_pos;
                                     if (!prefix_state_is_finite(save_sl, n_tok)) {
                                         fprintf(stderr, "METAL_PFX_GUARD: aborting BE_V2_OP_SAVE_PFX (slot=%u, n_tok=%u) due to non-finite KV/recurrent state\n", save_sl, n_tok);
@@ -47285,6 +47296,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         }
                                     }
                                 }
+                            } else if (save_sl == 0u && v2_staged_pfx.empty() && !v2_live_state_has(n_tok)) {
+                                /* A loaded prompt went straight on to DECODE_LOGPROBS, so no PREFILL kept a copy, and the state
+                                 * has reply words in it by now. Saved as the prompt, it would make the next reply start in
+                                 * the middle. What was loaded is still in the cache. */
+                                rc = BE_ERR_UNAVAILABLE;
                             } else if (n_tok > 0u && (has_scache || use_ram_cache)) {
                                 BeHostBytes local_slot_pfx;
                                 BeHostBytes* pay_ptr = &v2_staged_pfx;
