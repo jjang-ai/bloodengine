@@ -11957,6 +11957,8 @@ struct SsdKvHeader {
     uint8_t  pad[4096 - 88];
 };
 static_assert(sizeof(SsdKvHeader) == 4096);
+constexpr uint32_t kSsdKvFlagHasRecurrent = (1u << 0);
+constexpr uint32_t kSsdKvFlagSum128       = (1u << 1);
 
 /* Chained Incremental Row-Delta / 4K-Delta Prefix Envelope stored in e->ssd_cache & delta sidecars. */
 struct SparkPrefixDeltaHdr {
@@ -12690,7 +12692,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     hdr->kv_bytes = kv_pay;
     hdr->state_bytes = st_pay;
     hdr->frontier_kind = e->frontier_kind;
-    hdr->flags = has_rec ? 1u : 0u;
+    hdr->flags = (has_rec ? kSsdKvFlagHasRecurrent : 0u) | kSsdKvFlagSum128;
     if (prompt) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &hdr->tokens, &hdr->tokens_hi);
     } else {
@@ -12706,8 +12708,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
         free(buf);
         return BE_ERR_IO_FAILED;
     }
-    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
-    hdr->checksum2 = be_ssd_mix_64(payload, pay);
+    be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
     if (!spark_write_file_atomic_4k(path, buf, tot_aligned)) {
         free(buf);
         return BE_ERR_IO_FAILED;
@@ -12748,17 +12749,26 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
     }
+    const uint32_t known_flags = kSsdKvFlagHasRecurrent | kSsdKvFlagSum128;
+    const bool hdr_has_rec = (hdr->flags & kSsdKvFlagHasRecurrent) != 0u;
     if (hdr->magic != want_magic || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
         !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
+        (hdr->flags & ~known_flags) != 0u || hdr_has_rec != has_rec ||
         (has_rec && (hdr->kv_bytes != kv_pay || hdr->state_bytes != st_pay || hdr->frontier_kind != e->frontier_kind)) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
                     hdr->tokens != exp_tok_lo || hdr->tokens_hi != exp_tok_hi))) {
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
-    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
-        hdr->checksum2 != be_ssd_mix_64(payload, pay)) {
+    if ((hdr->flags & kSsdKvFlagSum128) != 0u) {
+        uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
+        be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
+        if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi) {
+            free(buf); return BE_ERR_IO_FAILED;
+        }
+    } else if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
+               hdr->checksum2 != be_ssd_mix_64(payload, pay)) {
         free(buf); return BE_ERR_IO_FAILED;
     }
     if ((kv_pay > 0u && !copy_prefix(e, seq_len, payload, true)) ||

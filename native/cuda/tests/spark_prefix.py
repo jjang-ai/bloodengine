@@ -134,6 +134,25 @@ CHECK = r"""
         return 0;
     } else if (getenv("SAVE")) {
         status = be_engine_save_kv_ssd(e, path, length, nullptr);
+    } else if (getenv("LEGACY_REHASH")) {
+        FILE* fp = fopen(path, "r+b");
+        assert(fp != nullptr);
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        assert(fsz >= 4096);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<uint8_t> raw(static_cast<size_t>(fsz));
+        assert(fread(raw.data(), 1u, raw.size(), fp) == raw.size());
+        auto* hdr = reinterpret_cast<SsdKvHeader*>(raw.data());
+        hdr->flags &= ~kSsdKvFlagSum128;
+        hdr->checksum  = be_ssd_fnv1a_64(raw.data() + sizeof(*hdr), hdr->payload_bytes);
+        hdr->checksum2 = be_ssd_mix_64(raw.data() + sizeof(*hdr), hdr->payload_bytes);
+        fseek(fp, 0, SEEK_SET);
+        assert(fwrite(raw.data(), 1u, raw.size(), fp) == raw.size());
+        fclose(fp);
+        be_engine_free(e);
+        printf("0 0 0\n");
+        return 0;
     } else if (getenv("LOAD")) {
         status = be_engine_load_kv_ssd(e, path, &n, nullptr);
     } else {
@@ -291,11 +310,32 @@ static cudaError_t copy_data(void* dst, const void* src, size_t n) {
     # Malformed snapshots must fail before any device copy.
     run(api="SAVE", seed=True)
     good = file.read_bytes()
-    for bad in (struct.pack("<I",0x42454B56)+good[4:], good[:4096], good[:-1], good[:12]+struct.pack("<I",318)+good[16:],
-                good[:4096]+bytes([good[4096]^1])+good[4097:]):
+    flags = struct.unpack_from("<I", good, 84)[0]
+    assert (flags & 2) == 2, f"expected kSsdKvFlagSum128 set, got flags={flags:#x}"
+    for bad in (
+        struct.pack("<I", 0x42454B56) + good[4:],
+        good[:4096],
+        good[:-1],
+        good[:12] + struct.pack("<I", 318) + good[16:],
+        good[:48] + bytes([good[48] ^ 1]) + good[49:],
+        good[:56] + bytes([good[56] ^ 1]) + good[57:],
+        good[:84] + struct.pack("<I", flags | 4) + good[88:],
+        good[:84] + struct.pack("<I", flags ^ 1) + good[88:],
+        good[:4096] + bytes([good[4096] ^ 1]) + good[4097:],
+    ):
         file.write_bytes(bad)
         rc, *out = run(api="LOAD")
-        assert rc != 0 and out == [0,0]
+        assert rc != 0 and out == [0, 0]
+
+    # Legacy pre-sum128 snapshots (flags bit 1 clear, FNV-1a + mix64) still load and reject corruption.
+    file.write_bytes(good)
+    run(api="LEGACY_REHASH")
+    legacy = file.read_bytes()
+    assert (struct.unpack_from("<I", legacy, 84)[0] & 2) == 0
+    assert run(api="LOAD") == (0, 137, 1)
+    file.write_bytes(legacy[:4096] + bytes([legacy[4096] ^ 1]) + legacy[4097:])
+    rc, *out = run(api="LOAD")
+    assert rc != 0 and out == [0, 0]
 
 
 with TemporaryDirectory() as directory:
