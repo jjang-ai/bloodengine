@@ -213,7 +213,6 @@ What you expected, if it went wrong:
 |---|---|---|---|---|
 | T1 | **One command for the host tests.** `native/cuda/tests/*.py` run on a CPU, but some need the CUDA headers and nothing says how to set that up. | any | open | One documented command runs them all, or says what is missing |
 | T2 | **Host tests and a CUDA compile in CI.** CI builds and tests the Blood packages only. | any | open, after T1 | A pull request that breaks the Spark build fails its check |
-| T3 | **Server test with a tiny real model:** start, stream, tool call, JSON schema, cancel, restart. | any GPU | open | Runs in minutes and is documented |
 | T4 | **Broken-file fuzzing** for the safetensors, GGUF, tokenizer and JSON readers. | any | open | No crash or hang after a long run; each find becomes a test |
 | T5 | **Answer-quality check** per model and format against the original weights: distance between predictions plus a small question set. | any GPU | open | One table per release; a worse result blocks it |
 | T6 | **Same benchmark for everyone:** one command that records machine, commit, model, flags and the median. | any GPU | open | Results from two people can be compared directly |
@@ -286,6 +285,7 @@ Good places to make a mark. Open an issue with a short plan first.
 - [x] Tokenizer from `tokenizer.json` and from inside GGUF files
 - [x] HTTP/1.1 server with streaming: OpenAI, Responses, Anthropic and Ollama APIs, API keys, metrics
 - [x] Tool calls, reasoning blocks, JSON schema output, full sampler set
+- [x] [Server test with a small real model](SERVER-TEST.md): start, chat, stream, tool call, JSON schema, cancel, restart
 - [x] Drafters with exact greedy output: DFlash2, DFly2, DSpark, MTP and copying from the text
 - [x] Saved prompts in RAM and on SSD; expert layers streamed from SSD
 - [x] Pictures, video, speech in and out, embeddings and reranking
