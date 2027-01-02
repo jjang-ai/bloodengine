@@ -7662,7 +7662,7 @@ static MetalFdCache g_mtl_fds;
  * The first number is the version: raise it when an engine change invalidates older saved prompts. 0 = unreadable, don't save. */
 static uint64_t mtl_model_key(const std::string& mt, const std::string& model_dir, bool is_gguf,
                               const std::unordered_map<std::string, TensorInfo>& ts) {
-    std::string id = "2|" + mt;
+    std::string id = "3|" + mt;
     if (!is_gguf) {
         for (const char* name : { "/config.json", "/jang_config.json", "/hadamard.json" }) {
             id += "|";
@@ -17363,7 +17363,7 @@ static int be_metal_run_nemochonk(
         const bool nc_use_ram_cache = (opts.ram_cache_mb > 0u);
         if (nc_use_ram_cache) nc_ram_cache.init(opts.ram_cache_mb);
         const uint64_t nc_model_tag = be_ssd_fnv1a_64(opts.model_dir.c_str(), opts.model_dir.size())
-            ^ ((uint64_t)n_blocks << 32u) ^ ((uint64_t)D << 16u) ^ (uint64_t)V ^ 0x4E43484BULL;
+            ^ ((uint64_t)n_blocks << 32u) ^ ((uint64_t)D << 16u) ^ (uint64_t)V ^ 0x334E43484BULL; /* "3" + NCHK: raise the first byte when older saved prompts no longer hold */
 
         struct NcPfxHdr {
             uint64_t magic;
