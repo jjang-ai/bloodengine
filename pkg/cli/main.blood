@@ -1913,6 +1913,31 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
                 write_line("Error: failed to load engine library '${cfg.metal_dylib}' (check --engine-lib / BLOODENGINE_ENGINE_LIB)")?
                 return 1u8
             }
+            if m.available {
+                let lyber_kv: u32 = if cfg.kv_cache == "bf16" { 1u32 } else { 0u32 }
+                let lyber_flags: u32 = if cfg.spec == "dflash2" || cfg.spec == "auto" { 1u32 } else { 0u32 }
+                let lyber_out: Vec<i32> = Vec.filled(max_toks.to_u64(), 0i32)
+                let mst = bloodengine.metal.run_generate(cfg.model, prompt, max_toks, lyber_kv, lyber_flags, mut lyber_out) catch {
+                    e => {
+                        write_line("Error: failed to load libbloodengine_metal.dylib and native Lyber Metal fallback failed: ${e}")?
+                        return 1u8
+                    }
+                }
+                write_line("BLOOD_METAL_RUN layers=${mst.num_layers} hidden=${mst.hidden_size} wt=${gib_text(mst.weight_bytes)} load=${mst.load_ms}ms ttft=${mst.ttft_ms}ms prefill=${mst.prefill_tok_s} tok/s dec=${mst.decode_tok_s} tok/s m3=${mst.m3_dispatches} m4_nax=${mst.m4_nax_dispatches} spec=${mst.spec_accepted}/${mst.spec_proposed}")?
+                let tok_line = "TOKENS="
+                let k: u32 = 0
+                while k < mst.generated_tokens {
+                    if k > 0 { tok_line.push(",") }
+                    tok_line.push("${lyber_out[k.to_u64()]}")
+                    k += 1
+                }
+                write_line(tok_line)?
+                if tok_loaded is .Some(tok) {
+                    let decoded = tok.decode_all(lyber_out.slice(0u64, mst.generated_tokens.to_u64()), true)
+                    write_line("TEXT=${decoded}")?
+                }
+                return 0u8
+            }
             if cfg.backend == "metal" {
                 write_line("Error: failed to load libbloodengine_metal.dylib (set --engine-lib or BLOODENGINE_ENGINE_LIB / BLOODENGINE_METAL_DYLIB)")?
                 return 1u8

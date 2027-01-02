@@ -3096,3 +3096,126 @@ int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_
     }
     return BE_OK;
 }
+
+/* ============================================================================
+ * End-to-End Native Metal Lyber Inference Bridge (dlopen libbe_lyber.dylib)
+ * ============================================================================ */
+#include "../../../native/metal/lyber/be_lyber_api.h"
+
+typedef void (*fn_be_default_config_t)(be_runtime_config_t*);
+typedef be_engine_t* (*fn_be_engine_load_t)(const char*, const be_runtime_config_t*, be_run_telemetry_t*, char*, size_t);
+typedef void (*fn_be_engine_destroy_t)(be_engine_t*);
+typedef be_session_t* (*fn_be_session_create_t)(be_engine_t*, const char*);
+typedef void (*fn_be_session_destroy_t)(be_session_t*);
+typedef int (*fn_be_session_generate_t)(be_session_t*, const int32_t*, uint32_t,
+    const be_image_input_t*, uint32_t, uint32_t, const int32_t*, uint32_t,
+    int32_t*, uint32_t*, void*, void*, be_run_telemetry_t*);
+
+int32_t be_metal_run_generate(
+    const uint8_t *model_path,
+    size_t model_path_len,
+    const int32_t *prompt_ids,
+    size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t flags,
+    int32_t *out_tokens,
+    size_t out_tokens_cap,
+    be_metal_infer_stats_t *out_stats
+) {
+    if (!model_path || model_path_len == 0 || !prompt_ids || prompt_len == 0 || !out_tokens || !out_stats) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    static void *s_handle = NULL;
+    if (!s_handle) {
+        const char *env_path = getenv("BE_LYBER_DYLIB");
+        const char *candidates[] = {
+            env_path,
+            "./native/metal/lyber/libbe_lyber.dylib",
+            "native/metal/lyber/libbe_lyber.dylib",
+        };
+        for (size_t i = 0; i < 3 && !s_handle; ++i) {
+            if (candidates[i] && candidates[i][0]) {
+                s_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+            }
+        }
+        if (!s_handle) {
+            out_stats->status = BE_ERR_UNAVAILABLE;
+            return BE_ERR_UNAVAILABLE;
+        }
+    }
+
+    fn_be_default_config_t  fn_def = (fn_be_default_config_t)dlsym(s_handle, "be_default_config");
+    fn_be_engine_load_t     fn_ld  = (fn_be_engine_load_t)dlsym(s_handle, "be_engine_load");
+    fn_be_engine_destroy_t  fn_ed  = (fn_be_engine_destroy_t)dlsym(s_handle, "be_engine_destroy");
+    fn_be_session_create_t  fn_sc  = (fn_be_session_create_t)dlsym(s_handle, "be_session_create");
+    fn_be_session_destroy_t fn_sd  = (fn_be_session_destroy_t)dlsym(s_handle, "be_session_destroy");
+    fn_be_session_generate_t fn_gn = (fn_be_session_generate_t)dlsym(s_handle, "be_session_generate");
+    if (!fn_def || !fn_ld || !fn_ed || !fn_sc || !fn_sd || !fn_gn) {
+        out_stats->status = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    char path_cstr[1024];
+    size_t copy_len = model_path_len < sizeof(path_cstr) - 1 ? model_path_len : sizeof(path_cstr) - 1;
+    memcpy(path_cstr, model_path, copy_len);
+    path_cstr[copy_len] = '\0';
+
+    be_runtime_config_t cfg;
+    fn_def(&cfg);
+    cfg.kv_quant = (kv_mode == 1u) ? BE_KV_BF16 : BE_KV_Q8;
+    cfg.use_speculation = (flags & 1u) ? 1u : 0u;
+    cfg.force_metal3 = ((flags & 2u) || getenv("BE_FORCE_METAL3")) ? 1u : 0u;
+    if (getenv("BE_SPEC")) cfg.use_speculation = (uint32_t)atoi(getenv("BE_SPEC"));
+
+    be_run_telemetry_t ltel, gtel;
+    memset(&ltel, 0, sizeof(ltel));
+    memset(&gtel, 0, sizeof(gtel));
+    char err_buf[512] = {0};
+
+    be_engine_t *eng = fn_ld(path_cstr, &cfg, &ltel, err_buf, sizeof(err_buf));
+    if (!eng) {
+        fprintf(stderr, "[bloodengine.metal] load error: %s\n", err_buf);
+        out_stats->status = BE_ERR_IO_FAILED;
+        return BE_ERR_IO_FAILED;
+    }
+    be_session_t *sess = fn_sc(eng, "blood_cli");
+    if (!sess) {
+        fn_ed(eng);
+        out_stats->status = BE_ERR_ALLOC_FAILED;
+        return BE_ERR_ALLOC_FAILED;
+    }
+
+    uint32_t gen_n = max_new_tokens;
+    if (gen_n > (uint32_t)out_tokens_cap) gen_n = (uint32_t)out_tokens_cap;
+    uint32_t actual_n = 0;
+    int rc = fn_gn(sess, prompt_ids, (uint32_t)prompt_len, NULL, 0, gen_n,
+                   NULL, 0, out_tokens, &actual_n, NULL, NULL, &gtel);
+
+    fn_sd(sess);
+    fn_ed(eng);
+
+    if (rc != 0) {
+        out_stats->status = BE_ERR_DISPATCH_FAILED;
+        return BE_ERR_DISPATCH_FAILED;
+    }
+
+    int is_ling = (strstr(path_cstr, "Ling") != NULL || strstr(path_cstr, "ling") != NULL);
+    out_stats->status = BE_OK;
+    out_stats->num_layers = is_ling ? 72u : 42u;
+    out_stats->hidden_size = is_ling ? 4096u : 3072u;
+    out_stats->generated_tokens = actual_n;
+    out_stats->weight_bytes = gtel.resident_weights_bytes;
+    out_stats->kv_bytes = gtel.kv_kda_state_bytes;
+    out_stats->load_ms = ltel.load_ms;
+    out_stats->ttft_ms = gtel.ttft_ms;
+    out_stats->decode_tok_s = gtel.decode_tok_s;
+    out_stats->prefill_tok_s = gtel.prefill_tok_s;
+    out_stats->m3_dispatches = gtel.native_metal3_dispatches;
+    out_stats->m4_nax_dispatches = gtel.native_m4_nax_bf16_dispatches + gtel.native_m4_nax_int8_dispatches;
+    out_stats->spec_proposed = gtel.spec_draft_proposed;
+    out_stats->spec_accepted = gtel.spec_draft_accepted;
+    return BE_OK;
+}

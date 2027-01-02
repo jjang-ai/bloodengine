@@ -281,6 +281,37 @@ int32_t be_metal_imp_soa_verify(
     be_kernel_probe_t *out_probe
 );
 
+/* End-to-end native Metal inference via libbe_lyber.dylib (HY4.1 / Ling-3.3 JANGH3, JANGT15, JANGHT) */
+typedef struct be_metal_infer_stats_t {
+    int32_t  status;
+    uint32_t num_layers;
+    uint32_t hidden_size;
+    uint32_t generated_tokens;
+    uint64_t weight_bytes;
+    uint64_t kv_bytes;
+    double   load_ms;
+    double   ttft_ms;
+    double   decode_tok_s;
+    double   prefill_tok_s;
+    uint64_t m3_dispatches;
+    uint64_t m4_nax_dispatches;
+    uint32_t spec_proposed;
+    uint32_t spec_accepted;
+} be_metal_infer_stats_t;
+
+int32_t be_metal_run_generate(
+    const uint8_t *model_path,
+    size_t model_path_len,
+    const int32_t *prompt_ids,
+    size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t flags,
+    int32_t *out_tokens,
+    size_t out_tokens_cap,
+    be_metal_infer_stats_t *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif
