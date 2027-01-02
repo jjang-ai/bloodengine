@@ -3241,12 +3241,18 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
         return media_err_resp(.OpenAi, .InvalidRequest { param: "messages", message: "messages array must not be empty" })
     }
     let fam = detect_chat_template_family(state.config.model_arch, model)
+    let tpl = if !state.tokenizers.is_empty() && !state.tokenizers[0].chat_template.is_empty() {
+        state.tokenizers[0].chat_template.clone()
+    } else {
+        state.config.chat_template.clone()
+    }
     let r = state.render_memo.render_incremental(fam, messages, [], ChatRenderOptions {
         add_generation_prompt: add_gen,
         enable_thinking: enable_think,
         reasoning_effort: effort,
         utility_task: false,
         drop_thinking_with_context_count: 1u32,
+        gemma4_closed_thought: fam == .Gemma34 && gemma4_template_closes_thought(tpl),
     })
     let rendered = r.prompt.clone()
     let prefix_hex = r.prefix_sha256_hex.clone()
