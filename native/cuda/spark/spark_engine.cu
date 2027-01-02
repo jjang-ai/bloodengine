@@ -5624,6 +5624,16 @@ static void run_linear(
     }
 }
 
+/* Four question heads per K/V head (Qwen3, Llama 3, SmolLM3): 32 words share one read of the chat memory
+ * while a prompt is read. BE_NO_GQA4_TC=1 keeps 16. */
+static inline bool gqa4_tc_on() {
+    static const bool off = []() {
+        const char* env = std::getenv("BE_NO_GQA4_TC");
+        return env && env[0] == '1';
+    }();
+    return !off;
+}
+
 /* RoCEv2 hidden-state AllReduce: BF16 wire collective on prefill (M >= 17, 2x less wire traffic,
  * deterministic rank-ordered FP32 sum) and exact FP32 on M <= 16 decode/verify for 0-ULP parity. */
 static bool roce_allreduce_hidden(be_engine* e, float* d_buf, uint32_t M, uint32_t H) {
@@ -7730,6 +7740,12 @@ static bool forward_causal_internal(
                             k_gqa_tc_flash_prefill_d128<8, true, false, 0><<<gqa_grid, 256, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, layer_kv_cap, slot, attn_scale, e->attn_softcap, win);
                         else
                             k_gqa_tc_flash_prefill_d128<8, false, false, 0><<<gqa_grid, 256, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, layer_kv_cap, slot, attn_scale, e->attn_softcap, win);
+                    } else if (HD == 128u && (gqa % 4u) == 0u && gqa4_tc_on()) {
+                        const dim3 gqa_grid((M + 31u) >> 5u, e->kv_heads_loc * (gqa >> 2u));
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<4, true, false, 0><<<gqa_grid, 256, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, layer_kv_cap, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<4, false, false, 0><<<gqa_grid, 256, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, layer_kv_cap, slot, attn_scale, e->attn_softcap, win);
                     } else {
                         const uint32_t h_tiles = (gqa + 3u) >> 2u;
                         const dim3 tc_grid((M + 15u) >> 4u, e->kv_heads_loc * h_tiles);
