@@ -69,7 +69,7 @@ blood build bloodengine.cli.main -o ./bloodengine
 | **NVIDIA B200 (`sm_100a`)** | `cmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS=100a -DBE_BLACKWELL_ARCHS=100a && cmake --build native/cuda/build -j` |
 | **AMD Radeon / Intel Arc / Older NVIDIA RTX 20–40 (Linux Vulkan)** | `cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j` *(needs `glslang-tools spirv-tools vulkan-tools`)* |
 | **Windows 11 (AMD / Intel / Older NVIDIA Vulkan)** | See `docs/VULKAN.md#on-windows` (Visual Studio C++ Build Tools + Vulkan SDK + Ninja) |
-| **Windows 11 (NVIDIA RTX 50 / PRO Blackwell)** | Use WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`), install CUDA 13 inside WSL, then run the `sm_120a` command above |
+| **Windows 11 (NVIDIA RTX 50 / PRO Blackwell)** | In Windows itself: [steps](docs/ROADMAP.md#rtx-50-in-windows-itself) (new, tried on an RTX 5070 Ti). Or use WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`), install CUDA 13 inside WSL, then run the `sm_120a` command above |
 | **Android (Termux + Vulkan)** | Build `native/vulkan` in Termux with `cmake`, `clang`, `glslang`, `spirv-tools` and run `BE_VULKAN_CPU_ONLY=0 native/vulkan/build/be_vulkan_ops_test` |
 | **CPU-Only / No Supported GPU** | No native GPU build needed; `bloodengine inspect`, `blood check`, `blood lint`, and `blood test` all run on CPU |
 
