@@ -7,7 +7,7 @@
  * Licensed under the MIT License.
  */
 #include "dense_model.h"
-#include "gguf_q8_model.h"
+#include "gguf_dense_model.h"
 
 #include <cmath>
 
@@ -162,9 +162,11 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     std::string suffix = dir.size() >= 5 ? dir.substr(dir.size() - 5) : "";
     for (char& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     const bool gguf = suffix == ".gguf";
+    const char* gguf_label = nullptr;
     if (gguf) {
-        auto mapped = std::make_unique<GgufQ8Model>(dir);
+        auto mapped = std::make_unique<GgufDenseModel>(dir);
         root = mapped->config();
+        gguf_label = mapped->label();
         weights = std::move(mapped);
     } else {
         std::string text;
@@ -380,7 +382,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
 
     cb_ = ctx_.new_cmd();
     std::fprintf(stderr, "BloodEngine Vulkan: %s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
-                 type.c_str(), gguf ? "GGUF Q8_0 (affine repack)" : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
+                 type.c_str(), gguf ? gguf_label : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
                      : layers_[0].q.fmt == FMT_BF16 ? "BF16" : layers_[0].q.fmt == FMT_F16 ? "FP16" : layers_[0].q.fmt == FMT_FP8 ? "FP8" : "FP32",
                  static_cast<int>(ctx_.info.name_len), reinterpret_cast<const char*>(ctx_.info.name), max_seq_,
                  kv_fp16_ ? "FP16" : "FP32",

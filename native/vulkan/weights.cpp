@@ -4,7 +4,7 @@
  * Licensed under the MIT License.
  */
 #include "weights.h"
-#include "gguf_q8_model.h"
+#include "gguf_dense_model.h"
 
 #include <cmath>
 
@@ -90,7 +90,8 @@ struct Source {
     Matrix m; /* the layout only, no parts */
     const uint8_t *w = nullptr, *s = nullptr, *b = nullptr;
     uint64_t w_row = 0, sb_row = 0;
-    bool q8_0 = false; /* signed GGUF blocks are repacked into the established affine layout at upload */
+    uint32_t gguf_bits = 0; /* GGUF blocks repacked into the established affine layout at upload */
+    uint64_t gguf_row = 0;
     std::vector<uint8_t> one_scale; /* a per-tensor scale, copied for every row */
 };
 
@@ -164,17 +165,20 @@ Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K
             for (uint64_t r = 0; r < N; ++r) std::memcpy(src.one_scale.data() + r * src.sb_row, fs->data, src.sb_row);
             src.s = src.one_scale.data();
         }
-    } else if (w->dtype == "Q8_0") {
-        if (ws[1] != K || K % 32u != 0u) refuse(base + ": Q8_0 needs complete 32-value blocks");
-        src.q8_0 = true;
+    } else if (w->dtype == "Q8_0" || w->dtype == "Q4_K" || w->dtype == "Q6_K") {
+        const bool q8 = w->dtype == "Q8_0", q4 = w->dtype == "Q4_K";
+        const uint64_t block = q8 ? 32 : 256;
+        if (ws[1] != K || K % block != 0u) refuse(base + ": GGUF quantization needs complete blocks");
         m.fmt = FMT_AFFINE;
-        m.bits = 8;
-        m.gs = 32;
-        m.wpr = static_cast<uint32_t>(K / 4);
-        m.gpr = static_cast<uint32_t>(K / 32);
+        m.bits = q8 ? 8 : q4 ? 4 : 6;
+        src.gguf_bits = m.bits;
+        m.gs = q8 || q4 ? 32 : 16;
+        m.wpr = static_cast<uint32_t>(K * m.bits / 32);
+        m.gpr = static_cast<uint32_t>(K / m.gs);
         m.sb_fmt = FMT_F32;
-        src.w_row = K;
-        src.sb_row = (K / 32) * sizeof(float);
+        src.w_row = K * m.bits / 8;
+        src.sb_row = (K / m.gs) * sizeof(float);
+        src.gguf_row = K / block * (q8 ? 34 : q4 ? 144 : 210);
     } else {
         if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
         if (w->dtype == "BF16") m.fmt = FMT_BF16;
@@ -222,7 +226,7 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
             for (uint64_t at = r; at < r + n;) {
                 const Source& f = from[at / N];
                 const uint64_t row = at % N, rows = std::min(N - row, r + n - at), to = at - r;
-                if (f.q8_0) {
+                if (f.gguf_bits) {
                     // Keep signed codes and their original half scale, not requantized weights.
                     // Repack bounded row batches; the original mapped file is never rewritten.
                     const uint64_t batch = std::min<uint64_t>(rows, std::max<uint64_t>(1, (8u << 20) / (w_row + 2 * sb_row)));
@@ -231,8 +235,13 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
                     for (uint64_t j = 0; j < rows; j += batch) {
                         const uint64_t count = std::min(batch, rows - j);
                         for (uint64_t k = 0; k < count; ++k) {
-                            repack_q8_row(f.w + (row + j + k) * m.gpr * 34u, m.K,
-                                          codes.data() + k * w_row, scales_fp.data() + k * m.gpr, biases_fp.data() + k * m.gpr);
+                            const uint8_t* in = f.w + (row + j + k) * f.gguf_row;
+                            uint8_t* out = codes.data() + k * w_row;
+                            float* scale = scales_fp.data() + k * m.gpr;
+                            float* bias = biases_fp.data() + k * m.gpr;
+                            if (f.gguf_bits == 8) repack_q8_row(in, m.K, out, scale, bias);
+                            else if (f.gguf_bits == 4) repack_q4k_row(in, m.K, out, scale, bias);
+                            else repack_q6k_row(in, m.K, out, scale, bias);
                         }
                         ctx.upload(p.w, (to + j) * w_row, codes.data(), count * w_row);
                         ctx.upload(p.s, (to + j) * sb_row, scales_fp.data(), count * sb_row);
