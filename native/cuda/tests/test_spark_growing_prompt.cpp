@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,10 @@ struct be_engine {
 static struct {
     uint32_t read = 0u;     /* tokens read in all */
     uint32_t misplaced = 0u;
+    uint32_t lookups[16]{};
+    uint32_t saves[16]{};
+    uint64_t digest[16]{};
+    uint32_t slots = 1u;
     bool     pool = false;  /* the engine could save chats */
     bool     cancel = false;
 } g;
@@ -56,7 +61,7 @@ static uint32_t write_tokens(be_engine* e, uint32_t slot, uint32_t pos, int32_t 
 extern "C" {
 int32_t be_engine_load(const be_engine_opts_t* o, be_engine_t** out, be_engine_info_t* info) {
     auto* e = new be_engine();
-    (void)o;  /* one place, as the big models have, whatever was asked */
+    e->slots = std::min(o->max_batch_size, g.slots);
     std::memset(info, 0, sizeof(*info));
     std::snprintf(info->arch_name, sizeof(info->arch_name), "deepseek_v41");
     info->vocab_size = kVocab;
@@ -72,9 +77,22 @@ int32_t be_engine_reset_state(be_engine_t* e) {
     for (uint32_t s = 0u; s < 16u; ++s) { e->fed[s].clear(); e->kept_pos[s] = 0u; }
     return BE_OK;
 }
+int32_t be_engine_set_slot_media_digest(be_engine_t*, uint32_t slot, uint64_t digest, uint32_t) {
+    g.digest[slot] = digest;
+    return BE_OK;
+}
+int32_t be_engine_match_and_restore_prefix_slot(
+    be_engine_t*, uint32_t slot, const int32_t*, uint32_t, const char*, uint32_t* got, uint64_t* bytes, double* ms) {
+    ++g.lookups[slot];
+    *got = 0u;
+    *bytes = 0u;
+    *ms = 0.0;
+    return BE_OK;
+}
 int32_t be_engine_prefill_sampled_slot(
-    be_engine_t* e, uint32_t slot, const int32_t* ids, uint32_t n, uint32_t start, uint32_t, uint32_t,
+    be_engine_t* e, uint32_t slot, const int32_t* ids, uint32_t n, uint32_t start, uint32_t, uint32_t save,
     const int32_t*, uint32_t, const be_sampling_desc_v2_t*, int32_t* first, double* ms, uint64_t* wr) {
+    if (save) ++g.saves[slot];
     if (ms) *ms = 0.0;
     if (wr) *wr = 0u;
     if (g.cancel) {  /* stopped half way */
@@ -110,12 +128,12 @@ int32_t be_engine_decode_step_greedy(
     be_engine_t*, int32_t, uint32_t, uint32_t, uint32_t, int32_t*, uint32_t*, uint32_t*, uint32_t*) { std::abort(); }
 }
 
-static be_engine_v2_t* open_engine(uint32_t batch, uint32_t spec) {
+static be_engine_v2_t* open_engine(uint32_t batch, uint32_t spec, bool cache = false) {
     be_runtime_config_v2_t cfg{};
     cfg.abi_version = BLOODENGINE_ABI_V2;
     cfg.max_context = 20000u;
     cfg.max_batch = batch;
-    cfg.prefix_cache_mode = BE_PREFIX_CACHE_OFF;
+    cfg.prefix_cache_mode = cache ? BE_PREFIX_CACHE_SSD : BE_PREFIX_CACHE_OFF;
     cfg.spec_mode = spec;
     be_engine_v2_t* h = nullptr;
     cfg.model_dir_ptr = reinterpret_cast<uintptr_t>("/nowhere");
@@ -142,7 +160,67 @@ static int32_t read_in_parts(be_engine_v2_t* h, const std::vector<int32_t>& p, u
         if (end == p.size()) return first;
     }
 }
+static void test_prefix_controls() {
+    const auto p = prompt_of(8000u, 1u);
+    const uint32_t bypass = BE_SPARK_PREFIX_BYPASS_READ;
+    const uint32_t skip = bypass | BE_SPARK_PREFIX_NO_AUTO_SAVE;
+    const uint64_t group = 0x123456789ULL;
+    int32_t first = -1;
+    be_session_step_out_v2_t st{};
+    for (bool pool : {false, true}) for (uint64_t salt : {uint64_t{0}, group}) for (uint32_t flags : {0u, bypass, skip}) {
+        g = {};
+        g.pool = pool;
+        auto* h = open_engine(1u, BE_SPEC_MODE_OFF, pool);
+        for (uint32_t end : {2048u, 4096u, 6144u, 8000u}) {
+            CHECK(be_engine_v2_set_prefix_controls(h, salt, flags) == BE_OK);
+            CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), end, &first, &st) == BE_OK);
+            CHECK(g.read == end && g.misplaced == 0u && st.total_tokens_in_ctx == end);
+            CHECK(g.digest[0] == salt && st.prefix_hit_tokens == 0u);
+        }
+        CHECK(first == next_of(p));
+        CHECK(g.lookups[0] == (pool && !flags ? 1u : 0u));
+        CHECK(g.saves[0] == (pool && flags != skip ? 4u : 0u));
+        be_engine_v2_destroy(h);
+    }
+
+    // Two callers set their policy before the first one reads. Session 8
+    // takes slot 0. Session 7 must still have its own digest and no I/O.
+    g = {};
+    g.pool = true;
+    g.slots = 2u;
+    auto* h = open_engine(2u, BE_SPEC_MODE_OFF, true);
+    const auto q = prompt_of(8000u, 2u);
+    for (uint32_t end : {137u, 317u, 1025u, 4097u, 8000u}) {
+        CHECK(be_engine_v2_set_prefix_controls(h, group, skip) == BE_OK);
+        std::thread other([&] {
+            int32_t token = -1;
+            be_session_step_out_v2_t stats{};
+            CHECK(be_engine_v2_set_prefix_controls(h, 0u, 0u) == BE_OK);
+            CHECK(be_engine_v2_prefill_ids(h, 8u, q.data(), end, &token, &stats) == BE_OK);
+            CHECK(stats.prefix_hit_tokens == 0u && token == next_of({q.begin(), q.begin() + end}));
+        });
+        other.join();
+        CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), end, &first, &st) == BE_OK);
+        CHECK(st.prefix_hit_tokens == 0u && first == next_of({p.begin(), p.begin() + end}));
+        CHECK(g.digest[0] == 0u && g.digest[1] == group && g.read == end * 2u && !g.misplaced);
+    }
+    CHECK(g.lookups[0] == 1u && g.saves[0] == 5u && g.lookups[1] == 0u && g.saves[1] == 0u);
+    // The next call on this thread has no setter. It must use defaults
+    // even if the previous operation failed validation.
+    CHECK(be_engine_v2_set_prefix_controls(h, group, skip) == BE_OK);
+    CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), 0u, &first, &st) == BE_ERR_INVALID_ARG);
+    CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), 137u, &first, &st) == BE_OK);
+    CHECK(g.digest[1] == 0u && g.lookups[1] == 1u && g.saves[1] == 1u);
+    g.read = 0u;
+    CHECK(be_engine_v2_set_prefix_controls(h, 0u, bypass) == BE_OK);
+    CHECK(be_engine_v2_prefill_ids(h, 7u, p.data(), 317u, &first, &st) == BE_OK);
+    CHECK(g.read == 317u && g.lookups[1] == 1u && g.saves[1] == 2u);
+    be_engine_v2_destroy(h);
+    g = {};
+}
+
 int main() {
+    test_prefix_controls();
     for (const bool pool : {false, true}) for (const uint32_t places : {1u, 8u}) {
         g.pool = pool;
         auto* h = open_engine(places, BE_SPEC_MODE_AUTO);

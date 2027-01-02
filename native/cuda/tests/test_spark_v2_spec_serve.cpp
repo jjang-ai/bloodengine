@@ -32,6 +32,7 @@ struct be_engine {
     be_engine_info_t info{};
     uint32_t saved_kv_len = 0u;
     std::string saved_kv_path;
+    std::vector<uint8_t> retry_storage;
 };
 
 namespace {
@@ -66,6 +67,12 @@ struct MockState {
     uint32_t script_drafted = 12u;
     uint32_t script_accepted = 10u; /* emits accepted + 1 = 11 tokens */
     bool     fail_save_recurrent = false;
+    bool     verified_pool = false;
+    uint32_t matched_prefix = 0u;
+    uint32_t batch_slots = 1u;
+    uint32_t retry_allocations = 0u;
+    bool     fail_retry_restore = false;
+    uint32_t retry_pos = 0u;
 
     void reset_counters() {
         reset_calls = 0u;
@@ -125,6 +132,62 @@ void be_engine_free(be_engine_t *eng) {
 int32_t be_engine_reset_state(be_engine_t *eng) {
     if (!eng) return BE_ERR_INVALID_ARG;
     g_mock.reset_calls++;
+    g_mock.retry_pos = 0u;
+    return BE_OK;
+}
+
+uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *) {
+    return g_mock.verified_pool;
+}
+
+uint32_t be_engine_max_batch_slots(const be_engine_t *) {
+    return g_mock.batch_slots;
+}
+
+int32_t be_engine_peek_prefix_key_tokens(be_engine_t *, const char *, uint32_t *found) {
+    *found = g_mock.matched_prefix;
+    return *found ? BE_OK : BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_engine_match_and_restore_prefix_slot(
+    be_engine_t *, uint32_t, const int32_t *, uint32_t n, const char *,
+    uint32_t *restored, uint64_t *bytes, double *ms) {
+    assert(g_mock.matched_prefix < n);
+    *restored = g_mock.retry_pos = g_mock.matched_prefix;
+    *bytes = 0;
+    *ms = 0;
+    return BE_OK;
+}
+
+// Model the two different boundaries and force eviction in a 1 MiB cache.
+size_t be_engine_retry_bytes(const be_engine_t *e, uint32_t n, bool opening) {
+    if (n > e->opts.max_seq_len) return 0u;
+    if (n == 1025u && !opening) return 1100u * 1024u;
+    if (n == 318u && opening) return 700u * 1024u;
+    return opening ? sizeof(n) : 400u * 1024u;
+}
+
+uint8_t *be_engine_retry_storage(be_engine_t *e, size_t bytes) {
+    ++g_mock.retry_allocations;
+    e->retry_storage.resize(bytes);
+    return e->retry_storage.data();
+}
+
+int32_t be_engine_copy_retry(be_engine_t *e, uint32_t n, bool opening,
+                             uint8_t *data, size_t bytes, bool restore) {
+    assert(bytes == be_engine_retry_bytes(e, n, opening));
+    if (restore) {
+        if (opening) assert(g_mock.retry_pos == n - 1u);
+        if (g_mock.fail_retry_restore) {
+            g_mock.retry_pos = UINT32_MAX;
+            return BE_ERR_IO_FAILED;
+        }
+        std::memcpy(&g_mock.retry_pos, data, sizeof(n));
+        assert(g_mock.retry_pos == n);
+    } else {
+        assert(g_mock.retry_pos == n);
+        std::memcpy(data, &n, sizeof(n));
+    }
     return BE_OK;
 }
 
@@ -183,6 +246,7 @@ int32_t be_engine_prefill_greedy(
         return BE_ERR_INVALID_ARG;
     }
     g_mock.prefill_greedy_calls++;
+    g_mock.retry_pos = start_pos + seq_len;
     g_mock.last_prefill_seq_len = seq_len;
     g_mock.last_prefill_start_pos = start_pos;
     g_mock.last_prefill_enable_spec = enable_spec;
@@ -209,6 +273,7 @@ int32_t be_engine_decode_step_greedy(
         return BE_ERR_INVALID_ARG;
     }
     g_mock.decode_greedy_calls++;
+    g_mock.retry_pos = pos + 1u;
     g_mock.last_decode_cur_token = cur_token;
     g_mock.last_decode_pos = pos;
     g_mock.last_decode_enable_spec = enable_spec;
@@ -240,7 +305,8 @@ int32_t be_engine_decode_step_greedy(
 
 } /* extern "C" */
 
-static be_engine_v2_t *make_engine(const char *arch, uint32_t max_ctx, uint32_t spec_mode) {
+static be_engine_v2_t *make_engine(const char *arch, uint32_t max_ctx, uint32_t spec_mode,
+                                   uint32_t ram_mb = 0u, uint32_t flags = 0u) {
     g_mock.arch_name = arch;
     g_mock.reset_counters();
     g_mock.stored_prefix_len = 0u;
@@ -258,6 +324,8 @@ static be_engine_v2_t *make_engine(const char *arch, uint32_t max_ctx, uint32_t 
     cfg.engram_mode = BE_ENGRAM_MODE_OFF;
     cfg.ple_mode = BE_PLE_MODE_AUTO;
     cfg.spec_mode = spec_mode;
+    cfg.ram_cache_mb = ram_mb;
+    cfg.flags = flags;
     cfg.draft_k = 0u;
     cfg.model_dir_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(model_dir.c_str()));
     cfg.prefix_cache_dir_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pfx_dir.c_str()));
@@ -576,8 +644,164 @@ static void test_early_stop_prefix_ssd_and_spec_off() {
     std::printf("[PASS] test_early_stop_prefix_ssd_and_spec_off\n");
 }
 
+static void test_exact_retry() {
+    g_mock.verified_pool = true;
+    auto *e = make_engine("mistral5", 4097u, BE_SPEC_MODE_OFF, 1u);
+    uint64_t sid = 0u;
+    int32_t t = -1;
+    be_session_step_out_v2_t stats{};
+    std::vector<int32_t> ids(137u, 0);
+    auto prefill = [&](int32_t middle, bool hit) {
+        ids[5] = middle;
+        const uint32_t calls = g_mock.prefill_greedy_calls;
+        assert(be_engine_v2_prefill_ids(e, ++sid, ids.data(), ids.size(), &t, &stats) == BE_OK);
+        assert(t == g_mock.det_next_tok(ids.back(), ids.size() - 1u));
+        assert(g_mock.prefill_greedy_calls == calls + !hit);
+        assert(stats.prefix_hit_tokens == (hit ? ids.size() : 0u));
+        assert(stats.total_tokens_in_ctx == ids.size() && g_mock.retry_pos == ids.size());
+    };
+    auto step = [&](int32_t input, uint32_t pos, bool hit) {
+        const uint32_t calls = g_mock.decode_greedy_calls;
+        assert(be_engine_v2_decode_next(e, sid, input, 0, 1, 0, 0, &t, 1u, &stats) == BE_OK);
+        assert(g_mock.decode_greedy_calls == calls + !hit);
+        assert(t == g_mock.det_next_tok(input, pos) && g_mock.retry_pos == pos + 1u);
+        assert(stats.total_tokens_in_ctx == pos + 1u && stats.specdec_accepted == 0u);
+    };
+    prefill(1, false);
+    step(t, 137u, false);
+    step(t, 138u, false);
+    assert(be_engine_v2_reset_session(e, sid) == BE_OK);
+    prefill(2, false);
+    prefill(1, true);
+    step(t, 137u, true);
+    step(t, 138u, false);
+    // A verified restore lets the caller send just the 137-token suffix. It
+    // happens to be an entire, cached prompt in its own right.
+    std::vector<int32_t> whole(17u, 2);
+    whole.insert(whole.end(), ids.begin(), ids.end());
+    g_mock.matched_prefix = 17u;
+    uint32_t restored = 0;
+    assert(be_engine_v2_match_and_restore_prefix(e, ++sid, whole.data(), whole.size(),
+                                                nullptr, &restored, &stats) == BE_OK);
+    assert(restored == 17u);
+    g_mock.matched_prefix = 0u;
+    assert(be_engine_v2_prefill_ids(e, sid, ids.data(), ids.size(), &t, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 17u && stats.total_tokens_in_ctx == whole.size());
+    assert(g_mock.last_prefill_start_pos == 17u && g_mock.last_prefill_seq_len == ids.size());
+    step(t, whole.size(), false);
+    prefill(3, false);  // Evict 2, keep 1.
+    prefill(1, true);
+    step(t ^ 1, 137u, false);
+    prefill(1, true);
+    step(t, 137u, true);
+    prefill(2, false);
+    assert(be_engine_v2_set_prefix_controls(e, 123u, 0u) == BE_OK);
+    prefill(2, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, 1u) == BE_OK);
+    prefill(2, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, 0u) == BE_OK);
+    prefill(2, true);
+    // A sampled continuation must still use the live post-prompt state.
+    assert(be_engine_v2_decode_next(e, sid, t, 0.7f, 1.0f, 4u, 9u, &t, 1u, &stats) == BE_OK);
+    assert(g_mock.forward_logits_calls == 1u && g_mock.last_forward_logits_pos == 137u);
+    be_sampling_desc_v2_t samp{};
+    samp.abi_version = BLOODENGINE_ABI_V2;
+    samp.top_p = 1.f;
+    samp.temperature = 0.7f;
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
+    assert(g_mock.forward_logits_calls == 2u && stats.prefix_hit_tokens == 0u);
+    // Native sampling can lower top-k=1 to greedy. Keep positive temperature
+    // calls on their usual path even in this case.
+    samp.top_k = 1u;
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 0u);
+    samp.top_k = 0u;
+    samp.temperature = 0.f;
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_OK);
+    assert(stats.prefix_hit_tokens == 0u);
+    samp.cancel_cb_ptr = reinterpret_cast<uintptr_t>(+[](void*) { return true; });
+    assert(be_engine_v2_prefill_sampled(e, ++sid, ids.data(), ids.size(), &samp, &t, &stats) == BE_ERR_CANCELLED);
+
+    // Discard a bad checkpoint even if the copy already changed the live slot.
+    prefill(2, true);
+    step(t, 137u, false);
+    prefill(2, true);
+    g_mock.fail_retry_restore = true;
+    assert(be_engine_v2_decode_next(e, sid, t, 0, 1, 0, 0, &t, 1u, &stats) == BE_ERR_IO_FAILED);
+    assert(g_mock.retry_pos == 0u);
+    g_mock.fail_retry_restore = false;
+    prefill(2, false);
+    g_mock.fail_retry_restore = true;
+    assert(be_engine_v2_prefill_ids(e, ++sid, ids.data(), ids.size(), &t, &stats) == BE_ERR_IO_FAILED);
+    assert(g_mock.retry_pos == 0u);
+    g_mock.fail_retry_restore = false;
+    prefill(2, false);
+    // A bypass may populate RAM. A no-store request may neither read nor
+    // populate it. Staging the next request must not affect this decode.
+    const uint32_t skip = BE_SPARK_PREFIX_BYPASS_READ | BE_SPARK_PREFIX_NO_AUTO_SAVE;
+    assert(be_engine_v2_set_prefix_controls(e, 0u, skip) == BE_OK);
+    prefill(4, false);
+    prefill(4, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, skip) == BE_OK);
+    prefill(4, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, BE_SPARK_PREFIX_BYPASS_READ) == BE_OK);
+    prefill(5, false);
+    step(t, 137u, false);
+    prefill(5, true);
+    assert(be_engine_v2_set_prefix_controls(e, 123u, skip) == BE_OK);
+    step(t, 137u, true);
+    prefill(5, false);
+    prefill(5, true);
+    // HTTP looks up file keys before sending the full prompt. A successful
+    // probe alone must not turn an exact retry into a partial disk read.
+    g_mock.matched_prefix = 136u;
+    for (uint32_t flags : {0u, BE_SPARK_PREFIX_BYPASS_READ, 0u, skip}) {
+        assert(be_engine_v2_load_prefix_ssd(e, sid + 1u, "abcd", &restored, &stats) == BE_OK);
+        assert(restored == 0u && stats.prefix_hit_tokens == 136u);
+        assert(be_engine_v2_set_prefix_controls(e, 0u, flags) == BE_OK);
+        prefill(5, !flags);
+    }
+    g_mock.matched_prefix = 0u;
+    for (uint32_t n : {317u, 1025u, 4097u}) {
+        ids.resize(n, 0);
+        prefill(1, false);
+        if (n == 317u) step(t, n, false);
+        prefill(1, n != 1025u); // 1025 won't fit, 317 fits without its opening.
+        if (n == 317u) step(t, n, false);
+    }
+    be_engine_v2_destroy(e);
+    ids.resize(137u);
+    const auto allocations = g_mock.retry_allocations;
+    for (uint32_t flags : {0u, BE_CFG_FLAG_PURE_SSD_ZERO_RAM, BE_CFG_FLAG_VISION_ON}) {
+        e = make_engine("mistral5", 4097u, BE_SPEC_MODE_OFF, flags ? 1u : 0u, flags);
+        prefill(1, false);
+        prefill(1, false);
+        be_engine_v2_destroy(e);
+    }
+    e = make_engine("mistral5", 4097u, BE_SPEC_MODE_AUTO, 1u);
+    prefill(1, false);
+    prefill(1, false);
+    be_engine_v2_destroy(e);
+    g_mock.batch_slots = 4u;
+    e = make_engine("mistral5", 4097u, BE_SPEC_MODE_OFF, 1u);
+    assert(be_engine_v2_batch_slots(e) == 4u);
+    assert(g_mock.retry_allocations == allocations);
+    be_engine_v2_destroy(e);
+    g_mock.batch_slots = 1u;
+    for (const char *arch : {"mamba", "Mamba2", "falcon_h1", "Falcon-H1", "gguf:nemotron_h_moe", "Nemotron-H"}) {
+        e = make_engine(arch, 4097u, BE_SPEC_MODE_OFF, 1u);
+        prefill(1, false);
+        prefill(1, false);
+        be_engine_v2_destroy(e);
+    }
+    assert(g_mock.retry_allocations == allocations);
+    g_mock.verified_pool = false;
+    std::printf("[PASS] test_exact_retry\n");
+}
+
 int main() {
     test_burst_fifo_and_accounting();
+    test_exact_retry();
     test_temperature_handoff_and_recurrent_safety();
     test_early_stop_prefix_ssd_and_spec_off();
     std::printf("ALL spark_v2_spec_serve tests PASSED!\n");

@@ -8862,6 +8862,78 @@ test "wave20c: mistral5 nemochonk mistral_large4 tekken v15 and deepseek_v41 cha
     assert ds_empty.0.is_empty() && ds_empty.1 == "Direct answer."
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_spark_retry_accounting(
+    mut st: HttpServerState, p: ParsedInferenceRequest, stats: LiveStepTelemetry,
+) -> u32 {
+    if skip_native_cache(st.config, p, true) || needs_sampled_prefill(st.config, p) { return 0u32 }
+    account_prefill_hit(mut st, 3u64, stats, 137u32)
+}
+
+test "Spark skips automatic token lookup for keyed and opted-out requests" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "retry", spark_token_cache: true })
+    let body = std.bytes.of_str("{\"prompt\":\"Hello\",\"temperature\":0}")
+    let .Ok(p) = extract_inference_request(st, body, false) else { assert false; return }
+    let stats = LiveStepTelemetry.zero()
+    stats.prefix_hit_tokens = 137u32
+    stats.total_tokens_in_ctx = 137u64
+    stats.emitted_count = 1u32
+    st.key_found_session = 3u64
+    st.prefix_cache_misses = 1u64
+    assert check_spark_retry_accounting(mut st, p, stats) == 137u32
+    assert st.prefix_cache_hits == 1u64 && st.prefix_cache_misses == 0u64
+    assert st.ssd_prefix_loads == 0u64 && st.key_found_session == 0u64
+    assert !skip_native_cache(st.config, p, true)
+    p.temperature = 0.7f32
+    assert !skip_native_cache(st.config, p, true)
+    assert check_spark_retry_accounting(mut st, p, stats) == 0u32
+    p.temperature = 0.0f32
+    p.logprobs = true
+    assert check_spark_retry_accounting(mut st, p, stats) == 0u32
+    p.logprobs = false
+    p.session_key = "session-key-longer-than-the-inline-string-capacity"
+    assert check_spark_retry_accounting(mut st, p, stats) == 0u32
+    assert st.prefix_cache_hits == 1u64
+    assert !skip_native_cache(HttpServerConfig {}, p, true)
+    p.session_key = ""
+    p.keep_cache_in_ram = .Some(false)
+    assert skip_native_cache(st.config, p, true)
+    p.keep_cache_in_ram = .Some(true)
+    assert !skip_native_cache(st.config, p, true)
+    p.no_store_cache = true
+    assert skip_native_save(st.config, p)
+    assert skip_native_cache(st.config, p, false)
+    p.no_store_cache = false
+    p.bypass_cache_read = true
+    assert !skip_native_save(st.config, p)
+    assert skip_native_cache(st.config, p, false)
+    assert !skip_native_cache(HttpServerConfig {}, p, false)
+    p.bypass_cache_read = false
+    p.multimodal.attachments.push(MediaAttachment {
+        kind: .Image, mime: "image/png", fnv64_digest: 1u64, estimated_tokens: 1u32, byte_len: 68u64,
+    })
+    assert skip_native_cache(st.config, p, true)
+}
+
+test "exact replay counts the last prompt token only with a committed full prompt" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "retry", spark_token_cache: true })
+    let stats = LiveStepTelemetry.zero()
+    stats.prefix_hit_tokens = 137u32
+    assert account_prefill_hit(mut st, 5u64, stats, 137u32) == 136u32
+    stats.total_tokens_in_ctx = 137u64
+    assert account_prefill_hit(mut st, 5u64, stats, 137u32) == 136u32
+    stats.emitted_count = 1u32
+    assert account_prefill_hit(mut st, 5u64, stats, 137u32) == 137u32
+    assert account_prefill_hit(mut st, 5u64, stats, 317u32) == 137u32
+    assert account_prefill_hit(mut st, 5u64, stats, 129u32) == 128u32
+    stats.prefix_hit_tokens = 1u32
+    stats.total_tokens_in_ctx = 1u64
+    assert account_prefill_hit(mut st, 5u64, stats, 1u32) == 1u32
+    st.config.spark_token_cache = false
+    assert account_prefill_hit(mut st, 5u64, stats, 1u32) == 0u32
+    assert st.prefix_cache_hits == 6u64
+}
+
 test "a key the engine finds but reads only with its prompt counts as one load" {
     let st = HttpServerState.new(HttpServerConfig { model_id: "found-key", max_context: 4096u32, prefix_cache_mode: "ssd" })
     st.attach_live_engine(1901u64)

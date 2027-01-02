@@ -1041,6 +1041,13 @@ pub fn MetalEngineV2Handle.step_batch(
     .Some((out_vocab_len, stats))
 }
 
+@derive(Copy)
+pub enum NativePrefixPolicy {
+    Allow,
+    BypassRead,
+    SkipAutomatic,
+}
+
 /// Configure native per-request prefix cache isolation salt and read bypass.
 /// Returns `false` gracefully when the loaded native library does not export this symbol.
 pub fn MetalEngineV2Handle.set_prefix_controls(
@@ -1048,10 +1055,25 @@ pub fn MetalEngineV2Handle.set_prefix_controls(
     cache_salt_hash: u64,
     bypass_cache_read: bool,
 ) -> bool needs { MetalV2Sys } fails { MetalError } {
+    let policy: NativePrefixPolicy = if bypass_cache_read { .BypassRead } else { .Allow }
+    h.set_prefix_policy(cache_salt_hash, policy)?
+}
+
+/// Spark uses the second bit to skip automatic writes too. Other backends
+/// keep receiving their usual 0 or 1 from the server.
+pub fn MetalEngineV2Handle.set_prefix_policy(
+    h: MetalEngineV2Handle,
+    cache_salt_hash: u64,
+    policy: NativePrefixPolicy,
+) -> bool needs { MetalV2Sys } fails { MetalError } {
     if h.raw == 0u64 {
         fail .InvalidArg
     }
-    let bypass_u32: u32 = if bypass_cache_read { 1u32 } else { 0u32 }
+    let bypass_u32: u32 = match policy {
+        .Allow => 0u32,
+        .BypassRead => 1u32,
+        .SkipAutomatic => 3u32,
+    }
     let rc = MetalV2Sys.v2_set_prefix_controls(h.raw, cache_salt_hash, bypass_u32)
     if rc == BE_ERR_UNSUPPORTED {
         return false

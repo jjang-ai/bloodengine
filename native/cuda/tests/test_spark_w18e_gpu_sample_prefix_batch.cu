@@ -810,6 +810,46 @@ static void test_live_v2_token0_and_prefix_cache() {
         be_engine_v2_destroy(hcold);
         be_engine_v2_destroy(heng);
         rm_rf_temp(hcdir);
+
+        // A graphed final prompt row and the next greedy step must each
+        // advance the host cursor before we checkpoint the recurrent state.
+        const auto retry_dir = make_temp_dir("hybrid_retry");
+        hcfg.prefix_cache_dir_ptr = reinterpret_cast<uintptr_t>(retry_dir.c_str());
+        hcfg.ram_cache_mb = 1u;
+        heng = nullptr;
+        W18E_CHECK(be_engine_v2_create_configured(BE_BACKEND_CUDA_SPARK, &hcfg, &heng) == BE_OK && heng,
+                   "hybrid retry create failed");
+        int32_t expected[4]{};
+        std::vector<float> reference(V), logits(V);
+        for (uint64_t sid : {1ULL, 2ULL}) {
+            int32_t word = -1;
+            W18E_CHECK(be_engine_v2_prefill_ids(heng, sid, chat317.data(), 137u, &word, &hst) == BE_OK,
+                       "hybrid retry prefill failed");
+            W18E_CHECK(word == t1_tok && hst.prefix_hit_tokens == (sid == 1u ? 0u : 137u),
+                       "unexpected hybrid first token %d or hit %u", word, hst.prefix_hit_tokens);
+            for (uint32_t step = 0u; step < 4u; ++step) {
+                W18E_CHECK(be_engine_v2_decode_next(heng, sid, word, 0.f, 1.f, 0u, 1u, &word, 1u, &hst) == BE_OK,
+                           "hybrid retry decode failed at %u", step);
+                if (sid == 1u) expected[step] = word;
+                W18E_CHECK(word == expected[step] && hst.total_tokens_in_ctx == 138u + step,
+                           "hybrid replay diverged at %u", step);
+                if (step == 0u) {
+                    W18E_CHECK(be_engine_v2_save_prefix_ssd(heng, sid, "hyb_opening", nullptr) == BE_OK,
+                               "hybrid opening save failed");
+                }
+            }
+            // Matching argmax IDs alone can hide a damaged recurrent state.
+            uint32_t len = 0u;
+            W18E_CHECK(be_engine_v2_eval_logits(heng, sid, word, logits.data(), V, &len, &hst) == BE_OK && len == V,
+                       "hybrid continuation logits unavailable");
+            if (sid == 1u) reference = logits;
+            for (uint32_t i = 0u; i < V; ++i) {
+                W18E_CHECK(std::isfinite(logits[i]) && std::memcmp(&reference[i], &logits[i], sizeof(float)) == 0,
+                           "hybrid continuation diverged at logit %u", i);
+            }
+        }
+        be_engine_v2_destroy(heng);
+        rm_rf_temp(retry_dir);
         rm_rf_temp(hdir);
     }
 

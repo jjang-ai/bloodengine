@@ -2069,8 +2069,11 @@ priv fn apply_metal_v2_prefix_controls(
     h: bloodengine.metal.MetalEngineV2Handle,
     cache_salt_hash: u64,
     bypass_cache_read: bool,
+    skip_auto_save: bool,
 ) -> bool needs { bloodengine.metal.MetalV2Sys } {
-    match try h.set_prefix_controls(cache_salt_hash, bypass_cache_read) {
+    let policy: bloodengine.metal.NativePrefixPolicy = if skip_auto_save { .SkipAutomatic }
+        else if bypass_cache_read { .BypassRead } else { .Allow }
+    match try h.set_prefix_policy(cache_salt_hash, policy) {
         .Ok(applied) => applied,
         .Err(_) => false,
     }
@@ -2108,16 +2111,23 @@ priv fn dispatch_metal_v2_serve_cmd(
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
         },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens, first_draw } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, skip_auto_save, prefix_save_cutoff_tokens, first_draw, sampled_request } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read, skip_auto_save)
             if prefix_save_cutoff_tokens > 0u32 {
                 match try h.set_prefix_save_cutoff(session_id, prefix_save_cutoff_tokens) {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
             }
-            match try prefill_and_draw_first(h, session_id, prompt_ids, first_draw) {
+            // When Blood will sample from logits, ask for the usual greedy
+            // seed explicitly. Spark keeps explicit draws out of retry RAM.
+            let draw: Option<bloodengine.serve.LiveFirstTokenDraw> = if sampled_request && first_draw.is_none() {
+                .Some(bloodengine.serve.LiveFirstTokenDraw {
+                    temperature: 0.0f32, top_p: 1.0f32, top_k: 0u32, min_p: 0.0f32, rng_seed: 0u64,
+                })
+            } else { first_draw }
+            match try prefill_and_draw_first(h, session_id, prompt_ids, draw) {
                 .Ok((first_tok, st)) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
                         ok: true,
@@ -2145,9 +2155,9 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .PrefillPart { engine_handle, session_id, prompt_ids, end_pos, cache_salt_hash, bypass_cache_read } => {
+        .PrefillPart { engine_handle, session_id, prompt_ids, end_pos, cache_salt_hash, bypass_cache_read, skip_auto_save } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read, skip_auto_save)
             match try h.prefill_part(session_id, prompt_ids, end_pos) {
                 .Ok(st) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
@@ -2476,7 +2486,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .SavePrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false, false)
             match try h.save_prefix_ssd(session_id, cache_key_hex) {
                 .Ok(st) => .SavePrefix {
                     stats: bloodengine.serve.LiveStepTelemetry {
@@ -2510,7 +2520,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .LoadPrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false, false)
             match try h.load_prefix_ssd(session_id, cache_key_hex) {
                 .Ok((restored, st)) => .LoadPrefix {
                     res: bloodengine.serve.LivePrefixLoadResult {
@@ -3873,6 +3883,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             }
             if created_handle is .Ok(handle) {
                 let label = bloodengine.metal.loaded_engine_v2_label()
+                state.config.spark_token_cache = label == "CUDA Spark V2"
                 if state.config.metal_backend_name == "CPU/ControlPlane" && !label.is_empty() && label != "None" {
                     state.config.metal_backend_name = label.clone()
                 }

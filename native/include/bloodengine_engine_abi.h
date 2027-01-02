@@ -645,6 +645,13 @@ int32_t be_metal_v2_decode_batch_sampled_v2(
     be_session_step_out_v2_t *out_stats
 );
 
+/* Spark extends the read-bypass argument without changing the v2 layout.
+ * 1 skips automatic reads, 3 also skips automatic writes. Pass the controls
+ * on the same thread before each prefix operation, including each prompt part.
+ * Explicit keyed saves are managed separately by the server. */
+#define BE_SPARK_PREFIX_BYPASS_READ  1u
+#define BE_SPARK_PREFIX_NO_AUTO_SAVE 2u
+
 /*
  * Configure per-request native prefix cache isolation salt (`cache_salt_hash`, 0 = unsalted)
  * and cache read bypass (`bypass_cache_read != 0` skips native lookup_prefix_lcp completely).

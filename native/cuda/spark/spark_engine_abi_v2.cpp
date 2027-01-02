@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -45,10 +46,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
+#include <iterator>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -111,6 +117,18 @@ __attribute__((weak)) int32_t be_engine_reset_slot_state(be_engine_t *eng, uint3
 __attribute__((weak)) uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *eng) {
     (void)eng;
     return 0u;
+}
+
+__attribute__((weak)) size_t be_engine_retry_bytes(const be_engine_t *, uint32_t, bool) {
+    return 0u;
+}
+
+__attribute__((weak)) uint8_t *be_engine_retry_storage(be_engine_t *, size_t) {
+    return nullptr;
+}
+
+__attribute__((weak)) int32_t be_engine_copy_retry(be_engine_t *, uint32_t, bool, uint8_t *, size_t, bool) {
+    return BE_ERR_UNSUPPORTED;
 }
 
 __attribute__((weak)) uint32_t be_engine_longest_saved_prefix(
@@ -579,6 +597,104 @@ struct DmaFlightSlot {
     be_expert_dma_desc_v2_t desc{};
 };
 
+// Per loaded model. The key is the *entire* token buffer, including embedded zeroes.
+// A hash match alone cannot select a continuation. Only the single-slot text path
+// uses this list; a second conversation can evict an entry between requests.
+struct RetryCache {
+    struct Entry {
+        std::string_view prompt;
+        uint8_t *state;
+        size_t bytes, opening_bytes, charge;
+        int32_t first, next = -1;
+    };
+
+    size_t limit = 0;
+    std::list<Entry> lru;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> by_prompt;
+    std::map<uint8_t *, size_t> holes; // free ranges of the engine's pinned buffer
+
+    void init(be_engine_t *eng, size_t bytes) {
+        if (uint8_t *storage = be_engine_retry_storage(eng, bytes)) {
+            holes.emplace(storage, bytes);
+            limit = bytes;
+        }
+    }
+
+    Entry *find(std::string_view prompt) {
+        auto it = by_prompt.find(prompt);
+        if (it == by_prompt.end()) return nullptr;
+        lru.splice(lru.begin(), lru, it->second);
+        return &lru.front();
+    }
+
+    // Drop the key before reusing its backing storage. Coalesce adjacent ranges
+    // so a long prompt can replace several short ones without moving live data.
+    void drop(std::list<Entry>::iterator it) {
+        uint8_t *start = it->state;
+        size_t bytes = it->charge;
+        by_prompt.erase(it->prompt);
+        lru.erase(it);
+        auto next = holes.lower_bound(start);
+        if (next != holes.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == start) {
+                start = prev->first;
+                bytes += prev->second;
+                holes.erase(prev);
+            }
+        }
+        if (next != holes.end() && start + bytes == next->first) {
+            bytes += next->second;
+            holes.erase(next);
+        }
+        holes.emplace(start, bytes);
+    }
+
+    Entry *save(be_engine_t *eng, std::string_view prompt, uint32_t n, int32_t first) {
+        const size_t bytes = be_engine_retry_bytes(eng, n, false);
+        const auto aligned = [](size_t x) { return (x + 15u) & ~size_t(15u); };
+        const size_t base = aligned(bytes + prompt.size() + sizeof(Entry));
+        if (!bytes || base > limit) return nullptr;
+        size_t extra = be_engine_retry_bytes(eng, n + 1u, true);
+        if (aligned(extra) > limit - base) extra = 0;
+        const size_t charge = base + aligned(extra);
+        auto fits = [charge](const auto& hole) { return hole.second >= charge; };
+        auto hole = std::find_if(holes.begin(), holes.end(), fits);
+        while (hole == holes.end()) {
+            drop(std::prev(lru.end()));
+            hole = std::find_if(holes.begin(), holes.end(), fits);
+        }
+        uint8_t *state = hole->first;
+        const int32_t rc = be_engine_copy_retry(eng, n, false, state, bytes, false);
+        if (rc != BE_OK) {
+            std::fprintf(stderr, "Spark: skipping retry checkpoint after capture error %d\n", rc);
+            return nullptr;
+        }
+        if (hole->second > charge) holes.emplace(state + charge, hole->second - charge);
+        holes.erase(hole);
+        char *key = reinterpret_cast<char *>(state + bytes + extra);
+        std::memcpy(key, prompt.data(), prompt.size());
+        lru.push_front({{key, prompt.size()}, state, bytes, extra, charge, first});
+        by_prompt.emplace(lru.front().prompt, lru.begin());
+        return &lru.front();
+    }
+};
+
+struct PrefixControls {
+    uint64_t digest = 0ULL;
+    uint32_t flags = 0u;
+
+    bool bypass_read() const { return flags != 0u; }
+    bool skip_auto_save() const { return (flags & BE_SPARK_PREFIX_NO_AUTO_SAVE) != 0u; }
+};
+
+// The existing two-call ABI has no session ID on the setter. Pair it with
+// the next prefix operation by this caller, even if another caller enters
+// the same engine first. A newly loaded engine never inherits an old handle's
+// controls. Once consumed, only the request and its own slot carry them.
+static std::atomic<uint64_t> next_prefix_id{1};
+static thread_local std::unordered_map<uint64_t, PrefixControls> pending_controls;
+
 struct SessionRecord {
     uint32_t slot_idx    = 0u;
     uint64_t lru_tick    = 0ULL;
@@ -586,7 +702,8 @@ struct SessionRecord {
     uint32_t kv_pos      = 0u;
     uint32_t prefix_hit_tokens = 0u;
     int32_t  last_token  = -1;
-    uint64_t media_digest = 0ULL;
+    PrefixControls prefix{};
+    uint32_t reused_tokens = 0u;   // prior hits, excluding writes during this prompt
 
     /* Exact token sequence resident in KV rows [0 .. emitted_pos - 1], and generated-only history. */
     std::vector<int32_t> kv_tokens;
@@ -594,6 +711,7 @@ struct SessionRecord {
 
     /* Deferred / verified prefix restore state for legacy `load_prefix_ssd` -> `prefill_ids`. */
     bool        just_prefilled           = false;
+    bool        retry_opening            = false;
     bool        restored_prefix_pending  = false;
     bool        restored_verified_on_gpu = false;
     uint32_t    pending_restore_len      = 0u;
@@ -637,10 +755,12 @@ struct SessionRecord {
         kv_pos = 0u;
         prefix_hit_tokens = 0u;
         last_token = -1;
-        media_digest = 0ULL;
+        prefix = {};
+        reused_tokens = 0u;
         kv_tokens.clear();
         gen_only_tokens.clear();
         just_prefilled = false;
+        retry_opening = false;
         restored_prefix_pending = false;
         restored_verified_on_gpu = false;
         pending_restore_len = 0u;
@@ -651,7 +771,7 @@ struct SessionRecord {
     }
 };
 
-static bool is_recurrent_arch_name(const char *arch) noexcept {
+static bool arch_has_tag(const char *arch, std::initializer_list<const char *> tags) noexcept {
     if (!arch || arch[0] == '\0') return false;
     char lower[64]{};
     size_t n = 0u;
@@ -660,14 +780,17 @@ static bool is_recurrent_arch_name(const char *arch) noexcept {
         lower[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
     }
     lower[n] = '\0';
-    static constexpr const char *kRecurrentTags[] = {
-        "lfm2", "qwen3_5", "qwen35", "qwen4", "mamba", "falcon_h1",
-        "bailing", "ling33", "kimi", "hybrid", "gdn", "shortconv", "rwkv"
-    };
-    for (const char *tag : kRecurrentTags) {
+    for (const char *tag : tags) {
         if (std::strstr(lower, tag) != nullptr) return true;
     }
     return false;
+}
+
+static bool is_recurrent_arch_name(const char *arch) noexcept {
+    return arch_has_tag(arch, {
+        "lfm2", "qwen3_5", "qwen35", "qwen4", "mamba", "falcon_h1",
+        "bailing", "ling33", "kimi", "hybrid", "gdn", "shortconv", "rwkv"
+    });
 }
 
 static const char *ptr_to_cstr(uint64_t raw_ptr) noexcept {
@@ -799,8 +922,17 @@ struct be_engine_v2_s {
     bool has_verified_pool = false;
     bool is_recurrent_arch = false;
     bool is_qwen4 = false;
-    uint64_t req_media_digest = 0ULL;
-    uint32_t bypass_cache_read = 0u;
+    RetryCache retries;
+    const uint64_t prefix_id = next_prefix_id.fetch_add(1, std::memory_order_relaxed);
+
+    PrefixControls take_prefix_controls() const {
+        auto it = pending_controls.find(prefix_id);
+        if (it == pending_controls.end()) return {};
+        const auto controls = it->second;
+        pending_controls.erase(it);
+        return controls;
+    }
+
     bool worker_loop_active = false;
 
     uint64_t lru_clock = 1ULL;
@@ -966,11 +1098,27 @@ static void copy_sampling_into_record(SessionRecord &rec, const be_sampling_desc
     }
 }
 
+// find() promoted this checkpoint to the front. A late restore failure can
+// leave a partially overwritten slot, so discard the checkpoint and invalidate
+// the session before reporting the error. A fresh prefill can recover the slot.
+static int32_t restore_retry_locked(be_engine_v2_t *engine, SessionRecord& rec,
+                                    const RetryCache::Entry& entry, uint32_t seq, bool opening) {
+    const int32_t rc = be_engine_copy_retry(engine->eng, seq, opening,
+        entry.state + (opening ? entry.bytes : 0u), opening ? entry.opening_bytes : entry.bytes, true);
+    if (rc == BE_OK) return BE_OK;
+    engine->retries.drop(engine->retries.lru.begin());
+    rec.reset_inference_state();
+    rec.append_blocked = true;
+    const int32_t reset = be_engine_reset_state(engine->eng);
+    return reset == BE_OK ? rc : reset;
+}
+
 static int32_t prefill_session_locked(
     be_engine_v2_t *engine,
     uint64_t session_id,
     const int32_t *prompt_ids,
     uint32_t prompt_len,
+    PrefixControls controls,
     const be_sampling_desc_v2_t *explicit_sampling,
     int32_t *out_first_token,
     be_session_step_out_v2_t *out_stats)
@@ -1009,8 +1157,8 @@ static int32_t prefill_session_locked(
         ctrl[1] = session_id;
         ctrl[2] = static_cast<uint64_t>(prompt_len) |
                   ((explicit_sampling ? 1ULL : 0ULL) << 32u);
-        ctrl[3] = engine->req_media_digest;
-        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        ctrl[3] = controls.digest;
+        ctrl[4] = controls.flags;
         if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
             if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
             return BE_ERR_COMM_FAILED;
@@ -1036,7 +1184,7 @@ static int32_t prefill_session_locked(
         }
     }
 
-    const uint64_t req_media_digest = engine->req_media_digest;
+    const uint64_t req_media_digest = controls.digest;
     const auto t0 = std::chrono::steady_clock::now();
 
     SessionRecord *rec_ptr = nullptr;
@@ -1082,7 +1230,52 @@ static int32_t prefill_session_locked(
     const bool still_reading = rec.just_prefilled;
     rec.just_prefilled = false;
 
-    if (rec.restored_prefix_pending) {
+    rec.retry_opening = false;
+    if (rec.restored_prefix_pending && (rec.prefix.digest != controls.digest ||
+        (controls.bypass_read() && !rec.restored_verified_on_gpu))) {
+        // A verified restore may be followed by a suffix, which cannot
+        // safely be interpreted as the full prompt for a different group.
+        if (rec.restored_verified_on_gpu) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        rec.restored_prefix_pending = false;
+        rec.pending_restore_key.clear();
+        rec.pending_restore_len = 0u;
+    }
+    const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
+    // The disk pool keys by digest. The pinned cache keys only by token IDs.
+    const bool read_pool = engine->prefix_cache_enabled && engine->has_verified_pool && !controls.bypass_read();
+    // A prior explicit GPU restore can be followed by a *suffix* rather than a full
+    // prompt. A deferred file-key probe, on the other hand, always receives all IDs.
+    // The sampled API can request a greedy seed before drawing from logits.
+    // Even in that case, preserve its usual disk-prefix and sampling path.
+    const bool retryable = engine->retries.limit && !controls.skip_auto_save() && req_media_digest == 0ULL &&
+        !explicit_sampling && unconstrained_greedy &&
+        (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr)) &&
+        !rec.restored_verified_on_gpu;
+    const std::string_view key(reinterpret_cast<const char *>(prompt_ids), sizeof(*prompt_ids) * prompt_len);
+    RetryCache::Entry *retry = retryable && !controls.bypass_read() ? engine->retries.find(key) : nullptr;
+    if (retry) {
+        if (!fresh_slot) {
+            const int32_t rc = be_engine_reset_slot_state(engine->eng, rec.slot_idx);
+            if (rc != BE_OK) {
+                if (out_stats) out_stats->status_code = rc;
+                return rc;
+            }
+        }
+        // A successful file probe has not loaded any rows yet. The entire
+        // prompt is available, so an exact RAM hit can supersede the probe.
+        rec.restored_prefix_pending = false;
+        rec.pending_restore_key.clear();
+        rec.pending_restore_len = 0u;
+        const int32_t rc = restore_retry_locked(engine, rec, *retry, prompt_len, false);
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
+        }
+        prefix_hit_tokens = prompt_len;
+    } else if (rec.restored_prefix_pending) {
         const uint32_t saved_pos = rec.restored_verified_on_gpu ? rec.emitted_pos : rec.pending_restore_len;
         const std::string pending_key = rec.pending_restore_key;
         const bool verified_already = rec.restored_verified_on_gpu;
@@ -1126,6 +1319,9 @@ static int32_t prefill_session_locked(
                 if (out_stats) out_stats->status_code = rrc;
                 return rrc;
             }
+            (void)be_engine_set_slot_media_digest(
+                engine->eng, rec.slot_idx, req_media_digest,
+                req_media_digest ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
             uint32_t got = 0u;
             if (prompt_len >= 2u) {
                 double lms = 0.0;
@@ -1193,13 +1389,12 @@ static int32_t prefill_session_locked(
             }
         }
     } else if (!fresh_slot && still_reading && !rec.append_blocked &&
-               rec.media_digest == req_media_digest &&
+               rec.prefix.digest == req_media_digest && rec.prefix.flags == controls.flags &&
                rec.emitted_pos > 0u && rec.kv_pos == rec.emitted_pos &&
                rec.kv_tokens.size() == rec.emitted_pos && prompt_len > rec.emitted_pos &&
                std::memcmp(rec.kv_tokens.data(), prompt_ids,
                            static_cast<size_t>(rec.emitted_pos) * sizeof(int32_t)) == 0 &&
-               !(engine->prefix_cache_enabled && engine->has_verified_pool &&
-                 engine->bypass_cache_read == 0u && req_media_digest == 0ULL &&
+               !(read_pool && req_media_digest == 0ULL &&
                  be_engine_longest_saved_prefix(engine->eng, prompt_ids, prompt_len) > rec.emitted_pos)) {
         /* This chat already holds the start of the prompt: read only what is new, unless more of it is saved
          * (loading clears this state first, so look before). The server sends a prompt as [0..512), [0..1024), ...
@@ -1207,7 +1402,7 @@ static int32_t prefill_session_locked(
          * prompt starts over, because a drafter may have taken the state further than the reply. */
         input_off = rec.emitted_pos;
         kv_start_pos = rec.emitted_pos;
-        prefix_hit_tokens = rec.prefix_hit_tokens; /* only what came from saved chats */
+        prefix_hit_tokens = rec.reused_tokens; /* only what came from saved chats */
         final_ctx_pos = prompt_len;
     } else {
         if (!fresh_slot) {
@@ -1223,8 +1418,7 @@ static int32_t prefill_session_locked(
             engine->eng, rec.slot_idx, req_media_digest,
             (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
         /* Automatic token-verified longest-prefix match across multi-turn chats when prefix pool is active! */
-        if (engine->prefix_cache_enabled && engine->has_verified_pool &&
-            engine->bypass_cache_read == 0u && prompt_len >= 2u) {
+        if (read_pool && prompt_len >= 2u) {
             uint32_t auto_hit = 0u;
             double lms = 0.0;
             const int32_t mrc = be_engine_match_and_restore_prefix_slot(
@@ -1250,11 +1444,11 @@ static int32_t prefill_session_locked(
     const bool slot_can_guess = (rec.slot_idx == 0u) || (be_engine_slots_share_pass(engine->eng) != 0u);
     const uint32_t enable_spec = (engine->spec_enabled && slot_can_guess) ? 1u : 0u;
     const uint32_t auto_save_m1 = (engine->prefix_cache_enabled && engine->has_verified_pool &&
-                                   full_prompt_len_for_cache >= 2u) ? 1u : 0u;
+                                   !controls.skip_auto_save() && full_prompt_len_for_cache >= 2u) ? 1u : 0u;
 
-    int32_t first_tok = -1;
+    int32_t first_tok = retry ? retry->first : -1;
     double prefill_ms = 0.0;
-    const int32_t rc = be_engine_prefill_sampled_slot(
+    const int32_t rc = retry ? BE_OK : be_engine_prefill_sampled_slot(
         engine->eng,
         rec.slot_idx,
         prompt_ids + input_off,
@@ -1273,6 +1467,15 @@ static int32_t prefill_session_locked(
         return rc;
     }
 
+    if (retryable && !retry) {
+        // A fresh read may replace an older checkpoint for the same IDs.
+        if (controls.bypass_read()) {
+            auto old = engine->retries.by_prompt.find(key);
+            if (old != engine->retries.by_prompt.end()) engine->retries.drop(old->second);
+        }
+        retry = engine->retries.save(engine->eng, key, prompt_len, first_tok);
+    }
+    rec.retry_opening = retry && retry->opening_bytes;
     engine->total_ssd_write_bytes += step_ssd_write;
     *out_first_token = first_tok;
 
@@ -1282,7 +1485,8 @@ static int32_t prefill_session_locked(
         ? (final_ctx_pos - 1u)
         : prefix_hit_tokens;
     rec.last_token = first_tok;
-    rec.media_digest = req_media_digest;
+    rec.prefix = controls;
+    rec.reused_tokens = prefix_hit_tokens;
     rec.kv_tokens.assign(full_prompt_for_cache, full_prompt_for_cache + final_ctx_pos);
     rec.gen_only_tokens.clear();
     rec.gen_only_tokens.push_back(first_tok);
@@ -1375,7 +1579,10 @@ static int32_t decode_session_locked(
 
     SessionRecord &rec = sit->second;
     rec.lru_tick = ++engine->lru_clock;
+    const bool opening = rec.just_prefilled && rec.retry_opening && last_token == rec.last_token &&
+                         (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr));
     rec.just_prefilled = false;
+    rec.retry_opening = false;
 
     const auto t0 = std::chrono::steady_clock::now();
     const bool unconstrained_greedy =
@@ -1448,20 +1655,29 @@ static int32_t decode_session_locked(
             uint32_t step_count = 0u;
             uint32_t step_drafted = 0u;
             uint32_t step_accepted = 0u;
-            const int32_t rc = be_engine_decode_sampled_slot(
-                engine->eng,
-                rec.slot_idx,
-                last_token,
-                rec.kv_pos,
-                use_spec,
-                req_burst,
-                nullptr,
-                nullptr,
-                0u,
-                step_toks,
-                &step_count,
-                &step_drafted,
-                &step_accepted);
+            // Only advance past the opening token when the caller actually consumes
+            // it with the original greedy settings. Sampling or a different input
+            // still starts from the exact post-prompt state.
+            RetryCache::Entry *tip = opening ? engine->retries.find(std::string_view(
+                reinterpret_cast<const char *>(rec.kv_tokens.data()), rec.kv_tokens.size() * sizeof(int32_t))) : nullptr;
+            int32_t rc;
+            if (tip && tip->next >= 0) {
+                rc = restore_retry_locked(engine, rec, *tip, rec.kv_pos + 1u, true);
+                if (rc == BE_OK) {
+                    step_toks[0] = tip->next;
+                    step_count = 1u;
+                }
+            } else {
+                rc = be_engine_decode_sampled_slot(
+                    engine->eng, rec.slot_idx, last_token, rec.kv_pos, use_spec, req_burst,
+                    nullptr, nullptr, 0u, step_toks, &step_count, &step_drafted, &step_accepted);
+                if (tip && rc == BE_OK && step_count == 1u) {
+                    const int32_t saved = be_engine_copy_retry(engine->eng, rec.kv_pos + 1u, true,
+                        tip->state + tip->bytes, tip->opening_bytes, false);
+                    if (saved == BE_OK) tip->next = step_toks[0];
+                    else std::fprintf(stderr, "Spark: skipping opening checkpoint after capture error %d\n", saved);
+                }
+            }
             if (rc != BE_OK || step_count == 0u || step_count > kSparkBurstBufCap) {
                 const int32_t err = (rc != BE_OK) ? rc : BE_ERR_DISPATCH_FAILED;
                 if (out_stats) out_stats->status_code = err;
@@ -1918,6 +2134,14 @@ int32_t be_engine_v2_create_configured(
         kSparkMaxBatchV2);
     st->spec_enabled = (cfg->spec_mode != BE_SPEC_MODE_OFF);
     st->has_verified_pool = (be_engine_has_verified_prefix_pool(st->eng) != 0u);
+    // Standalone Mamba-2 has no state-tail serializer. Mistral 5's mamba2
+    // output gate is part of GDP and uses the Mistral 5 checkpoint instead.
+    if (cfg->ram_cache_mb && st->prefix_cache_enabled && st->has_verified_pool && !st->spec_enabled &&
+        st->num_batch_slots == 1u && st->tp_world_size == 1u &&
+        !arch_has_tag(st->info.arch_name, {"mamba", "falcon_h1", "falcon-h1", "nemotron_h", "nemotron-h"}) &&
+        !(cfg->flags & (BE_CFG_FLAG_PURE_SSD_ZERO_RAM | BE_CFG_FLAG_VISION_ON))) {
+        st->retries.init(st->eng, static_cast<size_t>(cfg->ram_cache_mb) << 20u);
+    }
     st->is_recurrent_arch = is_recurrent_arch_name(st->info.arch_name);
     st->is_qwen4 = std::strstr(st->info.arch_name, "qwen4") != nullptr;
 
@@ -1950,6 +2174,7 @@ int32_t be_engine_v2_create(
 
 void be_engine_v2_destroy(be_engine_v2_t *engine) {
     if (!engine) return;
+    pending_controls.erase(engine->prefix_id);
     {
         std::lock_guard<std::mutex> lock(engine->mu);
         for (auto &rs : engine->ring) {
@@ -2505,7 +2730,7 @@ int32_t be_engine_v2_prefill_ids(
     }
     std::lock_guard<std::mutex> lock(engine->mu);
     return prefill_session_locked(
-        engine, session_id, prompt_ids, prompt_len, nullptr, out_first_token, out_stats);
+        engine, session_id, prompt_ids, prompt_len, engine->take_prefix_controls(), nullptr, out_first_token, out_stats);
 }
 
 int32_t be_engine_v2_prefill_sampled(
@@ -2527,7 +2752,7 @@ int32_t be_engine_v2_prefill_sampled(
     }
     std::lock_guard<std::mutex> lock(engine->mu);
     return prefill_session_locked(
-        engine, session_id, prompt_ids, prompt_len, sampling, out_first_token, out_stats);
+        engine, session_id, prompt_ids, prompt_len, engine->take_prefix_controls(), sampling, out_first_token, out_stats);
 }
 
 int32_t be_engine_v2_decode_next(
@@ -2736,6 +2961,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
+    const auto controls = engine ? engine->take_prefix_controls() : PrefixControls{};
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_restored_tokens) *out_restored_tokens = 0u;
 
@@ -2774,8 +3000,8 @@ int32_t be_engine_v2_match_and_restore_prefix(
     }
     rec->reset_inference_state();
     (void)be_engine_set_slot_media_digest(
-        engine->eng, rec->slot_idx, engine->req_media_digest,
-        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+        engine->eng, rec->slot_idx, controls.digest,
+        (controls.digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint64_t read_bytes = 0ULL;
@@ -2803,7 +3029,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
     rec->emitted_pos = restored;
     rec->kv_pos = restored;
     rec->prefix_hit_tokens = restored;
-    rec->media_digest = engine->req_media_digest;
+    rec->prefix = controls;
     rec->kv_tokens.assign(prompt_ids, prompt_ids + restored);
     rec->restored_prefix_pending = (restored > 0u);
     rec->restored_verified_on_gpu = (restored > 0u);
@@ -2833,6 +3059,7 @@ int32_t be_engine_v2_save_prefix_tokens_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
+    if (engine) engine->take_prefix_controls(); // save uses the digest bound to the resident slot
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (!engine || !prompt_ids || token_count == 0u) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
@@ -2906,6 +3133,7 @@ int32_t be_engine_v2_save_prefix_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
+    if (engine) engine->take_prefix_controls(); // save uses the digest bound to the resident slot
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (!engine || !is_valid_cache_key(cache_key_hex)) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
@@ -2982,6 +3210,7 @@ int32_t be_engine_v2_load_prefix_ssd(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
+    const auto controls = engine ? engine->take_prefix_controls() : PrefixControls{};
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_restored_tokens) *out_restored_tokens = 0u;
 
@@ -3016,11 +3245,13 @@ int32_t be_engine_v2_load_prefix_ssd(
     /* A caller may ask for several keys before it sends its prompt: the longest one counts. */
     const std::string earlier_key = rec->pending_restore_key;
     const uint32_t earlier_len =
-        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
+        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu && rec->prefix.digest == controls.digest)
+        ? rec->pending_restore_len : 0u;
     rec->reset_inference_state();
+    rec->prefix = controls;
     (void)be_engine_set_slot_media_digest(
-        engine->eng, rec->slot_idx, engine->req_media_digest,
-        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+        engine->eng, rec->slot_idx, controls.digest,
+        (controls.digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint32_t found = 0u;
@@ -3792,9 +4023,11 @@ int32_t be_engine_v2_set_prefix_controls(
     uint32_t bypass_cache_read)
 {
     if (!engine) return BE_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lock(engine->mu);
-    engine->req_media_digest  = cache_salt_hash;
-    engine->bypass_cache_read = bypass_cache_read;
+    if (cache_salt_hash || bypass_cache_read) {
+        pending_controls[engine->prefix_id] = {cache_salt_hash, bypass_cache_read};
+    } else {
+        pending_controls.erase(engine->prefix_id);
+    }
     return BE_OK;
 }
 
@@ -3827,8 +4060,7 @@ int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
         } else if (op == 1u) { /* OP_PREFILL */
             const uint32_t plen = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
             const bool has_samp = ((ctrl[2] >> 32u) != 0ULL);
-            engine->req_media_digest  = ctrl[3];
-            engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+            const PrefixControls controls{ctrl[3], static_cast<uint32_t>(ctrl[4])};
             if (plen == 0u || plen > engine->max_seq_len) return BE_ERR_INVALID_ARG;
             prompt_buf.resize(plen);
             if (be_engine_roce_bcast_host_bytes(engine->eng, prompt_buf.data(),
@@ -3844,7 +4076,7 @@ int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
             int32_t first_tok = -1;
             be_session_step_out_v2_t stats{};
             (void)prefill_session_locked(
-                engine, sid, prompt_buf.data(), plen,
+                engine, sid, prompt_buf.data(), plen, controls,
                 has_samp ? &wire_s : nullptr, &first_tok, &stats);
         } else if (op == 2u) { /* OP_DECODE */
             const int32_t last_tok = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));

@@ -41,6 +41,24 @@
   - **L2 Host RAM (Discrete Blackwell / DGX Station):** High-capacity DDR5 / Grace LPDDR5X HiCache KV pool.
   - **L2/L3 Pure-SSD 4K-Block Delta (`MFlashKV` / `io_uring` `O_DIRECT`):** Atomic writes, checksum verification, zero OS page-cache bloat, and non-finite quarantine on numerical faults.
 
+### Exact prompt retries on CUDA Spark v2
+
+This adapts the [prompt and opening checkpoints from TrickRiggin's BloodChonk](https://github.com/TrickRiggin/bloodchonk/blob/ff76756d91c638539e6a161b3e5c2ce26546a906/docs/four-sparks.md#returning-to-400-conversations) to the Spark serializers in [BloodEngine](https://github.com/jjang-ai/bloodengine) by Jinho "Eric" Jang and Blackwellboy.
+
+For a single text stream, try `--max-batch 1 --spec off --vision off --prefix-cache auto --ram-cache-mb 512` and send the same request twice at `temperature: 0`. The server can report all prompt tokens in `usage.prompt_tokens_details.cached_tokens` on the second request, even after other conversations have used the GPU. Use `--ram-cache-mb 0` to turn off this tier. The default native budget is zero.
+
+The engine reserves the requested MiB of pinned host memory once per loaded model. Capturing a new prompt costs an extra copy, so use this option for workloads with frequent retries. Entries compete for space by recency. A prompt that cannot fit, a failed allocation, or a miss leaves ordinary prefix caching available. Pure SSD and disabled prefix caching never allocate this buffer.
+
+Size the budget for the model and the prompts you actually repeat. On an RTX 5090 with [Thinking Machines Lab's Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and FP8 KV, 4096 MiB held 400 distinct 24-token prompts. Only 379 of the 32-token entries fit, so cycling through 400 in order evicted each one before its next visit. With 8192 MiB all 400 retries hit again.
+
+* A hit requires identical token IDs, including the last token. The checkpoint holds the attention and recurrent state after the prompt and the target model's first greedy prediction.
+* If the caller consumes that prediction greedily, the engine can also restore the next attention row and updated recurrent state and return the second prediction. This saves a decode step when the first token opens a channel. The remaining response is generated normally. Changing the input token or sampling at this boundary runs the usual decode from the prompt.
+* This path covers the standard CUDA Spark text runtime, Inkling 2 and Mistral 5 on one GPU. It skips cancellable prompt passes, explicit sampling calls, explicit suffix restores and speculative decoding. An edited prompt can still reuse a verified disk prefix. Disk snapshots keep their existing format and always leave a suffix to process.
+* The standard hybrid checkpoint includes GDN and ShortConv state. Standalone Mamba, Falcon-H1 and Nemotron-H stay on their existing path until the serializer covers their state. Mistral 5's Mamba-2 output gate uses the GDP checkpoint.
+* The RAM checkpoint uses only token IDs, so it skips salted prompts. The verified disk pool isolates these prompts by cache group. Session keys, media, `keep_cache_in_ram: false`, `skip_prefix_cache: true` and `X-Cache-Control: no-store` disable both automatic paths. The server handles explicit keyed disk saves separately.
+* `X-Cache-Control: bypass` or `no-cache` skips automatic reads and still permits a fresh save. In all modes, a slot can finish reading the same growing prompt without starting over. The token prefix, group or media digest and cache policy must match, with no intervening decode, cancellation or reset.
+* Spark ABI v2 callers set the controls on the calling thread immediately before each prefix operation, including each part of a long prompt. The next call consumes them. The slot keeps its own policy through decode.
+
 ## 4-Door Serving Parity (`pkg/serve`)
 
 All four API surfaces share one normalized request pipeline, `O(N)` `SpecialTokenTrie` special-token scanner, compiled JSON Schema FSM (auto-activating after `</think>`), and single-pass SSE framing:

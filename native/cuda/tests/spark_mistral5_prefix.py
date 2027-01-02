@@ -16,7 +16,7 @@ RUNTIME = r"""
         unsigned lin_hk_loc = 1, lin_dk = 16, lin_hv_loc = 2, lin_dv = 8;
         float *d_q_conv_st, *d_k_conv_st, *d_v_conv_st, *d_ssm_st;
         void *d_k_bf16, *d_v_bf16, *d_k_fp8, *d_v_fp8, *d_k_sc, *d_v_sc, *d_idx_k_fp8, *d_idx_k_sc;
-    } nodes[1]{};
+    } nodes[2]{};
     std::vector<float> q, k, v, s;
     unsigned first_pos = UINT32_MAX;
 
@@ -108,6 +108,50 @@ CHECK = r"""
     int32_t words[8];
     unsigned n = 0;
     be_gen_stats_t st{};
+    if (getenv("RETRY")) {
+        // Keep one sparse layer beside the linear layer. A retry must restore
+        // its prompt rows, then only the opening row, plus both recurrent states.
+        auto* rt = e->mistral5_rt;
+        auto& sparse = rt->nodes[1];
+        sparse.kind = bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN;
+        const unsigned len = ids.size();
+        std::vector<uint8_t> k((len+2)*32, 7), index((len+2)*128, 11);
+        std::vector<float> scale(len+2, 5.f);
+        sparse.d_k_fp8 = k.data();
+        sparse.d_idx_k_fp8 = index.data();
+        sparse.d_idx_k_sc = scale.data();
+        int first, second, expected, actual;
+        assert(be_engine_prefill_greedy(e, ids.data(), len, 0, 0, &first, nullptr) == BE_OK);
+        const size_t main = be_engine_retry_bytes(e, len, false);
+        const size_t delta = be_engine_retry_bytes(e, len+1, true);
+        assert(main && delta && delta == be_engine_retry_bytes(e, 1, false));
+        auto* buf = be_engine_retry_storage(e, main + delta);
+        assert(buf && be_engine_copy_retry(e, len, false, buf, main, false) == BE_OK);
+        const auto prompt = std::make_tuple(rt->q, rt->k, rt->v, rt->s);
+        assert(be_engine_prefill_greedy(e, &first, 1, len, 0, &second, nullptr) == BE_OK);
+        k[32*len] = 19;
+        index[128*len] = 23;
+        scale[len] = 29.f;
+        const auto opening = std::make_tuple(rt->q, rt->k, rt->v, rt->s);
+        assert(be_engine_copy_retry(e, len+1, true, buf+main, delta, false) == BE_OK);
+        assert(be_engine_prefill_greedy(e, &second, 1, len+1, 0, &expected, nullptr) == BE_OK);
+        assert(be_engine_reset_state(e) == BE_OK);
+        std::fill(k.begin(), k.end(), 0);
+        std::fill(index.begin(), index.end(), 0);
+        std::fill(scale.begin(), scale.end(), 0.f);
+        assert(be_engine_copy_retry(e, len, false, buf, main-1, true) == BE_ERR_INVALID_ARG);
+        assert(be_engine_copy_retry(e, len, false, buf, main, true) == BE_OK);
+        assert(e->slot_recurrent_pos[0] == len && std::tie(rt->q, rt->k, rt->v, rt->s) == prompt);
+        assert(k[32*len-1] == 7 && k[32*len] == 0 && scale[len-1] == 5.f && scale[len] == 0.f);
+        assert(be_engine_copy_retry(e, len+1, true, buf+main, delta, true) == BE_OK);
+        assert(e->slot_recurrent_pos[0] == len+1 && std::tie(rt->q, rt->k, rt->v, rt->s) == opening);
+        assert(k[32*len-1] == 7 && k[32*len] == 19 && k[32*len+32] == 0);
+        assert(index[128*len-1] == 11 && index[128*len] == 23 && index[128*len+128] == 0);
+        assert(scale[len-1] == 5.f && scale[len] == 29.f && scale[len+1] == 0.f);
+        assert(be_engine_prefill_greedy(e, &second, 1, len+1, 0, &actual, nullptr) == BE_OK);
+        assert(actual == expected);
+        return 0;
+    }
     if (argc > 3) {
         // A reply that ends with word `end`, saved, then loaded and read on.
         const int end = atoi(argv[3]);
@@ -139,6 +183,8 @@ with TemporaryDirectory() as directory:
     tmp = Path(directory)
     build_loader(tmp, CHECK, extra=forward_source(), instrument=enable_mistral, setup="""
     opts.max_seq_len = 4608;
+    opts.tp_world_size = 1;
+    opts.max_batch_size = 1;
     opts.use_cuda_graph = 0;
     opts.ssd_cache_dir = getenv("POOL");
     """)
@@ -156,6 +202,8 @@ with TemporaryDirectory() as directory:
     for count in (1, 3):
         cfg["gdp"] = {"num_householder": count}
         (tmp / "config.json").write_text(json.dumps(cfg))
+        for length in (137, 317, 1025, 4097):
+            run(length, RETRY="1", POOL=tmp / f"retry-{count}-{length}")
         for saved in (39, 3, 4, 5, 137, 317, 1025, 2047, 2048, 2049, 4097):
             for key in ("FILE", "POOL"):
                 cache = {key: tmp / f"{key}{count}-{saved}"}
