@@ -18,12 +18,23 @@ namespace {
 int construction_attempts = 0;
 }
 namespace bloodengine::vulkan {
+SiglipVisionEncoder::~SiglipVisionEncoder() {}
 // Explicit member initializer expression throws before Context is constructed.
 DenseModel::DenseModel(const std::string&, uint32_t, uint32_t)
     : ctx_((++construction_attempts, throw std::runtime_error("expected no-GPU construction sentinel"), false)) {}
+DenseModel::DenseModel(const std::string&, uint32_t, uint32_t, bool)
+    : ctx_((++construction_attempts, throw std::runtime_error("expected no-GPU construction sentinel"), false)) {}
 DenseModel::~DenseModel() {}
+uint32_t DenseModel::vision_tokens() const { return 0; }
+void DenseModel::encode_image(const float*, uint32_t, uint32_t, float*) {
+    throw std::runtime_error("unexpected encode_image");
+}
 void DenseModel::step(const int32_t*, const uint32_t*, uint32_t, const Group*, uint32_t, uint32_t, bool) {
     throw std::runtime_error("unexpected step");
+}
+void DenseModel::step_multimodal(const int32_t*, const uint32_t*, const uint32_t*, const uint32_t*, const float*, uint32_t,
+                                 uint32_t, const Group*, uint32_t, uint32_t, bool) {
+    throw std::runtime_error("unexpected step_multimodal");
 }
 Qwen4Model::Qwen4Model(const std::string&, uint32_t)
     : ctx_((++construction_attempts, throw std::runtime_error("expected no-GPU construction sentinel"), false)) {}

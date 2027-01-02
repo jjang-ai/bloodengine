@@ -1,0 +1,92 @@
+#version 450
+// Bidirectional (non-causal) multi-head scaled dot-product attention for vision towers.
+// Layout: Q, K, V, Y are [N, H, Hd] contiguous FP32. One workgroup per (head h, query row m).
+// Tiled in blocks of 1,024 keys with online softmax (4,352 B shared memory, identical to sdpa_causal).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQ { float q[]; };
+layout(set = 0, binding = 1) readonly buffer InK { float k[]; };
+layout(set = 0, binding = 2) readonly buffer InV { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint N;
+    uint H;
+    uint Hd;
+    float scale;
+    uint row0;
+} p;
+
+const uint BLOCK = 1024u;
+const uint LOCAL = 64u;
+const uint MAX_PER_TID = 8u; // head_dim up to 512
+
+shared float s_block[BLOCK];
+shared float s_red[LOCAL];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint m = p.row0 + gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.N || h >= p.H) return;
+
+    uint stride = p.H * p.Hd;
+    uint head_off = h * p.Hd;
+    uint qb = m * stride + head_off;
+
+    float acc[MAX_PER_TID];
+    for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
+    float run_max = 0.0;
+    float run_sum = 0.0;
+    uint hd4 = p.Hd & ~3u;
+
+    for (uint t = 0u; t < p.N; t += BLOCK) {
+        uint n = min(BLOCK, p.N - t);
+        float mx = -3.402823466e38;
+        for (uint i = tid; i < n; i += LOCAL) {
+            uint kb = (t + i) * stride + head_off;
+            vec4 sum4 = vec4(0.0);
+            for (uint d = 0u; d < hd4; d += 4u) {
+                vec4 qv = vec4(q[qb + d], q[qb + d + 1u], q[qb + d + 2u], q[qb + d + 3u]);
+                vec4 kv = vec4(k[kb + d], k[kb + d + 1u], k[kb + d + 2u], k[kb + d + 3u]);
+                sum4 = fma(qv, kv, sum4);
+            }
+            float dot = (sum4.x + sum4.y) + (sum4.z + sum4.w);
+            for (uint d = hd4; d < p.Hd; ++d) dot = fma(q[qb + d], k[kb + d], dot);
+            dot *= p.scale;
+            s_block[i] = dot;
+            mx = max(mx, dot);
+        }
+        s_red[tid] = mx;
+        barrier();
+
+        float block_max = s_red[0];
+        for (uint j = 1u; j < LOCAL; ++j) block_max = max(block_max, s_red[j]);
+        float new_max = (t == 0u) ? block_max : max(run_max, block_max);
+        float keep = (t == 0u) ? 0.0 : exp(run_max - new_max);
+        float part = 0.0;
+        for (uint i = tid; i < n; i += LOCAL) {
+            float w = exp(s_block[i] - new_max);
+            s_block[i] = w;
+            part += w;
+        }
+        barrier();
+        s_red[tid] = part;
+        barrier();
+
+        float block_sum = 0.0;
+        for (uint j = 0u; j < LOCAL; ++j) block_sum += s_red[j];
+        run_max = new_max;
+        run_sum = run_sum * keep + block_sum;
+        for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) {
+            float a = acc[j] * keep;
+            uint vb = t * stride + head_off + d;
+            for (uint i = 0u; i < n; ++i) a = fma(s_block[i], v[vb + i * stride], a);
+            acc[j] = a;
+        }
+        barrier();
+    }
+
+    float inv = 1.0 / run_sum;
+    for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) y[qb + d] = acc[j] * inv;
+}

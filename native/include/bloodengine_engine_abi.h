@@ -739,6 +739,40 @@ int32_t be_metal_v2_set_prefix_save_cutoff(
 #define BE_SERVE_WORKER_TICKET 0x574F524B45525632ULL
 int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine);
 
+/*
+ * Optional Vision Tower & Multimodal Prefill C ABI v2 Extensions (backwards-compatible via dlsym).
+ *
+ * - `be_engine_v2_encode_image`: runs the loaded vision tower + multimodal projector on an RGB CHW
+ *   FP32 image `[3, height, width]` into `[out_num_tokens, out_hidden_dim]` LLM-space embeddings.
+ *   Passing `out_embeds == NULL` queries `out_num_tokens` and `out_hidden_dim` without running.
+ * - `be_engine_v2_prefill_multimodal`: prefills `prompt_ids[0..prompt_len)` where each contiguous
+ *   run of `image_token_id` tokens is replaced on GPU by the corresponding rows of `image_embeds`
+ *   (`num_image_tokens * hidden_dim` floats) and uses bidirectional attention within image spans.
+ */
+int32_t be_engine_v2_encode_image(
+    be_engine_v2_t *engine,
+    const float *rgb_chw,
+    uint32_t height,
+    uint32_t width,
+    float *out_embeds,
+    uint32_t max_floats,
+    uint32_t *out_num_tokens,
+    uint32_t *out_hidden_dim,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_prefill_multimodal(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const float *image_embeds,
+    uint32_t num_image_tokens,
+    int32_t image_token_id,
+    int32_t *out_first_token,
+    be_session_step_out_v2_t *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif

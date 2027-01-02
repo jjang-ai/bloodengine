@@ -1,0 +1,30 @@
+#version 450
+// Elementwise GELU (PyTorch tanh approximation) over an [M, D] matrix via 2D dispatch (gx = ceil(D/256), gy = M),
+// keeping every dimension well under Vulkan 1.1's 65,535 workgroup-count guarantee (e.g. 4096 x 4304).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint D;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || d >= p.D) return;
+    uint i = m * p.D + d;
+    float v = x[i];
+    // (1 + tanh(t)) / 2 == sigmoid(2t), written branch-safe so exp() never overflows to Inf/NaN.
+    float t = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+    float sig;
+    if (t >= 0.0) {
+        sig = 1.0 / (1.0 + exp(-2.0 * t));
+    } else {
+        float e = exp(2.0 * t);
+        sig = e / (1.0 + e);
+    }
+    y[i] = v * sig;
+}

@@ -8,10 +8,10 @@ The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in
 
 | | Supported | Refused with a message |
 |---|---|---|
-| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen2 Q8_0, dense Qwen3 Q8_0, Q4_K_M, Q5_0, Q5_K_M or Q6_K (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
+| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, Gemma 3 (text; plus SigLIP vision tower & multimodal projector at the engine / C ABI v2 layer when `BE_CFG_FLAG_VISION_ON` is set), Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen2 Q8_0, dense Qwen3 Q8_0, Q4_K_M, Q5_0, Q5_K_M or Q6_K (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
 | Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits; Q8_0 for dense Qwen2/Qwen3, mixed Q4_K/Q6_K or Q5_0/Q6_K or Q5_K/Q6_K or Q6_K GGUF for dense Qwen3 | block FP8 scales, other quantizations |
 | Positions | default, `linear`, `llama3` and `yarn` rope, sliding windows | other rope types |
-| Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
+| Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat; `be_engine_v2_encode_image` and `be_engine_v2_prefill_multimodal` in the C ABI v2 layer (`run` and `serve` do not call them yet) | draft models (ignored), SSD prefix cache |
 
 The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and twice the context a buffer can hold, for small differences in the logits. A model that has tensors the engine doesn't know is refused, because skipping them gives wrong text.
 
@@ -51,9 +51,11 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 ctest --test-dir native/vulkan/build --output-on-failure     # config and GGUF CPU-only checks
 native/vulkan/build/be_vulkan_ops_test                      # every shader against FP64, under a second
 native/vulkan/build/be_vulkan_qwen4_gdn_test                # Qwen4 conv1d/GDN gated RMSNorm and hyper-connection shaders against FP64
+native/vulkan/build/be_vulkan_vision_ops_test               # vision shaders + bidirectional image span against FP64
 cd native/vulkan/tests
 python3 vulkan_qwen4_model_test.py ../build/libbloodengine_vulkan.so  # Qwen4 linear-attention models, needs torch and transformers
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers
+python3 vulkan_vision_test.py ../build/libbloodengine_vulkan.so   # SigLIP + Gemma 3 multimodal prefill vs FP64
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so   # synthetic Q8_0, FP64 parity
 python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so --qwen2  # Qwen2 biased QKV, FP64 parity
 python3 vulkan_gguf_q4_models_test.py ../build/libbloodengine_vulkan.so   # mixed Q4_K/Q6_K, FP64 parity

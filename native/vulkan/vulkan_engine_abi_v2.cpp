@@ -40,6 +40,7 @@ struct Session {
     uint32_t slot = 0;
     std::vector<int32_t> tokens; /* tokens[i] is the row at position i in the chat memory */
     bool just_prefilled = false;
+    bool has_images = false;
     uint64_t used = 0;
     std::vector<float> cached_logits; /* Qwen4: final prefill row, read without rewinding recurrent state */
 };
@@ -218,15 +219,19 @@ BE_VK_EXPORT int32_t be_engine_v2_create_configured(uint32_t backend_kind, const
         default:
             return BE_ERR_INVALID_ARG;
     }
-    return guarded("can't load the model", nullptr, [&] {
+    return guarded("can't load the model", nullptr, [&]() -> int32_t {
         const char* draft = reinterpret_cast<const char*>(static_cast<uintptr_t>(cfg->draft_dir_ptr));
         if (draft && *draft) std::fprintf(stderr, "BloodEngine Vulkan: draft models aren't supported yet, running without one\n");
         auto e = std::make_unique<be_engine_v2_s>();
+        const bool want_vision = (cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u;
         if (bloodengine::vulkan::is_qwen4_model_dir(dir)) {
+            if (want_vision) return BE_ERR_UNSUPPORTED;
             e->qwen4 = std::make_unique<Qwen4Model>(dir, cfg->max_context);
             e->reuse_prefix = false;
         } else {
-            e->model = std::make_unique<DenseModel>(dir, cfg->max_context, cfg->max_batch);
+            e->model = want_vision
+                ? std::make_unique<DenseModel>(dir, cfg->max_context, cfg->max_batch, true)
+                : std::make_unique<DenseModel>(dir, cfg->max_context, cfg->max_batch);
             e->reuse_prefix = cfg->prefix_cache_mode != BE_PREFIX_CACHE_OFF;
         }
         *out_engine = e.release();
@@ -279,9 +284,10 @@ BE_VK_EXPORT int32_t be_engine_v2_prefill_ids(be_engine_v2_t* engine, uint64_t s
         }
         /* Keep the rows that already match, but always run the last token: its answer is the reply. */
         uint32_t hit = 0;
-        while (engine->reuse_prefix && hit < prompt_len - 1 && hit < s.tokens.size() && s.tokens[hit] == prompt_ids[hit]) ++hit;
+        while (engine->reuse_prefix && !s.has_images && hit < prompt_len - 1 && hit < s.tokens.size() && s.tokens[hit] == prompt_ids[hit]) ++hit;
         s.tokens.resize(hit);
         s.just_prefilled = false;
+        s.has_images = false;
         feed(*engine, s, prompt_ids + hit, prompt_len - hit, false);
         *out_first_token = checked_token(*engine, 0);
         s.just_prefilled = true;
@@ -416,6 +422,124 @@ BE_VK_EXPORT int32_t be_engine_v2_reset_session(be_engine_v2_t* engine, uint64_t
     const size_t removed = engine->sessions.erase(session_id);
     if (removed > 0 && engine->qwen4) engine->qwen4->reset_state();
     return BE_OK;
+}
+
+BE_VK_EXPORT int32_t be_engine_v2_encode_image(be_engine_v2_t* engine, const float* rgb_chw, uint32_t height, uint32_t width,
+                                               float* out_embeds, uint32_t max_floats, uint32_t* out_num_tokens,
+                                               uint32_t* out_hidden_dim, be_session_step_out_v2_t* out_stats) {
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_num_tokens) *out_num_tokens = 0;
+    if (out_hidden_dim) *out_hidden_dim = 0;
+    return guarded("vision", out_stats, [&]() -> int32_t {
+        if (!engine) return BE_ERR_INVALID_ARG;
+        const auto t0 = Clock::now();
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (!engine->model) return BE_ERR_UNSUPPORTED;
+        DenseModel& m = *engine->model;
+        if (!m.has_vision()) return BE_ERR_UNSUPPORTED;
+        const uint32_t ntok = m.vision_tokens();
+        const uint32_t hdim = m.hidden();
+        if (out_num_tokens) *out_num_tokens = ntok;
+        if (out_hidden_dim) *out_hidden_dim = hdim;
+        if (!out_embeds) {
+            fill_stats(out_stats, *engine, t0, 0, 0, 0);
+            return BE_OK;
+        }
+        const uint64_t need = static_cast<uint64_t>(ntok) * hdim;
+        if (!rgb_chw || height == 0 || width == 0 || max_floats < need) return BE_ERR_INVALID_ARG;
+        m.encode_image(rgb_chw, height, width, out_embeds);
+        fill_stats(out_stats, *engine, t0, ntok, 0, 0);
+        return BE_OK;
+    });
+}
+
+BE_VK_EXPORT int32_t be_engine_v2_prefill_multimodal(be_engine_v2_t* engine, uint64_t session_id,
+                                                     const int32_t* prompt_ids, uint32_t prompt_len,
+                                                     const float* image_embeds, uint32_t num_image_tokens,
+                                                     int32_t image_token_id, int32_t* out_first_token,
+                                                     be_session_step_out_v2_t* out_stats) {
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_first_token) *out_first_token = -1;
+    return guarded("multimodal prompt", out_stats, [&]() -> int32_t {
+        if (!engine || !prompt_ids || prompt_len == 0 || !out_first_token) return BE_ERR_INVALID_ARG;
+        if (num_image_tokens > 0 && !image_embeds) return BE_ERR_INVALID_ARG;
+        const auto t0 = Clock::now();
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (!engine->model) return BE_ERR_UNSUPPORTED;
+        DenseModel& m = *engine->model;
+        if (prompt_len > m.max_context()) return BE_ERR_INVALID_ARG;
+
+        /* Validate token IDs, count image placeholders, and compute bidirectional image spans. */
+        std::vector<uint32_t> attn_ends(prompt_len, 0u);
+        std::vector<uint32_t> img_pos(prompt_len, 0u); /* 1-based global index into image_embeds, or 0 for text */
+        uint32_t seen_imgs = 0;
+        for (uint32_t i = 0; i < prompt_len;) {
+            if (num_image_tokens > 0 && prompt_ids[i] == image_token_id) {
+                const uint32_t span_start = i;
+                while (i < prompt_len && prompt_ids[i] == image_token_id) {
+                    img_pos[i] = ++seen_imgs;
+                    ++i;
+                }
+                const uint32_t span_end = i;
+                if (span_end - span_start > m.max_rows()) {
+                    std::fprintf(stderr, "BloodEngine Vulkan: image span of %u tokens exceeds prefill chunk size %u\n",
+                                 span_end - span_start, m.max_rows());
+                    return BE_ERR_UNSUPPORTED;
+                }
+                for (uint32_t j = span_start; j < span_end; ++j) attn_ends[j] = span_end;
+            } else {
+                if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= m.vocab()) return BE_ERR_INVALID_ARG;
+                ++i;
+            }
+        }
+        if (seen_imgs != num_image_tokens) return BE_ERR_INVALID_ARG;
+
+        Session& s = open_session(*engine, sid_of(session_id));
+        s.tokens.clear();
+        s.just_prefilled = false;
+        s.has_images = num_image_tokens > 0;
+
+        const uint32_t H = m.hidden();
+        std::vector<uint32_t> pos(m.max_rows());
+        std::vector<uint32_t> chunk_img1(m.max_rows());
+        for (uint32_t done = 0; done < prompt_len;) {
+            /* Respect adaptive prompt pacing for text, while always keeping a contiguous image span in one step. */
+            uint32_t target = m.prompt_rows();
+            if (attn_ends[done] > done) target = std::max(target, attn_ends[done] - done);
+            uint32_t rows = std::min(std::min(target, m.max_rows()), prompt_len - done);
+            /* Never split a contiguous image span across two step calls (bidirectional attention needs all span K/V). */
+            if (done + rows < prompt_len && attn_ends[done + rows - 1] > done + rows) {
+                uint32_t cut = done + rows - 1;
+                while (cut > done && attn_ends[cut - 1] == attn_ends[done + rows - 1]) --cut;
+                if (cut == done) return BE_ERR_UNSUPPORTED;
+                rows = cut - done;
+            }
+            uint32_t first_img = UINT32_MAX, chunk_n_img = 0;
+            for (uint32_t i = 0; i < rows; ++i) {
+                pos[i] = done + i;
+                if (img_pos[done + i] > 0) {
+                    const uint32_t gidx = img_pos[done + i] - 1u;
+                    if (first_img == UINT32_MAX) first_img = gidx;
+                    chunk_img1[i] = (gidx - first_img) + 1u;
+                    ++chunk_n_img;
+                } else {
+                    chunk_img1[i] = 0u;
+                }
+            }
+            const DenseModel::Group g{s.slot, 0, rows};
+            const bool last = done + rows == prompt_len;
+            const float* emb_ptr = (chunk_n_img > 0) ? (image_embeds + static_cast<size_t>(first_img) * H) : nullptr;
+            m.step_multimodal(prompt_ids + done, pos.data(), attn_ends.data() + done,
+                              chunk_n_img > 0 ? chunk_img1.data() : nullptr,
+                              emb_ptr, chunk_n_img, rows, &g, 1, last ? 1 : 0, false);
+            s.tokens.insert(s.tokens.end(), prompt_ids + done, prompt_ids + done + rows);
+            done += rows;
+        }
+        *out_first_token = checked_token(*engine, 0);
+        s.just_prefilled = true;
+        fill_stats(out_stats, *engine, t0, 1, 0, s.tokens.size());
+        return BE_OK;
+    });
 }
 
 BE_VK_EXPORT uint64_t be_process_phys_footprint_bytes(void) { return footprint(); }

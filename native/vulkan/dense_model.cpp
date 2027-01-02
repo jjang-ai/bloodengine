@@ -128,7 +128,10 @@ void fill_rope_row(const std::vector<double>& inv_freq, uint32_t pos, float* out
 }
 
 DenseModel::DenseModel(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
-    try { load(dir, max_context, max_slots); } catch (...) { release(); throw; }
+    try { load(dir, max_context, max_slots, false); } catch (...) { release(); throw; }
+}
+DenseModel::DenseModel(const std::string& dir, uint32_t max_context, uint32_t max_slots, bool load_vision) {
+    try { load(dir, max_context, max_slots, load_vision); } catch (...) { release(); throw; }
 }
 DenseModel::~DenseModel() {
     if (env_u64("BE_VULKAN_VERBOSE", 0)) {
@@ -138,7 +141,15 @@ DenseModel::~DenseModel() {
     release();
 }
 
+uint32_t DenseModel::vision_tokens() const { return vision_ ? vision_->num_tokens() : 0u; }
+
+void DenseModel::encode_image(const float* rgb_chw, uint32_t height, uint32_t width, float* out_embeds) {
+    if (!vision_) throw std::invalid_argument("no vision encoder is loaded (pass --vision on / BE_CFG_FLAG_VISION_ON)");
+    vision_->encode(rgb_chw, height, width, out_embeds);
+}
+
 void DenseModel::release() {
+    vision_.reset();
     for (auto& r : recorded_) { ctx_.free_cmd(r.second.cb); ctx_.free_pool(r.second.pool); }
     recorded_.clear();
     ctx_.free_cmd(cb_);
@@ -153,11 +164,12 @@ void DenseModel::release() {
         for (Buf& b : s.k) ctx_.free(b);
         for (Buf& b : s.v) ctx_.free(b);
     }
-    for (Buf* b : {&final_norm_, &rows_, &rope_, &rope_local_, &out_tok_, &logits_back_, &x_, &norm_, &q_, &k_, &v_, &qn_, &kn_,
-                   &attn_, &parts_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
+    for (Buf* b : {&final_norm_, &rows_, &rope_, &rope_local_, &out_tok_, &logits_back_, &img_embeds_,
+                   &x_, &norm_, &q_, &k_, &v_, &qn_, &kn_, &attn_, &parts_, &o_, &gate_, &up_, &act_,
+                   &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
 }
 
-void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
+void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots, bool load_vision) {
     std::unique_ptr<TensorModel> weights;
     Json root;
     std::string suffix = dir.size() >= 5 ? dir.substr(dir.size() - 5) : "";
@@ -275,7 +287,12 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: context is %u tokens, not %u: a chat-memory buffer can't be larger on this device\n", max_seq_, max_context);
     }
 
-    cap_ = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(env_u64("BE_PREFILL_CHUNK", 256), 1), 4096));
+    const uint64_t env_chunk = env_u64("BE_PREFILL_CHUNK", 0);
+    cap_ = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(env_chunk ? env_chunk : 256u, 1), 4096));
+    if (load_vision) {
+        const uint64_t mm_toks = root.get("mm_tokens_per_image") ? root.get("mm_tokens_per_image")->as_u64("mm_tokens_per_image") : 256u;
+        if (mm_toks > cap_ && mm_toks <= 4096) cap_ = static_cast<uint32_t>(mm_toks);
+    }
     /* Vulkan promises 65,535 workgroups and the scratch of one step has to fit in a buffer. */
     const uint64_t out_width = static_cast<uint64_t>(H_) * std::max(chosen_, 1u); /* one row per chosen expert */
     const uint64_t mlp_width = std::max<uint64_t>(inter_, static_cast<uint64_t>(expert_inter_) * chosen_);
@@ -288,8 +305,8 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: room for %zu chats at once, not %u\n", slots_.size(), max_slots);
     }
     cap_ = static_cast<uint32_t>(std::max<uint64_t>(std::min<uint64_t>(cap_, most), slots_.size()));
-    fixed_rows_ = env_u64("BE_PREFILL_CHUNK", 0) != 0;
-    prompt_rows_ = fixed_rows_ ? cap_ : std::min(cap_, 32u);
+    fixed_rows_ = env_chunk != 0;
+    prompt_rows_ = fixed_rows_ ? static_cast<uint32_t>(std::min<uint64_t>(env_chunk, cap_)) : std::min(cap_, 32u);
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */
@@ -373,20 +390,26 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         sets_fixed_ += 9; /* up to 6 norms, the activation and 2 additions */
         for (const Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down}) sets_fixed_ += static_cast<uint32_t>(m->parts.size()) + 1;
     }
+    if (load_vision) {
+        if (gguf) refuse("vision loading from GGUF isn't supported on Vulkan yet");
+        vision_ = std::make_unique<SiglipVisionEncoder>(ctx_, st, root, H_);
+        sets_fixed_ += 1; /* PIPE_VISION_SCATTER */
+    }
     for (const auto& kv : st.all()) {
         const std::string& n = kv.first;
         /* An activation scale is for 8-bit inputs; inputs stay FP32 here, so it is not applied to the weights. */
         const bool harmless = (n.size() > 19 && n.compare(n.size() - 19, 19, "rotary_emb.inv_freq") == 0) ||
                               (n.size() > 12 && n.compare(n.size() - 12, 12, ".input_scale") == 0);
-        const bool picture = inner && (n.find("vision_tower.") != std::string::npos || n.find("multi_modal_projector.") != std::string::npos);
+        const bool picture = !load_vision && inner && (n.find("vision_tower.") != std::string::npos || n.find("multi_modal_projector.") != std::string::npos);
         if (!kv.second.used && !harmless && !picture && !(tied_ && n.compare(0, head.size() + 1, head + ".") == 0)) {
             refuse("the model holds " + n + ", which this engine doesn't know how to use");
         }
     }
 
     cb_ = ctx_.new_cmd();
-    std::fprintf(stderr, "BloodEngine Vulkan: %s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
-                 type.c_str(), gguf ? gguf_label : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
+    std::fprintf(stderr, "BloodEngine Vulkan: %s%s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
+                 type.c_str(), vision_ ? "+vision" : "",
+                 gguf ? gguf_label : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
                      : layers_[0].q.fmt == FMT_BF16 ? "BF16" : layers_[0].q.fmt == FMT_F16 ? "FP16" : layers_[0].q.fmt == FMT_FP8 ? "FP8" : "FP32",
                  static_cast<int>(ctx_.info.name_len), reinterpret_cast<const char*>(ctx_.info.name), max_seq_,
                  kv_fp16_ ? "FP16" : "FP32",
@@ -418,7 +441,7 @@ void DenseModel::norm(VkCommandBuffer cb, VkDescriptorPool pool, const Buf& x, c
     ctx_.dispatch(cb, pool, PIPE_RMSNORM, {&x, &w, &y}, &pc, sizeof(pc), M);
 }
 
-void DenseModel::record_front(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t M) {
+void DenseModel::record_front(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t M, bool has_img) {
     for (const auto& p : embed_.parts) {
         const Matrix& m = embed_;
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, row0; float emb_scale; } pc{
@@ -428,6 +451,11 @@ void DenseModel::record_front(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
         ctx_.dispatch(cb, pool, PIPE_EMBED, {&rows_, &p.w, &s, &b, &x_}, &pc, sizeof(pc), (H_ + 63) / 64, M);
     }
     ctx_.compute_barrier(cb);
+    if (has_img) {
+        const uint32_t pc[2] = {M, H_};
+        ctx_.dispatch(cb, pool, PIPE_VISION_SCATTER, {&rows_, &img_embeds_, &x_}, pc, sizeof(pc), (H_ + 63) / 64, M);
+        ctx_.compute_barrier(cb);
+    }
 }
 
 void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t li, uint32_t M, const Group* g, uint32_t ng) {
@@ -565,19 +593,45 @@ void DenseModel::pace(uint32_t rows, double slowest_ms) {
 
 void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t M,
                       const Group* groups, uint32_t ng, uint32_t outputs, bool want_logits) {
+    step_multimodal(tokens, positions, nullptr, nullptr, nullptr, 0, M, groups, ng, outputs, want_logits);
+}
+
+void DenseModel::step_multimodal(const int32_t* tokens, const uint32_t* positions,
+                                 const uint32_t* attn_ends, const uint32_t* img_rows_plus1,
+                                 const float* img_embeds, uint32_t n_img_embeds,
+                                 uint32_t M, const Group* groups, uint32_t ng,
+                                 uint32_t outputs, bool want_logits) {
     if (M == 0 || M > cap_ || outputs > M || outputs > slots_.size() || ng == 0) throw std::logic_error("bad step size");
     for (uint32_t i = 0; i < ng; ++i) open_slot(groups[i].slot);
+    const bool has_img = n_img_embeds > 0;
+    if (has_img) {
+        if (!img_embeds || !img_rows_plus1) throw std::logic_error("missing multimodal embeddings");
+        const uint64_t need = static_cast<uint64_t>(n_img_embeds) * H_ * 4;
+        if (img_embeds_.size < need) {
+            ctx_.free(img_embeds_);
+            img_embeds_ = ctx_.alloc(need, Mem::Upload);
+        }
+        std::memcpy(img_embeds_.mapped, img_embeds, need);
+    }
     const uint32_t half = Hd_ / 2;
     for (uint32_t m = 0; m < M; ++m) {
-        if (tokens[m] < 0 || static_cast<uint32_t>(tokens[m]) >= V_ || positions[m] >= max_seq_) throw std::logic_error("token or position out of range");
-        const uint32_t r[4] = {static_cast<uint32_t>(tokens[m]), positions[m], 0, 0};
+        const uint32_t img1 = img_rows_plus1 ? img_rows_plus1[m] : 0u;
+        if (img1 > n_img_embeds) throw std::logic_error("image embedding index out of range");
+        if (positions[m] >= max_seq_) throw std::logic_error("token or position out of range");
+        if (img1 == 0u && (tokens[m] < 0 || static_cast<uint32_t>(tokens[m]) >= V_)) {
+            throw std::logic_error("token or position out of range");
+        }
+        const uint32_t tok_u = (img1 != 0u) ? 0u : static_cast<uint32_t>(tokens[m]);
+        const uint32_t aend = attn_ends ? attn_ends[m] : 0u;
+        const uint32_t r[4] = {tok_u, positions[m], aend, img1};
         std::memcpy(rows_.mapped + 16u * m, r, 16);
         fill_rope_row(inv_freq_, positions[m], reinterpret_cast<float*>(rope_.mapped) + static_cast<size_t>(m) * half * 2, rope_scale_);
         if (rope_local_.buf) fill_rope_row(inv_freq_local_, positions[m], reinterpret_cast<float*>(rope_local_.mapped) + static_cast<size_t>(m) * half * 2, rope_local_scale_);
     }
 
     const uint32_t sets = sets_fixed_ + (2 * ng + 1) * L_;
-    if (M == 1 && outputs == 1 && replay_) {
+    const bool can_replay = M == 1 && outputs == 1 && replay_ && !has_img && (!attn_ends || attn_ends[0] == 0u);
+    if (can_replay) {
         /* Token, position and rotation come from buffers, so one recording serves every later step. */
         Recorded& r = recorded_[groups[0].slot * 2 + (want_logits ? 1 : 0)];
         if (!r.cb) {
@@ -586,7 +640,7 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
                 n.pool = ctx_.new_pool(sets);
                 n.cb = ctx_.new_cmd();
                 ctx_.begin(n.cb, false);
-                record_front(n.cb, n.pool, 1);
+                record_front(n.cb, n.pool, 1, false);
                 for (uint32_t i = 0; i < L_; ++i) record_layer(n.cb, n.pool, i, 1, groups, 1);
                 record_back(n.cb, n.pool, 1, 1, want_logits);
                 ctx_.end(n.cb);
@@ -616,7 +670,7 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
         slowest_ms = std::max(slowest_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     };
     ctx_.begin(cb_, true);
-    record_front(cb_, pool_, M);
+    record_front(cb_, pool_, M, has_img);
     for (uint32_t i = 0; i < L_; ++i) {
         record_layer(cb_, pool_, i, M, groups, ng);
         if (split) { submit(); ctx_.begin(cb_, true); }

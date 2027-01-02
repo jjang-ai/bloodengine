@@ -1,0 +1,57 @@
+#version 450
+// Two-pass LayerNorm over each row [M, D]: mean first, then centered variance for FP64 parity.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { float w[]; };
+layout(set = 0, binding = 2) readonly buffer InB { float b[]; };
+layout(set = 0, binding = 3) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint D;
+    uint has_bias;
+    float eps;
+} p;
+
+shared float s_red[256];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M) return;
+
+    uint base = m * p.D;
+    float sum = 0.0;
+    for (uint d = tid; d < p.D; d += 256u) {
+        sum += x[base + d];
+    }
+    s_red[tid] = sum;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float mean = s_red[0] / float(p.D);
+    barrier();
+
+    float var_sum = 0.0;
+    for (uint d = tid; d < p.D; d += 256u) {
+        float diff = x[base + d] - mean;
+        var_sum = fma(diff, diff, var_sum);
+    }
+    s_red[tid] = var_sum;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float inv_std = inversesqrt(s_red[0] / float(p.D) + p.eps);
+
+    for (uint d = tid; d < p.D; d += 256u) {
+        float bv = (p.has_bias != 0u) ? b[d] : 0.0;
+        y[base + d] = fma((x[base + d] - mean) * inv_std, w[d], bv);
+    }
+}
