@@ -36,7 +36,8 @@ void record_expert_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool poo
  * and mark what they read as used. `base` is a name without ".weight". The caller frees the result. */
 Matrix load_matrix(Context& ctx, TensorModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias);
 /* Equal matrices below each other, as the experts of a layer are. Only a stack of one can have a bias. */
-Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias);
+Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias,
+                  uint64_t expert_rows = 0); /* expert_rows: one 3D GGUF expert tensor, cut between experts */
 /* A vector of n values, FP32 on the device. */
 Buf load_vector(Context& ctx, TensorModel& st, const std::string& name, uint64_t n);
 void free_matrix(Context& ctx, Matrix& m);

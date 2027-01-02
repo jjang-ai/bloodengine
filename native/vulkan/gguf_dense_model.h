@@ -262,6 +262,7 @@ public:
            file_type_ == 8 ? "GGUF Q5_0 (affine repack)" : file_type_ == 15 ? "GGUF Q4_K_M (affine repack)" : file_type_ == 17 ? "GGUF Q5_K_M (affine repack)" : "GGUF Q6_K (affine repack)"; }
 
 private:
+    friend class GgufMoeModel; /* gguf_moe_model.h reuses the reader */
     static void bad(const char* what) { throw std::invalid_argument(std::string("GGUF: ") + what); }
     static Json number(uint64_t v) { Json j; j.kind = Json::Number; j.str = std::to_string(v); j.num = static_cast<double>(v); return j; }
     class Reader {
