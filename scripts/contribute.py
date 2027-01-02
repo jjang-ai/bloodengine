@@ -60,7 +60,22 @@ def sanitize(text: str) -> str:
     return text
 
 
-def probe_machine(repo_root: Path) -> dict[str, Any]:
+def discovered_vulkan_gpus(discover_out: str) -> list[str]:
+    """Names of the Vulkan GPUs in `bloodengine discover` output, without CPU software drivers."""
+    names: list[str] = []
+    for line in discover_out.splitlines():
+        m = re.search(r"Vulkan \[dev\d+\]:\s*FOUND\s*\|\s*(.+) \(([^()]+), Vulkan [0-9.]+, mem=", line)
+        if not m:
+            continue
+        name, kind = m.group(1).strip(), m.group(2)
+        if kind.startswith("software") or re.search(r"llvmpipe|lavapipe|swiftshader|softpipe", name, re.I):
+            continue
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def probe_machine(repo_root: Path, discover_out: str = "") -> dict[str, Any]:
     os_name = platform.system()
     arch = platform.machine()
     info: dict[str, Any] = {
@@ -152,6 +167,9 @@ def probe_machine(repo_root: Path) -> dict[str, Any]:
                         name = line.split("=", 1)[-1].strip()
                         if name and name not in info["vulkan_devices"]:
                             info["vulkan_devices"].append(name)
+        elif not info["gpus"]:
+            # vulkaninfo is often missing on AMD and Intel hosts; the engine can still see the GPU.
+            info["vulkan_devices"] = discovered_vulkan_gpus(discover_out)
 
         gpu_blob = " ".join(info["gpus"] + info["vulkan_devices"])
         if info["is_android"]:
@@ -256,19 +274,22 @@ def main() -> int:
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
-    info = probe_machine(repo_root)
     binary = find_binary(repo_root, args.engine)
     if args.engine and not binary:
         print(f"error: bloodengine executable not found: {sanitize(args.engine)}", file=sys.stderr)
         return 1
 
     discover_out = ""
-    extra_sections: list[str] = []
     if binary:
         rc, discover_out = run_cmd([str(binary), "discover"], timeout=30)
         if rc != 0:
             print(f"error: could not start `{sanitize(str(binary))} discover` (exit {rc}): {sanitize(discover_out)}", file=sys.stderr)
             return 1
+
+    info = probe_machine(repo_root, discover_out)
+
+    extra_sections: list[str] = []
+    if binary:
         if args.run_selftest:
             _, st_out = run_cmd([str(binary), "selftest"], timeout=120)
             extra_sections.append("=== bloodengine selftest ===\n" + st_out)
