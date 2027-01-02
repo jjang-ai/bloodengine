@@ -70,6 +70,22 @@ python3 -m venv /tmp/vk && /tmp/vk/bin/pip install torch transformers safetensor
 
 The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
 
+### On an Android phone
+
+One tester has run the checks on a Galaxy S23 Ultra (Adreno 740, Android 16): all shader and model checks pass ([242](https://github.com/jjang-ai/bloodengine/issues/242)). In [Termux](https://termux.dev), from the top of the clone:
+
+```sh
+pkg install clang cmake ninja glslang spirv-tools
+cmake -G Ninja -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j 4
+BE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test
+```
+
+The output must name the phone's GPU. Without `-G Ninja`, CMake looks for `make`, which Termux doesn't install with it. The engine uses Android's own Vulkan driver, so no driver package is needed.
+
+- **Model checks:** they need PyTorch. The tester ran them on a computer that passed each engine call on to the phone; that bridge isn't in this repository.
+- **The `bloodengine` program:** it needs a small link fix on Android that isn't in `main` yet.
+- **Speed to beat (`V9`):** llama.cpp's Vulkan build crashed on this phone until `GGML_VK_SPIRV_OPT=0` was set. [243](https://github.com/jjang-ai/bloodengine/issues/243) has the figures and the `vulkaninfo`.
+
 ### On Windows
 
 Testers have run all of this on Windows 11: with an RX 7900 XTX, once built with Visual Studio 2026 by the steps below and once with LLVM-MinGW, and with a Quadro RTX 4000, built with Visual Studio 2022.

@@ -59,6 +59,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 | Intel Arc, cards or built-in | Should, through Vulkan, nobody has reported it yet | The same: `V3`, `V9`. The first Intel report is worth a lot | `V5` |
 | AMD Instinct, such as the MI210 | No | `V9` first: the driver file shows whether Vulkan works on it | `X10` |
 | GTX 10, RX 400, 500 and 5000, RX 640, older Quadro and Intel graphics | No, and not promised | `V9` helps to decide where support starts. `V3` is worth a try if the driver has Vulkan 1.1 | |
+| Android phone with an Adreno GPU | First small models, through Vulkan. Tried on a Galaxy S23 Ultra, Adreno 740 ([242](https://github.com/jjang-ai/bloodengine/issues/242), speed to beat in [243](https://github.com/jjang-ai/bloodengine/issues/243)) | [Phone steps](VULKAN.md#on-an-android-phone), then `V3`, `V9`. Other phones: nobody has reported one yet | `V4` `V5` |
 | PC or server without a graphics card, also an old one | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` | `X2` |
 | Raspberry Pi, 64-bit system | No | `T9`; nobody has reported a build on one yet | `X2` |
 
