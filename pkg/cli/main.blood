@@ -541,6 +541,33 @@ priv fn run_selftest() -> u8 needs {
     0u8
 }
 
+/// Why one GGUF file (or one part of a split model) isn't all there, or `.None`.
+priv fn gguf_part_problem(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .Some("Missing part '${path}'")
+    }
+    let extent = bloodengine.formats.read_gguf_file_extent(path) catch {
+        bloodengine.formats.FormatError.TruncatedHeader => {
+            return .Some("Incomplete file '${path}': it stops before the end of its tensor list. Download it again.")
+        },
+        bloodengine.formats.FormatError.InvalidMagic => {
+            return .Some("'${path}' isn't a GGUF v2 or v3 file")
+        },
+        bloodengine.formats.FormatError.InvalidJson { msg } => {
+            return .Some("Failed to parse GGUF metadata in '${path}': ${msg}")
+        },
+        bloodengine.formats.FormatError.InvalidTensorOffset { name } => {
+            return .Some("Failed to parse GGUF tensor list in '${path}': invalid size or offset for ${name}")
+        },
+        err => { return .Some("I/O error reading GGUF file '${path}': ${err}") },
+    }
+    let .Some(needed) = extent.needed else { return .None }
+    if extent.actual >= needed {
+        return .None
+    }
+    .Some("Incomplete file '${path}': ${needed - extent.actual} bytes are missing (it has ${extent.actual}, its last tensor ends at ${needed}). Download it again.")
+}
+
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
         let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
@@ -586,7 +613,14 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
             },
         }
         write_line("GGUF v${g.version}: ${g.tensor_count} tensors, ${g.kv_count} metadata KVs")?
-        return 0u8
+        let bad = false
+        for part in bloodengine.formats.gguf_split_part_paths(path) {
+            if gguf_part_problem(part) is .Some(problem) {
+                write_line(problem)?
+                bad = true
+            }
+        }
+        return if bad { 1u8 } else { 0u8 }
     }
     let st = bloodengine.formats.read_safetensors_file(path) catch {
         bloodengine.formats.FormatError.TruncatedHeader => {

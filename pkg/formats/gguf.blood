@@ -309,6 +309,147 @@ pub fn read_gguf_header(path: str) -> GgufHeader needs { std.sys.Fs } fails { st
     read_gguf_header_fd(fd)?
 }
 
+/// How long a `.gguf` file must be for its last tensor to fit, and how long it is.
+/// `needed` is `.None` when it can't be told: an unknown tensor type has no known size.
+@derive(Copy, Eq, Show)
+pub struct GgufFileExtent {
+    pub needed: Option<u64>,
+    pub actual: u64,
+}
+
+/// Where the last tensor ends. Split parts carry their own tensor list, so this is per file.
+priv fn scan_gguf_needed_bytes(raw: [u8]) -> Option<u64> fails { GgufPrefixStatus } {
+    let hdr = parse_gguf_header(raw) catch {
+        err => { fail gguf_fail_hard(err) }
+    }
+    let pos: u64 = 24u64
+    let alignment: u64 = 32u64
+    let kv_idx: u64 = 0u64
+    while kv_idx < hdr.kv_count {
+        let key = gguf_cur_str(raw, mut pos)?
+        let vtype = gguf_cur_u32(raw, mut pos)?
+        if key == "general.alignment" {
+            let al = gguf_read_scalar_i64(raw, mut pos, vtype)?
+            if al <= 0i64 || al > 1_048_576i64 {
+                fail gguf_fail_hard(.InvalidJson { msg: "invalid GGUF general.alignment" })
+            }
+            alignment = al.to_u64()
+        } else {
+            gguf_skip_value(raw, mut pos, vtype, 0u32)?
+        }
+        kv_idx += 1u64
+    }
+
+    let known = true
+    let end: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < hdr.tensor_count {
+        let name = gguf_cur_str(raw, mut pos)?
+        let n_dims = gguf_cur_u32(raw, mut pos)?
+        if n_dims > 8u32 {
+            fail gguf_fail_hard(.InvalidTensorOffset { name: name.clone() })
+        }
+        let elems: u64 = 1u64
+        let d: u32 = 0u32
+        while d < n_dims {
+            let dim = gguf_cur_u64(raw, mut pos)?
+            if dim != 0u64 && elems > std.i64.MAX.to_u64() / dim {
+                fail gguf_fail_hard(.InvalidTensorOffset { name: name.clone() })
+            }
+            elems = elems * dim
+            d += 1u32
+        }
+        let type_id = gguf_cur_u32(raw, mut pos)?
+        let rel = gguf_cur_u64(raw, mut pos)?
+        if gguf_type_from_id(type_id) is .Unknown { .. } {
+            known = false
+        } else {
+            let geom = gguf_block_geometry(type_id)
+            let blk_elems = geom.0.to_u64()
+            let blocks = elems / blk_elems + (if elems % blk_elems == 0u64 { 0u64 } else { 1u64 })
+            let blk_bytes = geom.1.to_u64()
+            let limit = std.i64.MAX.to_u64()
+            if blocks > limit / blk_bytes || rel > limit - blocks * blk_bytes {
+                fail gguf_fail_hard(.InvalidTensorOffset { name: name.clone() })
+            }
+            end = std.num.max(end, rel + blocks * blk_bytes)
+        }
+        ti += 1u64
+    }
+    if !known {
+        return .None
+    }
+    if hdr.tensor_count == 0u64 {
+        return .Some(pos)
+    }
+    let rem = pos % alignment
+    .Some(pos + (if rem == 0u64 { 0u64 } else { alignment - rem }) + end)
+}
+
+/// Compare a `.gguf` file's size with where its last tensor ends, reading only the metadata.
+/// Fails with `.TruncatedHeader` when the file stops before its tensor list is complete.
+pub fn read_gguf_file_extent(path: str) -> GgufFileExtent needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let file_size = std.sys.Fs.size(fd)?
+    let max_prefix = std.num.min(file_size, GGUF_MAX_METADATA_PREFIX_BYTES)
+    let window = std.num.min(file_size, 4_194_304u64)
+    loop {
+        let buf = std.sys.Fs.read_exact_at(fd, 0u64, window) catch {
+            err => {
+                if err.kind == .UnexpectedEof {
+                    fail .TruncatedHeader
+                }
+                fail err
+            }
+        }
+        let res: Result<Option<u64>, GgufPrefixStatus> = try {
+            scan_gguf_needed_bytes(buf)?
+        }
+        match move res {
+            .Ok(needed) => { return GgufFileExtent { needed: needed, actual: file_size } },
+            .Err(.HardError { err }) => { fail err },
+            .Err(.NeedMorePrefix) => {
+                if window >= file_size {
+                    fail .TruncatedHeader
+                }
+                if window >= max_prefix {
+                    return GgufFileExtent { needed: .None, actual: file_size }
+                }
+                window = if window > max_prefix / 2u64 { max_prefix } else { window * 2u64 }
+            },
+        }
+    }
+}
+
+/// Every part of a split model, given the path of its first part (`...-00001-of-00003.gguf`).
+/// Any other path, a later part included, comes back alone.
+pub fn gguf_split_part_paths(path: str) -> Vec<str> {
+    if !path.ends_with(".gguf") || path.len() < 21u64 {
+        return [path.clone()]
+    }
+    let stem = path[0u64..(path.len() - 5u64)].clone()
+    let base = strip_gguf_split_suffix(stem)
+    if base.len() == stem.len() || stem[(stem.len() - 14u64)..(stem.len() - 9u64)] != "00001" {
+        return [path.clone()]
+    }
+    let total_text = stem[(stem.len() - 5u64)..stem.len()]
+    let total: u64 = 0u64
+    let digits: [u8] = total_text
+    for c in digits {
+        total = total * 10u64 + (c - 48u8).to_u64()
+    }
+    let out: Vec<str> = []
+    let k: u64 = 1u64
+    while k <= total {
+        let num = "${100_000u64 + k}"
+        out.push("${base}-${num[1u64..6u64]}-of-${total_text}.gguf")
+        k += 1u64
+    }
+    if out.is_empty() { [path.clone()] } else { out }
+}
+
 /// Declared GGUF model file type (not the tensor `ggml_type` or runtime KV format).
 /// IDs follow the public llama_ftype convention in llama.cpp/include/llama.h.
 /// Missing, obsolete or unrecognized declarations deliberately remain unknown.
