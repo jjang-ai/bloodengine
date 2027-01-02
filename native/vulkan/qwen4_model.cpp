@@ -1,7 +1,7 @@
 /*
- * qwen4_model.cpp — loader and forward pass for Qwen4 linear-attention models on Vulkan.
+ * qwen4_model.cpp — loader and forward pass for Qwen4 models (linear attention and QSA indexed attention) on Vulkan.
  *
- * The loader refuses what it cannot compute (indexed attention layers, PLE, unsupported activations,
+ * The loader refuses what it cannot compute (PLE, unknown layer types, unsupported activations,
  * malformed or leftover tensors), because running such a model anyway gives fluent nonsense.
  *
  * Licensed under the MIT License.
@@ -201,6 +201,84 @@ Buf load_conv_f32(Context& ctx, SafetensorsModel& st, const std::string& name, u
 uint64_t parts_of(const Matrix& m) { return m.parts.size(); }
 uint64_t recorded_parts_of(const Matrix& m) { return m.parts.size() + (m.bias.buf ? 1u : 0u); }
 
+/* Inverse frequencies and post-scaling for a Qwen4 rotary embedding of `dim` rotated channels. */
+std::vector<double> qwen4_rope_frequencies(const Json& cfg, const Json* rs, double theta, uint32_t dim, double& attention_scale) {
+    attention_scale = 1.0;
+    if (!(theta > 0.0)) refuse("config.json: rope_theta must be above 0");
+    const std::string fallback = cfg_str(rs, "type", "default");
+    const std::string type = cfg_str(rs, "rope_type", fallback.c_str());
+
+    std::vector<double> f(dim / 2);
+    for (uint32_t d = 0; d < dim / 2; ++d) {
+        f[d] = std::pow(theta, -2.0 * static_cast<double>(d) / static_cast<double>(dim));
+    }
+    if (type == "default") return f;
+    if (type != "linear" && type != "llama3" && type != "yarn") refuse("rope type '" + type + "' isn't supported yet");
+    const double factor = cfg_num(rs, "factor", 0.0);
+    if (!(factor > 0.0)) refuse("config.json: rope factor is missing");
+    if (type == "linear") {
+        for (double& v : f) v /= factor;
+        return f;
+    }
+    if (type == "llama3") {
+        const double low = cfg_num(rs, "low_freq_factor", 0.0), high = cfg_num(rs, "high_freq_factor", 0.0);
+        const double orig = cfg_num(rs, "original_max_position_embeddings",
+                                    cfg_num(&cfg, "original_max_position_embeddings",
+                                            cfg_num(&cfg, "max_position_embeddings", 0.0)));
+        if (!(low > 0.0) || !(high > low) || !(orig > 0.0)) refuse("config.json: llama3 rope settings are incomplete");
+        const double two_pi = 2.0 * std::acos(-1.0);
+        for (double& v : f) {
+            const double wave = two_pi / v;
+            if (wave > orig / low) v /= factor;
+            else if (wave >= orig / high) {
+                const double s = (orig / wave - low) / (high - low);
+                v = (1.0 - s) * v / factor + s * v;
+            }
+        }
+        return f;
+    }
+    {
+        /* transformers' _compute_yarn_parameters over the rotated channels only. */
+        if (!(std::log(theta) > 0.0)) refuse("config.json: yarn rope_theta must be above 1");
+        const double orig = cfg_num(rs, "original_max_position_embeddings",
+                                    cfg_num(&cfg, "original_max_position_embeddings",
+                                            cfg_num(&cfg, "max_position_embeddings", 0.0)));
+        if (!(orig > 0.0)) refuse("config.json: yarn rope needs original_max_position_embeddings or max_position_embeddings");
+        double bfast = cfg_num(rs, "beta_fast", 0.0), bslow = cfg_num(rs, "beta_slow", 0.0);
+        if (!(bfast > 0.0)) bfast = 32.0;
+        if (!(bslow > 0.0)) bslow = 1.0;
+        const double two_pi = 2.0 * std::acos(-1.0);
+        auto corr_dim = [&](double rotations) {
+            return static_cast<double>(dim) * std::log(orig / (rotations * two_pi)) / (2.0 * std::log(theta));
+        };
+        const bool whole = rs ? cfg_bool(*rs, "truncate", true) : true;
+        const double low = std::max(whole ? std::floor(corr_dim(bfast)) : corr_dim(bfast), 0.0);
+        double high = std::min(whole ? std::ceil(corr_dim(bslow)) : corr_dim(bslow), static_cast<double>(dim - 1));
+        if (high == low) high += 0.001;
+        for (uint32_t d = 0; d < dim / 2; ++d) {
+            const double ramp = std::min(1.0, std::max(0.0, (static_cast<double>(d) - low) / (high - low)));
+            f[d] = f[d] * (1.0 - ramp) + f[d] / factor * ramp;
+        }
+        const Json* af = rs ? rs->get("attention_factor") : nullptr;
+        if (af && af->kind == Json::Number) attention_scale = af->num;
+        else {
+            const double mscale = cfg_num(rs, "mscale", 0.0), mall = cfg_num(rs, "mscale_all_dim", 0.0);
+            auto mget = [&](double m) { return factor <= 1.0 ? 1.0 : 1.0 + 0.1 * m * std::log(factor); };
+            attention_scale = (mscale != 0.0 && mall != 0.0) ? mget(mscale) / mget(mall) : mget(1.0);
+        }
+        if (!std::isfinite(attention_scale)) refuse("config.json: yarn attention factor must be a finite number");
+        return f;
+    }
+}
+
+void fill_qwen4_rope_row(const std::vector<double>& inv_freq, double pos, float* out, double attention_scale) {
+    for (size_t d = 0; d < inv_freq.size(); ++d) {
+        const double a = pos * inv_freq[d];
+        out[2 * d] = static_cast<float>(std::cos(a) * attention_scale);
+        out[2 * d + 1] = static_cast<float>(std::sin(a) * attention_scale);
+    }
+}
+
 } // namespace
 
 Qwen4Model::Qwen4Model(const std::string& dir, uint32_t max_context) {
@@ -215,10 +293,13 @@ void Qwen4Model::release() {
     free_matrix(ctx_, embed_);
     free_matrix(ctx_, head_);
     for (Layer& l : layers_) {
-        for (Buf* b : {&l.attn_hc_norm, &l.gdn_norm, &l.A_log, &l.dt_bias, &l.conv_w, &l.conv_state, &l.gdn_state, &l.mlp_hc_norm}) {
+        for (Buf* b : {&l.attn_hc_norm, &l.gdn_norm, &l.A_log, &l.dt_bias, &l.conv_w, &l.conv_state, &l.gdn_state,
+                       &l.q_norm, &l.k_norm, &l.idx_q_norm, &l.idx_k_norm,
+                       &l.k_cache, &l.v_cache, &l.idx_k_raw, &l.idx_k_pool, &l.mlp_hc_norm}) {
             ctx_.free(*b);
         }
         for (Matrix* m : {&l.attn_mix_down, &l.attn_mix_up, &l.attn_inject, &l.in_qkv, &l.in_z, &l.in_b, &l.in_a, &l.out_proj,
+                          &l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj, &l.idx_qk_proj,
                           &l.mlp_mix_down, &l.mlp_mix_up, &l.mlp_inject, &l.gate, &l.up, &l.down, &l.router,
                           &l.exp_gate, &l.exp_up, &l.exp_down, &l.sh_gate, &l.sh_up, &l.sh_down, &l.sh_gate_scalar}) {
             free_matrix(ctx_, *m);
@@ -228,8 +309,9 @@ void Qwen4Model::release() {
     ctx_.free(final_hc_norm);
     free_matrix(ctx_, final_mix_down);
     free_matrix(ctx_, final_mix_up);
-    for (Buf* b : {&rows_, &x_emb_, &h_, &hc_normed_, &hc_low_, &hc_mix_raw_, &x_sub_, &hc_inj_raw_,
+    for (Buf* b : {&rows_, &rope_, &idx_block_rope_, &x_emb_, &h_, &hc_normed_, &hc_low_, &hc_mix_raw_, &x_sub_, &hc_inj_raw_,
                    &qkv_proj_, &qkv_, &z_, &bproj_, &aproj_, &gdn_y_, &gdn_out_, &sub_out_,
+                   &q_gate_, &k_proj_, &v_proj_, &q_rot_, &attn_gate_, &attn_out_, &idx_qk_proj_, &idx_q_rot_, &idx_scores_, &top_blocks_,
                    &gate_, &up_, &act_, &router_, &expert_ids_, &expert_w_, &exp_gate_, &exp_up_, &exp_act_, &exp_out_,
                    &sh_gate_, &sh_up_, &sh_act_, &sh_out_, &sh_logit_, &logits_, &logits_back_, &out_tok_, &zero_, &dummy_}) {
         ctx_.free(*b);
@@ -237,13 +319,15 @@ void Qwen4Model::release() {
 }
 
 void Qwen4Model::reset_state() {
-    if (!zero_.buf || !cb_) return;
+    pos_ = 0;
+    if (!zero_.buf || !cb_ || !has_gdn_) return;
     const uint64_t conv_len = K_conv_ > 0 ? K_conv_ - 1 : 0;
     const uint64_t conv_bytes = conv_len * conv_dim_ * 4;
     const uint64_t gdn_bytes = uint64_t(H_v_) * D_k_ * D_v_ * 4;
     if (!conv_bytes && !gdn_bytes) return;
     ctx_.begin(cb_, true);
     for (Layer& l : layers_) {
+        if (l.is_qsa) continue;
         if (conv_bytes) ctx_.copy(cb_, zero_, l.conv_state, conv_bytes);
         if (gdn_bytes) ctx_.copy(cb_, zero_, l.gdn_state, gdn_bytes);
     }
@@ -289,19 +373,62 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     else if (gate_type == "silu" || gate_type == "swish") z_sigmoid_ = false;
     else refuse("output gate activation '" + gate_type + "' isn't supported yet");
 
+    std::vector<bool> is_qsa(L_, false);
     if (const Json* lt = cfg.get("layer_types")) {
         if (lt->kind != Json::Array || lt->arr.size() != L_) refuse("config.json: layer_types doesn't match the number of layers");
-        for (const Json& v : lt->arr) {
-            if (v.kind != Json::String || v.str != "linear_attention") {
-                refuse("layer type '" + (v.kind == Json::String ? v.str : std::string("?")) + "' isn't supported yet");
-            }
+        for (uint32_t i = 0; i < L_; ++i) {
+            const Json& v = lt->arr[i];
+            if (v.kind != Json::String) refuse("layer type '?' isn't supported yet");
+            if (v.str == "linear_attention") is_qsa[i] = false;
+            else if (v.str == "indexed_attention" || v.str == "full_attention") is_qsa[i] = true;
+            else refuse("layer type '" + v.str + "' isn't supported yet");
         }
     } else {
-        const Json* fi = cfg.get("full_attention_interval");
-        const uint64_t interval = fi ? fi->as_u64("full_attention_interval") : 4;
-        for (uint32_t i = 0; i < L_; ++i) {
-            if (interval == 0 || (i + 1) % interval == 0) refuse("config.json: only linear_attention layers are supported yet");
+        uint64_t interval = 4;
+        if (const Json* fi = cfg.get("full_attention_interval")) {
+            interval = fi->as_u64("full_attention_interval");
+            if (interval == 0) refuse("config.json: full_attention_interval must be above 0");
         }
+        for (uint32_t i = 0; i < L_; ++i) is_qsa[i] = ((static_cast<uint64_t>(i) + 1u) % interval == 0);
+    }
+    for (const bool q : is_qsa) {
+        if (q) has_qsa_ = true;
+        else has_gdn_ = true;
+    }
+
+    if (has_qsa_) {
+        Hq_ = cfg_u32(cfg, "num_attention_heads", 16, 65535);
+        Hkv_ = cfg_u32(cfg, "num_key_value_heads", 2, Hq_);
+        if (Hq_ % Hkv_ != 0) refuse("config.json: attention heads don't divide into key/value heads");
+        Hd_ = cfg_u32(cfg, "head_dim", uint64_t(D_) / Hq_, 512);
+        if (Hd_ % 2 != 0) refuse("config.json: head_dim must be even");
+        attn_bias_ = cfg_bool(cfg, "attention_bias", false);
+
+        idx_hq_ = cfg_u32(cfg, "indexer_n_heads", moe_ ? 4 : 16, 65534);
+        const uint32_t idx_hkv = cfg_u32(cfg, "indexer_kv_heads", 1, 65535);
+        if (idx_hkv != 1) refuse("config.json: indexer_kv_heads must equal 1");
+        idx_hd_ = cfg_u32(cfg, "indexer_head_dim", 256, 512);
+        if (idx_hd_ % 2 != 0) refuse("config.json: indexer_head_dim must be even");
+        idx_compress_ = cfg_u32(cfg, "indexer_compress_ratio", 4, 4096);
+        idx_budget_ = cfg_u32(cfg, "indexer_budget", 2048, 1u << 24);
+        if (idx_budget_ < idx_compress_ || idx_budget_ % idx_compress_ != 0) {
+            refuse("config.json: indexer_budget must be a positive multiple of indexer_compress_ratio");
+        }
+        block_top_k_ = idx_budget_ / idx_compress_;
+
+        const Json* rp = cfg.get("rope_parameters");
+        const Json* rs = rp ? rp : cfg.get("rope_scaling");
+        const double theta = cfg_num(rs, "rope_theta", cfg_num(&cfg, "rope_theta", 10000.0));
+        const double prf = cfg_num(rs, "partial_rotary_factor", cfg_num(&cfg, "partial_rotary_factor", 1.0));
+        if (!(theta > 0.0)) refuse("config.json: rope_theta must be above 0");
+        if (!(prf > 0.0) || prf > 1.0) refuse("config.json: partial_rotary_factor must be in (0, 1]");
+        const double rd = std::floor(static_cast<double>(Hd_) * prf);
+        if (!(rd >= 2.0) || rd > static_cast<double>(Hd_) || rd > static_cast<double>(idx_hd_) ||
+            static_cast<uint64_t>(rd) % 2u != 0u) {
+            refuse("config.json: rotary_dim must be even and fit both head_dim and indexer_head_dim");
+        }
+        rotary_dim_ = static_cast<uint32_t>(rd);
+        inv_freq_ = qwen4_rope_frequencies(cfg, rs, theta, rotary_dim_, rope_scale_);
     }
     if (const Json* ple = cfg.get("ple_layer_ids")) {
         if (ple->kind != Json::Array || !ple->arr.empty()) refuse("config.json: PLE layers aren't supported yet");
@@ -326,6 +453,23 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     const uint32_t trained = cfg_u32(cfg, "max_position_embeddings", 32768, UINT32_MAX);
     max_seq_ = max_context ? max_context : trained;
     if (max_seq_ > (1u << 24)) max_seq_ = 1u << 24;
+    if (has_qsa_) {
+        /* A QSA cache buffer holds max(Hkv * Hd, idx_hd) floats per token; clamp the context to fit like DenseModel. */
+        const uint64_t kv_row = std::max<uint64_t>(uint64_t(Hkv_) * Hd_, idx_hd_) * 4;
+        const uint64_t fits = ctx_.max_buffer / kv_row;
+        if (fits == 0) refuse("this device's buffers are too small for the QSA KV cache");
+        if (static_cast<uint64_t>(max_seq_) > fits) {
+            max_seq_ = static_cast<uint32_t>(fits);
+            if (max_context) {
+                std::fprintf(stderr, "BloodEngine Vulkan: context is %u tokens, not %u: the QSA cache doesn't fit in one buffer on this device\n",
+                             max_seq_, max_context);
+            }
+        }
+        max_blocks_ = max_seq_ / idx_compress_;
+        if ((static_cast<uint64_t>(max_blocks_) + 63u) / 64u > 65535u) {
+            refuse("config.json: context is too long for QSA on this Vulkan device");
+        }
+    }
 
     SafetensorsModel st(dir);
 
@@ -347,21 +491,40 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
         const std::string p = front + "layers." + std::to_string(i) + ".";
         Layer& l = layers_[i];
         const uint64_t hcs = uint64_t(hc_) * D_;
+        l.is_qsa = is_qsa[i];
         l.attn_hc_norm = load_vector(ctx_, st, p + "attn_hyper_connection.hc_norm.weight", hcs);
         l.attn_mix_down = load_matrix(ctx_, st, p + "attn_hyper_connection.input_mix_weight_down", hc_lowrank_, hcs, false);
         l.attn_mix_up = load_matrix(ctx_, st, p + "attn_hyper_connection.input_mix_weight_up", hcs, hc_lowrank_, false);
         l.attn_inject = load_matrix(ctx_, st, p + "attn_hyper_connection.block_inject_weight", hc_, hcs, false);
-        l.in_qkv = load_matrix(ctx_, st, p + "linear_attn.in_proj_qkv", conv_dim_, D_, false);
-        l.in_z = load_matrix(ctx_, st, p + "linear_attn.in_proj_z", v_dim_, D_, false);
-        l.in_b = load_matrix(ctx_, st, p + "linear_attn.in_proj_b", H_v_, D_, false);
-        l.in_a = load_matrix(ctx_, st, p + "linear_attn.in_proj_a", H_v_, D_, false);
-        l.out_proj = load_matrix(ctx_, st, p + "linear_attn.out_proj", D_, v_dim_, false);
-        l.conv_w = load_conv_f32(ctx_, st, p + "linear_attn.conv1d.weight", conv_dim_, K_conv_);
-        l.A_log = load_vector(ctx_, st, p + "linear_attn.A_log", H_v_);
-        l.dt_bias = load_vector(ctx_, st, p + "linear_attn.dt_bias", H_v_);
-        l.gdn_norm = load_vector(ctx_, st, p + "linear_attn.norm.weight", D_v_);
-        l.conv_state = ctx_.alloc(uint64_t(K_conv_ - 1) * conv_dim_ * 4, Mem::Device);
-        l.gdn_state = ctx_.alloc(uint64_t(H_v_) * D_k_ * D_v_ * 4, Mem::Device);
+        if (l.is_qsa) {
+            const uint64_t Q = uint64_t(Hq_) * Hd_, KV = uint64_t(Hkv_) * Hd_;
+            l.q_proj = load_matrix(ctx_, st, p + "self_attn.q_proj", 2u * Q, D_, attn_bias_);
+            l.k_proj = load_matrix(ctx_, st, p + "self_attn.k_proj", KV, D_, attn_bias_);
+            l.v_proj = load_matrix(ctx_, st, p + "self_attn.v_proj", KV, D_, attn_bias_);
+            l.o_proj = load_matrix(ctx_, st, p + "self_attn.o_proj", D_, Q, attn_bias_);
+            l.q_norm = load_vector(ctx_, st, p + "self_attn.q_norm.weight", Hd_);
+            l.k_norm = load_vector(ctx_, st, p + "self_attn.k_norm.weight", Hd_);
+            l.idx_qk_proj = load_matrix(ctx_, st, p + "self_attn.indexer.index_qk_proj",
+                                        uint64_t(idx_hq_ + 1u) * idx_hd_, D_, false);
+            l.idx_q_norm = load_vector(ctx_, st, p + "self_attn.indexer.q_layernorm.weight", idx_hd_);
+            l.idx_k_norm = load_vector(ctx_, st, p + "self_attn.indexer.k_layernorm.weight", idx_hd_);
+            l.k_cache = ctx_.alloc(uint64_t(max_seq_) * KV * 4, Mem::Device);
+            l.v_cache = ctx_.alloc(uint64_t(max_seq_) * KV * 4, Mem::Device);
+            l.idx_k_raw = ctx_.alloc(uint64_t(max_seq_) * idx_hd_ * 4, Mem::Device);
+            l.idx_k_pool = ctx_.alloc(std::max<uint64_t>(max_blocks_, 1u) * idx_hd_ * 4, Mem::Device);
+        } else {
+            l.in_qkv = load_matrix(ctx_, st, p + "linear_attn.in_proj_qkv", conv_dim_, D_, false);
+            l.in_z = load_matrix(ctx_, st, p + "linear_attn.in_proj_z", v_dim_, D_, false);
+            l.in_b = load_matrix(ctx_, st, p + "linear_attn.in_proj_b", H_v_, D_, false);
+            l.in_a = load_matrix(ctx_, st, p + "linear_attn.in_proj_a", H_v_, D_, false);
+            l.out_proj = load_matrix(ctx_, st, p + "linear_attn.out_proj", D_, v_dim_, false);
+            l.conv_w = load_conv_f32(ctx_, st, p + "linear_attn.conv1d.weight", conv_dim_, K_conv_);
+            l.A_log = load_vector(ctx_, st, p + "linear_attn.A_log", H_v_);
+            l.dt_bias = load_vector(ctx_, st, p + "linear_attn.dt_bias", H_v_);
+            l.gdn_norm = load_vector(ctx_, st, p + "linear_attn.norm.weight", D_v_);
+            l.conv_state = ctx_.alloc(uint64_t(K_conv_ - 1) * conv_dim_ * 4, Mem::Device);
+            l.gdn_state = ctx_.alloc(uint64_t(H_v_) * D_k_ * D_v_ * 4, Mem::Device);
+        }
 
         l.mlp_hc_norm = load_vector(ctx_, st, p + "mlp_hyper_connection.hc_norm.weight", hcs);
         l.mlp_mix_down = load_matrix(ctx_, st, p + "mlp_hyper_connection.input_mix_weight_down", hc_lowrank_, hcs, false);
@@ -426,14 +589,24 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     addw(uint64_t(hc_) * D_);
     addw(D_);
     addw(hc_);
-    addw(conv_dim_);
-    addw(conv_dim_);
-    addw(v_dim_);
-    addw(H_v_);
-    addw(H_v_);
-    addw(v_dim_);
-    addw(v_dim_);
+    if (has_gdn_) {
+        addw(conv_dim_);
+        addw(conv_dim_);
+        addw(v_dim_);
+        addw(H_v_);
+        addw(H_v_);
+        addw(v_dim_);
+        addw(v_dim_);
+    }
     addw(D_);
+    if (has_qsa_) {
+        addw(5u * uint64_t(Hq_) * Hd_);
+        addw(2u * uint64_t(Hkv_) * Hd_);
+        addw((2u * uint64_t(idx_hq_) + 1u) * idx_hd_);
+        addw(max_blocks_);
+        addw(block_top_k_);
+        addw(rotary_dim_);
+    }
     if (!moe_) {
         addw(inter_); addw(inter_); addw(inter_);
     } else {
@@ -474,14 +647,35 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     hc_mix_raw_ = scratch(uint64_t(hc_) * D_);
     x_sub_ = scratch(D_);
     hc_inj_raw_ = scratch(hc_);
-    qkv_proj_ = scratch(conv_dim_);
-    qkv_ = scratch(conv_dim_);
-    z_ = scratch(v_dim_);
-    bproj_ = scratch(H_v_);
-    aproj_ = scratch(H_v_);
-    gdn_y_ = scratch(v_dim_);
-    gdn_out_ = scratch(v_dim_);
     sub_out_ = scratch(D_);
+    if (has_gdn_) {
+        qkv_proj_ = scratch(conv_dim_);
+        qkv_ = scratch(conv_dim_);
+        z_ = scratch(v_dim_);
+        bproj_ = scratch(H_v_);
+        aproj_ = scratch(H_v_);
+        gdn_y_ = scratch(v_dim_);
+        gdn_out_ = scratch(v_dim_);
+    }
+    if (has_qsa_) {
+        q_gate_ = scratch(2u * uint64_t(Hq_) * Hd_);
+        k_proj_ = scratch(uint64_t(Hkv_) * Hd_);
+        v_proj_ = scratch(uint64_t(Hkv_) * Hd_);
+        q_rot_ = scratch(uint64_t(Hq_) * Hd_);
+        attn_gate_ = scratch(uint64_t(Hq_) * Hd_);
+        attn_out_ = scratch(uint64_t(Hq_) * Hd_);
+        idx_qk_proj_ = scratch(uint64_t(idx_hq_ + 1u) * idx_hd_);
+        idx_q_rot_ = scratch(uint64_t(idx_hq_) * idx_hd_);
+        idx_scores_ = scratch(max_blocks_);
+        top_blocks_ = scratch(block_top_k_);
+        const uint64_t rope_bytes = uint64_t(cap_) * rotary_dim_ * 4;
+        const uint64_t blk_rope_bytes = (uint64_t(cap_ / idx_compress_) + 1u) * rotary_dim_ * 4;
+        if (rope_bytes > ctx_.max_buffer || blk_rope_bytes > ctx_.max_buffer) {
+            refuse("this device's buffers are too small for the QSA RoPE tables");
+        }
+        rope_ = ctx_.alloc(rope_bytes, Mem::Upload);
+        idx_block_rope_ = ctx_.alloc(blk_rope_bytes, Mem::Upload);
+    }
     if (!moe_) {
         gate_ = scratch(inter_);
         up_ = scratch(inter_);
@@ -504,10 +698,14 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     logits_back_ = ctx_.alloc(uint64_t(V_) * 4, Mem::Readback);
     out_tok_ = ctx_.alloc(4, Mem::Readback);
 
-    const uint64_t conv_bytes = uint64_t(K_conv_ - 1) * conv_dim_ * 4;
-    const uint64_t gdn_bytes = uint64_t(H_v_) * D_k_ * D_v_ * 4;
-    state_bytes_ = uint64_t(L_) * (conv_bytes + gdn_bytes);
-    const uint64_t zbytes = std::max<uint64_t>({uint64_t(cap_) * D_ * 4, conv_bytes, gdn_bytes});
+    const uint64_t conv_bytes = has_gdn_ ? uint64_t(K_conv_ - 1) * conv_dim_ * 4 : 0;
+    const uint64_t gdn_bytes = has_gdn_ ? uint64_t(H_v_) * D_k_ * D_v_ * 4 : 0;
+    const uint64_t qsa_state_bytes = has_qsa_
+        ? 2u * uint64_t(max_seq_) * Hkv_ * Hd_ * 4 + uint64_t(max_seq_) * idx_hd_ * 4 + uint64_t(max_blocks_) * idx_hd_ * 4
+        : 0;
+    state_bytes_ = 0;
+    for (const bool q : is_qsa) state_bytes_ += q ? qsa_state_bytes : (conv_bytes + gdn_bytes);
+    const uint64_t zbytes = std::max<uint64_t>(uint64_t(cap_) * D_ * 4, std::max(conv_bytes, gdn_bytes));
     zero_ = ctx_.alloc(zbytes, Mem::Device);
     std::vector<float> zeros(static_cast<size_t>(zbytes / 4), 0.0f);
     ctx_.upload(zero_, 0, zeros.data(), zbytes);
@@ -518,8 +716,13 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
     uint64_t sets = parts_of(embed_) + 1; /* embed + repeat */
     for (const Layer& l : layers_) {
         sets += 1 + recorded_parts_of(l.attn_mix_down) + recorded_parts_of(l.attn_mix_up) + recorded_parts_of(l.attn_inject) + 2;
-        sets += recorded_parts_of(l.in_qkv) + recorded_parts_of(l.in_z) + recorded_parts_of(l.in_b) +
-                recorded_parts_of(l.in_a) + recorded_parts_of(l.out_proj) + 4;
+        if (l.is_qsa) {
+            sets += recorded_parts_of(l.q_proj) + recorded_parts_of(l.k_proj) + recorded_parts_of(l.v_proj) +
+                    recorded_parts_of(l.o_proj) + recorded_parts_of(l.idx_qk_proj) + 8; /* 7 QSA shaders + hc_inject */
+        } else {
+            sets += recorded_parts_of(l.in_qkv) + recorded_parts_of(l.in_z) + recorded_parts_of(l.in_b) +
+                    recorded_parts_of(l.in_a) + recorded_parts_of(l.out_proj) + 4;
+        }
         sets += 1 + recorded_parts_of(l.mlp_mix_down) + recorded_parts_of(l.mlp_mix_up) + recorded_parts_of(l.mlp_inject) + 2;
         if (!moe_) {
             sets += recorded_parts_of(l.gate) + recorded_parts_of(l.up) + recorded_parts_of(l.down) + 1;
@@ -546,12 +749,34 @@ void Qwen4Model::load(const std::string& dir, uint32_t max_context) {
 void Qwen4Model::step(const int32_t* tokens, uint32_t rows, uint32_t outputs, bool want_logits) {
     if (rows == 0 || rows > cap_ || outputs > 1 || outputs > rows) throw std::logic_error("bad step size");
     if (!pool_) throw std::runtime_error("model is not loaded");
+    if (uint64_t(pos_) + rows > max_seq_) throw std::logic_error("context is full");
     const uint32_t M = rows;
     for (uint32_t m = 0; m < M; ++m) {
         if (tokens[m] < 0 || static_cast<uint32_t>(tokens[m]) >= V_) throw std::logic_error("token out of range");
         const uint32_t r[4] = {static_cast<uint32_t>(tokens[m]), 0u, 0u, 0u};
         std::memcpy(rows_.mapped + 16u * m, r, 16);
     }
+
+    uint32_t step_b_begin = 0, step_b_count = 0;
+    if (has_qsa_) {
+        float* rope = reinterpret_cast<float*>(rope_.mapped);
+        for (uint32_t m = 0; m < M; ++m) {
+            fill_qwen4_rope_row(inv_freq_, static_cast<double>(pos_ + m),
+                                rope + static_cast<size_t>(m) * rotary_dim_, rope_scale_);
+        }
+        step_b_begin = pos_ / idx_compress_;
+        const uint32_t b_end = (pos_ + M) / idx_compress_;
+        if (b_end > step_b_begin) {
+            step_b_count = b_end - step_b_begin;
+            float* block_rope = reinterpret_cast<float*>(idx_block_rope_.mapped);
+            for (uint32_t bi = 0; bi < step_b_count; ++bi) {
+                const double bpos = static_cast<double>(step_b_begin + bi) * static_cast<double>(idx_compress_);
+                fill_qwen4_rope_row(inv_freq_, bpos, block_rope + static_cast<size_t>(bi) * rotary_dim_, rope_scale_);
+            }
+        }
+    }
+    bool qsa_sparse_step = false;
+    if (has_qsa_ && max_blocks_ > 0) qsa_sparse_step = (pos_ + M) / idx_compress_ > block_top_k_;
 
     ctx_.reset_pool(pool_);
     ctx_.begin(cb_, true);
@@ -607,29 +832,88 @@ void Qwen4Model::step(const int32_t* tokens, uint32_t rows, uint32_t outputs, bo
         hc_mix(hc_normed_, hc_mix_raw_, x_sub_, M);
         barrier();
 
-        /* Gated DeltaNet linear attention. */
-        record_linear(ctx_, cb, pool, l.in_qkv, x_sub_, qkv_proj_, M, 0);
-        record_linear(ctx_, cb, pool, l.in_z, x_sub_, z_, M, 0);
-        record_linear(ctx_, cb, pool, l.in_b, x_sub_, bproj_, M, 0);
-        record_linear(ctx_, cb, pool, l.in_a, x_sub_, aproj_, M, 0);
-        barrier();
-        const struct { uint32_t M, C, K_conv, apply_silu; } conv_pc{M, conv_dim_, K_conv_, 1u};
-        ctx_.dispatch(cb, pool, PIPE_QWEN4_CONV1D_SILU, {&qkv_proj_, &l.conv_w, &l.conv_state, &qkv_},
-                      &conv_pc, sizeof(conv_pc), (conv_dim_ + 63u) / 64u);
-        barrier();
-        const struct { uint32_t M, H_k, H_v, D_k, D_v, tiled_v; float l2_eps; } gdn_pc{
-            M, H_k_, H_v_, D_k_, D_v_, 0u, 1e-6f};
-        ctx_.dispatch(cb, pool, PIPE_QWEN4_GDN_RECURRENCE,
-                      {&qkv_, &aproj_, &bproj_, &l.A_log, &l.dt_bias, &l.gdn_state, &gdn_y_},
-                      &gdn_pc, sizeof(gdn_pc), H_v_);
-        barrier();
-        const struct { uint32_t M, H_v, D_v; float eps; uint32_t z_sigmoid; } norm_pc{
-            M, H_v_, D_v_, eps_, z_sigmoid_ ? 1u : 0u};
-        ctx_.dispatch(cb, pool, PIPE_QWEN4_GATED_RMSNORM, {&gdn_y_, &z_, &l.gdn_norm, &gdn_out_},
-                      &norm_pc, sizeof(norm_pc), H_v_, M);
-        barrier();
-        record_linear(ctx_, cb, pool, l.out_proj, gdn_out_, sub_out_, M, 0);
-        barrier();
+        if (l.is_qsa) {
+            /* Qwen4 QSA indexed attention. */
+            record_linear(ctx_, cb, pool, l.q_proj, x_sub_, q_gate_, M, 0);
+            record_linear(ctx_, cb, pool, l.k_proj, x_sub_, k_proj_, M, 0);
+            record_linear(ctx_, cb, pool, l.v_proj, x_sub_, v_proj_, M, 0);
+            record_linear(ctx_, cb, pool, l.idx_qk_proj, x_sub_, idx_qk_proj_, M, 0);
+            barrier();
+            {
+                const struct { uint32_t M, Hq, Hd, rotary_dim; float eps; } pc{M, Hq_, Hd_, rotary_dim_, eps_};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_Q,
+                              {&q_gate_, &l.q_norm, &rope_, &q_rot_, &attn_gate_}, &pc, sizeof(pc), Hq_, M);
+            }
+            {
+                const struct { uint32_t M, start_pos, Hkv, Hd, rotary_dim; float eps; } pc{
+                    M, pos_, Hkv_, Hd_, rotary_dim_, eps_};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_KV,
+                              {&k_proj_, &v_proj_, &l.k_norm, &rope_, &l.k_cache, &l.v_cache}, &pc, sizeof(pc), Hkv_, M);
+            }
+            {
+                const struct { uint32_t M, start_pos, idx_hq, idx_hd, rotary_dim; float eps; } pc{
+                    M, pos_, idx_hq_, idx_hd_, rotary_dim_, eps_};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_IDX_PREP_QK,
+                              {&idx_qk_proj_, &l.idx_q_norm, &rope_, &idx_q_rot_, &l.idx_k_raw},
+                              &pc, sizeof(pc), idx_hq_ + 1u, M);
+            }
+            barrier();
+            if (step_b_count > 0) {
+                const struct { uint32_t b_begin, b_count, compress_ratio, idx_hd, rotary_dim; float eps; } pc{
+                    step_b_begin, step_b_count, idx_compress_, idx_hd_, rotary_dim_, eps_};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_IDX_POOL,
+                              {&l.idx_k_raw, &l.idx_k_norm, &idx_block_rope_, &l.idx_k_pool}, &pc, sizeof(pc), step_b_count);
+                barrier();
+            }
+            if (qsa_sparse_step) {
+                const struct { uint32_t M, start_pos, idx_hq, idx_hd, compress_ratio, max_blocks; float inv_sqrt_hd; } pc{
+                    M, pos_, idx_hq_, idx_hd_, idx_compress_, max_blocks_,
+                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(idx_hd_)))};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_IDX_SCORE,
+                              {&idx_q_rot_, &l.idx_k_pool, &idx_scores_}, &pc, sizeof(pc),
+                              (max_blocks_ + 63u) / 64u, M);
+                barrier();
+                const struct { uint32_t M, start_pos, compress_ratio, block_top_k, max_blocks; } tpc{
+                    M, pos_, idx_compress_, block_top_k_, max_blocks_};
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_IDX_TOPK, {&idx_scores_, &top_blocks_}, &tpc, sizeof(tpc), M);
+                barrier();
+            }
+            {
+                const struct { uint32_t M, start_pos, Hq, Hkv, Hd, compress_ratio, block_top_k, sparse; float scale; } pc{
+                    M, pos_, Hq_, Hkv_, Hd_, idx_compress_, block_top_k_, qsa_sparse_step ? 1u : 0u,
+                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(Hd_)))};
+                const Buf& tb = qsa_sparse_step ? top_blocks_ : dummy_;
+                ctx_.dispatch(cb, pool, PIPE_QWEN4_QSA_SDPA,
+                              {&q_rot_, &l.k_cache, &l.v_cache, &attn_gate_, &tb, &attn_out_}, &pc, sizeof(pc), Hq_, M);
+            }
+            barrier();
+            record_linear(ctx_, cb, pool, l.o_proj, attn_out_, sub_out_, M, 0);
+            barrier();
+        } else {
+            /* Gated DeltaNet linear attention. */
+            record_linear(ctx_, cb, pool, l.in_qkv, x_sub_, qkv_proj_, M, 0);
+            record_linear(ctx_, cb, pool, l.in_z, x_sub_, z_, M, 0);
+            record_linear(ctx_, cb, pool, l.in_b, x_sub_, bproj_, M, 0);
+            record_linear(ctx_, cb, pool, l.in_a, x_sub_, aproj_, M, 0);
+            barrier();
+            const struct { uint32_t M, C, K_conv, apply_silu; } conv_pc{M, conv_dim_, K_conv_, 1u};
+            ctx_.dispatch(cb, pool, PIPE_QWEN4_CONV1D_SILU, {&qkv_proj_, &l.conv_w, &l.conv_state, &qkv_},
+                          &conv_pc, sizeof(conv_pc), (conv_dim_ + 63u) / 64u);
+            barrier();
+            const struct { uint32_t M, H_k, H_v, D_k, D_v, tiled_v; float l2_eps; } gdn_pc{
+                M, H_k_, H_v_, D_k_, D_v_, 0u, 1e-6f};
+            ctx_.dispatch(cb, pool, PIPE_QWEN4_GDN_RECURRENCE,
+                          {&qkv_, &aproj_, &bproj_, &l.A_log, &l.dt_bias, &l.gdn_state, &gdn_y_},
+                          &gdn_pc, sizeof(gdn_pc), H_v_);
+            barrier();
+            const struct { uint32_t M, H_v, D_v; float eps; uint32_t z_sigmoid; } norm_pc{
+                M, H_v_, D_v_, eps_, z_sigmoid_ ? 1u : 0u};
+            ctx_.dispatch(cb, pool, PIPE_QWEN4_GATED_RMSNORM, {&gdn_y_, &z_, &l.gdn_norm, &gdn_out_},
+                          &norm_pc, sizeof(norm_pc), H_v_, M);
+            barrier();
+            record_linear(ctx_, cb, pool, l.out_proj, gdn_out_, sub_out_, M, 0);
+            barrier();
+        }
         hc_inject(h_, sub_out_, hc_inj_raw_, M);
         barrier();
 
@@ -735,6 +1019,7 @@ void Qwen4Model::step(const int32_t* tokens, uint32_t rows, uint32_t outputs, bo
         barrier();
     }
     ctx_.end_submit_wait(cb_);
+    pos_ += rows;
     if (outputs > 0) {
         ctx_.invalidate(out_tok_);
         if (want_logits) ctx_.invalidate(logits_back_);

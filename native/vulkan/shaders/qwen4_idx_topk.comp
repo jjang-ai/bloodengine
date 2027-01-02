@@ -1,0 +1,72 @@
+#version 450
+// QSA indexer deterministic Top-K over complete blocks: larger score wins, ties pick the smaller block
+// index. Picked entries are marked -1 in idx_scores between rounds; valid ReLU scores are >= 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Scores { float idx_scores[]; };
+layout(set = 0, binding = 1) writeonly buffer OutTop { int top_blocks[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint start_pos;
+    uint compress_ratio;
+    uint block_top_k;
+    uint max_blocks;
+} p;
+
+shared float s_val[64];
+shared int s_idx[64];
+shared int s_win_b;
+
+bool better(float va, int ia, float vb, int ib) {
+    if (va < 0.0) return false;
+    if (vb < 0.0) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || p.block_top_k == 0u || p.compress_ratio == 0u) return;
+
+    uint ncb = (p.start_pos + m + 1u) / p.compress_ratio;
+    uint dst = m * p.block_top_k;
+    if (ncb <= p.block_top_k) {
+        for (uint k = tid; k < p.block_top_k; k += 64u) {
+            top_blocks[dst + k] = (k < ncb) ? int(k) : -1;
+        }
+        return;
+    }
+
+    uint sbase = m * p.max_blocks;
+    for (uint k = 0u; k < p.block_top_k; ++k) {
+        float best_v = -1.0;
+        int best_b = 0x7FFFFFFF;
+        for (uint b = tid; b < ncb; b += 64u) {
+            float v = idx_scores[sbase + b];
+            if (better(v, int(b), best_v, best_b)) {
+                best_v = v;
+                best_b = int(b);
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_b;
+        barrier();
+        if (tid == 0u) {
+            float win_v = -1.0;
+            int win_b = 0x7FFFFFFF;
+            for (uint j = 0u; j < 64u; ++j) {
+                if (better(s_val[j], s_idx[j], win_v, win_b)) {
+                    win_v = s_val[j];
+                    win_b = s_idx[j];
+                }
+            }
+            top_blocks[dst + k] = (win_b == 0x7FFFFFFF) ? -1 : win_b;
+            s_win_b = win_b;
+        }
+        barrier();
+        if (s_win_b >= 0 && uint(s_win_b) < p.max_blocks && (uint(s_win_b) & 63u) == tid) {
+            idx_scores[sbase + uint(s_win_b)] = -1.0;
+        }
+    }
+}

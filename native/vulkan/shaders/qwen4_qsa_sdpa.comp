@@ -1,0 +1,123 @@
+#version 450
+// QSA attention SDPA + sigmoid gate: one workgroup per (query head, row). Dense until the number of
+// complete compress_ratio blocks exceeds block_top_k, then sparse over the selected blocks plus the
+// trailing incomplete-block tokens. Tiled online softmax in blocks of 1,024 tokens.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQ { float q_rot[]; };
+layout(set = 0, binding = 1) readonly buffer InKC { float k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer InVC { float v_cache[]; };
+layout(set = 0, binding = 3) readonly buffer InGate { float attn_gate[]; };
+layout(set = 0, binding = 4) readonly buffer InTop { int top_blocks[]; };
+layout(set = 0, binding = 5) writeonly buffer OutY { float attn_out[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint start_pos;
+    uint Hq;
+    uint Hkv;
+    uint Hd;
+    uint compress_ratio;
+    uint block_top_k;
+    uint sparse;
+    float scale;
+} p;
+
+const uint BLOCK = 1024u;
+const uint LOCAL = 64u;
+const uint MAX_PER_TID = 8u;
+
+shared float s_block[BLOCK];
+shared float s_red[LOCAL];
+
+uint token_at(uint idx, uint m, uint ncb, uint budget_tokens, bool use_sparse) {
+    if (!use_sparse) return idx;
+    if (idx < budget_tokens) {
+        uint bi = idx / p.compress_ratio;
+        uint off = idx - bi * p.compress_ratio;
+        int blk = top_blocks[m * p.block_top_k + bi];
+        if (blk < 0) return 0xFFFFFFFFu;
+        return uint(blk) * p.compress_ratio + off;
+    }
+    return ncb * p.compress_ratio + (idx - budget_tokens);
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || hq >= p.Hq || p.Hkv == 0u || p.Hd == 0u || p.Hd > 512u ||
+        (p.Hq % p.Hkv) != 0u || p.compress_ratio == 0u || p.block_top_k == 0u) return;
+
+    uint q_pos = p.start_pos + m;
+    uint end = q_pos + 1u;
+    uint ncb = end / p.compress_ratio;
+    uint hkv = hq / (p.Hq / p.Hkv);
+    uint stride = p.Hkv * p.Hd;
+    uint head_off = hkv * p.Hd;
+    uint qb = (m * p.Hq + hq) * p.Hd;
+    bool use_sparse = (p.sparse != 0u) && (ncb > p.block_top_k);
+    uint budget_tokens = p.block_top_k * p.compress_ratio;
+    uint tail_tokens = end - ncb * p.compress_ratio;
+    uint total = use_sparse ? (budget_tokens + tail_tokens) : end;
+
+    float acc[MAX_PER_TID];
+    for (uint j = 0u; j < MAX_PER_TID; ++j) acc[j] = 0.0;
+    float run_max = 0.0;
+    float run_sum = 0.0;
+
+    for (uint idx_base = 0u; idx_base < total; idx_base += BLOCK) {
+        uint n = min(BLOCK, total - idx_base);
+        float mx = -3.402823466e38;
+        for (uint i = tid; i < n; i += LOCAL) {
+            uint t = token_at(idx_base + i, m, ncb, budget_tokens, use_sparse);
+            float sc = -3.402823466e38;
+            if (t != 0xFFFFFFFFu) {
+                float dot = 0.0;
+                uint kb = t * stride + head_off;
+                for (uint d = 0u; d < p.Hd; ++d) dot = fma(q_rot[qb + d], k_cache[kb + d], dot);
+                sc = dot * p.scale;
+            }
+            s_block[i] = sc;
+            mx = max(mx, sc);
+        }
+        s_red[tid] = mx;
+        barrier();
+
+        float block_max = s_red[0];
+        for (uint j = 1u; j < LOCAL; ++j) block_max = max(block_max, s_red[j]);
+        float new_max = (idx_base == 0u) ? block_max : max(run_max, block_max);
+        float keep = (idx_base == 0u) ? 0.0 : exp(run_max - new_max);
+        float part = 0.0;
+        for (uint i = tid; i < n; i += LOCAL) {
+            float w = exp(s_block[i] - new_max);
+            s_block[i] = w;
+            part += w;
+        }
+        barrier();
+        s_red[tid] = part;
+        barrier();
+
+        float block_sum = 0.0;
+        for (uint j = 0u; j < LOCAL; ++j) block_sum += s_red[j];
+        run_max = new_max;
+        run_sum = run_sum * keep + block_sum;
+        for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) {
+            float a = acc[j] * keep;
+            for (uint i = 0u; i < n; ++i) {
+                uint t = token_at(idx_base + i, m, ncb, budget_tokens, use_sparse);
+                if (t == 0xFFFFFFFFu) continue;
+                a = fma(s_block[i], v_cache[t * stride + head_off + d], a);
+            }
+            acc[j] = a;
+        }
+        barrier();
+    }
+
+    float inv = (run_sum > 0.0) ? (1.0 / run_sum) : 0.0;
+    for (uint j = 0u, d = tid; d < p.Hd; ++j, d += LOCAL) {
+        float g = attn_gate[qb + d];
+        float sig = (g >= 0.0) ? (1.0 / (1.0 + exp(-g))) : (exp(g) / (1.0 + exp(g)));
+        attn_out[qb + d] = (acc[j] * inv) * sig;
+    }
+}

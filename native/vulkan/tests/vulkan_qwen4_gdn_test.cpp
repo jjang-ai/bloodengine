@@ -665,6 +665,802 @@ static void act_gated_add(Bench& t, uint32_t M, uint32_t D) {
     t.clear();
 }
 
+/* ---------------- Qwen4 QSA / indexer shaders ---------------- */
+
+static std::vector<double> make_inv_freq(uint32_t rotary_dim, double theta) {
+    std::vector<double> inv(rotary_dim / 2);
+    for (uint32_t d = 0; d < rotary_dim / 2; ++d) {
+        inv[d] = std::pow(theta, -2.0 * static_cast<double>(d) / static_cast<double>(rotary_dim));
+    }
+    return inv;
+}
+
+static std::vector<float> make_rope_table(const std::vector<double>& inv, double pos0, double pos_step,
+                                          uint32_t rows, uint32_t rotary_dim) {
+    std::vector<float> out(size_t(rows) * rotary_dim);
+    for (uint32_t m = 0; m < rows; ++m) {
+        const double pos = pos0 + static_cast<double>(m) * pos_step;
+        for (size_t d = 0; d < inv.size(); ++d) {
+            const double a = pos * inv[d];
+            out[size_t(m) * rotary_dim + 2 * d] = static_cast<float>(std::cos(a));
+            out[size_t(m) * rotary_dim + 2 * d + 1] = static_cast<float>(std::sin(a));
+        }
+    }
+    return out;
+}
+
+/* RMSNorm from FP64 x with (1 + w), then split-half partial RoPE at pos. */
+static void norm_rope_head(const std::vector<double>& x, const std::vector<double>& w,
+                           const std::vector<double>& inv, double pos, uint32_t Hd, uint32_t rotary_dim,
+                           std::vector<double>& out) {
+    out.assign(Hd, 0.0);
+    double ss = 0.0;
+    for (uint32_t d = 0; d < Hd; ++d) ss += x[d] * x[d];
+    const double inv_rms = 1.0 / std::sqrt(ss / static_cast<double>(Hd) + 1e-6);
+    std::vector<double> y(Hd);
+    for (uint32_t d = 0; d < Hd; ++d) y[d] = x[d] * inv_rms * (1.0 + w[d]);
+    const uint32_t half = rotary_dim / 2;
+    for (uint32_t d = 0; d < half; ++d) {
+        const double a = pos * inv[d];
+        const double c = std::cos(a), s = std::sin(a);
+        out[d] = y[d] * c - y[d + half] * s;
+        out[d + half] = y[d + half] * c + y[d] * s;
+    }
+    for (uint32_t d = rotary_dim; d < Hd; ++d) out[d] = y[d];
+}
+
+static std::vector<float> slice_rows(const std::vector<float>& v, uint32_t r0, uint32_t rows, uint32_t width) {
+    return std::vector<float>(v.begin() + size_t(r0) * width, v.begin() + size_t(r0 + rows) * width);
+}
+
+static std::vector<int32_t> read_ints(Bench& t, const Buf& b, size_t n) {
+    const auto f = t.read(b, n);
+    std::vector<int32_t> v(n);
+    std::memcpy(v.data(), f.data(), n * 4);
+    return v;
+}
+
+static void check_ints(const std::string& name, const std::vector<int32_t>& got, const std::vector<int32_t>& want) {
+    if (got == want) {
+        std::printf("ok   %-52s exact\n", name.c_str());
+        return;
+    }
+    ++g_failed;
+    size_t at = 0;
+    while (at < got.size() && at < want.size() && got[at] == want[at]) ++at;
+    const int gv = at < got.size() ? got[at] : -999;
+    const int wv = at < want.size() ? want[at] : -999;
+    std::printf("FAIL %-52s mismatch at %zu: got %d want %d\n", name.c_str(), at, gv, wv);
+}
+
+/* ---- qwen4_qsa_prep_q ---- */
+
+static void qsa_prep_q(Bench& t, uint32_t M, uint32_t Hq, uint32_t Hd, uint32_t rotary_dim, uint32_t pos0) {
+    const auto inv = make_inv_freq(rotary_dim, 10007.0);
+    const auto rope = make_rope_table(inv, static_cast<double>(pos0), 1.0, M, rotary_dim);
+    const auto qg = noise(size_t(M) * Hq * 2 * Hd, 2.0);
+    const auto nw = noise(Hd, 0.5);
+    Buf bqg = t.in(qg), bnw = t.in(nw), brope = t.in(rope);
+    Buf bqrot = t.out(size_t(M) * Hq * Hd * 4), bgate = t.out(size_t(M) * Hq * Hd * 4);
+    const struct { uint32_t M, Hq, Hd, rotary_dim; float eps; } pc{M, Hq, Hd, rotary_dim, 1e-6f};
+    static_assert(sizeof(pc) == 20, "qsa_prep_q push constants must be 20 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_Q, {&bqg, &bnw, &brope, &bqrot, &bgate}, &pc, sizeof(pc), Hq, M);
+    });
+    const auto nwd = to_d(nw);
+    std::vector<double> want_rot(size_t(M) * Hq * Hd, 0.0), want_gate(size_t(M) * Hq * Hd, 0.0);
+    std::vector<double> x(Hd), y;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const size_t gb = (size_t(m) * Hq + h) * 2u * Hd;
+            const size_t ob = (size_t(m) * Hq + h) * Hd;
+            for (uint32_t d = 0; d < Hd; ++d) {
+                x[d] = double(qg[gb + d]);
+                want_gate[ob + d] = double(qg[gb + Hd + d]);
+            }
+            norm_rope_head(x, nwd, inv, double(pos0 + m), Hd, rotary_dim, y);
+            for (uint32_t d = 0; d < Hd; ++d) want_rot[ob + d] = y[d];
+        }
+    }
+    const std::string name = "qsa_prep_q M=" + std::to_string(M) + " Hq=" + std::to_string(Hq) + " Hd=" + std::to_string(Hd) +
+                             " rot=" + std::to_string(rotary_dim) + " pos=" + std::to_string(pos0);
+    check(name + " q_rot", t.read(bqrot, want_rot.size()), want_rot, 2e-5);
+    check(name + " gate", t.read(bgate, want_gate.size()), want_gate, 0.0);
+    t.clear();
+}
+
+/* ---- qwen4_qsa_prep_kv ---- */
+
+static void qsa_prep_kv(Bench& t, uint32_t M, uint32_t start_pos, uint32_t Hkv, uint32_t Hd, uint32_t rotary_dim, uint32_t max_seq) {
+    const auto inv = make_inv_freq(rotary_dim, 10007.0);
+    const auto rope = make_rope_table(inv, static_cast<double>(start_pos), 1.0, M, rotary_dim);
+    const auto kp = noise(size_t(M) * Hkv * Hd, 2.0);
+    const auto vp = noise(size_t(M) * Hkv * Hd, 2.0);
+    const auto nw = noise(Hd, 0.5);
+    const auto kc0 = noise(size_t(max_seq) * Hkv * Hd, 2.0);
+    const auto vc0 = noise(size_t(max_seq) * Hkv * Hd, 2.0);
+    Buf bkp = t.in(kp), bvp = t.in(vp), bnw = t.in(nw), brope = t.in(rope);
+    Buf bkc = t.in(kc0), bvc = t.in(vc0);
+    const struct { uint32_t M, start_pos, Hkv, Hd, rotary_dim; float eps; } pc{M, start_pos, Hkv, Hd, rotary_dim, 1e-6f};
+    static_assert(sizeof(pc) == 24, "qsa_prep_kv push constants must be 24 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_KV, {&bkp, &bvp, &bnw, &brope, &bkc, &bvc}, &pc, sizeof(pc), Hkv, M);
+    });
+    const auto nwd = to_d(nw);
+    auto want_k = to_d(kc0), want_v = to_d(vc0);
+    std::vector<double> x(Hd), y;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t h = 0; h < Hkv; ++h) {
+            const size_t src = (size_t(m) * Hkv + h) * Hd;
+            const size_t dst = (size_t(start_pos + m) * Hkv + h) * Hd;
+            for (uint32_t d = 0; d < Hd; ++d) { x[d] = double(kp[src + d]); want_v[dst + d] = double(vp[src + d]); }
+            norm_rope_head(x, nwd, inv, double(start_pos + m), Hd, rotary_dim, y);
+            for (uint32_t d = 0; d < Hd; ++d) want_k[dst + d] = y[d];
+        }
+    }
+    const std::string name = "qsa_prep_kv M=" + std::to_string(M) + " start=" + std::to_string(start_pos) +
+                             " Hkv=" + std::to_string(Hkv) + " Hd=" + std::to_string(Hd) + " rot=" + std::to_string(rotary_dim);
+    check(name + " k_cache", t.read(bkc, want_k.size()), want_k, 2e-5);
+    check(name + " v_cache", t.read(bvc, want_v.size()), want_v, 0.0);
+    t.clear();
+}
+
+/* ---- qwen4_idx_prep_qk / qwen4_idx_pool ---- */
+
+static void dispatch_prep_qk(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                             const Buf& qk, const Buf& nw, const Buf& rope, const Buf& qrot, const Buf& kraw,
+                             uint32_t M, uint32_t start_pos, uint32_t idx_hq, uint32_t idx_hd, uint32_t rotary_dim) {
+    const struct { uint32_t M, start_pos, idx_hq, idx_hd, rotary_dim; float eps; } pc{
+        M, start_pos, idx_hq, idx_hd, rotary_dim, 1e-6f};
+    static_assert(sizeof(pc) == 24, "idx prep push constants must be 24 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_PREP_QK, {&qk, &nw, &rope, &qrot, &kraw}, &pc, sizeof(pc), idx_hq + 1u, M);
+}
+
+static void dispatch_idx_pool(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                              const Buf& raw, const Buf& nw, const Buf& block_rope, const Buf& pool_out,
+                              uint32_t b_begin, uint32_t b_count, uint32_t compress, uint32_t idx_hd, uint32_t rotary_dim) {
+    const struct { uint32_t b_begin, b_count, compress_ratio, idx_hd, rotary_dim; float eps; } pc{
+        b_begin, b_count, compress, idx_hd, rotary_dim, 1e-6f};
+    static_assert(sizeof(pc) == 24, "idx pool push constants must be 24 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_POOL, {&raw, &nw, &block_rope, &pool_out}, &pc, sizeof(pc), b_count);
+}
+
+static void idx_prep(Bench& t, uint32_t M, uint32_t start_pos, uint32_t idx_hq, uint32_t idx_hd, uint32_t rotary_dim, uint32_t max_seq) {
+    const auto inv = make_inv_freq(rotary_dim, 10007.0);
+    const auto qk = noise(size_t(M) * (idx_hq + 1u) * idx_hd, 2.0);
+    const auto nw = noise(idx_hd, 0.5);
+    const auto raw0 = noise(size_t(max_seq) * idx_hd, 2.0);
+    Buf bqk = t.in(qk), bnw = t.in(nw), brope = t.in(make_rope_table(inv, static_cast<double>(start_pos), 1.0, M, rotary_dim));
+    Buf braw = t.in(raw0), bqrot = t.out(size_t(M) * idx_hq * idx_hd * 4);
+    t.run([&](auto cb, auto pool) { dispatch_prep_qk(t.ctx, cb, pool, bqk, bnw, brope, bqrot, braw, M, start_pos, idx_hq, idx_hd, rotary_dim); });
+    const auto qkd = to_d(qk), nwd = to_d(nw);
+    std::vector<double> want_q(size_t(M) * idx_hq * idx_hd, 0.0), want_raw = to_d(raw0);
+    std::vector<double> x(idx_hd), y;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t h = 0; h < idx_hq; ++h) {
+            const size_t qb = (size_t(m) * (idx_hq + 1u) + h) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) x[d] = qkd[qb + d];
+            norm_rope_head(x, nwd, inv, double(start_pos + m), idx_hd, rotary_dim, y);
+            const size_t ob = (size_t(m) * idx_hq + h) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) want_q[ob + d] = y[d];
+        }
+        const size_t kb = (size_t(m) * (idx_hq + 1u) + idx_hq) * idx_hd;
+        const size_t dst = size_t(start_pos + m) * idx_hd;
+        for (uint32_t d = 0; d < idx_hd; ++d) want_raw[dst + d] = qkd[kb + d];
+    }
+    const std::string name = "idx_prep_qk M=" + std::to_string(M) + " start=" + std::to_string(start_pos) +
+                             " idx_hq=" + std::to_string(idx_hq) + " idx_hd=" + std::to_string(idx_hd) +
+                             " rot=" + std::to_string(rotary_dim);
+    check(name + " idx_q_rot", t.read(bqrot, want_q.size()), want_q, 2e-5);
+    check(name + " idx_k_raw", t.read(braw, want_raw.size()), want_raw, 0.0);
+    t.clear();
+}
+
+static void idx_pool(Bench& t, uint32_t b_begin, uint32_t b_count, uint32_t compress, uint32_t idx_hd,
+                     uint32_t rotary_dim, uint32_t max_seq, uint32_t max_blocks) {
+    const auto inv = make_inv_freq(rotary_dim, 10007.0);
+    const auto raw = noise(size_t(max_seq) * idx_hd, 2.0);
+    const auto nw = noise(idx_hd, 0.5);
+    const auto pool0 = noise(size_t(max_blocks) * idx_hd, 2.0);
+    const auto brope = make_rope_table(inv, double(b_begin) * compress, double(compress), b_count, rotary_dim);
+    Buf braw = t.in(raw), bnw = t.in(nw), bbrope = t.in(brope), bpool = t.in(pool0);
+    t.run([&](auto cb, auto pool) {
+        dispatch_idx_pool(t.ctx, cb, pool, braw, bnw, bbrope, bpool, b_begin, b_count, compress, idx_hd, rotary_dim);
+    });
+    const auto rawd = to_d(raw), nwd = to_d(nw);
+    auto want = to_d(pool0);
+    std::vector<double> mean(idx_hd), y;
+    for (uint32_t bi = 0; bi < b_count; ++bi) {
+        const uint32_t b = b_begin + bi;
+        std::fill(mean.begin(), mean.end(), 0.0);
+        for (uint32_t j = 0; j < compress; ++j) {
+            const size_t rb = size_t(b * compress + j) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) mean[d] += rawd[rb + d];
+        }
+        for (double& v : mean) v /= static_cast<double>(compress);
+        norm_rope_head(mean, nwd, inv, double(b * compress), idx_hd, rotary_dim, y);
+        const size_t dst = size_t(b) * idx_hd;
+        for (uint32_t d = 0; d < idx_hd; ++d) want[dst + d] = y[d];
+    }
+    const std::string name = "idx_pool b=" + std::to_string(b_begin) + "+" + std::to_string(b_count) +
+                             " c=" + std::to_string(compress) + " idx_hd=" + std::to_string(idx_hd) +
+                             " rot=" + std::to_string(rotary_dim);
+    check(name, t.read(bpool, want.size()), want, 2e-5);
+    t.clear();
+}
+
+static void idx_prep_pool_chunks(Bench& t) {
+    const uint32_t M = 11, idx_hq = 3, idx_hd = 40, rotary_dim = 16, compress = 4, max_seq = 32, max_blocks = 8;
+    const auto inv = make_inv_freq(rotary_dim, 10007.0);
+    const auto qk = noise(size_t(M) * (idx_hq + 1u) * idx_hd, 2.0);
+    const auto nw = noise(idx_hd, 0.5);
+    const auto raw0 = noise(size_t(max_seq) * idx_hd, 2.0);
+    const auto pool0 = noise(size_t(max_blocks) * idx_hd, 2.0);
+
+    const auto qkd = to_d(qk), nwd = to_d(nw);
+    std::vector<double> want_qrot(size_t(M) * idx_hq * idx_hd, 0.0), want_raw = to_d(raw0);
+    std::vector<double> x(idx_hd), y;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t h = 0; h < idx_hq; ++h) {
+            const size_t qb = (size_t(m) * (idx_hq + 1u) + h) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) x[d] = qkd[qb + d];
+            norm_rope_head(x, nwd, inv, double(m), idx_hd, rotary_dim, y);
+            const size_t ob = (size_t(m) * idx_hq + h) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) want_qrot[ob + d] = y[d];
+        }
+        const size_t kb = (size_t(m) * (idx_hq + 1u) + idx_hq) * idx_hd;
+        const size_t dst = size_t(m) * idx_hd;
+        for (uint32_t d = 0; d < idx_hd; ++d) want_raw[dst + d] = qkd[kb + d];
+    }
+    std::vector<double> want_pool = to_d(pool0);
+    std::vector<double> mean(idx_hd);
+    for (uint32_t b = 0; b < 2u; ++b) {
+        std::fill(mean.begin(), mean.end(), 0.0);
+        for (uint32_t j = 0; j < compress; ++j) {
+            const size_t rb = size_t(b * compress + j) * idx_hd;
+            for (uint32_t d = 0; d < idx_hd; ++d) mean[d] += want_raw[rb + d];
+        }
+        for (double& v : mean) v /= static_cast<double>(compress);
+        norm_rope_head(mean, nwd, inv, double(b * compress), idx_hd, rotary_dim, y);
+        const size_t dst = size_t(b) * idx_hd;
+        for (uint32_t d = 0; d < idx_hd; ++d) want_pool[dst + d] = y[d];
+    }
+
+    /* single pass over all 11 tokens */
+    Buf sqk = t.in(qk), snw = t.in(nw), srope = t.in(make_rope_table(inv, 0.0, 1.0, M, rotary_dim));
+    Buf sraw = t.in(raw0), spool = t.in(pool0);
+    Buf sqrot = t.out(size_t(M) * idx_hq * idx_hd * 4);
+    Buf sbr = t.in(make_rope_table(inv, 0.0, double(compress), 2, rotary_dim));
+    t.run([&](auto cb, auto pool) {
+        dispatch_prep_qk(t.ctx, cb, pool, sqk, snw, srope, sqrot, sraw, M, 0, idx_hq, idx_hd, rotary_dim);
+        t.ctx.compute_barrier(cb);
+        dispatch_idx_pool(t.ctx, cb, pool, sraw, snw, sbr, spool, 0, 2, compress, idx_hd, rotary_dim);
+    });
+    const auto single_qrot = t.read(sqrot, want_qrot.size());
+    const auto single_raw = t.read(sraw, want_raw.size());
+    const auto single_pool = t.read(spool, want_pool.size());
+    check("idx prep/pool single q_rot", single_qrot, want_qrot, 2e-5);
+    check("idx prep/pool single raw", single_raw, want_raw, 0.0);
+    check("idx prep/pool single pool", single_pool, want_pool, 2e-5);
+
+    /* chunked: 5 tokens then 6 tokens sharing raw and pool caches */
+    Buf craw = t.in(raw0), cpool = t.in(pool0);
+    Buf cqk1 = t.in(slice_rows(qk, 0, 5, (idx_hq + 1u) * idx_hd));
+    Buf crope1 = t.in(make_rope_table(inv, 0.0, 1.0, 5, rotary_dim));
+    Buf cbr1 = t.in(make_rope_table(inv, 0.0, double(compress), 1, rotary_dim));
+    Buf cqrot1 = t.out(size_t(5) * idx_hq * idx_hd * 4);
+    t.run([&](auto cb, auto pool) {
+        dispatch_prep_qk(t.ctx, cb, pool, cqk1, snw, crope1, cqrot1, craw, 5, 0, idx_hq, idx_hd, rotary_dim);
+        t.ctx.compute_barrier(cb);
+        dispatch_idx_pool(t.ctx, cb, pool, craw, snw, cbr1, cpool, 0, 1, compress, idx_hd, rotary_dim);
+    });
+    const auto cq1 = t.read(cqrot1, size_t(5) * idx_hq * idx_hd);
+
+    Buf cqk2 = t.in(slice_rows(qk, 5, 6, (idx_hq + 1u) * idx_hd));
+    Buf crope2 = t.in(make_rope_table(inv, 5.0, 1.0, 6, rotary_dim));
+    Buf cbr2 = t.in(make_rope_table(inv, 4.0, double(compress), 1, rotary_dim));
+    Buf cqrot2 = t.out(size_t(6) * idx_hq * idx_hd * 4);
+    t.run([&](auto cb, auto pool) {
+        dispatch_prep_qk(t.ctx, cb, pool, cqk2, snw, crope2, cqrot2, craw, 6, 5, idx_hq, idx_hd, rotary_dim);
+        t.ctx.compute_barrier(cb);
+        dispatch_idx_pool(t.ctx, cb, pool, craw, snw, cbr2, cpool, 1, 1, compress, idx_hd, rotary_dim);
+    });
+    const auto cq2 = t.read(cqrot2, size_t(6) * idx_hq * idx_hd);
+    std::vector<float> chunk_qrot = cq1;
+    chunk_qrot.insert(chunk_qrot.end(), cq2.begin(), cq2.end());
+    const auto chunk_raw = t.read(craw, want_raw.size());
+    const auto chunk_pool = t.read(cpool, want_pool.size());
+    const std::string cn = "idx prep/pool chunks 5+6";
+    check(cn + " q_rot vs fp64", chunk_qrot, want_qrot, 2e-5);
+    check(cn + " raw vs fp64", chunk_raw, want_raw, 0.0);
+    check(cn + " pool vs fp64", chunk_pool, want_pool, 2e-5);
+    check(cn + " q_rot vs single", single_qrot, to_d(chunk_qrot), 1e-7);
+    check(cn + " raw vs single", single_raw, to_d(chunk_raw), 0.0);
+    check(cn + " pool vs single", single_pool, to_d(chunk_pool), 1e-7);
+    t.clear();
+}
+
+/* ---- qwen4_idx_score ---- */
+
+static void idx_score(Bench& t, uint32_t M, uint32_t start_pos, uint32_t idx_hq, uint32_t idx_hd,
+                      uint32_t compress, uint32_t max_blocks) {
+    const auto q = noise(size_t(M) * idx_hq * idx_hd, 2.0);
+    const auto kp = noise(size_t(max_blocks) * idx_hd, 2.0);
+    Buf bq = t.in(q), bk = t.in(kp), bs = t.out(size_t(M) * max_blocks * 4);
+    const std::vector<float> zeros(size_t(M) * max_blocks, 0.0f);
+    t.ctx.upload(bs, 0, zeros.data(), zeros.size() * 4);
+    const float inv_sqrt = static_cast<float>(1.0 / std::sqrt(static_cast<double>(idx_hd)));
+    const struct { uint32_t M, start_pos, idx_hq, idx_hd, compress_ratio, max_blocks; float inv_sqrt_hd; } pc{
+        M, start_pos, idx_hq, idx_hd, compress, max_blocks, inv_sqrt};
+    static_assert(sizeof(pc) == 28, "idx score push constants must be 28 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_SCORE, {&bq, &bk, &bs}, &pc, sizeof(pc), (max_blocks + 63u) / 64u, M);
+    });
+    const auto qd = to_d(q), kd = to_d(kp);
+    std::vector<double> want(size_t(M) * max_blocks, 0.0);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(idx_hd));
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t ncb = (start_pos + m + 1u) / compress;
+        for (uint32_t b = 0; b < ncb; ++b) {
+            double sum = 0.0;
+            for (uint32_t h = 0; h < idx_hq; ++h) {
+                const size_t qb = (size_t(m) * idx_hq + h) * idx_hd;
+                const size_t kb = size_t(b) * idx_hd;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < idx_hd; ++d) dot += qd[qb + d] * kd[kb + d];
+                sum += std::max(0.0, dot);
+            }
+            want[size_t(m) * max_blocks + b] = sum * scale;
+        }
+    }
+    const double tol = 2e-5 + 2e-6 * double(idx_hd) * double(idx_hq);
+    const std::string name = "idx_score M=" + std::to_string(M) + " start=" + std::to_string(start_pos) +
+                             " idx_hq=" + std::to_string(idx_hq) + " idx_hd=" + std::to_string(idx_hd) +
+                             " c=" + std::to_string(compress) + " blocks=" + std::to_string(max_blocks);
+    check(name, t.read(bs, want.size()), want, tol);
+    t.clear();
+}
+
+/* ---- qwen4_idx_topk ---- */
+
+static void idx_topk(Bench& t, const std::string& label, const std::vector<float>& scores, uint32_t M,
+                     uint32_t start_pos, uint32_t compress, uint32_t block_top_k, uint32_t max_blocks) {
+    Buf bs = t.in(scores);
+    Buf bt = t.out(size_t(M) * block_top_k * 4);
+    const struct { uint32_t M, start_pos, compress_ratio, block_top_k, max_blocks; } pc{
+        M, start_pos, compress, block_top_k, max_blocks};
+    static_assert(sizeof(pc) == 20, "idx topk push constants must be 20 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_TOPK, {&bs, &bt}, &pc, sizeof(pc), M);
+    });
+    std::vector<float> mut = scores;
+    std::vector<int32_t> want(size_t(M) * block_top_k, -1);
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t ncb = (start_pos + m + 1u) / compress;
+        if (ncb <= block_top_k) {
+            for (uint32_t k = 0; k < block_top_k; ++k) want[size_t(m) * block_top_k + k] = k < ncb ? static_cast<int32_t>(k) : -1;
+            continue;
+        }
+        for (uint32_t k = 0; k < block_top_k; ++k) {
+            float best_v = -1.0f;
+            int32_t best_b = -1;
+            for (uint32_t b = 0; b < ncb; ++b) {
+                const float v = mut[size_t(m) * max_blocks + b];
+                if (v < 0.0f) continue;
+                if (best_b < 0 || v > best_v || (v == best_v && static_cast<int32_t>(b) < best_b)) {
+                    best_v = v;
+                    best_b = static_cast<int32_t>(b);
+                }
+            }
+            want[size_t(m) * block_top_k + k] = best_b;
+            if (best_b >= 0) mut[size_t(m) * max_blocks + static_cast<uint32_t>(best_b)] = -1.0f;
+        }
+    }
+    check_ints("idx_topk " + label, read_ints(t, bt, want.size()), want);
+    check("idx_topk " + label + " scores marked", t.read(bs, mut.size()), to_d(mut), 0.0);
+    t.clear();
+}
+
+static void idx_topk_cases(Bench& t) {
+    {
+        const uint32_t M = 7, max_blocks = 8;
+        auto s = noise(size_t(M) * max_blocks, 1.0);
+        for (float& v : s) v = std::fabs(v);
+        idx_topk(t, "dense fill", s, M, 0, 4, 4, max_blocks);
+    }
+    {
+        const uint32_t M = 5, max_blocks = 20;
+        auto s = noise(size_t(M) * max_blocks, 1.0);
+        for (float& v : s) v = std::fabs(v);
+        idx_topk(t, "dense k=16", s, M, 0, 4, 16, max_blocks);
+    }
+    {
+        auto s = noise(8, 1.0);
+        for (float& v : s) v = std::fabs(v);
+        idx_topk(t, "boundary ncb==k", s, 1, 15, 4, 4, 8);
+    }
+    {
+        std::vector<float> s(size_t(3) * 8, 0.0f);
+        idx_topk(t, "sparse zero ties", s, 3, 16, 4, 2, 8);
+    }
+    {
+        std::vector<float> s(size_t(2) * 8, 0.0f);
+        const float row0[8] = {1.0f, 3.0f, 3.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t i = 0; i < 8; ++i) s[i] = row0[i];
+        for (uint32_t i = 0; i < 8; ++i) s[8 + i] = 5.0f;
+        idx_topk(t, "sparse equal positive ties", s, 2, 23, 4, 5, 8);
+    }
+    {
+        std::vector<float> s(size_t(1) * 8, 0.0f);
+        idx_topk(t, "sparse k=3 zeros ncb=4", s, 1, 18, 4, 3, 8);
+    }
+    {
+        const uint32_t M = 2, max_blocks = 200;
+        auto s = noise(size_t(M) * max_blocks, 1.0);
+        for (size_t i = 0; i < s.size(); ++i) {
+            s[i] = std::fabs(s[i]);
+            if (i % 13u == 0u) s[i] = 0.0f;
+        }
+        idx_topk(t, "sparse strided ncb>64 k=16", s, M, 149, 1, 16, max_blocks);
+    }
+}
+
+/* ---- qwen4_qsa_sdpa ---- */
+
+static std::vector<uint32_t> pick_blocks(uint32_t ncb, uint32_t k) {
+    std::vector<uint32_t> a(ncb);
+    for (uint32_t i = 0; i < ncb; ++i) a[i] = i;
+    uint32_t s = 0x9E3779B9u ^ (ncb * 2654435761u) ^ (k * 40503u);
+    for (uint32_t i = ncb; i > 1u; --i) {
+        s = s * 1664525u + 1013904223u;
+        const uint32_t j = (s >> 8u) % i;
+        std::swap(a[i - 1u], a[j]);
+    }
+    a.resize(k);
+    return a;
+}
+
+static void sdpa_ref(const std::vector<float>& q, const std::vector<float>& kc, const std::vector<float>& vc,
+                     const std::vector<float>& gate, const std::vector<int32_t>& tb,
+                     uint32_t M, uint32_t start_pos, uint32_t Hq, uint32_t Hkv, uint32_t Hd,
+                     uint32_t compress, uint32_t block_top_k, uint32_t sparse, uint32_t max_seq, float scale,
+                     std::vector<double>& out) {
+    out.assign(size_t(M) * Hq * Hd, 0.0);
+    const uint32_t stride = Hkv * Hd;
+    std::vector<uint32_t> toks;
+    std::vector<double> weights, acc(Hd);
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t q_pos = start_pos + m;
+        const uint32_t end = q_pos + 1u;
+        const uint32_t ncb = end / compress;
+        const bool use_sparse = sparse != 0u && ncb > block_top_k;
+        toks.clear();
+        if (!use_sparse) {
+            for (uint32_t t = 0; t < end; ++t) toks.push_back(t);
+        } else {
+            for (uint32_t bi = 0; bi < block_top_k; ++bi) {
+                const int32_t blk = tb[size_t(m) * block_top_k + bi];
+                if (blk < 0) continue;
+                for (uint32_t off = 0; off < compress; ++off) {
+                    const uint32_t t = static_cast<uint32_t>(blk) * compress + off;
+                    if (t <= q_pos && t < max_seq) toks.push_back(t);
+                }
+            }
+            for (uint32_t t = ncb * compress; t < end; ++t) {
+                if (t < max_seq) toks.push_back(t);
+            }
+        }
+        weights.resize(toks.size());
+        for (uint32_t hq = 0; hq < Hq; ++hq) {
+            const uint32_t hkv = hq / (Hq / Hkv);
+            const size_t qb = (size_t(m) * Hq + hq) * Hd;
+            double mx = -1e300;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const uint32_t t = toks[i];
+                const size_t kb = size_t(t) * stride + size_t(hkv) * Hd;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < Hd; ++d) dot += double(q[qb + d]) * double(kc[kb + d]);
+                const double v = dot * double(scale);
+                weights[i] = v;
+                if (v > mx) mx = v;
+            }
+            double sum = 0.0;
+            for (double& w : weights) { w = std::exp(w - mx); sum += w; }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const uint32_t t = toks[i];
+                const size_t vb = size_t(t) * stride + size_t(hkv) * Hd;
+                for (uint32_t d = 0; d < Hd; ++d) acc[d] += weights[i] * double(vc[vb + d]);
+            }
+            for (uint32_t d = 0; d < Hd; ++d) {
+                out[qb + d] = (acc[d] / sum) * sigmoid_f64(double(gate[qb + d]));
+            }
+        }
+    }
+}
+
+static void qsa_sdpa(Bench& t, const std::string& label, uint32_t M, uint32_t start_pos, uint32_t Hq, uint32_t Hkv,
+                     uint32_t Hd, uint32_t compress, uint32_t block_top_k, uint32_t sparse, uint32_t max_seq,
+                     bool extreme, int32_t neg_one_at = -1) {
+    const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(Hd)));
+    const auto q = noise(size_t(M) * Hq * Hd, 2.0);
+    const auto kc = noise(size_t(max_seq) * Hkv * Hd, 2.0);
+    const auto vc = noise(size_t(max_seq) * Hkv * Hd, 2.0);
+    auto gate = noise(size_t(M) * Hq * Hd, 2.0);
+    if (extreme) {
+        static const float hot[6] = {30.0f, -30.0f, 25.5f, -25.5f, 100.0f, -100.0f};
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < Hq; ++h) {
+                const size_t b = (size_t(m) * Hq + h) * Hd;
+                for (uint32_t d = 0; d < 6u && d < Hd; ++d) gate[b + d] = hot[d];
+            }
+        }
+    }
+    std::vector<int32_t> tb(size_t(M) * block_top_k, -1);
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t ncb = (start_pos + m + 1u) / compress;
+        if (sparse != 0u && ncb > block_top_k) {
+            const auto picks = pick_blocks(ncb, block_top_k);
+            for (uint32_t bi = 0; bi < block_top_k; ++bi) tb[size_t(m) * block_top_k + bi] = static_cast<int32_t>(picks[bi]);
+            if (neg_one_at >= 0 && static_cast<uint32_t>(neg_one_at) < block_top_k) {
+                tb[size_t(m) * block_top_k + static_cast<uint32_t>(neg_one_at)] = -1;
+            }
+        }
+    }
+    Buf bq = t.in(q), bkc = t.in(kc), bvc = t.in(vc), bgate = t.in(gate), btb = t.in(tb);
+    Buf bout = t.out(size_t(M) * Hq * Hd * 4);
+    const struct { uint32_t M, start_pos, Hq, Hkv, Hd, compress_ratio, block_top_k, sparse; float scale; } pc{
+        M, start_pos, Hq, Hkv, Hd, compress, block_top_k, sparse, scale};
+    static_assert(sizeof(pc) == 36, "qsa_sdpa push constants must be 36 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_SDPA, {&bq, &bkc, &bvc, &bgate, &btb, &bout}, &pc, sizeof(pc), Hq, M);
+    });
+    std::vector<double> want;
+    sdpa_ref(q, kc, vc, gate, tb, M, start_pos, Hq, Hkv, Hd, compress, block_top_k, sparse, max_seq, scale, want);
+    const double tol = 1e-4 + 5e-7 * double(Hd);
+    check("qsa_sdpa " + label, t.read(bout, want.size()), want, tol);
+    t.clear();
+}
+
+static void qsa_sdpa_cases(Bench& t) {
+    qsa_sdpa(t, "dense sparse=0", 7, 0, 6, 2, 32, 4, 2, 0, 32, false);
+    qsa_sdpa(t, "dense extreme gate Hd40", 3, 40, 2, 1, 40, 4, 16, 0, 64, true);
+    qsa_sdpa(t, "sparse=1 but ncb<=k", 5, 2, 4, 2, 16, 4, 4, 1, 32, false);
+    qsa_sdpa(t, "sparse tails 0..3", 8, 17, 6, 2, 32, 4, 3, 1, 64, true);
+    qsa_sdpa(t, "sparse Hd256 GQA", 5, 18, 4, 1, 256, 4, 2, 1, 64, true);
+    qsa_sdpa(t, "dense Hd512", 2, 3, 1, 1, 512, 4, 2, 0, 16, false);
+    qsa_sdpa(t, "sparse with -1 block", 2, 20, 2, 1, 32, 4, 3, 1, 64, false, 1);
+    qsa_sdpa(t, "tiled dense 1031 tokens", 1, 1030, 1, 1, 16, 4, 4, 0, 1100, false);
+    qsa_sdpa(t, "tiled sparse 1201 tokens", 1, 1204, 2, 1, 16, 4, 300, 1, 1300, true);
+}
+
+/* ---- composed QSA block: prep_q + prep_kv + idx_prep_qk + idx_pool + idx_score + idx_topk + sdpa ---- */
+
+struct QsaCase {
+    uint32_t M, Hq, Hkv, Hd, rotary_dim, idx_hq, idx_hd, compress, block_top_k, max_seq, max_blocks;
+    std::vector<double> inv;
+    std::vector<float> q_gate, k_proj, v_proj, idx_qk, q_norm_w, k_norm_w, idx_q_norm_w, idx_k_norm_w;
+};
+
+static std::vector<float> run_qsa_chunk(Bench& t, const QsaCase& c, uint32_t start, uint32_t len,
+                                        const Buf& kcache, const Buf& vcache, const Buf& kraw, const Buf& kpool) {
+    const uint32_t w_qg = c.Hq * 2u * c.Hd, w_kv = c.Hkv * c.Hd, w_iqk = (c.idx_hq + 1u) * c.idx_hd;
+    const auto rope = make_rope_table(c.inv, static_cast<double>(start), 1.0, len, c.rotary_dim);
+    const uint32_t b_begin = start / c.compress;
+    const uint32_t b_end = (start + len) / c.compress;
+    const uint32_t b_count = b_end - b_begin;
+    Buf bqg = t.in(slice_rows(c.q_gate, start, len, w_qg));
+    Buf bkp = t.in(slice_rows(c.k_proj, start, len, w_kv));
+    Buf bvp = t.in(slice_rows(c.v_proj, start, len, w_kv));
+    Buf biqk = t.in(slice_rows(c.idx_qk, start, len, w_iqk));
+    Buf brope = t.in(rope);
+    Buf bqn = t.in(c.q_norm_w), bkn = t.in(c.k_norm_w);
+    Buf biqn = t.in(c.idx_q_norm_w), bikn = t.in(c.idx_k_norm_w);
+    const std::vector<float> zero1(1, 0.0f);
+    Buf bbrope = t.in(zero1);
+    if (b_count > 0) {
+        bbrope = t.in(make_rope_table(c.inv, static_cast<double>(b_begin) * c.compress,
+                                      static_cast<double>(c.compress), b_count, c.rotary_dim));
+    }
+    Buf bdummy = t.in(zero1);
+    Buf bqrot = t.out(size_t(len) * c.Hq * c.Hd * 4);
+    Buf bgate = t.out(size_t(len) * c.Hq * c.Hd * 4);
+    Buf biqrot = t.out(size_t(len) * c.idx_hq * c.idx_hd * 4);
+    Buf bscores = t.out(size_t(len) * c.max_blocks * 4);
+    Buf btop = t.out(size_t(len) * c.block_top_k * 4);
+    Buf bout = t.out(size_t(len) * c.Hq * c.Hd * 4);
+    const bool sparse_step = (start + len) / c.compress > c.block_top_k;
+    t.run([&](VkCommandBuffer cb, VkDescriptorPool pool) {
+        const struct { uint32_t M, Hq, Hd, rotary_dim; float eps; } p_q{len, c.Hq, c.Hd, c.rotary_dim, 1e-6f};
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_Q, {&bqg, &bqn, &brope, &bqrot, &bgate}, &p_q, sizeof(p_q), c.Hq, len);
+        const struct { uint32_t M, start_pos, Hkv, Hd, rotary_dim; float eps; } p_kv{len, start, c.Hkv, c.Hd, c.rotary_dim, 1e-6f};
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_PREP_KV, {&bkp, &bvp, &bkn, &brope, &kcache, &vcache}, &p_kv, sizeof(p_kv), c.Hkv, len);
+        const struct { uint32_t M, start_pos, idx_hq, idx_hd, rotary_dim; float eps; } p_iq{len, start, c.idx_hq, c.idx_hd, c.rotary_dim, 1e-6f};
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_PREP_QK, {&biqk, &biqn, &brope, &biqrot, &kraw}, &p_iq, sizeof(p_iq), c.idx_hq + 1u, len);
+        t.ctx.compute_barrier(cb);
+        if (b_count > 0) {
+            const struct { uint32_t b_begin, b_count, compress_ratio, idx_hd, rotary_dim; float eps; } p_pool{
+                b_begin, b_count, c.compress, c.idx_hd, c.rotary_dim, 1e-6f};
+            t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_POOL, {&kraw, &bikn, &bbrope, &kpool}, &p_pool, sizeof(p_pool), b_count);
+            t.ctx.compute_barrier(cb);
+        }
+        if (c.max_blocks > 0) {
+            const struct { uint32_t M, start_pos, idx_hq, idx_hd, compress_ratio, max_blocks; float inv_sqrt_hd; } p_sc{
+                len, start, c.idx_hq, c.idx_hd, c.compress, c.max_blocks,
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(c.idx_hd)))};
+            t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_SCORE, {&biqrot, &kpool, &bscores}, &p_sc, sizeof(p_sc),
+                           (c.max_blocks + 63u) / 64u, len);
+            t.ctx.compute_barrier(cb);
+            const struct { uint32_t M, start_pos, compress_ratio, block_top_k, max_blocks; } p_tk{
+                len, start, c.compress, c.block_top_k, c.max_blocks};
+            t.ctx.dispatch(cb, pool, PIPE_QWEN4_IDX_TOPK, {&bscores, &btop}, &p_tk, sizeof(p_tk), len);
+            t.ctx.compute_barrier(cb);
+        }
+        const struct { uint32_t M, start_pos, Hq, Hkv, Hd, compress_ratio, block_top_k, sparse; float scale; } p_sd{
+            len, start, c.Hq, c.Hkv, c.Hd, c.compress, c.block_top_k, sparse_step ? 1u : 0u,
+            static_cast<float>(1.0 / std::sqrt(static_cast<double>(c.Hd)))};
+        const Buf& tb = sparse_step ? btop : bdummy;
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_QSA_SDPA, {&bqrot, &kcache, &vcache, &bgate, &tb, &bout}, &p_sd, sizeof(p_sd), c.Hq, len);
+    });
+    return t.read(bout, size_t(len) * c.Hq * c.Hd);
+}
+
+static void qsa_block_ref(const QsaCase& c, std::vector<double>& out) {
+    const uint32_t M = c.M, Hq = c.Hq, Hkv = c.Hkv, Hd = c.Hd, rd = c.rotary_dim;
+    const uint32_t ihq = c.idx_hq, ihd = c.idx_hd, cr = c.compress, btk = c.block_top_k;
+    const auto qg = to_d(c.q_gate), qn = to_d(c.q_norm_w), kn = to_d(c.k_norm_w);
+    const auto iqn = to_d(c.idx_q_norm_w), ikn = to_d(c.idx_k_norm_w);
+    const auto kp = to_d(c.k_proj), vp = to_d(c.v_proj), iqk = to_d(c.idx_qk);
+    std::vector<double> qrot(size_t(M) * Hq * Hd), gate(size_t(M) * Hq * Hd);
+    std::vector<double> krot(size_t(M) * Hkv * Hd), vv(size_t(M) * Hkv * Hd);
+    std::vector<double> iqrot(size_t(M) * ihq * ihd), rawk(size_t(M) * ihd);
+    std::vector<double> x(std::max(Hd, ihd)), y;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const size_t gb = (size_t(m) * Hq + h) * 2u * Hd;
+            const size_t ob = (size_t(m) * Hq + h) * Hd;
+            for (uint32_t d = 0; d < Hd; ++d) { x[d] = qg[gb + d]; gate[ob + d] = qg[gb + Hd + d]; }
+            norm_rope_head(x, qn, c.inv, double(m), Hd, rd, y);
+            for (uint32_t d = 0; d < Hd; ++d) qrot[ob + d] = y[d];
+        }
+        for (uint32_t h = 0; h < Hkv; ++h) {
+            const size_t b = (size_t(m) * Hkv + h) * Hd;
+            for (uint32_t d = 0; d < Hd; ++d) { x[d] = kp[b + d]; vv[b + d] = vp[b + d]; }
+            norm_rope_head(x, kn, c.inv, double(m), Hd, rd, y);
+            for (uint32_t d = 0; d < Hd; ++d) krot[b + d] = y[d];
+        }
+        for (uint32_t h = 0; h < ihq; ++h) {
+            const size_t qb = (size_t(m) * (ihq + 1u) + h) * ihd;
+            for (uint32_t d = 0; d < ihd; ++d) x[d] = iqk[qb + d];
+            norm_rope_head(x, iqn, c.inv, double(m), ihd, rd, y);
+            const size_t ob = (size_t(m) * ihq + h) * ihd;
+            for (uint32_t d = 0; d < ihd; ++d) iqrot[ob + d] = y[d];
+        }
+        const size_t kb = (size_t(m) * (ihq + 1u) + ihq) * ihd;
+        for (uint32_t d = 0; d < ihd; ++d) rawk[size_t(m) * ihd + d] = iqk[kb + d];
+    }
+    const uint32_t nblocks = M / cr;
+    std::vector<double> kpool(size_t(nblocks) * ihd, 0.0);
+    for (uint32_t b = 0; b < nblocks; ++b) {
+        std::vector<double> mean(ihd, 0.0);
+        for (uint32_t j = 0; j < cr; ++j) {
+            for (uint32_t d = 0; d < ihd; ++d) mean[d] += rawk[size_t(b * cr + j) * ihd + d];
+        }
+        for (double& v : mean) v /= static_cast<double>(cr);
+        norm_rope_head(mean, ikn, c.inv, double(b) * cr, ihd, rd, y);
+        for (uint32_t d = 0; d < ihd; ++d) kpool[size_t(b) * ihd + d] = y[d];
+    }
+    out.assign(size_t(M) * Hq * Hd, 0.0);
+    const double attn_scale = 1.0 / std::sqrt(static_cast<double>(Hd));
+    const double idx_scale = 1.0 / std::sqrt(static_cast<double>(ihd));
+    std::vector<double> sc, acc(Hd), weights;
+    std::vector<uint32_t> toks;
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t ncb = (m + 1u) / cr;
+        sc.assign(ncb, 0.0);
+        for (uint32_t b = 0; b < ncb; ++b) {
+            double sum = 0.0;
+            for (uint32_t h = 0; h < ihq; ++h) {
+                const size_t qb = (size_t(m) * ihq + h) * ihd;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < ihd; ++d) dot += iqrot[qb + d] * kpool[size_t(b) * ihd + d];
+                sum += std::max(0.0, dot);
+            }
+            sc[b] = sum * idx_scale;
+        }
+        toks.clear();
+        if (ncb <= btk) {
+            for (uint32_t t = 0; t <= m; ++t) toks.push_back(t);
+        } else {
+            std::vector<double> mut = sc;
+            std::vector<uint32_t> chosen;
+            for (uint32_t k = 0; k < btk; ++k) {
+                double bv = -1.0;
+                int32_t bb = -1;
+                for (uint32_t b = 0; b < ncb; ++b) {
+                    const double v = mut[b];
+                    if (v < 0.0) continue;
+                    if (bb < 0 || v > bv || (v == bv && static_cast<int32_t>(b) < bb)) {
+                        bv = v;
+                        bb = static_cast<int32_t>(b);
+                    }
+                }
+                if (bb >= 0) {
+                    chosen.push_back(static_cast<uint32_t>(bb));
+                    mut[static_cast<size_t>(bb)] = -1.0;
+                }
+            }
+            for (const uint32_t blk : chosen) {
+                for (uint32_t off = 0; off < cr; ++off) {
+                    const uint32_t t = blk * cr + off;
+                    if (t <= m) toks.push_back(t);
+                }
+            }
+            for (uint32_t t = ncb * cr; t <= m; ++t) toks.push_back(t);
+        }
+        weights.resize(toks.size());
+        for (uint32_t hq = 0; hq < Hq; ++hq) {
+            const uint32_t hkv = hq / (Hq / Hkv);
+            const size_t qb = (size_t(m) * Hq + hq) * Hd;
+            double mx = -1e300;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const uint32_t t = toks[i];
+                const size_t kb = (size_t(t) * Hkv + hkv) * Hd;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < Hd; ++d) dot += qrot[qb + d] * krot[kb + d];
+                const double v = dot * attn_scale;
+                weights[i] = v;
+                if (v > mx) mx = v;
+            }
+            double sum = 0.0;
+            for (double& w : weights) { w = std::exp(w - mx); sum += w; }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const uint32_t t = toks[i];
+                const size_t vb = (size_t(t) * Hkv + hkv) * Hd;
+                for (uint32_t d = 0; d < Hd; ++d) acc[d] += weights[i] * vv[vb + d];
+            }
+            for (uint32_t d = 0; d < Hd; ++d) out[qb + d] = (acc[d] / sum) * sigmoid_f64(gate[qb + d]);
+        }
+    }
+}
+
+static void composed_qsa(Bench& t) {
+    QsaCase c;
+    c.M = 26; c.Hq = 6; c.Hkv = 2; c.Hd = 32; c.rotary_dim = 16;
+    c.idx_hq = 8; c.idx_hd = 32; c.compress = 4; c.block_top_k = 4;
+    c.max_seq = 32; c.max_blocks = 8;
+    c.inv = make_inv_freq(c.rotary_dim, 10007.0);
+    c.q_gate = noise(size_t(c.M) * c.Hq * 2 * c.Hd, 2.0);
+    c.k_proj = noise(size_t(c.M) * c.Hkv * c.Hd, 2.0);
+    c.v_proj = noise(size_t(c.M) * c.Hkv * c.Hd, 2.0);
+    c.idx_qk = noise(size_t(c.M) * (c.idx_hq + 1u) * c.idx_hd, 2.0);
+    c.q_norm_w = noise(c.Hd, 0.5);
+    c.k_norm_w = noise(c.Hd, 0.5);
+    c.idx_q_norm_w = noise(c.idx_hd, 0.5);
+    c.idx_k_norm_w = noise(c.idx_hd, 0.5);
+
+    const size_t kv_bytes = size_t(c.max_seq) * c.Hkv * c.Hd * 4;
+    const size_t raw_bytes = size_t(c.max_seq) * c.idx_hd * 4;
+    const size_t pool_bytes = size_t(c.max_blocks) * c.idx_hd * 4;
+
+    Buf skc = t.out(kv_bytes), svc = t.out(kv_bytes), sraw = t.out(raw_bytes), spool = t.out(pool_bytes);
+    const auto single = run_qsa_chunk(t, c, 0, c.M, skc, svc, sraw, spool);
+
+    Buf kc = t.out(kv_bytes), vc = t.out(kv_bytes), raw = t.out(raw_bytes), pool = t.out(pool_bytes);
+    auto split = run_qsa_chunk(t, c, 0, 19, kc, vc, raw, pool);
+    const auto second = run_qsa_chunk(t, c, 19, 7, kc, vc, raw, pool);
+    split.insert(split.end(), second.begin(), second.end());
+
+    std::vector<double> want;
+    qsa_block_ref(c, want);
+    const double tol = 1e-4 + 5e-7 * double(c.Hd);
+    check("composed QSA 19+7 split vs fp64", split, want, tol);
+    check("composed QSA single vs fp64", single, want, tol);
+    check("composed QSA split vs single", single, to_d(split), 1e-6);
+    t.clear();
+}
+
 int main() {
     try {
         Bench t;
@@ -729,6 +1525,36 @@ int main() {
         composed(t, 5, {16, 32, 128, 128, 0}, 4);
         composed_split(t, 17, 5, {3, 6, 37, 41, 0}, 4);
         composed_split(t, 4, 1, {16, 32, 128, 128, 0}, 4);
+
+        qsa_prep_q(t, 5, 3, 16, 16, 0);
+        qsa_prep_q(t, 4, 2, 40, 16, 13);
+        qsa_prep_q(t, 3, 5, 256, 64, 100);
+        qsa_prep_q(t, 2, 1, 512, 256, 7);
+        qsa_prep_q(t, 1, 1, 2, 2, 0);
+
+        qsa_prep_kv(t, 5, 0, 3, 16, 16, 12);
+        qsa_prep_kv(t, 6, 17, 2, 40, 16, 28);
+        qsa_prep_kv(t, 3, 5, 1, 256, 64, 16);
+        qsa_prep_kv(t, 2, 1, 1, 48, 48, 8);
+
+        idx_prep(t, 5, 0, 3, 40, 16, 20);
+        idx_prep(t, 4, 7, 1, 256, 64, 16);
+        idx_prep(t, 3, 2, 5, 16, 16, 8);
+
+        idx_pool(t, 0, 3, 1, 40, 16, 16, 8);
+        idx_pool(t, 2, 4, 4, 40, 16, 32, 12);
+        idx_pool(t, 3, 3, 7, 48, 16, 64, 16);
+        idx_pool(t, 1, 2, 17, 256, 64, 64, 8);
+        idx_pool(t, 0, 2, 4, 32, 32, 16, 8);
+        idx_prep_pool_chunks(t);
+
+        idx_score(t, 19, 0, 3, 40, 4, 16);
+        idx_score(t, 5, 37, 1, 256, 4, 32);
+        idx_score(t, 3, 120, 2, 16, 1, 130);
+
+        idx_topk_cases(t);
+        qsa_sdpa_cases(t);
+        composed_qsa(t);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

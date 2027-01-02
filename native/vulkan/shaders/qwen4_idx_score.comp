@@ -1,0 +1,38 @@
+#version 450
+// QSA indexer block scores: for each query row and complete block, sum over indexer heads of
+// max(0, dot(q_head, k_pool_block)), scaled by 1/sqrt(indexer_head_dim).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQRot { float idx_q_rot[]; };
+layout(set = 0, binding = 1) readonly buffer InKPool { float idx_k_pool[]; };
+layout(set = 0, binding = 2) writeonly buffer OutScores { float idx_scores[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint start_pos;
+    uint idx_hq;
+    uint idx_hd;
+    uint compress_ratio;
+    uint max_blocks;
+    float inv_sqrt_hd;
+} p;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || b >= p.max_blocks || p.idx_hq == 0u || p.idx_hd == 0u || p.compress_ratio == 0u) return;
+    uint ncb = (p.start_pos + m + 1u) / p.compress_ratio;
+    if (b >= ncb) return;
+
+    float sum = 0.0;
+    uint kb = b * p.idx_hd;
+    for (uint h = 0u; h < p.idx_hq; ++h) {
+        uint qb = (m * p.idx_hq + h) * p.idx_hd;
+        float dot = 0.0;
+        for (uint d = 0u; d < p.idx_hd; ++d) dot = fma(idx_q_rot[qb + d], idx_k_pool[kb + d], dot);
+        sum += max(0.0, dot);
+    }
+    float sc = sum * p.inv_sqrt_hd;
+    if (isnan(sc)) sc = 0.0;
+    idx_scores[m * p.max_blocks + b] = sc;
+}

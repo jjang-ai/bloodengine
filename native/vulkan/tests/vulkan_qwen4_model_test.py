@@ -116,6 +116,42 @@ AFFINE_BASE = dict(hidden_size=96, num_hidden_layers=2, linear_num_key_heads=2, 
                    vocab_size=97, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32,
                    shared_expert_intermediate_size=32, max_position_embeddings=1024, layer_types=TWO_LAYERS)
 
+HYBRID_DENSE_BASE = dict(hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+                         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=12,
+                         hc_count=3, hc_lowrank=17, vocab_size=91, intermediate_size=76, max_position_embeddings=1024,
+                         rope_parameters=dict(rope_type="default", rope_theta=10007.0, partial_rotary_factor=0.5),
+                         indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4)
+HYBRID_MOE_BASE = dict(hidden_size=82, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+                       linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=12,
+                       hc_count=3, hc_lowrank=17, vocab_size=91, num_experts=4, num_experts_per_tok=2,
+                       moe_intermediate_size=32, shared_expert_intermediate_size=24, max_position_embeddings=1024,
+                       output_gate_type="sigmoid", norm_topk_prob=True,
+                       layer_types=["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+                       rope_parameters=dict(rope_type="yarn", factor=2.0, original_max_position_embeddings=1024,
+                                            rope_theta=10007.0, partial_rotary_factor=0.25),
+                       indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4)
+HYBRID_AFFINE_BASE = dict(hidden_size=96, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+                          linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+                          hc_count=3, hc_lowrank=32, vocab_size=97, num_experts=4, num_experts_per_tok=2,
+                          moe_intermediate_size=32, shared_expert_intermediate_size=32, max_position_embeddings=1024,
+                          output_gate_type="sigmoid", norm_topk_prob=False,
+                          layer_types=["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+                          rope_parameters=dict(rope_type="llama3", factor=8.0, low_freq_factor=1.0, high_freq_factor=4.0,
+                                               original_max_position_embeddings=1024, rope_theta=10007.0, partial_rotary_factor=0.5),
+                          indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=4)
+HYBRID_BIAS_BASE = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+                        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=12,
+                        hc_count=3, hc_lowrank=17, vocab_size=91, intermediate_size=76, max_position_embeddings=1024,
+                        layer_types=["linear_attention", "full_attention"], attention_bias=True,
+                        rope_parameters=dict(rope_type="linear", factor=2.0, rope_theta=10007.0, partial_rotary_factor=0.5),
+                        indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4)
+QSA_ONLY_BASE = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+                     linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=12,
+                     hc_count=3, hc_lowrank=17, vocab_size=91, intermediate_size=76, max_position_embeddings=1024,
+                     layer_types=["indexed_attention", "indexed_attention"],
+                     rope_parameters=dict(rope_type="default", rope_theta=10007.0, partial_rotary_factor=0.5),
+                     indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4)
+
 CASES = {
     "dense-sigmoid": dict(cfg=dict(DENSE_BASE, output_gate_type="sigmoid"), dtype="BF16"),
     "dense-silu-default": dict(cfg=dict(DENSE_BASE), dtype="F32", omit_gate=True),
@@ -125,6 +161,12 @@ CASES = {
                                 wrap=True, shards=2, separate_experts=True, extra_visual=True),
     "moe-affine4": dict(cfg=dict(AFFINE_BASE, output_gate_type="sigmoid", norm_topk_prob=False),
                         dtype="BF16", bits=4, gs=32),
+    "hybrid-dense-qsa": dict(cfg=dict(HYBRID_DENSE_BASE), dtype="BF16", strip_cfg_keys=("layer_types",)),
+    "hybrid-moe-qsa": dict(cfg=dict(HYBRID_MOE_BASE), dtype="BF16"),
+    "hybrid-moe-qsa-affine4": dict(cfg=dict(HYBRID_AFFINE_BASE), dtype="BF16", bits=4, gs=32),
+    "hybrid-qsa-bias-full-alias": dict(cfg=dict(HYBRID_BIAS_BASE), dtype="BF16",
+                                       saved_layer_types=["linear_attention", "full_attention"]),
+    "qsa-only": dict(cfg=dict(QSA_ONLY_BASE), dtype="BF16"),
 }
 
 
@@ -152,7 +194,8 @@ def quantize(mat, bits, gs, dtype_t):
 
 
 def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omit_gate=False,
-          separate_experts=False, extra_visual=False, in_proj_bias=False):
+          separate_experts=False, extra_visual=False, in_proj_bias=False,
+          strip_cfg_keys=(), saved_layer_types=None):
     """Write a Qwen4 model directory and return the FP64 reference that holds exactly the same weights."""
     kw = dict(cfg)
     model_type = "qwen4_moe_text" if "num_experts" in kw else "qwen4_text"
@@ -213,6 +256,10 @@ def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omi
 
     text_cfg = config.to_dict()
     text_cfg["model_type"] = model_type
+    for key in strip_cfg_keys:
+        text_cfg.pop(key, None)
+    if saved_layer_types is not None:
+        text_cfg["layer_types"] = list(saved_layer_types)
     if omit_gate:
         text_cfg.pop("output_gate_type", None)
     if bits:
@@ -263,12 +310,19 @@ def reference(model, ids, n):
 def check_case(tmp, name):
     model, V = build(tmp / name, **CASES[name])
     limit, worst, words = 2e-3, 0.0, 0
-    for n in (1, 2, 137, 317):
-        ids = prompt(n, V, n * 17 + 3)
-        want, rows = reference(model, ids, NWORDS)
-        with Engine(tmp / name, context=1024) as e:
-            assert e.slots() == 1, f"{name}: Qwen4 must advertise one slot"
-            assert e.context_tokens() == 1024
+    with Engine(tmp / name, context=1024) as e:
+        assert e.slots() == 1, f"{name}: Qwen4 must advertise one slot"
+        ctx = e.context_tokens()
+        assert 0 < ctx <= 1024, f"{name}: context_tokens returned {ctx}"
+        if not os.environ.get("BE_VULKAN_MAX_BUFFER"):
+            assert ctx == 1024, f"{name}: context_tokens returned {ctx}, want 1024"
+        ran = 0
+        for n in (1, 2, 19, 25, 65, 137):
+            if n + NWORDS > ctx:
+                continue
+            ran += 1
+            ids = prompt(n, V, n * 17 + 3)
+            want, rows = reference(model, ids, NWORDS)
             first = e.prefill(ids)
             assert first == want[0], f"{name} len {n}: prefill returned {first}, want {want[0]}"
             tok = ids[-1]
@@ -280,6 +334,7 @@ def check_case(tmp, name):
                 tok = want[i]
             assert e.generate(ids, len(want)) == want, f"{name} len {n}: other words after a prompt"
             words += len(want)
+        assert ran > 0, f"{name}: context {ctx} is too small for any prompt"
     assert worst < limit, f"{name}: logits off by {worst}, limit {limit}"
     print(f"ok   {name:22s} {words} words the same, logits within {worst:.1e}", flush=True)
 
@@ -365,7 +420,7 @@ def check_reset(tmp):
         with Engine(d, context=128) as e:
             assert e.prefill(p1) == toks[0]
             chunked = e.logits(p1[-1], V)
-            assert np.allclose(chunked, cached, rtol=0.0, atol=1e-5), "chunked prefill changed the logits"
+            assert np.array_equal(chunked, cached), "chunked prefill changed the logits"
             assert e.generate(p1, 5) == toks, "chunked prefill changed the words"
     finally:
         os.environ.pop("BE_PREFILL_CHUNK", None)
@@ -433,6 +488,115 @@ def check_bias(tmp):
     print("ok   optional in_proj_qkv.bias loads without pool failure and matches the bias-free output", flush=True)
 
 
+def check_decode_cross_budget(tmp):
+    name = "qsa-decode-budget"
+    model, V = build(tmp / name, **CASES["qsa-only"])
+    start = prompt(15, V, 5150)
+
+    def ref_row(seq):
+        with torch.no_grad():
+            return model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].double().numpy()
+
+    seq = list(start)
+    row14 = ref_row(seq)
+    with Engine(tmp / name, context=128) as e:
+        assert e.context_tokens() >= 24, f"decode-budget: context {e.context_tokens()} too small"
+        first = e.prefill(seq)
+        assert int(np.argmax(row14)) == first, f"decode-budget: prefill token {first} != {int(np.argmax(row14))}"
+        cached = e.logits(seq[-1], V)
+        worst = float(np.abs(cached - row14).max())
+        assert worst < 2e-3, f"decode-budget cached prefill row off by {worst}"
+        tok = first
+        for step in range(8):
+            got = e.logits(tok, V)
+            seq.append(tok)
+            row = ref_row(seq)
+            off = float(np.abs(got - row).max())
+            worst = max(worst, off)
+            assert off < 2e-3, f"decode-budget step {step} len {len(seq)}: logits off by {off}"
+            tok = int(np.argmax(row))
+    chain = [first]
+    seq2 = list(start)
+    for _ in range(8):
+        seq2.append(chain[-1])
+        chain.append(int(np.argmax(ref_row(seq2))))
+    with Engine(tmp / name, context=128) as e:
+        assert e.generate(start, 9) == chain, "decode-budget greedy chain differs from transformers FP64"
+    print(f"ok   qsa-only decode crosses block completion and dense->sparse at lengths 15..23, logits within {worst:.1e}", flush=True)
+
+
+def check_hybrid_chunked_reset(tmp):
+    name = "hybrid-dense-qsa"
+    V = ensure_case(tmp, name)
+    d = tmp / name
+    p1 = prompt(23, V, 606)
+    p2 = prompt(13, V, 707)
+    with Engine(d, context=128) as e:
+        first = e.prefill(p1)
+        baseline = e.logits(p1[-1], V)
+        assert int(np.argmax(baseline)) == first
+        seq = [first]
+        while len(seq) < 9:
+            seq.append(e.next(seq[-1]))
+        e.reset(0)
+        after0 = e.logits(p2[0], V)
+    with Engine(d, context=128) as fresh:
+        want = fresh.logits(p2[0], V)
+        fresh_seq = fresh.generate(p2, 9)
+    assert np.array_equal(after0, want), "hybrid reset_session(0) left GDN or QSA state behind"
+    with Engine(d, context=128) as e:
+        e.prefill(p1)
+        e.reset(1)
+        after1 = e.logits(p2[0], V)
+        assert np.array_equal(after1, want), "hybrid reset_session(sid) left GDN or QSA state behind"
+        assert e.generate(p2, 9) == fresh_seq, "hybrid model gave other words after reset"
+    old = os.environ.get("BE_PREFILL_CHUNK")
+    os.environ["BE_PREFILL_CHUNK"] = "5"
+    try:
+        with Engine(d, context=128) as e:
+            assert e.prefill(p1) == first
+            chunked = e.logits(p1[-1], V)
+            assert np.array_equal(chunked, baseline), "chunked hybrid prefill changed the logits"
+            assert e.generate(p1, 9) == seq, "chunked hybrid prefill changed the words"
+    finally:
+        if old is None:
+            os.environ.pop("BE_PREFILL_CHUNK", None)
+        else:
+            os.environ["BE_PREFILL_CHUNK"] = old
+    print("ok   hybrid GDN+QSA chunked prefill matches and session reset isolates state", flush=True)
+
+
+def check_default_budget(tmp):
+    name = "hybrid-default-budget-2048"
+    cfg = dict(hidden_size=48, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+               linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
+               hc_count=2, hc_lowrank=16, vocab_size=64, intermediate_size=48, max_position_embeddings=2560,
+               layer_types=["linear_attention", "indexed_attention"],
+               rope_parameters=dict(rope_type="default", rope_theta=10007.0, partial_rotary_factor=0.5),
+               indexer_n_heads=16, indexer_kv_heads=1, indexer_head_dim=16,
+               indexer_budget=2048, indexer_compress_ratio=4)
+    model, V = build(tmp / name, cfg, "BF16")
+    ids = prompt(2061, V, 2048)
+    with Engine(tmp / name, context=2560) as e:
+        ctx_toks = e.context_tokens()
+        if ctx_toks < len(ids) + 4:
+            assert os.environ.get("BE_VULKAN_MAX_BUFFER"), f"default-budget: context {ctx_toks} too small"
+            print(f"ok   default budget 2048 skipped (context clamped to {ctx_toks} by BE_VULKAN_MAX_BUFFER)", flush=True)
+            return
+        want, rows = reference(model, ids, 4)
+        first = e.prefill(ids)
+        assert first == want[0], f"default-budget: prefill {first} != {want[0]}"
+        tok, worst = ids[-1], 0.0
+        for i in range(len(want)):
+            got = e.logits(tok, V)
+            off = float(np.abs(got - rows[i]).max())
+            worst = max(worst, off)
+            assert off < 2e-3, f"default-budget step {i}: logits off by {off}"
+            tok = want[i]
+        assert e.generate(ids, 4) == want, f"default-budget: generate mismatch"
+    print(f"ok   default budget 2048 (prompt {len(ids)} + 4 words) matches FP64, logits within {worst:.1e}", flush=True)
+
+
 def check_refusals(tmp):
     src = tmp / "dense-sigmoid"
     if not (src / "config.json").exists():
@@ -457,13 +621,26 @@ def check_refusals(tmp):
     head, data = json.loads(blob[8:8 + n]), blob[8 + n:]
     extra = dict(head, **{"model.layers.0.bogus.weight": dict(dtype="F32", shape=[4], data_offsets=[len(data), len(data) + 16])})
     bad_extra = len(json.dumps(extra).encode()).to_bytes(8, "little") + json.dumps(extra).encode() + data + b"\0" * 16
+    qsa_cfg = dict(good_cfg, layer_types=["linear_attention", "indexed_attention"])
+    no_lt = dict(good_cfg)
+    no_lt.pop("layer_types", None)
     bad = dict(
-        layer_type=rc_of(dict(good_cfg, layer_types=["linear_attention", "indexed_attention"])),
+        layer_type=rc_of(dict(good_cfg, layer_types=["linear_attention", "sliding_attention"])),
+        interval=rc_of(dict(no_lt, full_attention_interval=0)),
+        indexer_n_heads=rc_of(dict(qsa_cfg, indexer_n_heads=65535)),
+        indexer_kv_heads=rc_of(dict(qsa_cfg, indexer_kv_heads=2)),
+        indexer_budget=rc_of(dict(qsa_cfg, indexer_budget=2047)),
+        indexer_budget_small=rc_of(dict(qsa_cfg, indexer_budget=2, indexer_compress_ratio=4)),
+        rotary_dim=rc_of(dict(qsa_cfg, head_dim=256, indexer_head_dim=128,
+                              rope_parameters=dict(rope_type="default", partial_rotary_factor=1.0))),
+        rope_type=rc_of(dict(qsa_cfg, rope_parameters=dict(rope_type="dynamic", partial_rotary_factor=1.0))),
+        yarn_theta_one=rc_of(dict(qsa_cfg, rope_parameters=dict(
+            rope_type="yarn", rope_theta=1.0, factor=2.0, original_max_position_embeddings=64, partial_rotary_factor=0.5))),
         ple=rc_of(dict(good_cfg, ple_layer_ids=[1])),
         extra=rc_of(good_cfg, data=bad_extra),
     )
     assert all(v == BE_ERR_UNSUPPORTED for v in bad.values()), bad
-    print("ok   refusals: non-linear_attention layer, non-empty ple_layer_ids, unknown extra tensor", flush=True)
+    print("ok   refusals: bad layer type/interval, indexer config, rotary_dim, rope type, ple_layer_ids, unknown extra tensor", flush=True)
 
 
 def main():
@@ -478,6 +655,9 @@ def main():
                  ("new-session", lambda: check_new_session_state(tmp)),
                  ("unknown-reset", lambda: check_reset_unknown_session(tmp)),
                  ("bias", lambda: check_bias(tmp)),
+                 ("decode-budget", lambda: check_decode_cross_budget(tmp)),
+                 ("hybrid-chunked-reset", lambda: check_hybrid_chunked_reset(tmp)),
+                 ("default-budget", lambda: check_default_budget(tmp)),
                  ("refusals", lambda: check_refusals(tmp))]
         for name, fn in jobs:
             if only and name not in only:
