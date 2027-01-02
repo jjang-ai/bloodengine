@@ -1,0 +1,9 @@
+/// VulkanVM memory control plane - PR 6: L4 tiering scheduler composing the
+/// L1 ShardCache (PR 5) and L2 RequestQueue (PR 4). Ported from
+/// XxChonkExX/Vulkan-VM include/vulkan_vm/storage/scheduler.hpp.
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}

@@ -1,0 +1,460 @@
+// L4 — tiering scheduler: two lanes bound to backends (blk-mq HCTX split).
+// Blood port of Vulkan-VM include/vulkan_vm/storage/scheduler.hpp +
+// src/offload/storage/scheduler.cpp. Composes the L1 ShardCache (cache.blood)
+// and the L2 RequestQueue (queue.blood).
+//
+//   Weight lane  — bulk sequential shard streams (MoE experts), predictor-
+//                  prefetched.
+//   KV lane      — fine-grained spill/fill (attention cache), SSD as third
+//                  tier below the pool's offloadToHost (DMA tier).
+//
+// Placement is FlexGen-style: hot shards resident in VRAM (L1 cache core),
+// warm in the host shadow (offload tier), cold on SSD (pack format).
+//
+// Port deviations (documented):
+//   - The C++ per-lane `StreamBackend*` pointers become the single
+//     `StreamBackend` service (queue.blood): the lane separation remains via
+//     two independent queues; per-lane backend BINDING arrives with the FFI
+//     backend PR.
+//   - The pluggable `Predictor` seam is reduced to the C++ DEFAULT
+//     (SequentialPredictor) as a pure function; the router-logits predictor
+//     needs model state and lands with the runtime PR.
+//   - spill_kv returns the queue's Enqueue verdict instead of the global
+//     vvm::Result (no string errors in the core).
+//   - tier map is a linear Vec at test scale.
+//   - Hardening/behavior fixes over the C++ original: both lanes submit
+//     through submit_backend() so IO actually reaches StreamBackend; prefetch
+//     and KV requests carry a caller id for completion correlation; only
+//     reads reported Done become Valid/Hot (failed reads release their line);
+//     prefetched lines are marked Valid unpinned - the single pin is taken
+//     when a layer actually uses the line; KV placement updates only on
+//     completed writes/reads; file offsets derive from key * shard stride;
+//     both queues are polled so KV work does not wedge at the cap.
+//     cache.blood here carries the #412 evict/clock/InFlight-victim fixes and
+//     queue.blood carries the #336 id/record/ceiling fixes.
+
+namespace vulkanvm
+
+@derive(Copy, Eq, Show)
+pub enum Lane { Weights, KV }
+
+/// SSD / host shadow / VRAM.
+@derive(Copy, Eq, Show)
+pub enum Tier { Cold, Warm, Hot }
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub tier: Tier
+    pub key: u64
+}
+
+/// Scheduler configuration (mirrors C++ SchedulerConfig).
+@derive(Copy, Show)
+pub struct SchedulerConfig {
+    pub layers: u64
+    pub experts_per_layer: u64
+    pub top_k: u64             // active experts per token
+    pub max_hot_shards: u64    // VRAM residency cap (L1 cache capacity)
+    pub prefetch_depth: u64    // shards to prefetch per layer
+    pub kv_block_bytes: u64    // KV block IO size (queue rejects zero)
+    pub policy: EvictionKind
+}
+
+pub fn sched_config_default() -> SchedulerConfig {
+    SchedulerConfig {
+        layers: 32,
+        experts_per_layer: 8,
+        top_k: 2,
+        max_hot_shards: 16,
+        prefetch_depth: 4,
+        kv_block_bytes: 1 << 20,
+        policy: EvictionKind.Clock,
+    }
+}
+
+/// Sequential layer predictor (the C++ default): prefetch layer+1's top-k
+/// expert set. key = layer * experts_per_layer + expert.
+pub fn seq_next_prefetch(cfg: SchedulerConfig, layer_done: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let next = layer_done + 1
+    if next >= cfg.layers { return out }
+    let e: u64 = 0
+    while e < cfg.top_k && e < cfg.experts_per_layer {
+        out.push(next * cfg.experts_per_layer + e)
+        e += 1
+    }
+    out
+}
+
+/// Nominal expert shard bytes (CacheConfig shard_log2 = 20 -> 1 MiB). Also
+/// the pack file-space stride between consecutive shard keys.
+pub const WEIGHT_SHARD_BYTES: u64 = 1024 * 1024
+
+/// File offset of a key's blob in the pack: keys are laid out at `stride`.
+pub fn shard_file_offset(key: u64, stride: u64) -> u64 { key * stride }
+
+/// Remove element `idx` preserving order (Copy elements).
+fn sched_remove_at<T: Copy>(mut xs: Vec<T>, idx: u64) {
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i != idx { out.push(xs[i].clone()) }
+        i += 1
+    }
+    xs = out
+}
+
+/// Schedule outcome, mirroring C++ ScheduleResult.
+@derive(Eq, Show)
+pub struct ScheduleResult {
+    pub ready: Vec<u64>      // resident in VRAM (Hit)
+    pub in_flight: Vec<u64>  // prefetch submitted this call
+    pub missing: Vec<u64>    // neither resident nor prefetchable
+}
+
+/// Scheduler counters, mirroring C++ Stats.
+@derive(Copy, Eq, Show)
+pub struct SchedStats {
+    pub hot_hits: u64
+    pub prefetches: u64
+    pub kv_spills: u64
+    pub kv_fills: u64
+    pub rebalances: u64
+}
+
+pub struct TieringScheduler {
+    priv cfg: SchedulerConfig
+    priv hot: ShardCache
+    priv weight_queue: Queue
+    priv kv_queue: Queue
+    /// key -> where it lives (linear at test scale).
+    priv tier: Vec<(u64, Tier)>
+    priv clock: u64 // rebalance scan hand
+    priv stats: SchedStats
+    /// Monotonic caller-supplied request id (both lanes use caller ids so
+    /// completion can be correlated back to its cache line / tier update).
+    priv next_req_id: u64
+    /// Weight prefetches in flight: (request id, key).
+    priv weight_pending: Vec<(u64, u64)>
+    /// KV requests not yet settled: (request id, key, is_read).
+    priv kv_pending: Vec<(u64, u64, bool)>
+}
+
+pub fn TieringScheduler.new(cfg: SchedulerConfig) -> TieringScheduler {
+    TieringScheduler {
+        cfg,
+        hot: ShardCache.new(CacheConfig { capacity: cfg.max_hot_shards, shard_log2: 20, policy: cfg.policy }),
+        weight_queue: Queue.new(config_default()),
+        kv_queue: Queue.new(config_default()),
+        tier: Vec.new(),
+        clock: 0,
+        stats: SchedStats { hot_hits: 0, prefetches: 0, kv_spills: 0, kv_fills: 0, rebalances: 0 },
+        next_req_id: 1,
+        weight_pending: Vec.new(),
+        kv_pending: Vec.new(),
+    }
+}
+
+fn TieringScheduler.alloc_id(mut c: TieringScheduler) -> u64 {
+    let id = c.next_req_id
+    c.next_req_id += 1
+    id
+}
+
+fn tier_set(mut c: TieringScheduler, key: u64, t: Tier) {
+    let i: u64 = 0
+    while i < c.tier.len() {
+        if c.tier[i].0 == key {
+            c.tier[i].1 = t
+            return
+        }
+        i += 1
+    }
+    c.tier.push((key, t))
+}
+
+fn tier_get(c: TieringScheduler, key: u64) -> Tier {
+    let i: u64 = 0
+    while i < c.tier.len() {
+        if c.tier[i].0 == key { return c.tier[i].1 }
+        i += 1
+    }
+    Tier.Cold
+}
+
+/// Where a shard lives right now (unknown keys are Cold).
+pub fn TieringScheduler.placement(c: TieringScheduler, key: u64) -> Placement {
+    Placement { tier: tier_get(c, key), key }
+}
+
+/// Reap weight-lane completions from the queue and apply them to the cache:
+/// only requests actually reported Done become Valid (unpinned - the pin is
+/// taken only when a layer actually uses the line); Failed reads release
+/// their reserved line and stay Cold; still Pending/InFlight requests keep
+/// their reservation.
+fn reap_weight(mut c: TieringScheduler) needs { StreamBackend } {
+    let done = c.weight_queue.poll()
+    let i: u64 = 0
+    while i < done.len() {
+        let rid = done[i]
+        let j: u64 = 0
+        while j < c.weight_pending.len() {
+            if c.weight_pending[j].0 == rid {
+                let key = c.weight_pending[j].1
+                match c.hot.complete_by_key(key) {
+                    .Some(_) => tier_set(mut c, key, Tier.Hot),
+                    .None => ()
+                }
+                sched_remove_at(mut c.weight_pending, j)
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Failures are settled by Queue.poll but not listed there; read the
+    // final state for entries still tracked (recent ring keeps it readable).
+    let j: u64 = 0
+    while j < c.weight_pending.len() {
+        let rid = c.weight_pending[j].0
+        let key = c.weight_pending[j].1
+        let st = c.weight_queue.state(rid)
+        if st == RequestState.Failed {
+            match c.hot.find_slot(key) {
+                .Some(s) => {
+                    if c.hot.state(s) == LineState.InFlight {
+                        let dropped = c.hot.evict(s)
+                        let _ = dropped
+                    }
+                }
+                .None => ()
+            }
+            tier_set(mut c, key, Tier.Cold)
+            sched_remove_at(mut c.weight_pending, j)
+        } else if st == RequestState.Done {
+            // Done but not in this poll's list (defensive): settle it too.
+            match c.hot.complete_by_key(key) {
+                .Some(_) => tier_set(mut c, key, Tier.Hot),
+                .None => ()
+            }
+            sched_remove_at(mut c.weight_pending, j)
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// Poll the KV lane and apply completions to the tier map: a finished write
+/// moves the block to Warm, a finished read to Hot. Failed or still-running
+/// requests leave placement untouched. Runs only when the lane has pending
+/// work so an idle scheduler does not touch the shared backend.
+fn poll_kv(mut c: TieringScheduler) needs { StreamBackend } {
+    if c.kv_pending.len() == 0 { return }
+    let done = c.kv_queue.poll()
+    let i: u64 = 0
+    while i < done.len() {
+        let rid = done[i]
+        let j: u64 = 0
+        while j < c.kv_pending.len() {
+            if c.kv_pending[j].0 == rid {
+                let key = c.kv_pending[j].1
+                let is_read = c.kv_pending[j].2
+                if is_read { tier_set(mut c, key, Tier.Hot) } else { tier_set(mut c, key, Tier.Warm) }
+                sched_remove_at(mut c.kv_pending, j)
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < c.kv_pending.len() {
+        let rid = c.kv_pending[j].0
+        let key = c.kv_pending[j].1
+        let is_read = c.kv_pending[j].2
+        let st = c.kv_queue.state(rid)
+        if st == RequestState.Failed {
+            sched_remove_at(mut c.kv_pending, j)
+        } else if st == RequestState.Done {
+            if is_read { tier_set(mut c, key, Tier.Hot) } else { tier_set(mut c, key, Tier.Warm) }
+            sched_remove_at(mut c.kv_pending, j)
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// Schedule the next layer: resident keys are ready (pinned for the shader
+/// run), predictor-adjacent keys prefetch through the weight lane, and only
+/// weight-lane completions reported Done mark their lines Valid (unpinned;
+/// using the line in a later layer takes the single use pin).
+pub fn TieringScheduler.schedule_layer(mut c: TieringScheduler, layer: u64, active_keys: Vec<u64>) -> ScheduleResult needs { StreamBackend } {
+    let ready: Vec<u64> = Vec.new()
+    let in_flight: Vec<u64> = Vec.new()
+    let missing: Vec<u64> = Vec.new()
+
+    // 1) Resident check. DESIGN FIX over C++: the original computed
+    // slot = key % maxHotShards while ShardCache.probe allocates FIRST-FREE
+    // slots - any key beyond the first sequential fill was never found
+    // resident again. Residency resolves through the cache's own table here.
+    let i: u64 = 0
+    while i < active_keys.len() {
+        let key = active_keys[i]
+        match c.hot.find_slot(key) {
+            .Some(s) => {
+                if c.hot.state(s) == LineState.Valid {
+                    c.hot.pin(s) // hold while the shader runs (R5: no evict under use)
+                    ready.push(key)
+                    tier_set(mut c, key, Tier.Hot)
+                    c.stats.hot_hits += 1
+                } else {
+                    in_flight.push(key) // InFlight: coalesce with the fetch
+                }
+            }
+            .None => missing.push(key)
+        }
+        i += 1
+    }
+
+    // 2) Prefetch: predictor-adjacent keys (weight lane), skipping residents.
+    let prefetch = seq_next_prefetch(c.cfg, layer)
+    i = 0
+    while i < prefetch.len() {
+        let key = prefetch[i]
+        let is_ready = false
+        let j: u64 = 0
+        while j < ready.len() {
+            if ready[j] == key { is_ready = true }
+            j += 1
+        }
+        if !is_ready {
+            {
+                let p = c.hot.probe(key)
+                if p.kind == Lookup.Miss {
+                    // Weight-lane IO: bulk read into the slot's staging. The
+                    // pack offset is derived from the key (key * shard size),
+                    // so each expert reads its own bytes.
+                    let rid = c.alloc_id()
+                    let req = IORequest {
+                        id: rid,
+                        shard_key: key,
+                        file_offset: shard_file_offset(key, WEIGHT_SHARD_BYTES),
+                        // HARDENING over C++: the original left size = 0, which
+                        // RequestQueue.enqueue rejects (Invalid) - the prefetch
+                        // path was dead code. Weight-lane IOs carry the nominal
+                        // shard line (CacheConfig shard_log2 = 20 -> 1 MiB).
+                        size: WEIGHT_SHARD_BYTES,
+                        dst_slot: p.slot,
+                        is_read: true,
+                        priority: 1,
+                    }
+                    if c.weight_queue.enqueue(req) == Enqueue.Ok {
+                        c.weight_pending.push((rid, key))
+                        in_flight.push(key)
+                        c.stats.prefetches += 1
+                    } else {
+                        let dropped = c.hot.evict(p.slot) // give the slot back
+                        let _ = dropped
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Actually drive the weight lane (submit_backend calls StreamBackend;
+    // submit() alone only flips queue state). Also retries earlier pending
+    // requests when the in-flight window had no room.
+    let _accepted = c.weight_queue.submit_backend()
+
+    // 3) Reap weight-lane completions only for requests that finished, and
+    // keep polling the KV lane so its completions update placement and free
+    // queue slots.
+    reap_weight(mut c)
+    poll_kv(mut c)
+
+    ScheduleResult { ready, in_flight, missing }
+}
+
+/// Spill a KV block to the warm tier (host shadow) or cold tier (SSD pack).
+/// The KV lane is the only writer. Placement becomes Warm only once the
+/// backend reports the write complete.
+pub fn TieringScheduler.spill_kv(mut c: TieringScheduler, key: u64, priority: u64) -> Enqueue needs { StreamBackend } {
+    let rid = c.alloc_id()
+    let req = IORequest {
+        id: rid,
+        shard_key: key,
+        file_offset: shard_file_offset(key, c.cfg.kv_block_bytes),
+        size: c.cfg.kv_block_bytes,
+        dst_slot: 0,
+        is_read: false,
+        priority,
+    }
+    let r = c.kv_queue.enqueue(req)
+    if r != Enqueue.Ok { return r }
+    c.kv_pending.push((rid, key, false))
+    let _accepted = c.kv_queue.submit_backend()
+    c.stats.kv_spills += 1
+    poll_kv(mut c)
+    Enqueue.Ok
+}
+
+/// Bring a KV block hot (the caller blocks on the queue). Placement becomes
+/// Hot once the backend reports the read complete.
+pub fn TieringScheduler.ensure_hot(mut c: TieringScheduler, key: u64, priority: u64) -> Enqueue needs { StreamBackend } {
+    let rid = c.alloc_id()
+    let req = IORequest {
+        id: rid,
+        shard_key: key,
+        file_offset: shard_file_offset(key, c.cfg.kv_block_bytes),
+        size: c.cfg.kv_block_bytes,
+        dst_slot: 0,
+        is_read: true,
+        priority,
+    }
+    let r = c.kv_queue.enqueue(req)
+    if r == Enqueue.Ok {
+        c.kv_pending.push((rid, key, true))
+        let _accepted = c.kv_queue.submit_backend()
+        c.stats.kv_fills += 1
+        poll_kv(mut c)
+    }
+    r
+}
+
+/// On VRAM pressure: demote cold-est hot shards (clock-hand scan) one tier
+/// down. Returns the evicted keys (they now live warm or cold).
+pub fn TieringScheduler.rebalance(mut c: TieringScheduler, count: u64) -> Vec<u64> {
+    let evicted: Vec<u64> = Vec.new()
+    let cap = c.cfg.max_hot_shards
+    let i: u64 = 0
+    while i < cap && evicted.len() < count {
+        let slot = c.clock % cap
+        c.clock += 1
+        if c.hot.refcount(slot) != 0 { i += 1; continue } // pinned: in use (R5)
+        if c.hot.state(slot) != LineState.Valid { i += 1; continue }
+        let key = c.hot.key_at(slot)
+        let e = c.hot.evict(slot)
+        match e {
+            .Some(_) => {
+                // Demote one tier: hot -> warm (host shadow); cold stays cold.
+                tier_set(mut c, key, Tier.Warm)
+                evicted.push(key)
+                c.stats.rebalances += 1
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    evicted
+}
+
+pub fn TieringScheduler.stats(c: TieringScheduler) -> SchedStats { c.stats }
+
+/// L1 cache core exposure (residency state machine, pin/unpin) — forwarded
+/// to the scheduler's own cache (the C++ returns a mutable reference; the
+/// port forwards the operations callers actually need).
+pub fn TieringScheduler.cache_pin(mut c: TieringScheduler, slot: u64) { c.hot.pin(slot) }
+pub fn TieringScheduler.cache_unpin(mut c: TieringScheduler, slot: u64) { c.hot.unpin(slot) }
+pub fn TieringScheduler.cache_state(c: TieringScheduler, slot: u64) -> LineState { c.hot.state(slot) }
+pub fn TieringScheduler.cache_key_at(c: TieringScheduler, slot: u64) -> u64 { c.hot.key_at(slot) }
+pub fn TieringScheduler.cache_refcount(c: TieringScheduler, slot: u64) -> u64 { c.hot.refcount(slot) }
