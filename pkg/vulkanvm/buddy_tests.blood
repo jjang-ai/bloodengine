@@ -1,0 +1,267 @@
+// Ported from Vulkan-VM tests/buddy_test.cpp (deterministic sections).
+// 1 MB block / 256 KB min, matching the C++ suite's kBlock / kMin.
+
+namespace vulkanvm
+
+const KB: u64 = 1024
+const MB: u64 = 1024 * 1024
+const BLOCK: u64 = MB
+const MIN: u64 = 256 * KB
+
+fn mk() -> Result<Allocator, AllocFail> { Allocator.new(BLOCK, MIN) }
+
+@overflow(wrap)
+fn lcg(seed: u64) -> u64 { seed * 1103515245 + 12345 }
+
+// --- 1. Power-of-two rounding: 400 KB rounds up to 512 KB at offset 0.
+test "400kb request rounds to 512kb at offset 0" {
+    let a = mk()?
+    let off = a.allocate(400 * KB)?
+    assert off == 0
+    assert a.largest_free() == 512 * KB
+    assert a.check_invariants()
+}
+
+// --- 2. Deterministic buddy placement: 512 KB then 768 KB, then full.
+// (C++ sections share one allocator; the 400 KB anchor at 0 comes first.)
+test "placement fills 0 512k 768k then reports full" {
+    let a = mk()?
+    let anchor = a.allocate(400 * KB)?
+    assert anchor == 0
+    assert a.allocate(256 * KB)? == 512 * KB
+    assert a.allocate(256 * KB)? == 768 * KB
+    assert a.allocate(256 * KB) is .Err(AllocFail.Full)
+    assert a.largest_free() == 0
+    assert a.check_invariants()
+    a.deallocate(anchor, 512 * KB)
+}
+
+// --- 3-7. Free / double-free / coalesce back to the full block.
+test "double free tolerated and coalescing recovers the block" {
+    let a = mk()?
+    let a0 = a.allocate(400 * KB)?
+    let b = a.allocate(256 * KB)?
+    let c = a.allocate(256 * KB)?
+    assert a.allocate(256 * KB) is .Err(AllocFail.Full)
+    a.deallocate(b, 256 * KB)
+    assert a.largest_free() == 256 * KB
+    a.deallocate(b, 256 * KB)  // double free: no-op
+    assert a.largest_free() == 256 * KB
+    a.deallocate(c, 256 * KB)
+    assert a.largest_free() == 512 * KB
+    a.deallocate(a0, 512 * KB)
+    assert a.largest_free() == BLOCK
+    assert a.fragmentation() == 0.0
+    assert a.check_invariants()
+}
+
+// --- 8. Fragmentation ratio in a fragmented state.
+test "fragmentation ratio positive with a busy middle chunk" {
+    let a = mk()?
+    let f1 = a.allocate(256 * KB)?
+    let f2 = a.allocate(256 * KB)?
+    let f3 = a.allocate(256 * KB)?
+    let _ = f2
+    let _ = f3
+    a.deallocate(f1, 256 * KB)
+    assert a.largest_free() != 0
+    assert a.fragmentation() > 0.0
+    assert a.largest_free() <= 256 * KB
+    assert a.check_invariants()
+}
+
+// --- 10. Invariant checker across a full alloc/free cycle.
+test "invariants hold through alloc and free cycles" {
+    let a = mk()?
+    assert a.check_invariants()
+    let x = a.allocate(256 * KB)?
+    assert a.check_invariants()
+    let y = a.allocate(256 * KB)?
+    assert a.check_invariants()
+    a.deallocate(x, 256 * KB)
+    assert a.check_invariants()
+    a.deallocate(y, 256 * KB)
+    assert a.check_invariants()
+    assert a.largest_free() == BLOCK
+}
+
+// --- 11. Random alloc/free stress with invariant checks every 50 iters.
+test "1000-iteration random stress keeps invariants" {
+    let a = mk()?
+    let live: Vec<(u64, u64)> = Vec.new()
+    let seed: u64 = 12345
+    let iter: u64 = 0
+    while iter < 1000 {
+        seed = lcg(seed)
+        if live.len() > 0 && seed % 3 == 0 {
+            let idx = (seed >> 3) % live.len()
+            let (off, sz) = live[idx]
+            a.deallocate(off, sz)
+            live.remove(idx) ?? (0, 0)
+        } else {
+            let sz = 256 * KB * (1 + ((seed >> 5) % 4))
+            match a.allocate(sz) {
+                .Ok(off) => live.push((off, sz))
+                .Err(_) => ()
+            }
+        }
+        if iter % 50 == 0 { assert a.check_invariants() }
+        iter += 1
+    }
+    let i: u64 = 0
+    while i < live.len() {
+        let (off, sz) = live[i]
+        a.deallocate(off, sz)
+        i += 1
+    }
+    assert a.largest_free() == BLOCK
+    assert a.check_invariants()
+}
+
+// --- 12. Exact-fit grants: 5 MB consumes 5 MB, tail reusable, full recovery.
+test "exact fit grant of 5mb keeps the high half free" {
+    let a = Allocator.new(16 * MB, MB)?
+    let big = a.allocate(5 * MB)?
+    assert big == 0
+    assert a.largest_free() == 8 * MB
+    assert a.check_invariants()
+    let tail = a.allocate(2 * MB)?
+    assert tail == 6 * MB
+    assert a.largest_free() == 8 * MB
+    a.deallocate(tail, 2 * MB)
+    assert a.largest_free() == 8 * MB
+    a.deallocate(big, 5 * MB)
+    assert a.largest_free() == 16 * MB
+    assert a.fragmentation() == 0.0
+    assert a.check_invariants()
+}
+
+// --- 13. Waste bound: a 3 MB request must not eat the next power of two.
+test "3mb request leaves the untouched half as largest free" {
+    let a = Allocator.new(16 * MB, MB)?
+    let r = a.allocate(3 * MB)?
+    assert a.check_invariants()
+    assert a.largest_free() == 8 * MB
+    a.deallocate(r, 3 * MB)
+    assert a.largest_free() == 16 * MB
+    assert a.check_invariants()
+}
+
+// --- 14. ggml-style churn: large buffers, mixed free order, full recovery.
+test "ggml style churn recovers with deterministic reload layout" {
+    let a = Allocator.new(16 * MB, MB)?
+    let w1 = a.allocate(6 * MB)?
+    let w2 = a.allocate(6 * MB)?
+    let kv = a.allocate(2 * MB)?
+    assert a.check_invariants()
+    let small = a.allocate(1 * MB)?
+    let last = a.allocate(1 * MB)?
+    assert a.allocate(1 * MB) is .Err(AllocFail.Full)
+    a.deallocate(kv, 2 * MB)
+    assert a.check_invariants()
+    a.deallocate(w1, 6 * MB)
+    assert a.check_invariants()
+    a.deallocate(small, 1 * MB)
+    assert a.check_invariants()
+    a.deallocate(last, 1 * MB)
+    assert a.largest_free() < 16 * MB  // w2 still held
+    a.deallocate(w2, 6 * MB)
+    assert a.largest_free() == 16 * MB
+    assert a.fragmentation() == 0.0
+    let n1 = a.allocate(6 * MB)?
+    assert n1 == 0  // deterministic layout reproduction
+    a.deallocate(n1, 6 * MB)
+    assert a.check_invariants()
+}
+
+// --- 15. Exact-fit stress: random non-power-of-2 sizes, full accounting.
+test "2000-iteration exact-fit stress drains to full block" {
+    let a = Allocator.new(16 * MB, MB)?
+    let live: Vec<(u64, u64)> = Vec.new()
+    let seed: u64 = 12345
+    let iter: u64 = 0
+    while iter < 2000 {
+        seed = lcg(seed)
+        if live.len() > 0 && seed % 3 == 0 {
+            let idx = (seed >> 3) % live.len()
+            let (off, sz) = live[idx]
+            a.deallocate(off, sz)
+            live.remove(idx) ?? (0, 0)
+        } else {
+            let sz = MB * (1 + ((seed >> 5) % 6))
+            match a.allocate(sz) {
+                .Ok(off) => live.push((off, sz))
+                .Err(_) => ()
+            }
+        }
+        if iter % 40 == 0 { assert a.check_invariants() }
+        iter += 1
+    }
+    let i: u64 = 0
+    while i < live.len() {
+        let (off, sz) = live[i]
+        a.deallocate(off, sz)
+        i += 1
+    }
+    assert a.largest_free() == 16 * MB
+    assert a.internal_waste() == 0
+    assert a.check_invariants()
+}
+
+// --- 16. Aligned allocation: buffer bases at page-aligned offsets.
+test "aligned grants land on 4mb boundaries and coalesce fully" {
+    let a = Allocator.new(16 * MB, MB)?
+    let g1 = a.allocate_aligned(3 * MB, 4 * MB)?
+    assert g1 % (4 * MB) == 0
+    assert g1 == 0
+    assert a.check_invariants()
+    let g2 = a.allocate_aligned(1 * MB, 4 * MB)?
+    assert g2 % (4 * MB) == 0
+    assert g2 >= 4 * MB
+    assert a.check_invariants()
+    a.deallocate(g1, 3 * MB)
+    a.deallocate(g2, 1 * MB)
+    assert a.largest_free() == 16 * MB
+    assert a.fragmentation() == 0.0
+    assert a.check_invariants()
+    let big = a.allocate(12 * MB)?
+    match a.allocate_aligned(3 * MB, 4 * MB) {
+        .Ok(off) => assert off % (4 * MB) == 0
+        .Err(_) => ()
+    }
+    assert a.check_invariants()
+    a.deallocate(big, 12 * MB)
+}
+
+// --- 17. Fail reasons: Fragmented / Full / TooLarge / InvalidSize.
+test "fail reasons distinguish fragmented full and too large" {
+    let a = mk()?
+    let g1 = a.allocate(256 * KB)?
+    let g2 = a.allocate(256 * KB)?
+    let g3 = a.allocate(256 * KB)?
+    let _ = g1
+    let _ = g3
+    a.deallocate(g2, 256 * KB)
+    assert a.allocate(300 * KB) is .Err(AllocFail.Fragmented)
+    assert a.check_invariants()
+    let g4 = a.allocate(256 * KB)?
+    let g5 = a.allocate(256 * KB)?
+    let _ = g4
+    let _ = g5
+    assert a.allocate(256 * KB) is .Err(AllocFail.Full)
+    assert a.allocate(2 * BLOCK) is .Err(AllocFail.TooLarge)
+    assert a.allocate(0) is .Err(AllocFail.InvalidSize)
+    assert a.check_invariants()
+}
+
+// --- 18. Bad construction and size-mismatch free.
+test "bad construction fails and mismatched free frees recorded grant" {
+    assert Allocator.new(1000, 256) is .Err(AllocFail.InvalidSize)
+    assert Allocator.new(0, 256) is .Err(AllocFail.InvalidSize)
+    let a = mk()?
+    assert a.allocate_aligned(0, 512 * KB) is .Err(AllocFail.InvalidSize)
+    let m = a.allocate(256 * KB)?
+    a.deallocate(m, 128 * KB)  // wrong size: frees the recorded grant
+    assert a.largest_free() == BLOCK
+    assert a.check_invariants()
+}
