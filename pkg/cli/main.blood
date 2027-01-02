@@ -2217,6 +2217,72 @@ priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// The GPU a missing engine library would have to be built for.
+@derive(Copy, Eq, Show)
+priv enum EngineGpu { Metal, Spark, DesktopCard, OtherCuda, NoGpu }
+
+/// What is wrong with a `--model` path and what to do about it, found before the native engine reads it:
+/// the engine trusts a GGUF header's sizes, and starts on a folder that has no weights.
+priv fn model_path_problem(model: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(model) ?? false) {
+        return .Some("there is no model at '${model}'. BloodEngine doesn't download models: pass --model with the path of a .gguf file or a model folder on this machine.")
+    }
+    // The engines go by this exact ending, so `.GGUF` counts as a folder there too.
+    if model.ends_with(".gguf") {
+        let header: Option<bloodengine.formats.GgufHeader> = try bloodengine.formats.read_gguf_header(model)
+        if header is .Some(_) {
+            return .None
+        }
+        return .Some("'${model}' isn't a complete GGUF v2 or v3 file, or it can't be read. It may be a download that stopped early or a web page saved under that name. Download it again, then check it with: bloodengine inspect '${model}'")
+    }
+    let entries = std.sys.Fs.list(model) catch {
+        std.sys.IoError { .. } => {
+            return .Some("'${model}' isn't a folder that can be read, and its name doesn't end in .gguf. Pass --model with a .gguf file or a model folder.")
+        }
+    }
+    let has_config = false
+    let has_weights = false
+    let gguf = ""
+    for ent in entries {
+        if ent.name == "config.json" || ent.name == "params.json" {
+            has_config = true
+        } else if ent.name.ends_with(".safetensors") {
+            has_weights = true
+        } else if ent.name.ends_with(".gguf") && (gguf.is_empty() || ent.name < gguf) {
+            gguf = ent.name.clone()
+        }
+    }
+    if has_config && has_weights {
+        return .None
+    }
+    if !gguf.is_empty() {
+        return .Some("'${model}' is a folder with a GGUF file in it. Name the file itself: --model '${std.path.join(model, gguf)}'")
+    }
+    let missing = if has_config { "weights (.safetensors files)" } else if has_weights { "config.json" } else { "config.json and no .safetensors files" }
+    .Some("the folder '${model}' has no ${missing}. Download the whole model folder again, or pass --model with the folder that holds them.")
+}
+
+/// Why the engine library didn't load, and the command that builds it for this machine's GPU.
+priv fn missing_engine_problem(engine_lib: str, gpu: EngineGpu) -> str {
+    if !engine_lib.is_empty() {
+        return "the engine library '${engine_lib}' can't be loaded. Check the path in --engine-lib (or BLOODENGINE_ENGINE_LIB) and that the file was built for this system, or leave it out to use the default one."
+    }
+    let cmake = "Build it in the BloodEngine folder:\n  cmake -S native/cuda -B native/cuda/build"
+    let cuda_lib = "the engine library libbloodengine_cuda_spark.so wasn't found."
+    match gpu {
+        .Metal => "the engine library libbloodengine_metal.dylib wasn't found. Build it in the BloodEngine folder:\n  mkdir -p native/metal/build && clang++ -std=c++17 -O3 -fobjc-arc -DBLOODENGINE_METAL_LIB -dynamiclib -framework Metal -framework Foundation -framework Accelerate native/metal/metal_engine.mm -o native/metal/build/libbloodengine_metal.dylib",
+        .Spark => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF && cmake --build native/cuda/build -j",
+        .DesktopCard => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a && cmake --build native/cuda/build -j",
+        .OtherCuda => "${cuda_lib} Build it for this card as described in docs/CUDA-BLACKWELL.md.",
+        .NoGpu => "no engine library was found, and no supported GPU either. See \"Find your machine\" in docs/ROADMAP.md for what runs on this one, and check the GPU driver with: bloodengine discover",
+    }
+}
+
+/// Said right before the address of a server that has no engine behind it.
+priv fn chat_off_notice(problem: str) -> str {
+    "Chat is off: ${problem}\nThe server still starts, but it can't answer chats until this is fixed and you restart it."
+}
+
 /// Auto-discover a native media runner binary:
 /// 1) explicit path if non-empty and exists on disk,
 /// 2) candidate binary names across `./build`, `./native/metal/build`, `./native/cuda/build`, `/usr/local/bin`,
@@ -3182,10 +3248,16 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         _ => false,
     }
     let has_real_model = !cfg.model.is_empty() && cfg.model != "bloodengine-default"
-    if want_live_engine && has_real_model && !state.has_tokenizer() {
-        write_line("Warning: no tokenizer could be read in ${cfg.model}. Answers to text will be meaningless, only requests with token ids work.")?
+    let problem = ""
+    if want_live_engine && !has_real_model {
+        problem = "no model was named. Pass --model with the path of a .gguf file or a model folder."
+    } else if want_live_engine {
+        problem = model_path_problem(cfg.model) ?? ""
     }
-    if want_live_engine && has_real_model {
+    if want_live_engine && problem.is_empty() {
+        if !state.has_tokenizer() {
+            write_line("Warning: no tokenizer could be read in ${cfg.model}. Answers to text will be meaningless, only requests with token ids work.")?
+        }
         if bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib) {
             let rt_cfg = build_metal_runtime_config(cfg)
             let paths = build_metal_v2_paths(cfg)
@@ -3227,26 +3299,28 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                     .Ok(_) => { return 0u8 },
                     .Err(io_err) => { fail io_err },
                 }
-            } else if has_real_model {
-                let label = bloodengine.metal.loaded_engine_v2_label()
-                write_line("Warning: loaded ${label} engine library but failed to initialize model '${cfg.model}' — falling back to control-plane mode")?
             }
-        } else if has_real_model {
-            let explicit_gpu_backend = match cfg.backend {
-                "spark" | "cuda" | "blackwell" | "metal" => true,
-                _ => false,
+            let label = bloodengine.metal.loaded_engine_v2_label()
+            problem = "the ${label} engine couldn't start '${cfg.model}'. Its own message above says why. If memory ran out, try: --max-batch 1 --max-context 4096"
+        } else {
+            let gpu: EngineGpu = if m.available {
+                .Metal
+            } else if s.available {
+                .Spark
+            } else if bw.is_empty() {
+                .NoGpu
+            } else if bw[0].arch.contains("120") {
+                .DesktopCard
+            } else {
+                .OtherCuda
             }
-            if explicit_gpu_backend || !cfg.metal_dylib.is_empty() {
-                let hint = match cfg.backend {
-                    "metal" => "libbloodengine_metal.dylib (build native/metal or pass --engine-lib / BLOODENGINE_ENGINE_LIB)",
-                    "blackwell" => "libbloodengine_cuda_spark.so, the engine for every CUDA card (build native/cuda with BE_BUILD_SPARK=ON, or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
-                    _ => "libbloodengine_cuda_spark.so (build native/cuda or pass --engine-lib / BLOODENGINE_SPARK_LIB)",
-                }
-                write_line("Warning: --backend ${cfg.backend} requested for '${cfg.model}' but could not load ${hint}")?
-            }
+            problem = missing_engine_problem(cfg.metal_dylib, gpu)
         }
     }
 
+    if !problem.is_empty() {
+        write_line(chat_off_notice(problem))?
+    }
     write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${cfg.host}:${port} (model=${cfg.model} ${media_banner})")?
     let _ = bloodengine.serve.run_http_server_loop_full(
         mut state,

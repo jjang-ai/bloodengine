@@ -15,7 +15,7 @@ What is left to build, most important first. Checked against `main` at `7d53967`
 4. Testing counts as much as code. A report with hardware, model, exact command and full output is a finished job.
 5. Keep this file true: a pull request that finishes a line also moves it to [Done](#done).
 
-**First jobs, no GPU code:** `A1` `A2` `A4` `A6` `T1` `T2` `T9` `V9` `D1` `D3`
+**First jobs, no GPU code:** `A1` `A2` `A4` `T1` `T2` `T9` `V9` `D1` `D3`
 
 ---
 
@@ -38,7 +38,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 | AMD RX 6000, 7000, 9000, Radeon 600M to 800M graphics | No | The same: `V3` on Linux, `V9` | `V4` to `V7` `X10` |
 | Intel Arc, cards or built-in | No | The same: `V3` on Linux, `V9` | `V5` |
 | GTX 10, RX 400 / 500, RX 640, older Intel graphics | No, and not promised | The driver file in `V9` helps to decide where support starts | |
-| PC or server without a graphics card | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` `A6` | `X2` |
+| PC or server without a graphics card | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` | `X2` |
 | Raspberry Pi, 64-bit system | No | `T9`; nobody has reported a build on one yet | `X2` |
 
 **Which system?**
@@ -151,7 +151,7 @@ blood check && blood lint && blood test --show-output   # the full check, a minu
 ./bloodengine inspect /path/to/model.gguf               # job T9: also takes .safetensors and config.json
 ```
 
-`inspect` only reads the file, so it works with models that are far too big for the machine. Report every file it refuses or describes wrongly. If you write code: `T1` `T4` `A6` `D2`.
+`inspect` only reads the file, so it works with models that are far too big for the machine. Report every file it refuses or describes wrongly. If you write code: `T1` `T4` `D2`.
 
 ### Check the server
 
@@ -189,7 +189,6 @@ What you expected, if it went wrong:
 | A3 | **Chat server on single Blackwell cards** (RTX 50, RTX PRO). The full model runner is in the Spark library; `serve` now finds and starts it there, tried on an RTX 5090. Reports from other cards are missing. | bw | part | `serve` answers a chat on an RTX 5090 and an RTX PRO 6000 |
 | A4 | **App reports.** Try the server with Open WebUI, Claude Code, Cline, Continue, llauncher, the OpenAI and Anthropic SDKs: chat, streaming, tools, pictures, cancel. | any GPU | open | One report per app: what works, what breaks, settings used |
 | A5 | **Ready-made downloads:** the CLI and GPU libraries as release files for macOS arm64, Linux arm64 and Linux x86-64, with checksums. | mac, spark, bw | open | Install needs no compiler |
-| A6 | **Clear start-up errors.** When the GPU library or the model can't be loaded, `serve` falls back to a server without an engine. Say what is missing and the command that fixes it. | any | open | Each failure names its cause and next step, with tests |
 
 ## Priority 2: Vulkan, the fourth engine
 
@@ -289,5 +288,6 @@ Good places to make a mark. Open an issue with a short plan first.
 - [x] Drafters with exact greedy output: DFlash2, DFly2, DSpark, MTP and copying from the text
 - [x] Saved prompts in RAM and on SSD; expert layers streamed from SSD
 - [x] Pictures, video, speech in and out, embeddings and reranking
+- [x] Clear start-up errors: `serve` names what is missing and the next step when the engine library or the model can't be loaded
 
 Measured figures are in the [README](../README.md#live-benchmarks) and [`CAMPAIGN-MATRIX.md`](CAMPAIGN-MATRIX.md).
