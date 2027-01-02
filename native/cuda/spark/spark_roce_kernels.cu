@@ -2045,7 +2045,7 @@ __global__ __launch_bounds__(256, (WS <= 2 ? 3 : 2)) void k_spark_roce_ar_c0_mxf
 
 /* 1-CTA Zero-Sync GPU-Direct u64 AllGather into rank-ordered [WS, count_u64] (count_u64 <= 256) */
 template <int WS>
-__global__ __launch_bounds__(256, 1) void k_spark_roce_allgather_u64(
+__global__ __launch_bounds__(256, 2) void k_spark_roce_allgather_u64(
     BeRoceGpuCtx*   __restrict__ ctx,
     const uint64_t* __restrict__ d_local_u64,
     uint64_t*       __restrict__ d_out_all_u64,

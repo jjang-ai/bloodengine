@@ -2366,6 +2366,114 @@ kernel void be_cr_hy4_super_ihc_finish(
         }
     }
 }
+
+/* ============================================================================
+ * 8. Sprint 39A Dense BF16 M=1 SOL GEMV + Fused 3-Way QKV GEMV (Metal 3.2,
+ *    0 B TG SRAM, 0 barriers, aligned 128-bit uint4 + hardware bfloat4, 2x K-unroll)
+ * ============================================================================ */
+struct BeCrBf16GemvP {
+    uint M;
+    uint N;
+    uint K;
+    uint has_bias;
+};
+
+struct BeCrBf16QkvP {
+    uint M;
+    uint N0;
+    uint N1;
+    uint N2;
+    uint K;
+    uint tg0;
+    uint tg1;
+    uint pad;
+};
+
+inline float be_cr_dot_bf16_u4(uint4 wv, float4 x0, float4 x1) {
+    return dot(float4(as_type<bfloat4>(wv.xy)), x0) + dot(float4(as_type<bfloat4>(wv.zw)), x1);
+}
+
+/* 4-SG x 2-row/SG (= 8 rows/TG, 128 threads/TG) 128-bit aligned BF16 GEMV (hardware bfloat4, 0 B TG) */
+kernel void be_cr_gemv_bf16_sol(
+    device const uint16_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant BeCrBf16GemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = tgid.x * 8u + sg * 2u;
+    uint m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    bool has1 = (r0 + 1u < p.N);
+    uint r1 = has1 ? (r0 + 1u) : r0;
+    uint k8 = p.K >> 3u;
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * ulong(p.K));
+    device const uint4 *w1 = (device const uint4 *)(w + ulong(r1) * ulong(p.K));
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * ulong(p.K));
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < k8; c += 32u) {
+        float4 x0 = x4[c * 2u], x1 = x4[c * 2u + 1u];
+        a0 += be_cr_dot_bf16_u4(w0[c], x0, x1);
+        if (has1) a1 += be_cr_dot_bf16_u4(w1[c], x0, x1);
+    }
+    float s0 = simd_sum(a0) + ((p.has_bias != 0u) ? bias[r0] : 0.0f);
+    float s1 = has1 ? (simd_sum(a1) + ((p.has_bias != 0u) ? bias[r1] : 0.0f)) : 0.0f;
+    if (lane == 0u) {
+        y[ulong(m) * ulong(p.N) + r0] = s0;
+        if (has1) y[ulong(m) * ulong(p.N) + r1] = s1;
+    }
+}
+
+/* Fused 3-Way QKV Dense BF16 GEMV (4-SG x 2-row/SG = 8 rows/TG, 128 threads/TG, hardware bfloat4) */
+kernel void be_cr_qkv_bf16_sol(
+    device const uint16_t *wq [[buffer(0)]],
+    device float *yq [[buffer(1)]],
+    device const uint16_t *wk [[buffer(2)]],
+    device float *yk [[buffer(3)]],
+    device const uint16_t *wv [[buffer(4)]],
+    device float *yv [[buffer(5)]],
+    device const float *x [[buffer(6)]],
+    constant BeCrBf16QkvP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    device const uint16_t *w;
+    device float *y;
+    uint N, local_tg;
+    if (tgid.x < p.tg0) {
+        w = wq; y = yq; N = p.N0; local_tg = tgid.x;
+    } else if (tgid.x < p.tg1) {
+        w = wk; y = yk; N = p.N1; local_tg = tgid.x - p.tg0;
+    } else {
+        w = wv; y = yv; N = p.N2; local_tg = tgid.x - p.tg1;
+    }
+    uint r0 = local_tg * 8u + sg * 2u;
+    if (r0 >= N) return;
+    bool has1 = (r0 + 1u < N);
+    uint r1 = has1 ? (r0 + 1u) : r0;
+    uint k8 = p.K >> 3u;
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * ulong(p.K));
+    device const uint4 *w1 = (device const uint4 *)(w + ulong(r1) * ulong(p.K));
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * ulong(p.K));
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < k8; c += 32u) {
+        float4 x0 = x4[c * 2u], x1 = x4[c * 2u + 1u];
+        a0 += be_cr_dot_bf16_u4(w0[c], x0, x1);
+        if (has1) a1 += be_cr_dot_bf16_u4(w1[c], x0, x1);
+    }
+    float s0 = simd_sum(a0);
+    float s1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0u) {
+        y[ulong(m) * ulong(N) + r0] = s0;
+        if (has1) y[ulong(m) * ulong(N) + r1] = s1;
+    }
+}
 )MSL";
 
 /* ============================================================================
@@ -4033,6 +4141,170 @@ kernel void be_cr_hy41_engram_fused_vk_nax(
         }
     }
 }
+
+/* ============================================================================
+ * 8-NAX. Sprint 39A Direct Device-Memory 0-B TG SRAM Dense BF16 NAX GEMM &
+ *        Fused Gate+Up+Act (64x128 & 64x64, ZERO TG staging, ZERO barriers,
+ *        optional direct BF16 b_act output to eliminate down_proj cast_x!)
+ * ============================================================================ */
+struct BeCrBf16NaxP {
+    uint M;
+    uint N;
+    uint K;
+    uint act_kind;
+    uint flags; /* bit0: has_bias (GEMM) or out_bf16 (FGU); bits[10:8]: swizzle_log */
+    uint pad;
+};
+
+inline float be_cr_nax_sig(float x) {
+    return 1.0f / (1.0f + metal::precise::exp(-x));
+}
+
+inline float be_cr_nax_act_mul(float g, float u, uint ak) {
+    if (ak == 1u) {
+        float t = clamp(0.7978845608028654f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+        return 0.5f * g * (1.0f + metal::precise::tanh(t)) * u;
+    }
+    if (ak == 2u) { float gc = min(g, 10.0f); return (gc * be_cr_nax_sig(gc)) * clamp(u, -10.0f, 10.0f); }
+    if (ak == 3u) return min(g * be_cr_nax_sig(g), 10.0f) * clamp(u, -10.0f, 10.0f);
+    if (ak == 4u) { float gc = min(g, 20.0f); return (gc * be_cr_nax_sig(gc)) * clamp(u, -20.0f, 20.0f); }
+    if (ak == 5u) { float gc = min(g, 7.0f); return (gc * be_cr_nax_sig(1.702f * gc)) * (clamp(u, -7.0f, 7.0f) + 1.0f); }
+    if (ak == 6u) { float r = max(g, 0.0f); return (r * r) * u; }
+    if (ak == 7u) return min(g * be_cr_nax_sig(g), 4.0f) * clamp(u, -4.0f, 4.0f);
+    return (g * be_cr_nax_sig(g)) * u;
+}
+
+inline uint2 be_cr_nax_unswizzle(uint2 tgid, uint sw_log) {
+    if (sw_log == 0u) return tgid;
+    uint sw = 1u << sw_log;
+    uint tn = tgid.x >> sw_log;
+    uint tm = (tgid.y << sw_log) | (tgid.x & (sw - 1u));
+    return uint2(tn, tm);
+}
+
+/* Direct Device-Memory 64x128_sg4 Dense BF16 NAX GEMM (0 B TG SRAM, optional 2D swizzle + bias) */
+kernel void be_cr_bf16_nax_64x128(
+    device const bfloat *w [[buffer(0)]],
+    device const bfloat *x_bf [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant BeCrBf16NaxP &p [[buffer(4)]],
+    uint2 tgid_raw [[threadgroup_position_in_grid]])
+{
+    const uint2 tgid = be_cr_nax_unswizzle(tgid_raw, (p.flags >> 8u) & 7u);
+    const uint n0 = tgid.x * 128u, m0 = tgid.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    const uint rows = min(64u, p.M - m0), cols = min(128u, p.N - n0);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_t = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    dev_t tA((device bfloat *)(x_bf + ulong(m0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_t tB((device bfloat *)(w + ulong(n0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ct = op.template get_destination_cooperative_tensor<dev_t, dev_t, float>();
+    op.run(tA, tB, ct);
+    const bool has_bias = ((p.flags & 1u) != 0u);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = m0 + lr, gn = n0 + lc;
+                float v = ct[i];
+                if (has_bias) v += bias[gn];
+                y[ulong(gm) * ulong(p.N) + gn] = v;
+            }
+        }
+    }
+}
+
+/* Direct Device-Memory 64x64_sg4 Fused BF16 Gate+Up+Act NAX (0 B TG SRAM, 0 barriers, optional BF16 output!) */
+kernel void be_cr_bf16_fgu_nax_64x64(
+    device const bfloat *wg [[buffer(0)]],
+    device const bfloat *wu [[buffer(1)]],
+    device const bfloat *x_bf [[buffer(2)]],
+    device uint8_t *act_out [[buffer(3)]],
+    constant BeCrBf16NaxP &p [[buffer(4)]],
+    uint2 tgid_raw [[threadgroup_position_in_grid]])
+{
+    const uint2 tgid = be_cr_nax_unswizzle(tgid_raw, (p.flags >> 8u) & 7u);
+    const uint n0 = tgid.x * 64u, m0 = tgid.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    const uint rows = min(64u, p.M - m0), cols = min(64u, p.N - n0);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_t = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    dev_t tA ((device bfloat *)(x_bf + ulong(m0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_t tBg((device bfloat *)(wg   + ulong(n0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    dev_t tBu((device bfloat *)(wu   + ulong(n0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ctG = op.template get_destination_cooperative_tensor<dev_t, dev_t, float>();
+    auto ctU = op.template get_destination_cooperative_tensor<dev_t, dev_t, float>();
+    op.run(tA, tBg, ctG);
+    op.run(tA, tBu, ctU);
+    const bool out_bf16 = ((p.flags & 1u) != 0u);
+    device float *out_f = (device float *)act_out;
+    device uint16_t *out_b = (device uint16_t *)act_out;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < ctG.get_capacity(); ++i) {
+        if (ctG.is_valid_element(i)) {
+            auto idx = ctG.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                ulong dst = ulong(m0 + lr) * ulong(p.N) + ulong(n0 + lc);
+                float v = be_cr_nax_act_mul(ctG[i], ctU[i], p.act_kind);
+                if (out_bf16) out_b[dst] = be_cr_nax_f32_to_bf16_bits_rne(v);
+                else          out_f[dst] = v;
+            }
+        }
+    }
+}
+
+/* Direct Device-Memory 64x128_sg8 Fused BF16 Gate+Up+Act NAX (0 B TG SRAM, 256T, 2x tA reuse, optional BF16 output!) */
+kernel void be_cr_bf16_fgu_nax_64x128(
+    device const bfloat *wg [[buffer(0)]],
+    device const bfloat *wu [[buffer(1)]],
+    device const bfloat *x_bf [[buffer(2)]],
+    device uint8_t *act_out [[buffer(3)]],
+    constant BeCrBf16NaxP &p [[buffer(4)]],
+    uint2 tgid_raw [[threadgroup_position_in_grid]])
+{
+    const uint2 tgid = be_cr_nax_unswizzle(tgid_raw, (p.flags >> 8u) & 7u);
+    const uint n0 = tgid.x * 128u, m0 = tgid.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    const uint rows = min(64u, p.M - m0), cols = min(128u, p.N - n0);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    using dev_t = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    dev_t tA ((device bfloat *)(x_bf + ulong(m0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_t tBg((device bfloat *)(wg   + ulong(n0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    dev_t tBu((device bfloat *)(wu   + ulong(n0) * ulong(p.K)), dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ctG = op.template get_destination_cooperative_tensor<dev_t, dev_t, float>();
+    auto ctU = op.template get_destination_cooperative_tensor<dev_t, dev_t, float>();
+    op.run(tA, tBg, ctG);
+    op.run(tA, tBu, ctU);
+    const bool out_bf16 = ((p.flags & 1u) != 0u);
+    device float *out_f = (device float *)act_out;
+    device uint16_t *out_b = (device uint16_t *)act_out;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < ctG.get_capacity(); ++i) {
+        if (ctG.is_valid_element(i)) {
+            auto idx = ctG.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                ulong dst = ulong(m0 + lr) * ulong(p.N) + ulong(n0 + lc);
+                float v = be_cr_nax_act_mul(ctG[i], ctU[i], p.act_kind);
+                if (out_bf16) out_b[dst] = be_cr_nax_f32_to_bf16_bits_rne(v);
+                else          out_f[dst] = v;
+            }
+        }
+    }
+}
 )MSL";
 
 /* ============================================================================
@@ -4861,6 +5133,8 @@ struct BeCleanroomSpeedupsPipelines {
     id<MTLComputePipelineState> p_q2_regdirect_verify_m3    = nil;
     id<MTLComputePipelineState> p_hy4_super_ihc_proj_m3     = nil;
     id<MTLComputePipelineState> p_hy4_super_ihc_finish      = nil;
+    id<MTLComputePipelineState> p_gemv_bf16_sol             = nil;
+    id<MTLComputePipelineState> p_qkv_bf16_sol              = nil;
 
     /* Metal 4.0 NAX pipelines (Apple10 M5; nil when BE_EMULATE_NO_NAX=1 or M1-M4) */
     id<MTLComputePipelineState> p_fp4_e2m1_gemm_nax         = nil;
@@ -4872,6 +5146,9 @@ struct BeCleanroomSpeedupsPipelines {
     id<MTLComputePipelineState> p_q2_regdirect_verify_nax   = nil;
     id<MTLComputePipelineState> p_hy4_super_ihc_proj_nax    = nil;
     id<MTLComputePipelineState> p_hy41_engram_fused_vk_nax  = nil;
+    id<MTLComputePipelineState> p_bf16_nax_64x128           = nil;
+    id<MTLComputePipelineState> p_bf16_fgu_nax_64x64        = nil;
+    id<MTLComputePipelineState> p_bf16_fgu_nax_64x128       = nil;
     BeMetalAotStats             last_aot_stats{};
 
     static bool detect_m5_nax(id<MTLDevice> dev) {
@@ -4980,6 +5257,8 @@ struct BeCleanroomSpeedupsPipelines {
         p_q2_regdirect_verify_m3    = mk(lib3, "be_cr_q2_regdirect_verify_m3", false);
         p_hy4_super_ihc_proj_m3     = mk(lib3, "be_cr_hy4_super_ihc_post_proj_m3", false);
         p_hy4_super_ihc_finish      = mk(lib3, "be_cr_hy4_super_ihc_finish", false);
+        p_gemv_bf16_sol             = mk(lib3, "be_cr_gemv_bf16_sol", false);
+        p_qkv_bf16_sol              = mk(lib3, "be_cr_qkv_bf16_sol", false);
 
         if (!p_fp4_e2m1_gemv_m3 || !p_fp4_e2m1_gemm_m3 || !p_k_meancenter_quant_i8 ||
             !p_q_quant_i8_blk64 || !p_sdpa_i8_qk_m3_d128 || !p_sdpa_qsa_2term_bf16_m3 ||
@@ -4988,7 +5267,8 @@ struct BeCleanroomSpeedupsPipelines {
             !p_m12_scale_bf16_to_f16 || !p_m12_qmm_scaled_f16_32x64 ||
             !p_safe_topk_reduce_m3 || !p_lmhead_2bit_shortlist_m3 ||
             !p_lmhead_exact_top32_rerank || !p_q2_regdirect_verify_m3 ||
-            !p_hy4_super_ihc_proj_m3 || !p_hy4_super_ihc_finish) {
+            !p_hy4_super_ihc_proj_m3 || !p_hy4_super_ihc_finish ||
+            !p_gemv_bf16_sol || !p_qkv_bf16_sol) {
             return false;
         }
 
@@ -5032,11 +5312,15 @@ struct BeCleanroomSpeedupsPipelines {
                 p_q2_regdirect_verify_nax = mk(lib4, "be_cr_q2_regdirect_verify_nax", true);
                 p_hy4_super_ihc_proj_nax  = mk(lib4, "be_cr_hy4_super_ihc_post_proj_nax", true);
                 p_hy41_engram_fused_vk_nax = mk(lib4, "be_cr_hy41_engram_fused_vk_nax", true);
+                p_bf16_nax_64x128         = mk(lib4, "be_cr_bf16_nax_64x128", true);
+                p_bf16_fgu_nax_64x64      = mk(lib4, "be_cr_bf16_fgu_nax_64x64", true);
+                p_bf16_fgu_nax_64x128     = mk(lib4, "be_cr_bf16_fgu_nax_64x128", true);
                 if (!p_fp4_e2m1_gemm_nax || !p_sdpa_i8_qk_nax_d128 ||
                     !p_sdpa_qsa_2term_bf16_nax || !p_dit_w8a8_gemm_nax ||
                     !p_dit_w8a8_swiglu_nax || !p_dit_attn_i8_d128_nax ||
                     !p_q2_regdirect_verify_nax || !p_hy4_super_ihc_proj_nax ||
-                    !p_hy41_engram_fused_vk_nax) {
+                    !p_hy41_engram_fused_vk_nax || !p_bf16_nax_64x128 ||
+                    !p_bf16_fgu_nax_64x64 || !p_bf16_fgu_nax_64x128) {
                     has_m5_nax = false;
                 }
             }

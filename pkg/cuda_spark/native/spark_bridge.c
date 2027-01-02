@@ -7,6 +7,15 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#endif
+
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -99,7 +108,23 @@ int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts) {
 #if defined(__linux__)
 #include "../../../native/cuda/spark/spark_roce.h"
 #include <dlfcn.h>
+#include <limits.h>
 #include <unistd.h>
+
+static int be_spark_exe_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2u) return 0;
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1u);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    buf[n] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (!slash) return 0;
+    if (slash == buf) {
+        buf[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    return 1;
+}
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -141,6 +166,28 @@ static void *load_spark_lib(void) {
     const char *env_path = getenv("BLOODENGINE_SPARK_SO");
     if (env_path && env_path[0] != '\0') {
         void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (h) { g_spark_lib = h; return h; }
+    }
+    char exe_dir[4096];
+    if (be_spark_exe_dir(exe_dir, sizeof(exe_dir))) {
+        static const char *kExeSuffixes[] = {
+            "libbloodengine_cuda_spark.so",
+            "../lib/libbloodengine_cuda_spark.so",
+            "../lib/bloodengine/libbloodengine_cuda_spark.so",
+            "../native/cuda/build/libbloodengine_cuda_spark.so",
+        };
+        char cand[4352];
+        for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", exe_dir, kExeSuffixes[i]);
+            void *h = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
+            if (h) { g_spark_lib = h; return h; }
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char user_cand[4352];
+        snprintf(user_cand, sizeof(user_cand), "%s/.bloodengine/lib/libbloodengine_cuda_spark.so", home);
+        void *h = dlopen(user_cand, RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
     }
     const char *candidates[] = {
@@ -864,7 +911,47 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
         return BE_OK;
     }
 
-    /* 3. Standard search locations for libbloodengine_cuda_spark.so */
+    /* 3. Executable-relative and user-install locations (~/.bloodengine/lib, Homebrew, PyPI, npm) */
+#if defined(__linux__)
+    char exe_dir[4096];
+    if (be_spark_exe_dir(exe_dir, sizeof(exe_dir))) {
+        static const char *kExeSuffixes[] = {
+            "libbloodengine_cuda_spark.so",
+            "../lib/libbloodengine_cuda_spark.so",
+            "../lib/bloodengine/libbloodengine_cuda_spark.so",
+            "../native/cuda/build/libbloodengine_cuda_spark.so",
+            "../build/libbloodengine_cuda_spark.so",
+        };
+        char cand[4352];
+        for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", exe_dir, kExeSuffixes[i]);
+            if (try_bind_spark_v2_so_locked(cand) == BE_OK) {
+                pthread_mutex_unlock(&g_spark_v2_lock);
+                return BE_OK;
+            }
+        }
+    }
+#endif
+    const char *be_home = getenv("BLOODENGINE_HOME");
+    if (be_home && be_home[0] != '\0') {
+        char home_cand[4352];
+        snprintf(home_cand, sizeof(home_cand), "%s/lib/libbloodengine_cuda_spark.so", be_home);
+        if (try_bind_spark_v2_so_locked(home_cand) == BE_OK) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char user_cand[4352];
+        snprintf(user_cand, sizeof(user_cand), "%s/.bloodengine/lib/libbloodengine_cuda_spark.so", home);
+        if (try_bind_spark_v2_so_locked(user_cand) == BE_OK) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+    }
+
+    /* 4. Standard search locations for libbloodengine_cuda_spark.so */
     static const char *kFallbackPaths[] = {
         "./libbloodengine_cuda_spark.so",
         "./build/libbloodengine_cuda_spark.so",

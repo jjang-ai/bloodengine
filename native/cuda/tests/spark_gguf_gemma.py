@@ -5,7 +5,7 @@ from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
 
-from host_loader import build_loader, dense, gguf, load, shard
+from host_loader import build_loader, dense, gguf, load, rmsnorm_block, shard
 
 kernels = (Path(__file__).resolve().parents[1] / "spark/spark_engine_kernels.cuh").read_text()
 
@@ -15,7 +15,7 @@ def kernel(name):
     return kernels[start:kernels.index("\n}", start) + 2]
 
 
-# One thread visits every element. Warp and block reductions become identities.
+# RMSNorm runs all lanes of a block. In the other kernels one thread visits every element.
 cpu = r"""
 struct { unsigned x, y; } blockIdx{}, threadIdx{}, blockDim{1, 1};
 #define __launch_bounds__(x,y)
@@ -25,7 +25,7 @@ struct { unsigned x, y; } blockIdx{}, threadIdx{}, blockDim{1, 1};
 #define warp_reduce_sum(x) (x)
 #define rsqrtf(x) (1.f / sqrtf(x))
 #define be_sincosf_zerostack sincosf
-""" + "\n".join(map(kernel, ("k_eng_rmsnorm_rows", "k_eng_rope_rows", "k_eng_final_logits_post")))
+""" + "\n".join(map(kernel, ("k_eng_rope_rows", "k_eng_final_logits_post"))) + rmsnorm_block(("k_eng_rmsnorm_rows",), kernels)
 
 inspect = r"""
     printf("%d %.9g %.9g %.9g %.9g %.9g %u", e->has_sandwich_norm, e->attn_softcap,

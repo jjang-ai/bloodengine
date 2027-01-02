@@ -16,7 +16,16 @@ option(BE_BUILD_BLACKWELL "Build libbloodengine_cuda_blackwell.so (sm_100a/103a/
 
 find_library(LIBURING_LIBRARY uring)
 find_library(IBVERBS_LIBRARY ibverbs)
-find_library(CUBLASLT_LIBRARY cublasLt HINTS /usr/local/cuda/lib64 /usr/local/cuda/targets/sbsa-linux/lib)
+# Discover the toolkit selected by CMAKE_CUDA_COMPILER, rather than assuming
+# /usr/local/cuda (for example, Arch Linux installs it under /opt/cuda).
+find_package(CUDAToolkit REQUIRED)
+# Keep the existing explicit CUBLASLT_LIBRARY override (including OFF), but
+# retry discovery if an older configure left a NOTFOUND cache value.
+if(DEFINED CUBLASLT_LIBRARY AND NOT "${CUBLASLT_LIBRARY}" MATCHES "(^|-)NOTFOUND$")
+    set(BE_CUBLASLT_LINK "${CUBLASLT_LIBRARY}")
+elseif(TARGET CUDA::cublasLt)
+    set(BE_CUBLASLT_LINK CUDA::cublasLt)
+endif()
 
 set(BE_CUDA_COMMON_FLAGS
     -O3
@@ -101,7 +110,7 @@ if(BE_BUILD_SPARK)
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/common
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
-        /usr/local/cuda/include
+        ${CUDAToolkit_INCLUDE_DIRS}
     )
     set_target_properties(bloodengine_cuda_spark PROPERTIES
         CUDA_ARCHITECTURES "${BE_SPARK_TARGET_ARCHS}"
@@ -124,8 +133,8 @@ if(BE_BUILD_SPARK)
         target_link_libraries(bloodengine_cuda_spark PRIVATE ${IBVERBS_LIBRARY})
         target_compile_definitions(bloodengine_cuda_spark PRIVATE BE_HAS_IBVERBS=1)
     endif()
-    if(CUBLASLT_LIBRARY)
-        target_link_libraries(bloodengine_cuda_spark PRIVATE ${CUBLASLT_LIBRARY})
+    if(BE_CUBLASLT_LINK)
+        target_link_libraries(bloodengine_cuda_spark PRIVATE ${BE_CUBLASLT_LINK})
         target_compile_definitions(bloodengine_cuda_spark PRIVATE BE_HAS_CUBLASLT=1)
     endif()
 
@@ -143,13 +152,13 @@ if(BE_BUILD_SPARK)
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
     )
 
-    if(CUBLASLT_LIBRARY)
+    if(BE_CUBLASLT_LINK)
         add_executable(be_diffusion_cli spark/spark_diffusion.cu)
         target_include_directories(be_diffusion_cli PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/../include
             ${CMAKE_CURRENT_SOURCE_DIR}/common
             ${CMAKE_CURRENT_SOURCE_DIR}/spark
-            /usr/local/cuda/include
+            ${CUDAToolkit_INCLUDE_DIRS}
         )
         set_target_properties(be_diffusion_cli PROPERTIES
             CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
@@ -157,7 +166,7 @@ if(BE_BUILD_SPARK)
         target_compile_options(be_diffusion_cli PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
         )
-        target_link_libraries(be_diffusion_cli PRIVATE ${CUBLASLT_LIBRARY})
+        target_link_libraries(be_diffusion_cli PRIVATE ${BE_CUBLASLT_LINK})
     endif()
 
     add_executable(be_audio_cli spark/spark_audio.cu)
@@ -166,7 +175,7 @@ if(BE_BUILD_SPARK)
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/common
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
-        /usr/local/cuda/include
+        ${CUDAToolkit_INCLUDE_DIRS}
     )
     set_target_properties(be_audio_cli PROPERTIES
         CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
