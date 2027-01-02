@@ -1379,13 +1379,57 @@ priv fn cli_path_ends_with_gguf(p: str) -> bool {
     std.text.ascii_lower_str(p.trim()).ends_with(".gguf")
 }
 
-/// Auto-load a `LoadedTokenizer` (and optional GGUF `general.architecture`) from either:
+/// Translate embedded GGUF sampling metadata into the same bundle tier as generation_config.json.
+priv fn gguf_bundle_sampling_defaults(gtok: bloodengine.formats.GgufEmbeddedTokenizer) -> bloodengine.serve.BundleSamplingDefaults {
+    // Reuse the HTTP validator per field against baseline defaults. Invalid
+    // optional metadata must not poison unrelated fields or omitted requests.
+    // None of these scalar parameters are vocabulary-dependent.
+    let defaults = bloodengine.serve.BundleSamplingDefaults.empty()
+    if gtok.sampling_temperature is .Some(value) {
+        let raw = bloodengine.serve.RawSamplingParams.defaults()
+        raw.temperature = value
+        if bloodengine.serve.validate_sampling_params(raw, 1u32) is .Ok(_) {
+            defaults.temperature = .Some(value)
+        }
+    }
+    if gtok.sampling_top_p is .Some(value) {
+        let raw = bloodengine.serve.RawSamplingParams.defaults()
+        raw.top_p = value
+        if bloodengine.serve.validate_sampling_params(raw, 1u32) is .Ok(_) {
+            defaults.top_p = .Some(value)
+        }
+    }
+    if gtok.sampling_top_k is .Some(value) {
+        let raw = bloodengine.serve.RawSamplingParams.defaults()
+        raw.top_k = value
+        if bloodengine.serve.validate_sampling_params(raw, 1u32) is .Ok(_) {
+            defaults.top_k = .Some(value)
+        }
+    }
+    if gtok.sampling_min_p is .Some(value) {
+        let raw = bloodengine.serve.RawSamplingParams.defaults()
+        raw.min_p = value
+        if bloodengine.serve.validate_sampling_params(raw, 1u32) is .Ok(_) {
+            defaults.min_p = .Some(value)
+        }
+    }
+    if gtok.sampling_repetition_penalty is .Some(value) {
+        let raw = bloodengine.serve.RawSamplingParams.defaults()
+        raw.repetition_penalty = value
+        if bloodengine.serve.validate_sampling_params(raw, 1u32) is .Ok(_) {
+            defaults.repetition_penalty = .Some(value)
+        }
+    }
+    defaults
+}
+
+/// Auto-load a `LoadedTokenizer` (and optional GGUF architecture and sampling metadata) from either:
 /// 1. A standalone `.gguf` file via `bloodengine.formats.read_gguf_tokenizer_metadata` + `to_hf_tokenizer_json`
 /// 2. A model directory containing `tokenizer.json` via `load_tokenizer_for_model_dir`
 /// 3. A model directory WITHOUT `tokenizer.json` containing a `.gguf` file!
 priv fn load_cli_tokenizer_from_model_path(
     model_path: str,
-) -> Option<(bloodengine.serve.LoadedTokenizer, str)> needs { std.sys.Fs } {
+) -> Option<(bloodengine.serve.LoadedTokenizer, str, Option<bloodengine.serve.BundleSamplingDefaults>)> needs { std.sys.Fs } {
     if model_path.is_empty() || model_path == "bloodengine-default" {
         return .None
     }
@@ -1396,9 +1440,10 @@ priv fn load_cli_tokenizer_from_model_path(
         let gtok_opt: Option<bloodengine.formats.GgufEmbeddedTokenizer> = try bloodengine.formats.read_gguf_tokenizer_metadata(model_path)
         if gtok_opt is .Some(gtok) {
             let arch = gtok.architecture.clone()
+            let sampling = gguf_bundle_sampling_defaults(gtok)
             let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
             if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
-                return .Some((move tok, arch))
+                return .Some((move tok, arch, .Some(sampling)))
             }
         }
         return .None
@@ -1412,7 +1457,7 @@ priv fn load_cli_tokenizer_from_model_path(
         || (std.sys.Fs.exists(qwen_tik_path) ?? false)
     {
         if bloodengine.serve.load_tokenizer_for_model_dir(model_path) is .Ok(tok) {
-            return .Some((move tok, ""))
+            return .Some((move tok, "", .None))
         }
     }
 
@@ -1434,12 +1479,132 @@ priv fn load_cli_tokenizer_from_model_path(
     let gtok_opt: Option<bloodengine.formats.GgufEmbeddedTokenizer> = try bloodengine.formats.read_gguf_tokenizer_metadata(gguf_full)
     if gtok_opt is .Some(gtok) {
         let arch = gtok.architecture.clone()
+        let sampling = gguf_bundle_sampling_defaults(gtok)
         let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
         if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
-            return .Some((move tok, arch))
+            return .Some((move tok, arch, .Some(sampling)))
         }
     }
     .None
+}
+
+test "standalone GGUF sampling metadata uses bundle precedence" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("GGUF")
+        b.push_u32_le(3u32)
+        b.push_u64_le(0u64)
+        b.push_u64_le(5u64)
+        let arch_key = "general.architecture"
+        b.push_u64_le(arch_key.len())
+        b.push_str(arch_key)
+        b.push_u32_le(8u32)
+        b.push_u64_le(5u64)
+        b.push_str("qwen2")
+        let model_key = "tokenizer.ggml.model"
+        b.push_u64_le(model_key.len())
+        b.push_str(model_key)
+        b.push_u32_le(8u32)
+        b.push_u64_le(4u64)
+        b.push_str("gpt2")
+        let tokens_key = "tokenizer.ggml.tokens"
+        b.push_u64_le(tokens_key.len())
+        b.push_str(tokens_key)
+        b.push_u32_le(9u32)
+        b.push_u32_le(8u32)
+        b.push_u64_le(2u64)
+        b.push_u64_le(1u64)
+        b.push_str("a")
+        b.push_u64_le(1u64)
+        b.push_str("b")
+        let penalty_key = "general.sampling.penalty_repeat"
+        b.push_u64_le(penalty_key.len())
+        b.push_str(penalty_key)
+        b.push_u32_le(6u32)
+        b.push_u32_le(std.f32.to_bits(1.1f32))
+        let temp_key = "general.sampling.temp"
+        b.push_u64_le(temp_key.len())
+        b.push_str(temp_key)
+        b.push_u32_le(6u32)
+        b.push_u32_le(std.f32.to_bits(0.7f32))
+        std.sys.Fs.write("sampling.gguf", b.into_vec())?
+        let .Some((_, arch, .Some(defaults))) = load_cli_tokenizer_from_model_path("sampling.gguf") else {
+            assert false
+            return
+        }
+        assert arch == "qwen2"
+        let cli_def = bloodengine.serve.RawSamplingParams.defaults()
+        let .Ok(empty) = bloodengine.serve.ExplicitSamplingOverrides.from_request_json(std.bytes.of_str("{}")) else {
+            assert false
+            return
+        }
+        let omitted = bloodengine.serve.resolve_sampling_params_precedence(empty, defaults, cli_def)
+        assert omitted.repetition_penalty.to_f32() == 1.1f32
+        assert omitted.temperature.to_f32() == 0.7f32
+
+        let .Ok(explicit) = bloodengine.serve.ExplicitSamplingOverrides.from_request_json(std.bytes.of_str("{\"temperature\":0,\"repetition_penalty\":1.0}")) else {
+            assert false
+            return
+        }
+        let override = bloodengine.serve.resolve_sampling_params_precedence(explicit, defaults, cli_def)
+        assert override.repetition_penalty == 1.0
+        assert override.temperature == 0.0
+
+        let sidecar = bloodengine.serve.BundleSamplingDefaults { temperature: .Some(0.3) }
+        let merged = bloodengine.serve.BundleSamplingDefaults.merge_overlay(defaults, sidecar)
+        assert merged.temperature == .Some(0.3)
+        assert merged.repetition_penalty == .Some(1.1f32.to_f64())
+    }
+}
+
+test "invalid GGUF sampling metadata falls through per field" {
+    // Metadata can contain well-formed but unsupported numeric values.
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    let gtok = bloodengine.formats.parse_gguf_tokenizer_from_bytes(b.into_vec())?
+    for v in [-1.0f64, 3.0, 1.0e-300, 1.0e-40, std.f64.INFINITY] {
+        gtok.sampling_temperature = .Some(v)
+        gtok.sampling_top_p = .Some(0.8)
+        let defaults = gguf_bundle_sampling_defaults(gtok)
+        assert defaults.temperature.is_none()
+        assert defaults.top_p == .Some(0.8)
+    }
+    gtok.sampling_temperature = .Some(0.0)
+    for v in [-1.0f64, 0.0, 1.1] {
+        gtok.sampling_top_p = .Some(v)
+        let defaults = gguf_bundle_sampling_defaults(gtok)
+        assert defaults.top_p.is_none()
+        assert defaults.temperature == .Some(0.0)
+    }
+    gtok.sampling_top_p = .Some(1.0)
+    for v in [-0.1f64, 1.1] {
+        gtok.sampling_min_p = .Some(v)
+        let defaults = gguf_bundle_sampling_defaults(gtok)
+        assert defaults.min_p.is_none()
+        assert defaults.top_p == .Some(1.0)
+    }
+    gtok.sampling_min_p = .Some(0.0)
+    for v in [-1.0f64, 0.0, 1.0e-300, 1.0e-40, 1.0e100] {
+        gtok.sampling_repetition_penalty = .Some(v)
+        let defaults = gguf_bundle_sampling_defaults(gtok)
+        assert defaults.repetition_penalty.is_none()
+        assert defaults.min_p == .Some(0.0)
+    }
+    gtok.sampling_repetition_penalty = .Some(1.1)
+    gtok.sampling_top_k = .Some(-2i32)
+    let defaults = gguf_bundle_sampling_defaults(gtok)
+    assert defaults.top_k.is_none()
+    assert defaults.repetition_penalty == .Some(1.1)
+    let cli_def = bloodengine.serve.RawSamplingParams.defaults()
+    let req = bloodengine.serve.ExplicitSamplingOverrides.from_request_json(std.bytes.of_str("{}"))
+    let .Ok(empty) = req else { assert false; return }
+    let resolved = bloodengine.serve.resolve_sampling_params_precedence(empty, defaults, cli_def)
+    assert resolved.top_k == cli_def.top_k
+    assert resolved.repetition_penalty == 1.1
+    assert bloodengine.serve.validate_sampling_params(resolved, 1u32) is .Ok(_)
 }
 
 priv fn run_metal_v2_generate(
@@ -1657,7 +1822,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     // Auto-attach tokenizer from standalone `.gguf` or model directory (zero external tokenizer.json needed!)
     let tok_loaded: Option<bloodengine.serve.LoadedTokenizer> = match load_cli_tokenizer_from_model_path(cfg.model) {
-        .Some((tok, _)) => .Some(move tok),
+        .Some((tok, _, _)) => .Some(move tok),
         .None => .None,
     }
     let prompt = parse_csv_i32(cfg.ids_csv)
@@ -3389,7 +3554,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 }
             }
         }
-        if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch)) {
+        if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch, gguf_sampling)) {
             if state.config.model_arch.is_empty() && !gguf_arch.is_empty() {
                 state.config.model_arch = gguf_arch
             }
@@ -3397,6 +3562,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 state.config.chat_template = tok.chat_template.clone()
             }
             state.attach_tokenizer(move tok)
+            if gguf_sampling is .Some(defaults) {
+                // An explicitly supplied generation_config.json overlays embedded defaults.
+                let merged = bloodengine.serve.BundleSamplingDefaults.merge_overlay(defaults, state.bundle_sampling_defaults)
+                state.attach_bundle_sampling_defaults(move merged)
+            }
         } else if !cli_path_ends_with_gguf(cfg.model) {
             let jinja_path = std.path.join(cfg.model, "chat_template.jinja")
             if std.sys.Fs.exists(jinja_path) ?? false {

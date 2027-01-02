@@ -20,6 +20,19 @@ Running `bloodengine run --model <path>` or `bloodengine serve --model <path>` w
 | **Direct I/O & Fast-Pages** | `--direct-io <on\|off>`, `--fast-pages <auto\|on\|off>` | `on` (`O_DIRECT` / `F_NOCACHE` = `0 MiB` page-cache bloat); `fast-pages=on` on GB10 UMA (`+10–12%` sustained BW, zero root). |
 | **Graph Execution** | `--cuda-graph <on\|off>` | `on` across `TP = 1, 2, 3, 4` for decode, verify, and speculative drafters. |
 
+### Model sampling defaults in HTTP serving
+
+When serving a standalone GGUF (or a model directory using its embedded GGUF tokenizer),
+BloodEngine imports the optional `general.sampling.temp`, `top_p`, `min_p`, `top_k`,
+and `penalty_repeat` metadata (all under `general.sampling.`). Unsupported values
+are ignored individually using the same validation as HTTP requests; this does not
+change valid metadata or invalidate the tokenizer. Explicit request parameters take
+precedence over `generation_config.json` sidecar defaults, then embedded GGUF defaults,
+then server defaults. Model directories with their own tokenizer use their existing
+generation-config loading path. To compare decoding across checkpoint formats,
+explicitly specify both temperature and repetition penalty (and the other sampling
+parameters); temperature zero alone does not disable repetition penalties.
+
 ---
 
 ## 2. Canonical Flag Table (Shared Across `bloodengine` CLI & Native Backend CLIs)

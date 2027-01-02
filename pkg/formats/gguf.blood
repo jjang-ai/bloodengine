@@ -326,6 +326,12 @@ pub struct GgufEmbeddedTokenizer {
     pub add_eos_token: Option<bool>,
     pub add_space_prefix: Option<bool>,
     pub chat_template: str,
+    // GGUF general.sampling defaults are optional model metadata, not tokenizer settings.
+    pub sampling_temperature: Option<f64> = .None,
+    pub sampling_top_p: Option<f64> = .None,
+    pub sampling_top_k: Option<i32> = .None,
+    pub sampling_min_p: Option<f64> = .None,
+    pub sampling_repetition_penalty: Option<f64> = .None,
 }
 
 priv enum GgufPrefixStatus {
@@ -674,6 +680,28 @@ priv fn gguf_read_i32_array(raw: [u8], mut pos: u64, vtype: u32) -> Vec<i32> fai
     out
 }
 
+/// Optional sampling values do not invalidate otherwise usable tokenizer metadata.
+priv fn gguf_sampling_float(raw: [u8], mut pos: u64, vtype: u32) -> Option<f64> fails { GgufPrefixStatus } {
+    let v = match vtype {
+        6 => std.f32.from_bits(gguf_cur_u32(raw, mut pos)?).to_f64(),
+        12 => std.f64.from_bits(gguf_cur_u64(raw, mut pos)?),
+        _ => {
+            gguf_skip_value(raw, mut pos, vtype, 0u32)?
+            return .None
+        },
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn gguf_sampling_top_k(raw: [u8], mut pos: u64, vtype: u32) -> Option<i32> fails { GgufPrefixStatus } {
+    if vtype != 4u32 && vtype != 5u32 {
+        gguf_skip_value(raw, mut pos, vtype, 0u32)?
+        return .None
+    }
+    let v = gguf_read_scalar_i64(raw, mut pos, vtype)?
+    if v >= -1i64 && v <= 2147483647i64 { .Some(v.to_i32()) } else { .None }
+}
+
 priv fn parse_gguf_tokenizer_prefix(
     raw: [u8],
     total_file_size: u64,
@@ -708,6 +736,11 @@ priv fn parse_gguf_tokenizer_prefix(
     let add_eos_token: Option<bool> = .None
     let add_space_prefix: Option<bool> = .None
     let chat_template = ""
+    let sampling_temperature: Option<f64> = .None
+    let sampling_top_p: Option<f64> = .None
+    let sampling_top_k: Option<i32> = .None
+    let sampling_min_p: Option<f64> = .None
+    let sampling_repetition_penalty: Option<f64> = .None
 
     let kv_idx: u64 = 0u64
     while kv_idx < hdr.kv_count {
@@ -726,6 +759,21 @@ priv fn parse_gguf_tokenizer_prefix(
                     fail gguf_fail_hard(.InvalidJson { msg: "general.architecture must be STRING" })
                 }
                 architecture = gguf_cur_str(raw, mut pos)?
+            },
+            "general.sampling.temp" => {
+                sampling_temperature = gguf_sampling_float(raw, mut pos, vtype)?
+            },
+            "general.sampling.top_p" => {
+                sampling_top_p = gguf_sampling_float(raw, mut pos, vtype)?
+            },
+            "general.sampling.top_k" => {
+                sampling_top_k = gguf_sampling_top_k(raw, mut pos, vtype)?
+            },
+            "general.sampling.min_p" => {
+                sampling_min_p = gguf_sampling_float(raw, mut pos, vtype)?
+            },
+            "general.sampling.penalty_repeat" => {
+                sampling_repetition_penalty = gguf_sampling_float(raw, mut pos, vtype)?
             },
             "general.alignment" => {
                 let al = gguf_read_scalar_i64(raw, mut pos, vtype)?
@@ -894,6 +942,11 @@ priv fn parse_gguf_tokenizer_prefix(
         add_eos_token: add_eos_token,
         add_space_prefix: add_space_prefix,
         chat_template: chat_template,
+        sampling_temperature: sampling_temperature,
+        sampling_top_p: sampling_top_p,
+        sampling_top_k: sampling_top_k,
+        sampling_min_p: sampling_min_p,
+        sampling_repetition_penalty: sampling_repetition_penalty,
     }
 }
 

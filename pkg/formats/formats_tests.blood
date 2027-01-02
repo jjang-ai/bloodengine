@@ -320,10 +320,22 @@ test "gguf embedded tokenizer extraction and to_hf_tokenizer_json bpe and unigra
         b.push_str("GGUF")
         b.push_u32_le(3u32)
         b.push_u64_le(1u64)
-        b.push_u64_le(13u64)
+        b.push_u64_le(18u64)
 
         gguf_push_kv_str(mut b, "general.architecture", "qwen2")
         gguf_push_kv_u32(mut b, "general.alignment", 32u32)
+        gguf_push_kv_u32(mut b, "general.sampling.top_k", 20u32)
+        gguf_push_str(mut b, "general.sampling.top_p")
+        b.push_u32_le(6u32)
+        b.push_u32_le(std.f32.to_bits(0.8f32))
+        gguf_push_str(mut b, "general.sampling.temp")
+        b.push_u32_le(12u32)
+        b.push_u64_le(std.f64.to_bits(0.7))
+        gguf_push_str(mut b, "general.sampling.penalty_repeat")
+        b.push_u32_le(6u32)
+        b.push_u32_le(std.f32.to_bits(1.1f32))
+        // Optional malformed value is ignored, without losing the following tokenizer metadata.
+        gguf_push_kv_str(mut b, "general.sampling.min_p", "invalid")
         gguf_push_kv_str(mut b, "tokenizer.ggml.model", "gpt2")
         gguf_push_kv_str(mut b, "tokenizer.ggml.pre", "qwen2")
         gguf_push_kv_str_arr(mut b, "tokenizer.ggml.tokens", ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "h", "i", "hi"])
@@ -365,11 +377,17 @@ test "gguf embedded tokenizer extraction and to_hf_tokenizer_json bpe and unigra
         assert gtok.padding_token_id == .Some(0u32)
         assert gtok.add_bos_token == .Some(true)
         assert gtok.chat_template.contains("messages")
+        assert gtok.sampling_top_k == .Some(20i32)
+        assert gtok.sampling_top_p == .Some(0.8f32.to_f64())
+        assert gtok.sampling_temperature == .Some(0.7)
+        assert gtok.sampling_repetition_penalty == .Some(1.1f32.to_f64())
+        assert gtok.sampling_min_p.is_none()
 
         std.sys.Fs.write("standalone.gguf", raw_gguf)?
         let disk_gtok = read_gguf_tokenizer_metadata("standalone.gguf")?
         assert disk_gtok.tokens.len() == 6u64
         assert disk_gtok.merges[0] == "h i"
+        assert disk_gtok.sampling_repetition_penalty == .Some(1.1f32.to_f64())
 
         let hf_bpe_json = to_hf_tokenizer_json(disk_gtok)
         let cur = std.json.Cursor.new(std.bytes.of_str(hf_bpe_json))
