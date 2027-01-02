@@ -17,13 +17,14 @@ What it does:
 
 Usage:
   python3 scripts/benchmark.py --model /path/to/model
-  python3 scripts/benchmark.py --model /path/to/model --full      # +29k/58k prefill
+  python3 scripts/benchmark.py --model /path/to/model --tier full  # +29k/58k prefill
   python3 scripts/benchmark.py --model /path/to/model --reps 5 --serve-args "--spec mtp"
   python3 scripts/benchmark.py --model /path/to/model.gguf --engine ./bloodengine --json
 
 Requires: Python 3.9+ (stdlib only), a built `bloodengine` binary
 (`blood build bloodengine.cli.main -o ./bloodengine`) and a model path.
-Serve logs go to /tmp/bloodengine-bench-serve.log.
+Progress goes to stderr; the report (table or --json) goes to stdout.
+Serve logs go to the system temp dir as bloodengine-bench-serve.log.
 
 Exit codes: 0 = all tests ok, 2 = one or more tests errored.
 
@@ -67,7 +68,16 @@ SUITE_FULL = SUITE_DEFAULT + [
 
 
 def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def out(msg):
     print(msg, flush=True)
+
+
+def shorten(p):
+    """Replace $HOME with ~ so reports don't leak the user's name."""
+    return p.replace(os.path.expanduser("~"), "~")
 
 
 def machine_info():
@@ -109,11 +119,20 @@ def machine_info():
 
 
 def git_commit():
+    """HEAD of the checkout containing this script — identifies the source
+    tree the benchmark ran from, not necessarily the binary's build commit.
+    '+dirty' marks uncommitted changes to tracked files."""
     try:
-        out = subprocess.run(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"],
+        res = subprocess.run(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"],
                              capture_output=True, text=True, timeout=10)
-        if out.returncode == 0:
-            return out.stdout.strip()
+        if res.returncode == 0:
+            sha = res.stdout.strip()
+            st = subprocess.run(["git", "-C", REPO_ROOT, "status",
+                                 "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, timeout=10)
+            if st.returncode == 0 and st.stdout.strip():
+                sha += "+dirty"
+            return sha
     except Exception:
         pass
     return "unknown"
@@ -137,10 +156,14 @@ class Server:
 
     def start(self):
         logf = open(self.log_path, "w")
+        # cwd=REPO_ROOT: the native engine dylib/.so is discovered relative
+        # to the working directory (./native/metal/build, ./native/cuda/build),
+        # so serve must run from a source checkout root to find it.
         self.proc = subprocess.Popen(self.argv, stdout=logf,
-                                     stderr=subprocess.STDOUT)
-        deadline = time.time() + self.health_timeout
-        while time.time() < deadline:
+                                     stderr=subprocess.STDOUT,
+                                     cwd=REPO_ROOT)
+        deadline = time.perf_counter() + self.health_timeout
+        while time.perf_counter() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     "bloodengine exited during startup (code %s); "
@@ -149,11 +172,31 @@ class Server:
                 with urllib.request.urlopen(self.base + "/health",
                                             timeout=5) as r:
                     if r.status == 200:
-                        return
+                        break
             except Exception:
                 pass
             time.sleep(2)
-        raise RuntimeError("server did not become healthy within %ds; "
+        else:
+            raise RuntimeError("server did not become healthy within %ds; "
+                               "see %s" % (self.health_timeout, self.log_path))
+        # /health can report ok before the live engine attaches — probe a
+        # real chat completion until it stops returning 503.
+        probe = {"model": MODEL_ID,
+                 "messages": [{"role": "user", "content": "hi"}],
+                 "max_tokens": 1, "temperature": 0, "ignore_eos": True}
+        ready_deadline = time.perf_counter() + self.health_timeout
+        while time.perf_counter() < ready_deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    "bloodengine exited during startup (code %s); "
+                    "see %s" % (self.proc.returncode, self.log_path))
+            try:
+                http_json(self.base + "/v1/chat/completions", probe,
+                          timeout=60)
+                return
+            except Exception:
+                time.sleep(2)
+        raise RuntimeError("engine did not become ready within %ds; "
                            "see %s" % (self.health_timeout, self.log_path))
 
     def stop(self):
@@ -182,11 +225,12 @@ def chat(base, prompt, max_tokens, request_timeout):
     body = {"model": MODEL_ID,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens, "temperature": 0, "stream": True,
+            "ignore_eos": True,
             "stream_options": {"include_usage": True}}
     req = urllib.request.Request(base + "/v1/chat/completions",
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    t0 = time.time()
+    t0 = time.perf_counter()
     first = last = None
     usage = None
     with urllib.request.urlopen(req, timeout=request_timeout) as resp:
@@ -204,7 +248,7 @@ def chat(base, prompt, max_tokens, request_timeout):
             ch = (j.get("choices") or [{}])[0]
             d = ch.get("delta") or {}
             if d.get("content") or d.get("reasoning_content"):
-                now = time.time()
+                now = time.perf_counter()
                 if first is None:
                     first = now
                 last = now
@@ -215,8 +259,10 @@ def chat(base, prompt, max_tokens, request_timeout):
     ttft = (first - t0) if first is not None else None
     pt = usage.get("prompt_tokens") or 0
     ct = usage.get("completion_tokens") or 0
-    dec = (ct / (last - first)) if (first is not None and last is not None
-                                  and ct > 1) else None
+    # (ct - 1) intervals between ct generated tokens
+    dec = ((ct - 1) / (last - first)) if (first is not None
+                                        and last is not None
+                                        and ct > 1) else None
     pf = (pt / ttft) if (ttft and pt) else None
     return {"prompt_tok": pt, "compl_tok": ct, "ttft_s": ttft,
             "prefill_tps": pf, "decode_tps": dec}
@@ -287,8 +333,10 @@ def main():
     suite = SUITE_FULL if args.tier == "full" else SUITE_DEFAULT
     max_ctx = "131072" if args.tier == "full" else "32768"
     port = args.port or pick_port()
+    # --max-batch 1: the serve default of 16 slots can exhaust memory on
+    # small machines; benchmarking is a B=1 workload anyway.
     serve_tail = ["serve", "--model", args.model, "--port", str(port),
-                  "--max-context", max_ctx]
+                  "--max-context", max_ctx, "--max-batch", "1"]
     if args.serve_args:
         serve_tail += shlex.split(args.serve_args)
     serve_argv = [engine] + serve_tail
@@ -303,10 +351,10 @@ def main():
         "tool": "bloodengine benchmark (T6)",
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "machine": mi,
-        "commit": git_commit(),
-        "binary": engine,
-        "model": args.model,
-        "serve_args": " ".join(serve_tail[1:]),
+        "repo_commit": git_commit(),
+        "binary": shorten(engine),
+        "model": shorten(args.model),
+        "serve_args": shorten(" ".join(serve_tail[1:])),
         "tier": args.tier,
         "reps": args.reps,
     }
@@ -326,6 +374,16 @@ def main():
             log("prompt %-12s ~%d tokens" % (name, tokenize(srv.base, bases[name])))
 
         for name, _target, max_tokens in suite:
+            # One warmup request per test, discarded (AGENTS.md: warmup
+            # discarded, >=3 probes, median reported).
+            try:
+                chat(srv.base,
+                     "[bench %s warm] " % run_nonce + bases[name],
+                     max_tokens, args.request_timeout)
+                log("  %-12s warmup done" % name)
+            except Exception as e:
+                errors += 1
+                log("  %-12s warmup ERROR: %s" % (name, e))
             reps = []
             for rep in range(args.reps):
                 prompt = "[bench %s r%d] " % (run_nonce, rep) + bases[name]
@@ -356,26 +414,26 @@ def main():
         srv.stop()
 
     if args.json:
-        print(json.dumps({"header": header, "results": results}, indent=2))
+        out(json.dumps({"header": header, "results": results}, indent=2))
     else:
-        log("\n" + "=" * 72)
-        log("BloodEngine benchmark — T6")
-        log("=" * 72)
-        for k in ("machine", "commit", "binary", "model",
+        out("\n" + "=" * 72)
+        out("BloodEngine benchmark — T6")
+        out("=" * 72)
+        for k in ("machine", "repo_commit", "binary", "model",
                   "serve_args", "date_utc", "tier", "reps"):
             v = header[k]
             if k == "machine":
                 v = ", ".join("%s=%s" % (kk, vv) for kk, vv in sorted(v.items()))
-            log("%-14s %s" % (k + ":", v))
-        log("-" * 72)
-        log("%-13s %4s %9s %9s %11s %11s" %
+            out("%-14s %s" % (k + ":", v))
+        out("-" * 72)
+        out("%-13s %4s %9s %9s %11s %11s" %
             ("test", "reps", "prompt", "ttft_s", "prefill_t/s", "decode_t/s"))
         for r in results:
-            log("%-13s %4d %9s %9s %11s %11s" %
+            out("%-13s %4d %9s %9s %11s %11s" %
                 (r["test"], r["reps"], fmt(r["prompt_tok"], 0),
                  fmt(r["ttft_s"], 2), fmt(r["prefill_tps"], 1),
                  fmt(r["decode_tps"], 1)))
-        log("=" * 72)
+        out("=" * 72)
         if errors:
             log("%d rep(s) errored — see %s" % (errors, log_path))
     return 2 if errors else 0
