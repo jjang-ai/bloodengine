@@ -44,7 +44,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 
 | You have | Runs models today? | Do this now | Later |
 |---|---|---|---|
-| Mac with M1, M2, M3 or M4 | Yes | [Mac steps](#mac), then `A1` `A4` | `A5` `X11` |
+| Mac with M1, M2, M3 or M4 | Yes. Newest speed report: an M2 Pro with 16 GB ([235](https://github.com/jjang-ai/bloodengine/issues/235)) | [Mac steps](#mac), then `A1` `A4` | `A5` `X11` |
 | Mac with M5 or newer | Yes, with extra code for these chips | The same, and name the chip in your report | `A5` |
 | Mac with 128 GB or more | Yes | Large models: `M3` `M6` | `N1`, with two Macs |
 | DGX Spark, one | Yes | [Spark steps](#dgx-spark), then `A4` `T8` | `M6` `M7` |
