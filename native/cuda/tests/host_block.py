@@ -9,7 +9,7 @@ import subprocess
 from contextlib import ExitStack
 from functools import cache
 
-from host_loader import build_loader, forward_source
+from host_loader import build_loader, forward_source, rmsnorm_block
 
 
 def checkpoint(tmp, cfg, weights):
@@ -37,7 +37,7 @@ def linear(x, w):
     return [sum(a*b for a, b in zip(x, row)) for row in w]
 
 
-# Run the real normalization and rotation bodies with a serial reduction.
+# Run the real normalization bodies with all lanes of a block, and the rotation body serially.
 # Use a fixed attention output to check the residuals independently of Q/K.
 cpu = r"""
 static dim3 blockIdx(0,0), threadIdx(0,0), blockDim(1);
@@ -75,9 +75,8 @@ static void embed(const void* table, const int32_t* ids, float* out, unsigned ro
 """
 kernels = (Path(__file__).resolve().parents[1] / "spark/spark_engine_kernels.cuh").read_text()
 ops = ("k_eng_rmsnorm_rows", "k_eng_add_rmsnorm_rows", "k_eng_rope_rows")
-for op in ops:
-    start = kernels.index("void " + op + "(")
-    cpu += kernels[start:kernels.index("\n}", start)+2] + "\n"
+start = kernels.index("void k_eng_rope_rows(")
+cpu += kernels[start:kernels.index("\n}", start)+2] + "\n" + rmsnorm_block(ops[:2], kernels)
 
 cpu += r"""
 static int joined(float* d, float* x, const float* post, const float* pre,

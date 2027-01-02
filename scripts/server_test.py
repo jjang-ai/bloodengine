@@ -27,6 +27,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # A proxy set for the internet must not get the requests to this machine.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# How a process ends after terminate(). Windows has no signals: it ends the process with exit code 1.
+TERMINATED = 1 if os.name == "nt" else -signal.SIGTERM
 SUM = "What is 9 + 14? Answer with the number only."
 
 
@@ -90,7 +92,7 @@ class Server:
         check(self.running(), f"the server had already ended with exit code {self.process.returncode}")
         self.stop()
         code = self.process.returncode
-        check(code in (0, -signal.SIGTERM), f"the server crashed while stopping, exit code {code}")
+        check(code in (0, TERMINATED), f"the server crashed while stopping, exit code {code}")
 
     def health(self):
         with OPENER.open(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
@@ -233,15 +235,16 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="seconds to wait for a start or an answer (default: 120)")
     args = parser.parse_args()
 
-    built = os.path.join(ROOT, "bloodengine")
+    built = os.path.join(ROOT, "bloodengine.exe" if os.name == "nt" else "bloodengine")
     engine = args.engine or (built if os.path.isfile(built) else shutil.which("bloodengine"))
     if not engine or not os.path.isfile(engine):
         parser.error("bloodengine wasn't found. Build it with: blood build bloodengine.cli.main -o ./bloodengine")
     if not os.path.exists(args.model):
         parser.error(f"there is no model at {args.model}")
 
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, interrupted)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):  # Windows has no SIGHUP
+            signal.signal(getattr(signal, name), interrupted)
     with tempfile.NamedTemporaryFile("w", prefix="bloodengine-server-test-", suffix=".log", delete=False) as log:
         server = Server(os.path.abspath(engine), os.path.abspath(args.model), shlex.split(args.serve_args), args.timeout, log)
         failed = 0

@@ -49,6 +49,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "be_u128.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -5045,13 +5046,13 @@ struct Hy41FastModPrime {
 
     void init(int64_t prime) noexcept {
         p = (prime > 0) ? static_cast<uint64_t>(prime) : 1ULL;
-        inv = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) / p) + 1ULL;
+        inv = be_div_2p64_u64(p) + 1ULL;
     }
 
     inline uint32_t rem_euclid(int64_t z) const noexcept {
         const bool neg = (z < 0);
         const uint64_t az = neg ? (static_cast<uint64_t>(-(z + 1)) + 1ULL) : static_cast<uint64_t>(z);
-        uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(az) * inv) >> 64);
+        uint64_t q = be_mulhi_u64(az, inv);
         uint64_t r;
         if (q * p > az) {
             --q;
@@ -11036,6 +11037,21 @@ inline std::mutex& hy41_lt_mutex() {
     return mu;
 }
 
+/* BE_HY41_STEADY_FP8=1 takes cuBLASLt's first FP8 routine instead of the one that
+ * happens to time fastest at start. Routines round differently, so the timed choice
+ * can give other words after a restart. Off by default. */
+inline bool hy41_steady_fp8() {
+    const char* s = std::getenv("BE_HY41_STEADY_FP8");
+    return s && std::strcmp(s, "1") == 0;
+}
+
+/* Sizes that share a routine. With the switch on every size keeps its own: one borrowed from the first size of its
+ * group would depend on the order of the requests. */
+inline uint32_t hy41_lt_size_key(uint32_t M_pad16) {
+    if (hy41_steady_fp8()) return 4u + M_pad16;
+    return (M_pad16 <= 512u) ? 0u : ((M_pad16 <= 2048u) ? 1u : ((M_pad16 <= 4608u) ? 2u : 3u));
+}
+
 inline bool hy41_run_cublaslt_mxfp8(
     Hy41MxFp8Workspace& ws,
     const uint8_t* d_act_fp8, const uint8_t* d_act_sc_swz,
@@ -11044,7 +11060,7 @@ inline bool hy41_run_cublaslt_mxfp8(
     cudaStream_t stream)
 {
     if (!ws.lt || !ws.d_lt_ws || !d_w_sc_swz || (N & 15u) != 0u || (K & 31u) != 0u) return false;
-    const uint32_t m_bkt = (M_pad16 <= 512u) ? 0u : ((M_pad16 <= 2048u) ? 1u : ((M_pad16 <= 4608u) ? 2u : 3u));
+    const uint32_t m_bkt = hy41_lt_size_key(M_pad16);
     const Hy41LtKey key{ws.lt, N, K, out_f32 ? 1u : 0u, m_bkt};
 
     Hy41LtEntry entry{};
@@ -11092,7 +11108,8 @@ inline bool hy41_run_cublaslt_mxfp8(
 
     if (!found) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        const bool can_bench = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
+        const bool can_bench = !hy41_steady_fp8() &&
+                               (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
                                (cap_st == cudaStreamCaptureStatusNone);
         float best_ms = 1e30f;
         const float alpha = 1.0f, beta = 0.0f;
@@ -11323,7 +11340,7 @@ inline void hy41_prewarm_cublaslt_mxfp8_shape(
     if (w.kind != HY41_DENSE_MXFP8 || !w.sc_swz || !ws.lt || !ws.d_lt_ws ||
         (w.N & 15u) != 0u || (w.K & 31u) != 0u || !d_tmp_out) return;
     const uint32_t M_pad16  = (M_probe + 15u) & ~15u;
-    const uint32_t m_bkt    = (M_pad16 <= 512u) ? 0u : ((M_pad16 <= 2048u) ? 1u : ((M_pad16 <= 4608u) ? 2u : 3u));
+    const uint32_t m_bkt    = hy41_lt_size_key(M_pad16);
     const Hy41LtKey key{ws.lt, w.N, w.K, out_f32 ? 1u : 0u, m_bkt};
     {
         std::lock_guard<std::mutex> lk(hy41_lt_mutex());

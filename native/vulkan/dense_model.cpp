@@ -7,7 +7,7 @@
  * Licensed under the MIT License.
  */
 #include "dense_model.h"
-#include "gguf_q8_model.h"
+#include "gguf_dense_model.h"
 
 #include <cmath>
 
@@ -162,9 +162,11 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     std::string suffix = dir.size() >= 5 ? dir.substr(dir.size() - 5) : "";
     for (char& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     const bool gguf = suffix == ".gguf";
+    const char* gguf_label = nullptr;
     if (gguf) {
-        auto mapped = std::make_unique<GgufQ8Model>(dir);
+        auto mapped = std::make_unique<GgufDenseModel>(dir);
         root = mapped->config();
+        gguf_label = mapped->label();
         weights = std::move(mapped);
     } else {
         std::string text;
@@ -380,7 +382,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
 
     cb_ = ctx_.new_cmd();
     std::fprintf(stderr, "BloodEngine Vulkan: %s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
-                 type.c_str(), gguf ? "GGUF Q8_0 (affine repack)" : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
+                 type.c_str(), gguf ? gguf_label : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
                      : layers_[0].q.fmt == FMT_BF16 ? "BF16" : layers_[0].q.fmt == FMT_F16 ? "FP16" : layers_[0].q.fmt == FMT_FP8 ? "FP8" : "FP32",
                  static_cast<int>(ctx_.info.name_len), reinterpret_cast<const char*>(ctx_.info.name), max_seq_,
                  kv_fp16_ ? "FP16" : "FP32",
@@ -502,12 +504,7 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
  * serves every token. Row m's choice s is row m * chosen_ + s of gate_, up_, act_ and o_. */
 void DenseModel::record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M) {
     auto through = [&](const Matrix& m, const Buf& x, const Buf& y, uint32_t rows, bool x_per_choice) {
-        for (const auto& p : m.parts) {
-            const uint32_t pc[13] = {M * chosen_, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen_, x_per_choice ? 1u : 0u};
-            const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-            const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-            ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), (rows + 63) / 64, M * chosen_);
-        }
+        record_expert_linear(ctx_, cb, pool, m, x, y, expert_ids_, M, chosen_, rows, x_per_choice);
     };
     record_linear(ctx_, cb, pool, l.router, norm_, router_, M, 0);
     ctx_.compute_barrier(cb);
@@ -573,6 +570,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
             ++steps_recorded_;
         } else ++steps_replayed_;
         ctx_.submit_wait(r.cb);
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
         return;
     }
 
@@ -593,6 +592,10 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
     }
     if (outputs) record_back(cb_, pool_, M, outputs, want_logits);
     ctx_.end_submit_wait(cb_);
+    if (outputs) {
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
+    }
 }
 
 } // namespace bloodengine::vulkan

@@ -1,0 +1,57 @@
+"area:vulkan":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/vulkan/**"
+          - "pkg/vulkan/**"
+          - "docs/VULKAN.md"
+
+"area:metal":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/metal/**"
+          - "pkg/metal/**"
+          - "docs/METAL.md"
+
+"area:spark":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/cuda/spark/**"
+          - "pkg/cuda_spark/**"
+          - "docs/CUDA-SPARK.md"
+
+"area:blackwell":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/cuda/blackwell/**"
+          - "pkg/cuda_blackwell/**"
+          - "docs/CUDA-BLACKWELL.md"
+
+"area:serve":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "pkg/serve/**"
+
+"area:formats":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "pkg/formats/**"
+          - "native/common/**"
+
+"area:cache":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "pkg/runtime/**"
+
+"area:bench":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/benchmark.py"
+          - "scripts/server_test.py"
+          - "scripts/accuracy_test.py"
+
+"docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"
+          - "website/**"

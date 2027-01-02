@@ -2684,7 +2684,8 @@ priv fn missing_engine_problem(engine_lib: str, gpu: EngineGpu) -> str {
         return "the engine library '${engine_lib}' can't be loaded. Check that the file exists and was built for this system. The path comes from --engine-lib or one of these settings: ${names}. Without any of them, the default one is used."
     }
     let cmake = "Build it in the BloodEngine folder:\n  cmake -S native/cuda -B native/cuda/build"
-    let cuda_lib = "the engine library libbloodengine_cuda_spark.so wasn't found."
+    let cuda_name = if std.os.target() is .Windows { "bloodengine_cuda_spark.dll" } else { "libbloodengine_cuda_spark.so" }
+    let cuda_lib = "the engine library ${cuda_name} wasn't found."
     match gpu {
         .Metal => "the engine library libbloodengine_metal.dylib wasn't found. Build it in the BloodEngine folder:\n  mkdir -p native/metal/build && clang++ -std=c++17 -O3 -fobjc-arc -DBLOODENGINE_METAL_LIB -dynamiclib -framework Metal -framework Foundation -framework Accelerate native/metal/metal_engine.mm -o native/metal/build/libbloodengine_metal.dylib",
         .Spark => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF && cmake --build native/cuda/build -j",

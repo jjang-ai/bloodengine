@@ -481,6 +481,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
     }
 }
 
+// Not on Windows: the stand-in programs are #!/bin/sh scripts, which Windows cannot start, and the
+// image, audio and decision programs they stand in for are not built there yet.
+@target(os: "linux", os: "macos")
 test "wave14i3: live mock media runners execute safely with zero shell injection and zero temp leaks" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-w14i3-mocks-")?
@@ -1069,7 +1072,7 @@ test "serve: a folder that holds a GGUF file points at that file" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("be-a6-nested-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
-        let f = td.join("small.gguf")?
+        let f = std.path.join(td.path(), "small.gguf")
         std.sys.Fs.write(f, gguf_header_bytes())?
         assert problem_with(td.path()).contains("--model '${f}'")
     }
@@ -1079,7 +1082,8 @@ test "serve: a missing engine library gives the build command for this machine" 
     let mac = missing_engine_problem("", .Metal)
     assert mac.contains("libbloodengine_metal.dylib") && mac.contains("clang++") && !mac.contains("cuda")
     let spark = missing_engine_problem("", .Spark)
-    assert spark.contains("libbloodengine_cuda_spark.so") && spark.contains("-DBE_SPARK_ARCHS=121a")
+    let cuda_name = if std.os.target() is .Windows { "bloodengine_cuda_spark.dll" } else { "libbloodengine_cuda_spark.so" }
+    assert spark.contains(cuda_name) && spark.contains("-DBE_SPARK_ARCHS=121a")
     let desktop = missing_engine_problem("", .DesktopCard)
     assert desktop.contains("-DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a")
     assert missing_engine_problem("", .OtherCuda).contains("docs/CUDA-BLACKWELL.md")

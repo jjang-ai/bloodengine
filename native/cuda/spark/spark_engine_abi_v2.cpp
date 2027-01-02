@@ -23,11 +23,16 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4068) /* the same: `#pragma unroll` is for nvcc */
 #endif
 #include "spark_certified_sampler.cuh"
 #include "spark_specdec_tpos.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 #include <algorithm>
@@ -72,6 +77,7 @@ static_assert(sizeof(BeTopLogprob) == sizeof(be_token_logprob_v2_t),
  * Weak Host Fallback Definitions for Standalone 8-Symbol Mock Harness Linking
  * (Overridden by strong CUDA symbols when linked with `spark_engine.cu`!)
  * ============================================================================ */
+#if !defined(_WIN32) /* MSVC has no weak functions; the DLL always links `spark_engine.cu`, which has them all. */
 extern "C" {
 
 __attribute__((weak)) void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ctx) {
@@ -83,6 +89,11 @@ __attribute__((weak)) void be_engine_set_cancel_callback(be_engine_t *eng, be_ca
 __attribute__((weak)) uint32_t be_engine_max_batch_slots(const be_engine_t *eng) {
     (void)eng;
     return 1u;
+}
+
+__attribute__((weak)) uint32_t be_engine_context_tokens(const be_engine_t *eng) {
+    (void)eng;
+    return 2048u;
 }
 
 __attribute__((weak)) uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len) {
@@ -437,6 +448,7 @@ __attribute__((weak)) int32_t be_spark_record_stream_event(be_engine_t *eng, voi
 }
 
 } /* extern "C" */
+#endif
 
 namespace {
 
@@ -614,6 +626,8 @@ static uint64_t query_process_rss_bytes() noexcept {
     const long page_sz = sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) return 0ULL;
     return static_cast<uint64_t>(resident_pages) * static_cast<uint64_t>(page_sz);
+#elif defined(_WIN32)
+    return be_win32_rss_bytes();
 #elif defined(__APPLE__)
     task_vm_info_data_t vm_info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -1687,7 +1701,7 @@ int32_t be_engine_v2_create_configured(
     }
 
     opts.weight_mode = static_cast<uint32_t>(BE_WEIGHT_NATIVE);
-    opts.max_seq_len = (cfg->max_context > 0u) ? cfg->max_context : 2048u;
+    opts.max_seq_len = cfg->max_context;
     const uint32_t req_batch = (cfg->max_batch > 0u) ? cfg->max_batch : 1u;
     opts.max_batch_size = std::min<uint32_t>(req_batch, kSparkEngineMaxBatch);
     opts.use_cuda_graph = 1u;
@@ -1740,7 +1754,7 @@ int32_t be_engine_v2_create_configured(
         be_engine_set_exact_prefill_parity(st->eng, 1u);
     }
 
-    st->max_seq_len = opts.max_seq_len;
+    st->max_seq_len = (opts.max_seq_len > 0u) ? opts.max_seq_len : be_engine_context_tokens(st->eng);
     st->num_batch_slots = std::min<uint32_t>(
         std::max<uint32_t>(be_engine_max_batch_slots(st->eng), 1u),
         kSparkMaxBatchV2);
@@ -1763,7 +1777,7 @@ int32_t be_engine_v2_create(
     if (!model_dir || model_dir[0] == '\0' || !out_engine) return BE_ERR_INVALID_ARG;
     be_runtime_config_v2_t cfg{};
     cfg.abi_version = BLOODENGINE_ABI_V2;
-    cfg.max_context = (max_context > 0u) ? max_context : 2048u;
+    cfg.max_context = max_context;
     cfg.max_batch = (max_batch > 0u) ? max_batch : 1u;
     cfg.kv_mode = BE_KV_MODE_FP8;
     cfg.expert_offload_mode = BE_EXPERT_OFFLOAD_AUTO;

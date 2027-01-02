@@ -3671,13 +3671,11 @@ struct Glm54Runtime {
             true, true, true, false);
         moe3d_ensure_coop_scratch(moe_sc, std::min<uint32_t>(max_me, 16u), 1u, std::max(K_in, k_pad), std::max(I_loc, i_pad), H_out);
 
-        const bool can_tc =
 #ifdef BE_HAS_CUBLASLT
+        const bool can_tc =
             (!e->exact_prefill_parity && e->lt_handle != nullptr &&
              (K_in & 127u) == 0u && (I_loc & 127u) == 0u && (H_out & 127u) == 0u &&
              L.moe_gate.kind == MOE3D_EXL3 && L.moe_up.kind == MOE3D_EXL3 && L.moe_down.kind == MOE3D_EXL3);
-#else
-            false;
 #endif
         const uint32_t kb = (K_in + 255u) / 256u;
         const uint32_t hb = (H_out + 255u) / 256u;

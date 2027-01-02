@@ -17,6 +17,49 @@
 
 namespace bloodengine::spark {
 
+/*
+ * Keeps score of text found by a short match (4 words): is checking it worth more than the drafter's own pass?
+ * Costs are in rows of a check; a check also costs about 3.5 rows at any width and a draft about 1.7 (one Spark).
+ * Like the copies, it depends on tokens alone, so every rank decides the same.
+ */
+class CopyTrust {
+public:
+    void reset() { *this = CopyTrust(); }
+
+    /* `len` found words on their own, instead of a drafted pass. */
+    bool alone(uint32_t len) {
+        const float l = static_cast<float>(len);
+        return allow(alone_, kAlone, (1.0f + alone_ * l) * draft_cost() >= words_ * (kCheck + 1.0f + l));
+    }
+    /* Found words behind a draft: each adds a row. */
+    bool tail() { return allow(tail_, kTail, tail_ * draft_cost() >= words_); }
+
+    void saw_alone(uint32_t sent, uint32_t kept) { mix(alone_, share(sent, kept), 0.25f); }
+    void saw_tail(uint32_t sent, uint32_t kept)  { mix(tail_, share(sent, kept), 0.25f); }
+    void saw_draft(uint32_t sent, uint32_t kept) {
+        mix(words_, 1.0f + static_cast<float>(kept), 0.1f);
+        mix(rows_, 1.0f + static_cast<float>(sent), 0.1f);
+    }
+
+private:
+    static constexpr float kAlone = 0.3f, kTail = 0.5f; /* share kept, before anything is known */
+    static constexpr float kCheck = 3.5f, kDraft = 1.7f;
+
+    static float share(uint32_t sent, uint32_t kept) {
+        return static_cast<float>(std::min(sent, kept)) / static_cast<float>(std::max(1u, sent));
+    }
+    static void mix(float& a, float v, float w) { a += w * (v - a); }
+    /* A refusal raises the share, slower above its start, so that it is tried again now and then wherever the limit is. */
+    static bool allow(float& q, float start, bool ok) {
+        if (!ok) q = std::min(1.0f, q + (q < start ? 0.01f : 0.002f));
+        return ok;
+    }
+    float draft_cost() const { return kCheck + kDraft + rows_; }
+
+    float alone_ = kAlone, tail_ = kTail;
+    float words_ = 3.0f, rows_ = 5.0f; /* of a drafted pass */
+};
+
 class CopyDraft {
 public:
     static constexpr uint32_t kKey      = 8u;  /* tokens in an index key */
@@ -26,7 +69,10 @@ public:
     static constexpr uint32_t kGap      = 8u;  /* tokens an edit may add or drop before going on */
     static constexpr uint32_t kResumeIn = 48u; /* give up on the last place after this many tokens */
 
+    CopyTrust trust; /* for this chat */
+
     void reset() {
+        trust.reset();
         last_.clear();
         tail_.clear();
         indexed_ = 0u;
@@ -65,6 +111,7 @@ public:
     /* Report how many tokens of the last copy the model agreed with. */
     void observe(uint32_t accepted) {
         if (sent_ == 0u) return;
+        trust.saw_alone(sent_, accepted); /* an edit that copies well lets short matches in too */
         if (accepted >= sent_) {
             rows_ = std::min(rows_ * 2u, 1024u);
             min_new_ = kMinNew;

@@ -35,4 +35,5 @@ The exit code is 0 when every step passes, 1 when one fails and 2 for wrong argu
 - Use a model that can add, call tools and follow instructions. A much smaller one can fail a step although the server is fine. Tried with [`Qwen3-1.7B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF) (1.8 GB).
 - Thinking is switched off except for the tool call. A model that thinks anyway can run out of its 400 tokens and fail a step.
 - The server uses a free port, only on this machine, with `--max-batch 1 --max-context 4096`. Other servers are left alone.
+- On Windows the stream step can fail when the prompt cache is empty: the first answer and the repeated one differ in a word. `--serve-args="--prefix-cache off"` shows whether that's the reason. See [Windows](ROADMAP.md#rtx-50-in-windows-itself).
 - Python 3.9 or newer, standard library only.

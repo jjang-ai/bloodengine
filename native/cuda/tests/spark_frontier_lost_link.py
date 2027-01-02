@@ -217,6 +217,8 @@ struct Qwen4Runtime {
 #undef cudaGraphLaunch
 
 struct Hy41Runtime {
+    bool use_bf16_act = false;
+    void presubmit_engram_for_verify(uint32_t, int32_t, const std::vector<int32_t>&) {}
     struct {
         int32_t h_draft_out_pin[8]{5, 6, 7, 8, 9, 10, 11, 12};
         float h_conf_pin[8]{1, 1, 1, 1, 1, 1, 1, 1};
@@ -248,7 +250,7 @@ struct Hy41Runtime {
         if (compute_logits && e->d_argmax) e->d_argmax[0] = 5;
         return true;
     }
-    bool dfly_propose(be_engine* e, int32_t, uint32_t, uint32_t K, std::vector<int32_t>& out_draft) {
+    bool dfly_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
         if (g_drop_phase == 3) { out_draft.clear(); return false; }
         const uint32_t W = std::min<uint32_t>(K, 2u);
         const bool run_conf = false;
@@ -266,6 +268,8 @@ struct Ling33Runtime {
     float* d_dsp_confs = nullptr;
     bool dsp_has_conf = false;
     float dsp_conf_thresh = 0.0f;
+    double last_draft_ms = 0.0;
+    std::chrono::steady_clock::time_point t_dsp0 = std::chrono::steady_clock::now();
 
     void init_toy() {}
     template <class... A> bool load(A&&...) { return false; }
@@ -330,6 +334,12 @@ struct Ds41Runtime {
     template <class... A> bool load(A&&...) { return false; }
     void reset_state(be_engine*) {}
     void free_gpu() { dspark_loaded = false; }
+    bool loaded = true;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return 1u; }
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return false; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     bool has_native_spec() const { return dspark_loaded; }
     bool engram_is_ssd() const { return false; }
     void invalidate_fp8_x_cache(be_engine*) {}
