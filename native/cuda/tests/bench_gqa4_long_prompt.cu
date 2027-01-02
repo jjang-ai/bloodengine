@@ -102,14 +102,15 @@ int main() {
         printf("%s start %u rows %u heads %u/%u window %u: error 16-wide %.4f, 32-wide %.4f%s\n", fp8 ? "fp8 " : "bf16",
                c.start, c.M, c.QH, c.KVH, c.window, worst[0], worst[1], ok ? "" : "  WRONG NUMBERS");
         if (c.timed) {
-            double best[2] = {1e30, 1e30};
+            std::vector<double> times[2];
             for (int rep = 0; rep < 6; ++rep) for (int wide = 0; wide < 2; ++wide) {
                 const auto t0 = std::chrono::steady_clock::now();
                 run(wide != 0); CK(cudaStreamSynchronize(st));
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (rep) best[wide] = std::min(best[wide], ms);
+                if (rep) times[wide].push_back(ms); /* the first run only warms up */
             }
-            printf("    one layer, 2,048 words: 16-wide %.2f ms, 32-wide %.2f ms, %.2fx\n", best[0], best[1], best[0] / best[1]);
+            for (auto& t : times) std::sort(t.begin(), t.end());
+            printf("    one layer, 2,048 words, median of 5: 16-wide %.2f ms, 32-wide %.2f ms, %.2fx\n", times[0][2], times[1][2], times[0][2] / times[1][2]);
         }
         CK(cudaStreamDestroy(st));
         for (void* ptr : {dk, dv, (void*)dks, (void*)dvs, (void*)dq, (void*)dg, (void*)dy}) CK(cudaFree(ptr));
