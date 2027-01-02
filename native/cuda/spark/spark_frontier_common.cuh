@@ -305,14 +305,16 @@ static bool load_moe3d_stacked_proj(
         return true;
     }
 
-    /* 2. JANGH2 (.tq2_packed U32 + .tq2_scales F16) */
+    /* 2. JANGH2 (.tq2_packed U32 + .tq2_scales F16; supports 2/3/4/5/6/8-bit OddCubicV2) */
     if (ts.has(prefix + ".tq2_packed") && ts.has(prefix + ".tq2_scales")) {
         const TensorEntry* pw = ts.get(prefix + ".tq2_packed");
         const TensorEntry* ps = ts.get(prefix + ".tq2_scales");
         if (!pw || !ps || pw->shape.size() != 3 || (c_start % 32u) != 0u || (c_count % 32u) != 0u) return false;
         const uint32_t full_w = static_cast<uint32_t>(pw->shape[2]);
         const uint32_t bits = (full_w * 32u) / k_full;
-        if (bits != 2u && bits != 3u && bits != 4u) return false;
+        if (bits != 2u && bits != 3u && bits != 4u && bits != 5u && bits != 6u && bits != 8u) return false;
+        if (static_cast<uint64_t>(full_w) * 32ULL != static_cast<uint64_t>(k_full) * bits) return false;
+        if (((c_start * bits) % 32u) != 0u || ((c_count * bits) % 32u) != 0u) return false;
         const uint32_t w_loc = (c_count * bits) / 32u;
         const uint32_t w_off = (c_start * bits) / 32u;
 
@@ -647,11 +649,17 @@ static void run_moe3d_forward(
         return;
     }
 
-    /* M >= 17: Zero-Sync 5-Launch GPU-Native Grouped 3D MoE Tensor-Core Prefill! */
+    /* M >= 17: Zero-Sync 5-Launch GPU-Native Grouped 3D MoE Tensor-Core Prefill!
+     * Note: JANGH2 TC prefill uses a 16-entry BF16 LUT (bits <= 4), so 5/6/8-bit JANGH2 routes
+     * through the exact generic odd-cubic path below without out-of-bounds LUT indexing. */
     const uint32_t eff_ep_end = (ep_start == 0u && ep_end == 0u) ? gate.E : ep_end;
     const uint32_t E_loc = (eff_ep_end > ep_start) ? (eff_ep_end - ep_start) : 0u;
     const size_t need_mk = static_cast<size_t>(M) * top_k;
-    if (E_loc <= 1024u) {
+    const bool jangh2_tc_safe =
+        (gate.kind != bloodengine::spark::moe3d::MOE3D_JANGH2 || gate.bits <= 4u) &&
+        (up.kind   != bloodengine::spark::moe3d::MOE3D_JANGH2 || up.bits   <= 4u) &&
+        (down.kind != bloodengine::spark::moe3d::MOE3D_JANGH2 || down.bits <= 4u);
+    if (E_loc <= 1024u && jangh2_tc_safe) {
         if (!frontier_ensure_moe3d_top_ids(sc, cap_ids, need_mk)) return;
         uint32_t pf_launches = 0u;
         if (bloodengine::spark::moe3d::launch_moe3d_prefill_tc(
