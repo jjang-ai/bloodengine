@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
 import json
 import re
@@ -26,7 +27,7 @@ from typing import Any
 
 LOCALES = ["en", "zh", "kr", "jp", "ru"]
 ROUTES = ["", "install", "contributors", "contribute"]
-ASSET_VER = "16"
+ASSET_VER = "16"  # Dynamically stamped per release + styles/app content hash in main()
 BASE_URL = "https://bloodengine.ai"
 
 LOGO_SVG = """<svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -301,7 +302,7 @@ def render_hardware_picker_widget(t: dict[str, str], show_subpage_links: bool = 
               <a class="chip-btn" href="{route_url(p, 'contribute')}">{e(t["picker_open_contribute"])}</a>
             </div>"""
 
-    return f"""        <div class="picker-shell plate reticle" id="hw-picker">
+    return f"""        <div class="picker-shell plate reticle" id="hw-picker" data-apple-note="{e(t['ui_apple_universal'])}">
           <div class="picker-top">
             <div class="picker-detect-bar">
               <span>{e(t["picker_detected"])}:</span>
@@ -372,11 +373,20 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
     p = t["prefix"]
     c_stats = contrib_data.get("stats", {})
     top_avatars = "".join(
-        f'<img src="{e(c["avatar_url"])}" alt="{e(c["login"])}" width="34" height="34" loading="lazy">'
+        f'<img src="{e(c["avatar_url"])}" alt="{e(c["login"])}" width="34" height="34" decoding="async">'
         for c in (contrib_data.get("contributors") or [])[:8]
     )
     extra_n = max(0, c_stats.get("contributor_count", 0) - 8)
-    more_txt = f"+{extra_n} more" if extra_n else f'{c_stats.get("contributor_count", 0)} contributors'
+    more_txt = (
+        t["ui_more_contribs"].format(n=extra_n)
+        if extra_n
+        else t["ui_contribs_count"].format(n=c_stats.get("contributor_count", 0))
+    )
+    prs_n = c_stats.get("total_merged_prs", 0)
+    rep_n = c_stats.get("total_reports", 0)
+    pr_word = t["ui_pr_one"] if prs_n == 1 else t["ui_pr_many"]
+    rep_word = t["ui_report_one"] if rep_n == 1 else t["ui_report_many"]
+    more_detail = f"{more_txt} ({prs_n} {pr_word}, {rep_n} {rep_word})"
 
     return f"""  <main id="main">
     <!-- Hero with 60fps Tensor Wavefield Canvas & 4-Engine Bus HUD -->
@@ -885,7 +895,7 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
             <p class="section-lead">{e(t["community_lead"])}</p>
             <div class="avatar-stack">
               {top_avatars}
-              <span class="avatar-more">{e(more_txt)} ({c_stats.get("total_merged_prs", 0)} PRs, {c_stats.get("total_reports", 0)} reports)</span>
+              <span class="avatar-more">{e(more_detail)}</span>
             </div>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -990,9 +1000,20 @@ bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-cont
   </main>"""
 
 
-def render_contributors_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
+def render_contributors_main(t: dict[str, Any], contrib_data: dict[str, Any]) -> str:
     stats = contrib_data.get("stats", {})
     inline_json = json.dumps(contrib_data, ensure_ascii=False).replace("</", "<\\/")
+    contrib_i18n = json.dumps({
+        "pr_one": t["ui_pr_one"],
+        "pr_many": t["ui_pr_many"],
+        "report_one": t["ui_report_one"],
+        "report_many": t["ui_report_many"],
+        "release_many": t["ui_release_many"],
+        "in_main": t["ui_in_main"],
+        "upcoming": t["ui_upcoming"],
+        "issue_kind": t["ui_issue_kind"],
+        "cats": t.get("cat_labels", {}),
+    }, ensure_ascii=False).replace("</", "<\\/")
     return f"""  <main id="main">
     <section class="page-hero">
       <div class="wrap">
@@ -1033,6 +1054,7 @@ def render_contributors_main(t: dict[str, str], contrib_data: dict[str, Any]) ->
         </div>
       </div>
     </section>
+    <script id="contributors-i18n-data" type="application/json">{contrib_i18n}</script>
     <script id="contributors-inline-data" type="application/json">{inline_json}</script>
   </main>"""
 
@@ -1290,7 +1312,14 @@ def main() -> int:
     else:
         contrib_data = {"latest_release": "v0.1.0-beta.1", "stats": {}, "categories": [], "releases": [], "contributors": []}
 
+    global ASSET_VER
     latest_release = contrib_data.get("latest_release") or "v0.1.0-beta.1"
+    asset_hasher = hashlib.sha256()
+    for af in (src_dir / "styles.css", src_dir / "app.js"):
+        if af.is_file():
+            asset_hasher.update(af.read_bytes())
+    safe_rel = re.sub(r"[^A-Za-z0-9._-]", "", latest_release)
+    ASSET_VER = f"{safe_rel}-{asset_hasher.hexdigest()[:8]}"
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
     if out_dir.exists():

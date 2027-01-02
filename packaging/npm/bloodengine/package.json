@@ -6,7 +6,7 @@
   "homepage": "https://bloodengine.ai",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jjang-ai/bloodengine.git"
+    "url": "git+https://github.com/jjang-ai/bloodengine.git"
   },
   "bugs": {
     "url": "https://github.com/jjang-ai/bloodengine/issues"

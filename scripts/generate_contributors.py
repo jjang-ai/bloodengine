@@ -103,25 +103,25 @@ LABEL_MAP: dict[str, str] = {
 # Regex inference on titles / labels / paths (Tier 2)
 KEYWORD_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("vulkan", re.compile(r"\b(?:vulkan|lavapipe|spirv|glsl|v[3-9]|native/vulkan)\b", re.I)),
-    ("amd", re.compile(r"\b(?:amd|radeon|rx\s*\d{3,4}|bc-?250|strix\s*halo|rocm|mi210)\b", re.I)),
-    ("intel", re.compile(r"\b(?:intel|arc\s*\d{3}[a-z]*|arrow\s*lake)\b", re.I)),
-    ("android", re.compile(r"\b(?:android|termux|adreno|galaxy\s*s\d{2}|snapdragon)\b", re.I)),
+    ("amd", re.compile(r"\b(?:amd|radeon|rx\s*\d{3,4}|bc-?250|strix\s*halo|rocm|mi[23]\d0[a-z]*|rdna\s*[234])\b", re.I)),
+    ("intel", re.compile(r"\b(?:intel|arc\s*[ab]?\d{3}[a-z]*|arrow\s*lake|lunar\s*lake|meteor\s*lake)\b", re.I)),
+    ("android", re.compile(r"\b(?:android|termux|adreno|mali-?g\d+|galaxy\s*s\d{2}|pixel\s*\d+|oneplus\s*\d+|snapdragon)\b", re.I)),
     ("dgx-spark", re.compile(r"\b(?:dgx\s*spark|gb10|sm_?121|native/cuda/spark)\b|\bspark[:(]", re.I)),
     (
         "blackwell",
         re.compile(
-            r"\b(?:blackwell|rtx\s*50\d0|rtx\s*pro\s*[56]000|pro\s*6000|gb300|b300|b200|sm_?120|sm_?103|sm_?100|discrete\s*gpus?)\b",
+            r"\b(?:blackwell|rtx\s*50\d0|rtx\s*pro\s*[456]000|pro\s*6000|gb[23]00|b[23]00|sm_?120|sm_?103|sm_?100|discrete\s*gpus?)\b",
             re.I,
         ),
     ),
     (
         "ampere-nvidia",
         re.compile(
-            r"\b(?:rtx\s*[234]0\d0|rtx\s*a\d{4}|quadro\s*rtx|ampere|ada\s*lovelace|turing|a100|h100|h200|l4|v100|p100)\b",
+            r"\b(?:rtx\s*[234]0\d0|rtx\s*a\d{4}|quadro\s*rtx|ampere|ada\s*lovelace|turing|hopper|a100|h100|h200|l40s?|l4|v100|p100)\b",
             re.I,
         ),
     ),
-    ("apple-m5", re.compile(r"\b(?:m5(?:\s*(?:pro|max|ultra))?|apple10|metal\s*4|nax)\b", re.I)),
+    ("apple-m5", re.compile(r"\b(?:m[56](?:\s*(?:pro|max|ultra))?|apple10|metal\s*4|nax)\b", re.I)),
     ("apple-m4", re.compile(r"\b(?:m4(?:\s*(?:pro|max|ultra))?)\b", re.I)),
     ("apple-m1-m3", re.compile(r"\b(?:m[123](?:\s*(?:pro|max|ultra))?|apple\s*silicon|metal|native/metal)\b", re.I)),
     ("windows", re.compile(r"\b(?:windows(?:\s*1[01])?|wsl2?|msvc|mingw|x3)\b", re.I)),
@@ -134,49 +134,83 @@ KEYWORD_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("docs", re.compile(r"(?:^docs[:(]|\bdocs\b|\breadme\b|\broadmap\b)", re.I)),
 ]
 
-# Specific silicon chip/GPU names to extract for display badges
+# Dynamic + curated silicon/device matchers so new contributors with new cards/phones/Macs
+# automatically get clean display badges without requiring manual updates per chip.
 CHIP_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bRadeon\s+RX\s+9070\s+XT\b|\bRX\s+9070\s+XT\b", re.I), "AMD RX 9070 XT"),
-    (re.compile(r"\bRadeon\s+RX\s+9070\b|\bRX\s+9070\b", re.I), "AMD RX 9070"),
-    (re.compile(r"\bRadeon\s+RX\s+9060\s+XT\b|\bRX\s+9060\s+XT\b", re.I), "AMD RX 9060 XT"),
-    (re.compile(r"\bRX\s+7900\s+XTX\b", re.I), "AMD RX 7900 XTX"),
-    (re.compile(r"\bRX\s+7900\s+XT\b", re.I), "AMD RX 7900 XT"),
-    (re.compile(r"\bRX\s+7800\s+XT\b", re.I), "AMD RX 7800 XT"),
-    (re.compile(r"\bStrix\s+Halo\b", re.I), "AMD Strix Halo"),
-    (re.compile(r"\bBC-?250\b", re.I), "AMD BC-250"),
-    (re.compile(r"\bIntel\s+Arc\s+140T\b|\bArc\s+140T\b", re.I), "Intel Arc 140T"),
-    (re.compile(r"\bIntel\s+Arc\s+B580\b|\bArc\s+B580\b", re.I), "Intel Arc B580"),
-    (re.compile(r"\bIntel\s+Arc\s+A770\b|\bArc\s+A770\b", re.I), "Intel Arc A770"),
     (re.compile(r"\bGalaxy\s+S23\s+Ultra\b", re.I), "Galaxy S23 Ultra (Adreno 740)"),
-    (re.compile(r"\bRTX\s+PRO\s+6000\b", re.I), "RTX PRO 6000 Blackwell"),
-    (re.compile(r"\bRTX\s+PRO\s+5000\b", re.I), "RTX PRO 5000 Blackwell"),
-    (re.compile(r"\bRTX\s+5090\b", re.I), "RTX 5090"),
-    (re.compile(r"\bRTX\s+5080\s+Laptop\b", re.I), "RTX 5080 Laptop"),
-    (re.compile(r"\bRTX\s+5080\b", re.I), "RTX 5080"),
-    (re.compile(r"\bRTX\s+5070\s+Ti\b", re.I), "RTX 5070 Ti"),
-    (re.compile(r"\bRTX\s+5070\b", re.I), "RTX 5070"),
-    (re.compile(r"\bRTX\s+5060\s+Ti\b", re.I), "RTX 5060 Ti"),
-    (re.compile(r"\bRTX\s+5060\b", re.I), "RTX 5060"),
-    (re.compile(r"\bRTX\s+5050\b", re.I), "RTX 5050"),
-    (re.compile(r"\bRTX\s+4090\b", re.I), "RTX 4090"),
-    (re.compile(r"\bRTX\s+4080\b", re.I), "RTX 4080"),
-    (re.compile(r"\bRTX\s+3090\b", re.I), "RTX 3090"),
-    (re.compile(r"\bRTX\s+A4500\b", re.I), "RTX A4500"),
-    (re.compile(r"\bQuadro\s+RTX\s+4000\b", re.I), "Quadro RTX 4000"),
     (re.compile(r"\bDGX\s+Spark\b|\bGB10\b", re.I), "DGX Spark GB10"),
     (re.compile(r"\bDGX\s+Station\s+GB300\b|\bGB300\b", re.I), "DGX Station GB300"),
-    (re.compile(r"\bM5\s+Ultra\b", re.I), "Apple M5 Ultra"),
-    (re.compile(r"\bM5\s+Max\b", re.I), "Apple M5 Max"),
-    (re.compile(r"\bM5\s+Pro\b", re.I), "Apple M5 Pro"),
-    (re.compile(r"\bM4\s+Ultra\b", re.I), "Apple M4 Ultra"),
-    (re.compile(r"\bM4\s+Max\b", re.I), "Apple M4 Max"),
-    (re.compile(r"\bM4\s+Pro\b", re.I), "Apple M4 Pro"),
-    (re.compile(r"\bM3\s+Max\b", re.I), "Apple M3 Max"),
-    (re.compile(r"\bM3\s+Pro\b", re.I), "Apple M3 Pro"),
-    (re.compile(r"\bM2\s+Max\b", re.I), "Apple M2 Max"),
-    (re.compile(r"\bM2\s+Pro\b", re.I), "Apple M2 Pro"),
-    (re.compile(r"\bM1\s+Max\b", re.I), "Apple M1 Max"),
-    (re.compile(r"\bM1\s+Pro\b", re.I), "Apple M1 Pro"),
+    (re.compile(r"\bGB200\b", re.I), "NVIDIA GB200"),
+    (re.compile(r"\bRTX\s+PRO\s+6000\b", re.I), "RTX PRO 6000 Blackwell"),
+    (re.compile(r"\bRTX\s+PRO\s+5000\b", re.I), "RTX PRO 5000 Blackwell"),
+    (re.compile(r"\bStrix\s+Halo\b", re.I), "AMD Strix Halo"),
+    (re.compile(r"\bBC-?250\b", re.I), "AMD BC-250"),
+]
+
+# Generalized extractors: (regex, formatter(match) -> clean badge string)
+DYNAMIC_CHIP_EXTRACTORS: list[tuple[re.Pattern[str], Any]] = [
+    # AMD Radeon RX xxxx [XTX|XT|GRE|M|S] or Radeon 780M/890M
+    (
+        re.compile(r"\b(?:AMD\s+)?(?:Radeon\s+)?(RX\s+\d{3,4}(?:\s*(?:XTX|XT|GRE|M|S))?)\b", re.I),
+        lambda m: "AMD " + re.sub(r"\s+", " ", m.group(1).strip()).upper(),
+    ),
+    (
+        re.compile(r"\bRadeon\s+(\d{3,4}[MS])\b", re.I),
+        lambda m: f"AMD Radeon {m.group(1).upper()}",
+    ),
+    (
+        re.compile(r"\bInstinct\s+(MI[23]\d0[A-Z]?)\b|\b(MI[23]\d0X)\b", re.I),
+        lambda m: f"AMD {(m.group(1) or m.group(2)).upper()}",
+    ),
+    # Intel Arc (140T, 140V, B580, B570, A770, A750, etc.)
+    (
+        re.compile(r"\b(?:Intel\s+)?Arc\s+([AB]?\d{3}[A-Z]?)\b", re.I),
+        lambda m: f"Intel Arc {m.group(1).upper()}",
+    ),
+    # NVIDIA GeForce / Workstation RTX (5090, 5080 Laptop, 5060 Ti, 5060, 4090, A4500, Quadro RTX 4000, etc.)
+    (
+        re.compile(r"\bQuadro\s+RTX\s+(\d{4})\b", re.I),
+        lambda m: f"Quadro RTX {m.group(1)}",
+    ),
+    (
+        re.compile(r"\bRTX\s+(A\d{4})\b", re.I),
+        lambda m: f"RTX {m.group(1).upper()}",
+    ),
+    (
+        re.compile(r"\bRTX\s+([23456]0\d0)(?:\s+(Ti\s+Super|Ti|Super|Laptop))?\b", re.I),
+        lambda m: "RTX " + m.group(1) + (" " + " ".join(w.capitalize() if w.lower() != "ti" else "Ti" for w in m.group(2).split()) if m.group(2) else ""),
+    ),
+    # NVIDIA Datacenter GPUs (B300, B200, H200, H100, A100, L40S)
+    (
+        re.compile(r"\b(?:NVIDIA\s+)?(B[23]00|H[12]00|A100|L40S?)\b"),
+        lambda m: f"NVIDIA {m.group(1)}",
+    ),
+    # Apple Silicon M1..M6 [Pro|Max|Ultra] (avoid false positives like "M4 MTP" or "M1==4")
+    (
+        re.compile(r"\b(?:Apple\s+)?(M[1-6])\s+(Pro|Max|Ultra)\b", re.I),
+        lambda m: f"Apple {m.group(1).upper()} {m.group(2).capitalize()}",
+    ),
+    (
+        re.compile(r"\b(?:Apple|MacBook(?:\s+(?:Air|Pro))?|Mac\s+(?:Mini|Studio|Pro)|iMac)\s+(M[1-6])\b", re.I),
+        lambda m: f"Apple {m.group(1).upper()}",
+    ),
+    # Mobile Android devices (Galaxy S24/S25 Ultra, Pixel 9 Pro, OnePlus 13, Adreno / Mali)
+    (
+        re.compile(r"\b(Galaxy\s+S\d{2}(?:\s+(?:Ultra|Plus|\+))?)\b", re.I),
+        lambda m: " ".join(w.capitalize() if not w.lower().startswith("s") else w.upper() for w in m.group(1).split()),
+    ),
+    (
+        re.compile(r"\b(Pixel\s+\d+(?:\s+(?:Pro(?:\s+XL)?|a))?)\b", re.I),
+        lambda m: "Google " + re.sub(r"\s+", " ", m.group(1).strip()),
+    ),
+    (
+        re.compile(r"\b(OnePlus\s+\d+[A-Z]?)\b", re.I),
+        lambda m: m.group(1),
+    ),
+    (
+        re.compile(r"\b(Adreno\s+\d{3}|Mali-G\d{2,3})\b", re.I),
+        lambda m: re.sub(r"\s+", " ", m.group(1).strip()),
+    ),
 ]
 
 # Issue title/label patterns that qualify as a substantive community contribution
@@ -185,8 +219,10 @@ QUALIFYING_ISSUE_RE = re.compile(
     r"(\b(V[1-9]|A[1-9]|T[1-9]|M[1-9]|N[1-9]|X[1-9]|D[1-9]):|"
     r"\b(verification\s+report|vulkan\s+checks|benchmark|soak\s+test|app\s+reports|"
     r"RFC|plan\s+for|audit|placeholder\s+values|runs\s+at|runs\s+pinned|native\s+windows|"
-    r"galaxy\s+s\d+|rtx\s+|rx\s+\d+|arc\s+\d+|quadro|dgx\s+spark|gb10|m[1-5]\s+(pro|max|ultra)|"
-    r"inspect\s+refuses|different\s+answer|reuse\s+the\s+full\s+prompt|investigate|reproducible)\b)",
+    r"galaxy\s+s\d+|pixel\s+\d+|oneplus\s+\d+|adreno|mali-g\d+|"
+    r"rtx\s+|radeon|rx\s+\d+|arc\s+[ab]?\d+|quadro|dgx\s+spark|gb[123]00|b[23]00|h[12]00|a100|"
+    r"m[1-6]\s+(pro|max|ultra)|(?:apple|macbook(?:\s+(?:air|pro))?|mac\s+(?:mini|studio|pro)|imac)\s+m[1-6]|"
+    r"smoke\s+test|server\s+test|inspect\s+refuses|different\s+answer|reuse\s+the\s+full\s+prompt|investigate|reproducible)\b)",
     re.I,
 )
 QUALIFYING_ISSUE_LABELS = {
@@ -276,6 +312,16 @@ def assign_release(
     return current_tag or "next"
 
 
+def _add_chip_dedup(chips: list[str], chip_name: str) -> list[str]:
+    if not chip_name or chip_name in chips:
+        return chips
+    if any(chip_name.lower() in existing.lower() for existing in chips):
+        return chips
+    chips = [existing for existing in chips if existing.lower() not in chip_name.lower()]
+    chips.append(chip_name)
+    return chips
+
+
 def classify_text_and_labels(text: str, labels: list[str]) -> tuple[list[str], list[str]]:
     cats: set[str] = set()
     chips: list[str] = []
@@ -287,12 +333,11 @@ def classify_text_and_labels(text: str, labels: list[str]) -> tuple[list[str], l
         if pat.search(text):
             cats.add(cat_id)
     for pat, chip_name in CHIP_PATTERNS:
-        if pat.search(text) and chip_name not in chips:
-            # Skip shorter chip name if a more specific variant (e.g. "RTX 5080 Laptop") already matched
-            if any(chip_name.lower() in existing.lower() for existing in chips):
-                continue
-            chips = [existing for existing in chips if existing.lower() not in chip_name.lower()]
-            chips.append(chip_name)
+        if pat.search(text):
+            chips = _add_chip_dedup(chips, chip_name)
+    for pat, fmt in DYNAMIC_CHIP_EXTRACTORS:
+        for m in pat.finditer(text):
+            chips = _add_chip_dedup(chips, fmt(m))
     # If AMD/Intel/Android/Older NVIDIA Vulkan check matched, ensure vulkan is present when mentioned
     if "amd" in cats and "vulkan" not in cats and re.search(r"\b(v[3-9]|rx\s|bc-?250)\b", text, re.I):
         cats.add("vulkan")

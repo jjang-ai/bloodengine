@@ -76,9 +76,15 @@ jobs:
 
           if [ "${{ matrix.kind }}" = "metal" ]; then
             ./scripts/build_metal_lib.sh --out stage/lib/libbloodengine_metal.dylib
-            # Compile Metal 3.2 base AOT bundle (skip NAX gracefully on Xcode 16 / macOS 15 runners)
+            # Prefer Xcode 16+ when present so Metal 3.2 base AOT compiles cleanly on macos-14 runners
+            for xdir in /Applications/Xcode_16*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
+              if [ -d "$xdir" ]; then
+                export DEVELOPER_DIR="$xdir"
+                break
+              fi
+            done
             if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-              bash scripts/build_metal_aot.sh --out-dir stage/metallib --no-per-target --allow-no-nax
+              bash scripts/build_metal_aot.sh --out-dir stage/metallib --no-per-target --allow-no-nax || true
             fi
           elif [ "${{ matrix.kind }}" = "vulkan" ]; then
             cmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release
@@ -201,6 +207,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/setup-node@v4
@@ -236,10 +243,23 @@ jobs:
           path: formula/
       - name: Update Formula/bloodengine.rb in jjang-ai/homebrew-bloodengine
         env:
+          TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ needs.publish-release.outputs.tag }}
         run: |
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/jjang-ai/homebrew-bloodengine.git" tap
+          if [ -n "${TAP_SSH_KEY}" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "${TAP_SSH_KEY}" > ~/.ssh/hb_deploy_key
+            chmod 600 ~/.ssh/hb_deploy_key
+            ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/hb_deploy_key -o IdentitiesOnly=yes"
+            git clone "git@github.com:jjang-ai/homebrew-bloodengine.git" tap
+          elif [ -n "${TAP_TOKEN}" ]; then
+            git clone "https://x-access-token:${TAP_TOKEN}@github.com/jjang-ai/homebrew-bloodengine.git" tap
+          else
+            echo "error: set HOMEBREW_TAP_SSH_KEY or HOMEBREW_TAP_TOKEN secret" >&2
+            exit 1
+          fi
           mkdir -p tap/Formula
           cp formula/bloodengine.rb tap/Formula/bloodengine.rb
           cd tap
@@ -281,6 +301,29 @@ jobs:
         run: |
           gh release upload "${{ needs.publish-release.outputs.tag }}" \
             "bloodengine-site-${{ needs.publish-release.outputs.tag }}.tar.gz" --clobber
+
+      - name: Commit updated CONTRIBUTORS.md, contributors.json, and cached avatars to main
+        env:
+          RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
+        run: |
+          mkdir -p /tmp/contrib-sync/avatars
+          cp CONTRIBUTORS.md /tmp/contrib-sync/CONTRIBUTORS.md
+          cp website/data/contributors.json /tmp/contrib-sync/contributors.json
+          cp -r website/static/assets/avatars/. /tmp/contrib-sync/avatars/
+          git fetch origin main
+          git checkout -B main origin/main
+          cp /tmp/contrib-sync/CONTRIBUTORS.md CONTRIBUTORS.md
+          cp /tmp/contrib-sync/contributors.json website/data/contributors.json
+          mkdir -p website/static/assets/avatars
+          cp -r /tmp/contrib-sync/avatars/. website/static/assets/avatars/
+          git config user.name "jjang-ai"
+          git config user.email "eric@jangq.ai"
+          git add CONTRIBUTORS.md website/data/contributors.json website/static/assets/avatars/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(contributors): sync contributors for ${RELEASE_TAG} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main || echo "::warning::Could not push CONTRIBUTORS.md sync to main"
+          fi
 
       - name: Deploy to Cloudflare Pages (if configured)
         if: vars.CF_PAGES_ENABLED == 'true'

@@ -510,7 +510,7 @@
         } else {
           // Browsers mask exact Apple Silicon generation behind generic "apple metal-3"
           picked = "apple-m5";
-          note = "Apple Silicon macOS — M5 & M1-M4 share the universal installer";
+          note = pickerRoot.dataset.appleNote || "Apple Silicon macOS — M5 & M1-M4 share the universal installer";
         }
       } else if (/gb10|dgx spark/.test(blob)) {
         picked = "dgx-spark";
@@ -536,8 +536,9 @@
         if (updateUrl) syncUrl();
       }
       if (statusBadge) {
-        const cleanNote = note.replace(/^ANGLE \((.*)\)$/, "$1").slice(0, 72);
-        statusBadge.textContent = cleanNote.startsWith("Apple Silicon") ? cleanNote : `${HW_PROFILES[currentHw].label} (${cleanNote})`;
+        const cleanNote = note.replace(/^ANGLE \((.*)\)$/, "$1").slice(0, 76);
+        const appleNote = pickerRoot.dataset.appleNote || "Apple Silicon";
+        statusBadge.textContent = (cleanNote === appleNote || cleanNote.startsWith("Apple Silicon")) ? cleanNote : `${HW_PROFILES[currentHw].label} (${cleanNote})`;
       }
     }
 
@@ -842,6 +843,13 @@
     if (inlineScript) {
       try { rawData = JSON.parse(inlineScript.textContent); } catch (_) {}
     }
+    let ci18n = {};
+    const i18nScript = document.getElementById("contributors-i18n-data");
+    if (i18nScript) {
+      try { ci18n = JSON.parse(i18nScript.textContent); } catch (_) {}
+    }
+    const locCats = ci18n.cats || {};
+    const catName = (cid, fallback) => locCats[cid] || fallback || cid;
 
     const qp = new URLSearchParams(window.location.search);
     let activeCat = qp.get("category") || "all";
@@ -868,14 +876,14 @@
       if (!rawData || !grid) return;
       const catLabelMap = {};
       const catGroupMap = {};
-      (rawData.categories || []).forEach((c) => { catLabelMap[c.id] = c.label; catGroupMap[c.id] = c.group; });
+      (rawData.categories || []).forEach((c) => { catLabelMap[c.id] = catName(c.id, c.label); catGroupMap[c.id] = c.group; });
 
       // Populate category pills once
       if (catBar && !catBar.dataset.built) {
         catBar.dataset.built = "1";
         const pills = [`<button class="chip-btn ${activeCat === "all" ? "active" : ""}" data-ccat="all">${esc(allCatLbl)} (${rawData.contributors.length})</button>`];
         (rawData.categories || []).forEach((c) => {
-          pills.push(`<button class="chip-btn ${activeCat === c.id ? "active" : ""}" data-ccat="${esc(c.id)}">${esc(c.label)} (${c.count})</button>`);
+          pills.push(`<button class="chip-btn ${activeCat === c.id ? "active" : ""}" data-ccat="${esc(c.id)}">${esc(catName(c.id, c.label))} (${c.count})</button>`);
         });
         catBar.innerHTML = pills.join("");
         catBar.querySelectorAll("[data-ccat]").forEach((b) => {
@@ -895,7 +903,8 @@
         (rawData.releases || []).forEach((r) => {
           const opt = document.createElement("option");
           opt.value = r.tag;
-          opt.textContent = `${r.name} (${r.contributor_count})`;
+          const rLabel = r.tag === "next" ? (ci18n.upcoming || r.name) : r.name;
+          opt.textContent = `${rLabel} (${r.contributor_count})`;
           relSel.appendChild(opt);
         });
         relSel.value = activeRel;
@@ -906,7 +915,7 @@
         if (activeCat !== "all" && !(c.categories || []).includes(activeCat)) return false;
         if (activeRel !== "all" && !(c.releases || []).includes(activeRel)) return false;
         if (qLow) {
-          const hay = [c.login, c.name, c.summary, ...(c.hardware_chips || []), ...(c.categories || []).map((k) => catLabelMap[k] || k)].join(" ").toLowerCase();
+          const hay = [c.login, c.name, c.summary, ...(c.hardware_chips || []), ...(c.categories || []).map((k) => catLabelMap[k] || k), ...(c.categories || [])].join(" ").toLowerCase();
           if (!hay.includes(qLow)) return false;
         }
         return true;
@@ -925,11 +934,19 @@
       if (emptyMsg) emptyMsg.style.display = shown.length ? "none" : "block";
       if (showMoreBtn) showMoreBtn.style.display = list.length > limit ? "inline-flex" : "none";
 
+      const prOne = ci18n.pr_one || "PR";
+      const prMany = ci18n.pr_many || "PRs";
+      const repOne = ci18n.report_one || "report";
+      const repMany = ci18n.report_many || "reports";
+      const relMany = ci18n.release_many || "releases";
+      const inMain = ci18n.in_main || "in main";
+      const issKind = ci18n.issue_kind || "Issue";
+
       grid.innerHTML = shown.map((c) => {
         const parts = [];
-        if (c.pr_count) parts.push(`${c.pr_count} PR${c.pr_count === 1 ? "" : "s"}`);
-        if (c.report_count) parts.push(`${c.report_count} report${c.report_count === 1 ? "" : "s"}`);
-        const relSpan = c.release_count > 1 ? `${c.release_count} releases` : (c.latest_release === "next" ? "in main" : c.latest_release);
+        if (c.pr_count) parts.push(`${c.pr_count} ${c.pr_count === 1 ? prOne : prMany}`);
+        if (c.report_count) parts.push(`${c.report_count} ${c.report_count === 1 ? repOne : repMany}`);
+        const relSpan = c.release_count > 1 ? `${c.release_count} ${relMany}` : (c.latest_release === "next" ? inMain : c.latest_release);
 
         const chipTags = (c.hardware_chips || []).slice(0, 4).map((ch) => `<span class="ctag ctag--chip">${esc(ch)}</span>`).join("");
         const catTags = (c.categories || []).map((cid) => {
@@ -939,9 +956,9 @@
 
         const itemsHtml = (c.items || []).slice(0, 15).map((it) => `
           <li>
-            <span class="citem-num">${it.kind === "pr" ? "PR" : "Issue"} #${it.number}</span>
+            <span class="citem-num">${it.kind === "pr" ? "PR" : esc(issKind)} #${it.number}</span>
             <a href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a>
-            <span class="citem-rel">${esc(it.release)}</span>
+            <span class="citem-rel">${esc(it.release === "next" ? inMain : it.release)}</span>
           </li>`).join("");
 
         return `<article class="contrib-card plate">

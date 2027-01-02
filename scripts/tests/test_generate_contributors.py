@@ -96,6 +96,31 @@ class TestGenerateContributors(unittest.TestCase):
                 fname = c["avatar_url"].rsplit("/", 1)[-1]
                 self.assertTrue((av_dir / fname).is_file())
 
+    def test_dynamic_future_devices_classified_automatically(self):
+        releases = [
+            {"tag_name": "v0.2.0", "name": "v0.2.0", "published_at": "2027-02-01T00:00:00Z", "draft": False, "prerelease": False},
+        ]
+        issues = [
+            {"number": 301, "state": "open", "created_at": "2027-01-15T12:00:00Z", "title": "V9: AMD RX 9070 XT and Radeon 890M Vulkan benchmark", "user": {"login": "dev1"}, "labels": []},
+            {"number": 302, "state": "open", "created_at": "2027-01-16T12:00:00Z", "title": "Intel Arc B580 Linux Vulkan report", "user": {"login": "dev2"}, "labels": []},
+            {"number": 303, "state": "open", "created_at": "2027-01-17T12:00:00Z", "title": "Pixel 9 Pro (Mali-G715) Android Termux run", "user": {"login": "dev3"}, "labels": []},
+            {"number": 304, "state": "open", "created_at": "2027-01-18T12:00:00Z", "title": "MacBook Air M4 24GB server smoke test", "user": {"login": "dev4"}, "labels": []},
+            {"number": 305, "state": "open", "created_at": "2027-01-19T12:00:00Z", "title": "RTX 4070 Ti Super Linux Vulkan benchmark", "user": {"login": "dev5"}, "labels": []},
+        ]
+        data = gc.build_contributors_data("jjang-ai/bloodengine", releases, [], issues, {})
+        by_login = {c["login"]: c for c in data["contributors"]}
+        self.assertEqual(set(by_login.keys()), {"dev1", "dev2", "dev3", "dev4", "dev5"})
+        self.assertIn("AMD RX 9070 XT", by_login["dev1"]["hardware_chips"])
+        self.assertIn("AMD Radeon 890M", by_login["dev1"]["hardware_chips"])
+        self.assertIn("Intel Arc B580", by_login["dev2"]["hardware_chips"])
+        self.assertIn("intel", by_login["dev2"]["categories"])
+        self.assertIn("Google Pixel 9 Pro", by_login["dev3"]["hardware_chips"])
+        self.assertIn("android", by_login["dev3"]["categories"])
+        self.assertIn("Apple M4", by_login["dev4"]["hardware_chips"])
+        self.assertIn("apple-m4", by_login["dev4"]["categories"])
+        self.assertIn("RTX 4070 Ti Super", by_login["dev5"]["hardware_chips"])
+        self.assertIn("ampere-nvidia", by_login["dev5"]["categories"])
+
 
 if __name__ == "__main__":
     unittest.main()

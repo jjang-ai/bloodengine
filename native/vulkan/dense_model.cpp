@@ -504,12 +504,7 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
  * serves every token. Row m's choice s is row m * chosen_ + s of gate_, up_, act_ and o_. */
 void DenseModel::record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M) {
     auto through = [&](const Matrix& m, const Buf& x, const Buf& y, uint32_t rows, bool x_per_choice) {
-        for (const auto& p : m.parts) {
-            const uint32_t pc[13] = {M * chosen_, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen_, x_per_choice ? 1u : 0u};
-            const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-            const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-            ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), (rows + 63) / 64, M * chosen_);
-        }
+        record_expert_linear(ctx_, cb, pool, m, x, y, expert_ids_, M, chosen_, rows, x_per_choice);
     };
     record_linear(ctx_, cb, pool, l.router, norm_, router_, M, 0);
     ctx_.compute_barrier(cb);

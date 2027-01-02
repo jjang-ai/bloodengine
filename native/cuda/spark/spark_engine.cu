@@ -1169,6 +1169,7 @@ struct BeMatrix {
     uint32_t* d_bf12_shadow = nullptr; /* optional lossless per-row BF12 decode shadow [N, (K/8)*3] (M <= 8) */
     uint8_t*  d_bf12_ebase  = nullptr; /* per-row exponent window base [N] for lossless BF12 shadow */
     uint64_t bytes = 0;
+    bool keep_f32_x = false; /* another path multiplies these weights with the unrounded input: no Q8 input here */
 
     void free_gpu() {
         if (d_w) cudaFree(d_w);
@@ -1186,7 +1187,7 @@ struct BeMatrix {
         d_w = d_s = d_b = nullptr; d_signs = nullptr; d_exl3_su = nullptr; d_exl3_sv = nullptr;
         d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; d_fp8_sw = nullptr;
         d_bf12_shadow = nullptr; d_bf12_ebase = nullptr;
-        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0;
+        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0; keep_f32_x = false;
     }
 };
 
@@ -4474,6 +4475,15 @@ static inline bool gguf_dp4a_ok(const BeMatrix& m) {
     return false;
 }
 
+/* Dense NVFP4 and MXFP4 from safetensors. BE_NO_FP4_DP4A=1 goes back to the F32 kernels. */
+static inline bool fp4_dp4a_ok(const BeMatrix& m) {
+    static const bool off = []() {
+        const char* env = std::getenv("BE_NO_FP4_DP4A");
+        return env && env[0] == '1';
+    }();
+    return !off && m.kind == MAT_FP4_MICRO && !m.keep_f32_x && !m.d_signs && (m.K & 31u) == 0u;
+}
+
 static uint8_t moe_mat_kind_to_gpu_fmt(MatKind k, uint32_t K) {
     switch (k) {
         case MAT_GGUF_Q4_0:   return ((K & 31u) == 0u) ? 1u : 0u;
@@ -4748,9 +4758,9 @@ static void run_linear(
 {
     if (w.kind == MAT_NONE || M == 0) return;
 
-    /* Exact mode: the GGUF DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
+    /* Exact mode: the GGUF and FP4 DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
      * (a batched decode of 17+ chats) in pieces of 16, so a row's output doesn't depend on how many others ride along. */
-    if (e->exact_prefill_parity && M > 16u && gguf_dp4a_ok(w) && e->d_xq8 && w.K <= e->xq8_max_k) {
+    if (e->exact_prefill_parity && M > 16u && (gguf_dp4a_ok(w) || fp4_dp4a_ok(w)) && e->d_xq8 && w.K <= e->xq8_max_k) {
         for (uint32_t r = 0u; r < M; r += 16u) {
             run_linear(e, w, d_x + static_cast<size_t>(r) * w.K, d_y + static_cast<size_t>(r) * w.N,
                        std::min<uint32_t>(16u, M - r), add_bias, next_prefetch_w, x_is_pre_fwht32);
@@ -5342,7 +5352,13 @@ static void run_linear(
             }
             break;
         case MAT_FP4_MICRO:
-            if (M >= 2u) {
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && fp4_dp4a_ok(w)) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_fp4_micro_dp4a(
+                    reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const uint8_t*>(w.d_s), w.bits != 0u, w.global_mult,
+                    e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (M >= 2u) {
                 k_eng_qmm_fp4_micro_bm8<<<grid_bm8, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const uint8_t*>(w.d_s),
                     d_x, d_y, M, w.N, w.K, w.bits, w.global_mult);
@@ -8444,7 +8460,9 @@ static bool forward_causal_internal(
                     reinterpret_cast<const EngGgufQ80*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ80*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u &&
+                       !(fp4_dp4a_ok(L.gate_proj) && e->d_xq8 && L.gate_proj.K <= e->xq8_max_k)) {
+                /* With DP4A one row takes the same kernels as 2 to 16 rows, so the words don't depend on the drafter. */
                 k_eng_fused_gate_up_act_fp4_micro<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const uint8_t*>(L.gate_proj.d_s), L.gate_proj.global_mult,
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const uint8_t*>(L.up_proj.d_s),   L.up_proj.global_mult,

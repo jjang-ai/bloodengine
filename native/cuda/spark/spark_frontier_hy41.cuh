@@ -3392,6 +3392,10 @@ struct Hy41Runtime {
     {
         namespace hy = bloodengine::spark::hy41;
         if (!e) return false;
+#ifdef BE_HAS_CUBLASLT
+        /* The shared FP8 path times its routines too; the same switch fixes both. */
+        e->fp8_pf.tune_plans = !hy::hy41_steady_fp8();
+#endif
         const JVal* c = cfg ? cfg : &root_cfg;
 
         tp_rank = e->opts.tp_rank;

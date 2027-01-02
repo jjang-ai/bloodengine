@@ -78,7 +78,7 @@ def main() -> int:
             "license": "MIT",
             "os": [os_name],
             "cpu": [cpu_name],
-            "repository": {"type": "git", "url": "https://github.com/jjang-ai/bloodengine.git"},
+            "repository": {"type": "git", "url": "git+https://github.com/jjang-ai/bloodengine.git"},
             "files": ["bin", "lib", "metallib"],
         }
         (pdir / "package.json").write_text(json.dumps(plat_pkg, indent=2) + "\n", encoding="utf-8")
