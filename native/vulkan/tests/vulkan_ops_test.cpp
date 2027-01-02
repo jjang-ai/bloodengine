@@ -546,6 +546,11 @@ static void small_ones(Bench& t) {
 
 int main() {
     try {
+#if defined(_WIN32)
+        if (!std::getenv("BE_VULKAN_COOPMAT")) _putenv_s("BE_VULKAN_COOPMAT", "1");
+#else
+        setenv("BE_VULKAN_COOPMAT", "1", 0);
+#endif
         Bench t;
         std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
         std::printf("caps:   %s\n", t.ctx.caps.summary().c_str());
@@ -605,6 +610,7 @@ int main() {
         if (t.ctx.coopmat_ready) {
             std::printf("coopmat: %ux%ux%u sg=%u\n", t.ctx.cm_m, t.ctx.cm_n, t.ctx.cm_k, t.ctx.cm_sg);
             coopmat_linear(t, FMT_BF16,   0, 64, 64, 128,  0, 1.0f);  /* interior direct coopMatStore */
+            coopmat_linear(t, FMT_BF16,   0, 64, 64, 128,  0, 1.0f, FMT_BF16, 1, 67); /* full 64x64 tile with unaligned row0/y_stride -> sC_tail */
             coopmat_linear(t, FMT_BF16,   0, 71, 67, 160,  0, 0.5f);  /* boundary + y_scale != 1 */
             coopmat_linear(t, FMT_F16,    0, 71, 67, 160,  0, 1.0f);
             coopmat_linear(t, FMT_AFFINE, 4, 71, 67, 192, 32, 1.0f);

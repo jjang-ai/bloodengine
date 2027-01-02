@@ -37,6 +37,7 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 | `BE_VULKAN_CPU_ONLY=1` | software drivers only |
 | `BE_PREFILL_CHUNK=N` | prompt tokens per step, 256 by default |
 | `BE_VULKAN_KV_FP16=1` | FP16 chat memory |
+| `BE_VULKAN_COOPMAT=1` | opt-in `VK_KHR_cooperative_matrix` prefill (multiplies in FP16 with FP32 accumulation, so outputs differ slightly from default and can vary with `BE_PREFILL_CHUNK` since steps under 16 tokens use the other shaders; inputs and BF16 weights above `65,504` in magnitude are clamped silently to `[-65504, 65504]`) |
 | `BE_VULKAN_PLAIN=1` | only the plain shaders, to compare speed or results |
 | `BE_VULKAN_VERBOSE=1` | print how many steps were replayed |
 | `BE_VULKAN_REPLAY=0`, `BE_VULKAN_FORCE_STAGING=1`, `BE_VULKAN_MAX_BUFFER=BYTES` | for tests |

@@ -498,7 +498,7 @@ private:
         bool want_cm = false, use_sg_ctrl = false;
         std::vector<const char*> dev_exts;
         const uint32_t eff_api = std::min(inst_ver_, caps.api_version);
-        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 &&
+        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0 &&
             eff_api >= VK_API_VERSION_1_2 && caps.coop_matrix && caps.shader_fp16 && caps.vulkan_memory_model) {
             for (const auto& c : caps.coop_shapes) {
                 if (c.a_type == VK_COMPONENT_TYPE_FLOAT16_KHR && c.b_type == VK_COMPONENT_TYPE_FLOAT16_KHR &&

@@ -249,7 +249,7 @@ void main() {
         barrier();
     }
 
-    if (m0 + BM <= p.M && n0 + BN <= p.N && p.y_scale == 1.0) {
+    if (m0 + BM <= p.M && n0 + BN <= p.N && p.y_scale == 1.0 && (p.y_stride & 3u) == 0u && (p.row0 & 3u) == 0u) {
         for (uint im = 0u; im < TILES_M; ++im) {
             for (uint jn = 0u; jn < TILES_N; ++jn) {
                 uint gm = m0 + m_sub + im * CM_M;
