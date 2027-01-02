@@ -12,7 +12,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
-/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, and the Hexagon NPU).
+/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, the Hexagon NPU, and AMD HIP GPUs).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
     bloodengine.metal.MlxCSys,
@@ -20,6 +20,7 @@ pub fn format_discover_report() -> str needs {
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
     bloodengine.hexagon.HexagonSys,
+    bloodengine.hip.HipSys,
 } {
     let m = bloodengine.metal.probe_device()
     let mlxc = bloodengine.metal.probe_mlxc()
@@ -77,6 +78,7 @@ pub fn format_discover_report() -> str needs {
     }
 
     out.push(bloodengine.hexagon.discover_line(bloodengine.hexagon.probe_device()))
+    out.push(bloodengine.hip.discover_lines(bloodengine.hip.probe_all_devices()))
 
     out
 }
@@ -96,6 +98,23 @@ priv fn load_vulkan_engine(cfg: CliRunConfig) -> bool needs {
     for path in paths {
         if !path.is_empty() && bloodengine.metal.load_engine_v2_lib(path) &&
             bloodengine.metal.loaded_engine_v2_label().starts_with("Vulkan") {
+            return true
+        }
+    }
+    false
+}
+
+/// Load the HIP engine when requested explicitly.
+priv fn load_hip_engine(cfg: CliRunConfig) -> bool needs {
+    std.sys.Env,
+    bloodengine.metal.MetalV2Sys,
+} {
+    if cfg.backend != "hip" { return false }
+    let paths: Vec<str> = [cfg.metal_dylib.clone(), first_non_empty_env(["BLOODENGINE_HIP_LIB"])]
+    for path in bloodengine.hip.engine_lib_candidates() { paths.push(path.clone()) }
+    for path in paths {
+        if !path.is_empty() && bloodengine.metal.load_engine_v2_lib(path) &&
+            bloodengine.metal.loaded_engine_v2_label() == "HIP V2" {
             return true
         }
     }
@@ -1280,8 +1299,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 let wanted = args[i].lower()
                 match wanted {
-                    "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "cpu" => { cfg.backend = wanted.clone() },
-                    _ => { return .Err("unknown --backend '${args[i]}'. Use auto, metal, spark, cuda, blackwell, vulkan or cpu") },
+                    "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "hip" | "cpu" => { cfg.backend = wanted.clone() },
+                    _ => { return .Err("unknown --backend '${args[i]}'. Use auto, metal, spark, cuda, blackwell, vulkan, hip or cpu") },
                 }
             },
             "--fast-pages" => {
@@ -1989,6 +2008,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     bloodengine.metal.MetalV2Sys,
     bloodengine.cuda.spark.SparkSys,
     bloodengine.vulkan.VulkanSys,
+    bloodengine.hip.HipSys,
 } fails { std.sys.IoError } {
     let cfg = match parse_run_config(args, false) {
         .Ok(c) => c,
@@ -2022,6 +2042,12 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         return 2u8
     }
     let max_toks = if cfg.gen_tokens == 0u32 { 24u32 } else { cfg.gen_tokens }
+
+    if cfg.backend == "hip" {
+        if load_hip_engine(cfg) { return run_metal_v2_generate(cfg, prompt, max_toks, tok_loaded)? }
+        write_line("Error: ${missing_engine_problem("", .Hip)}")?
+        return 1u8
+    }
 
     // Attach cross-backend C ABI v2 (Metal dylib on macOS, CUDA Spark / Blackwell .so on Linux)
     // whenever --engine-lib is provided or a native engine v2 library resolves cleanly.
@@ -2801,7 +2827,7 @@ priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// The GPU a missing engine library would have to be built for.
 @derive(Copy, Eq, Show)
-priv enum EngineGpu { Metal, Spark, DesktopCard, OtherCuda, Vulkan, NoGpu }
+priv enum EngineGpu { Metal, Spark, DesktopCard, OtherCuda, Vulkan, Hip, NoGpu }
 
 /// True when the folder's index names a weights file that exists. The CUDA engine also loads those from subfolders.
 priv fn index_names_weights(model: str) -> bool needs { std.sys.Fs } {
@@ -2882,6 +2908,7 @@ priv fn missing_engine_problem(engine_lib: str, gpu: EngineGpu) -> str {
         .DesktopCard => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a && cmake --build native/cuda/build -j",
         .OtherCuda => "${cuda_lib} Build it for this card as described in docs/CUDA-BLACKWELL.md.",
         .Vulkan => "the engine library ${if std.os.target() is .Windows { "bloodengine_vulkan.dll" } else { "libbloodengine_vulkan.so" }} wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nOr name it with --engine-lib or BLOODENGINE_VULKAN_LIB. See docs/VULKAN.md.",
+        .Hip => "the engine library libbloodengine_hip.so wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/hip -B native/hip/build && cmake --build native/hip/build -j\nOr name it with --engine-lib or BLOODENGINE_HIP_LIB. See docs/HIP.md.",
         .NoGpu => "no engine library was found, and no supported GPU either. See \"Find your machine\" in docs/ROADMAP.md for what runs on this one, and check the GPU driver with: bloodengine discover",
     }
 }
@@ -3696,6 +3723,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     bloodengine.cuda.spark.SparkSys,
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
+    bloodengine.hip.HipSys,
 } fails { std.sys.IoError } {
     let cfg = match parse_run_config(args, true) {
         .Ok(c) => c,
@@ -3722,7 +3750,10 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     let s = bloodengine.cuda.spark.probe_device()
     let bw = bloodengine.cuda.blackwell.probe_all_devices()
     let has_cuda = s.available || !bw.is_empty()
-    let backend_name = if m.available {
+    let backend_name = if cfg.backend == "hip" {
+        let devices = bloodengine.hip.probe_all_devices()
+        if devices.is_empty() { "AMD HIP" } else { devices[0].name.clone() }
+    } else if m.available {
         m.name.clone()
     } else if s.available {
         if !s.name.is_empty() { s.name.clone() } else { "CUDA Spark GB10" }
@@ -3733,7 +3764,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     }
     let prefer_cuda_kv = match cfg.backend {
         "spark" | "cuda" | "blackwell" => true,
-        "metal" | "vulkan" => false,
+        "metal" | "vulkan" | "hip" => false,
         _ => !m.available && has_cuda,
     }
     let kv_label: str = match cfg.kv_cache {
@@ -3743,7 +3774,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         "int4" | "q4" => "INT4",
         "tq4" => "TQ4",
         "fp4" => "FP4",
-        _ => if cfg.backend == "vulkan" { "FP32" } else if prefer_cuda_kv { "FP8_E4M3" } else { "Q8_0" },
+        _ => if cfg.backend == "hip" { "AUTO" } else if cfg.backend == "vulkan" { "FP32" } else if prefer_cuda_kv { "FP8_E4M3" } else { "Q8_0" },
     }
 
     // Detect model architecture from `<model>/config.json` when available (skip in `--smoke`!)
@@ -3890,7 +3921,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
 
     // Attach live native C ABI v2 engine (macOS Metal dylib OR Linux CUDA Spark / Blackwell .so)
     let want_live_engine = match cfg.backend {
-        "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" => true,
+        "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "hip" => true,
         _ => false,
     }
     let has_real_model = !cfg.model.is_empty() && cfg.model != "bloodengine-default"
@@ -3904,7 +3935,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         if !state.has_tokenizer() {
             write_line("Warning: no tokenizer could be read in ${cfg.model}. Answers to text will be meaningless, only requests with token ids work.")?
         }
-        let loaded = (cfg.backend != "vulkan" && bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib)) || load_vulkan_engine(cfg)
+        let loaded = if cfg.backend == "hip" {
+            load_hip_engine(cfg)
+        } else {
+            (cfg.backend != "vulkan" && bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib)) || load_vulkan_engine(cfg)
+        }
         if loaded {
             let paths = build_metal_v2_paths(cfg)
             let created_handle: Result<bloodengine.metal.MetalEngineV2Handle, bloodengine.metal.MetalError> = provide { std.mem.Arena } {
@@ -3977,7 +4012,9 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             let label = bloodengine.metal.loaded_engine_v2_label()
             problem = "the ${label} engine couldn't start '${cfg.model}'. Its own message above says why. If memory ran out, try: --max-batch 1 --max-context 4096"
         } else {
-            let gpu: EngineGpu = if cfg.backend == "vulkan" {
+            let gpu: EngineGpu = if cfg.backend == "hip" {
+                .Hip
+            } else if cfg.backend == "vulkan" {
                 .Vulkan
             } else if m.available {
                 .Metal
@@ -3990,8 +4027,8 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             } else {
                 .OtherCuda
             }
-            // For Vulkan the path may come from a setting for another engine, so its own message names the right ones.
-            problem = missing_engine_problem(if cfg.backend == "vulkan" { "" } else { cfg.metal_dylib.clone() }, gpu)
+            // These backends have their own library diagnostics.
+            problem = missing_engine_problem(if cfg.backend == "vulkan" || cfg.backend == "hip" { "" } else { cfg.metal_dylib.clone() }, gpu)
         }
     }
 
@@ -4012,7 +4049,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
     write_line("Usage:")?
-    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, Vulkan, and the Hexagon NPU")?
+    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, Vulkan, Hexagon NPU, and AMD HIP")?
     write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
     write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
     write_line("  bloodengine serve [--port 8080] [--smoke] Start 5-door HTTP/1.1+SSE server (OpenAI/Responses/Anthropic/Ollama)")?
@@ -4055,7 +4092,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
     write_line("  --emulate-no-nax                Force Metal 3 simdgroup_half8x8 path on M5 hardware")?
     write_line("  --engine-lib <path>             Explicit native engine lib (--metal-dylib / --spark-so; env BLOODENGINE_ENGINE_LIB)")?
-    write_line("  --backend <mode>                auto|metal|spark|cuda|blackwell|vulkan")?
+    write_line("  --backend <mode>                auto|metal|spark|cuda|blackwell|vulkan|hip (env BLOODENGINE_HIP_LIB for HIP)")?
     write_line("  --diffusion-bin <path>          Optional native image diffusion binary (BE_DIFFUSION_BIN)")?
     write_line("  --audio-bin <path>              Optional native audio transcription binary (BE_AUDIO_BIN)")?
     write_line("  --tts-bin <path>                Optional native speech synthesis binary (BE_TTS_BIN)")?
@@ -4074,6 +4111,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
         bloodengine.hexagon.HexagonSys,
+        bloodengine.hip.HipSys,
     } {
         let args = std.os.args()
         if args.is_empty() {

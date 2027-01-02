@@ -1,0 +1,115 @@
+// Licensed under the MIT License.
+namespace bloodengine.hip
+
+/// C ABI layout matching `be_device_info_t` in `native/include/bloodengine_abi.h`.
+@repr(C)
+pub struct RawDeviceInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+/// Read-only device discovery through the system HIP runtime.
+pub extern service HipSys {
+    fn probe_index(index: u32, mut info: RawDeviceInfo) -> i32 = "be_hip_probe_index"
+}
+
+pub struct HipDeviceInfo {
+    pub device_index: u32,
+    pub name: str,
+    pub arch: str,
+    pub compute_units: u32,
+    pub memory_bytes: u64,
+    pub unified_memory: bool,
+    pub clock_mhz: u32,
+}
+
+priv fn zero_raw() -> RawDeviceInfo {
+    RawDeviceInfo {
+        abi_version: 0u32,
+        backend_kind: 0u32,
+        available: 0u32,
+        device_count: 0u32,
+        compute_major: 0u32,
+        compute_minor: 0u32,
+        sm_or_core_count: 0u32,
+        unified_memory: 0u32,
+        has_nax: 0u32,
+        current_clock_mhz: 0u32,
+        vram_bytes: 0u64,
+        host_ram_bytes: 0u64,
+        feature_flags: 0u64,
+        name_len: 0u32,
+        arch_len: 0u32,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+}
+
+/// The devices visible to the HIP runtime, in ordinal order.
+pub fn probe_all_devices() -> Vec<HipDeviceInfo> needs { HipSys } {
+    let devices: Vec<HipDeviceInfo> = []
+    let count: u32 = 1u32
+    let index: u32 = 0u32
+    while index < count && index < 16u32 {
+        let raw = zero_raw()
+        let rc = HipSys.probe_index(index, mut raw)
+        if index == 0u32 { count = raw.device_count }
+        if rc == 0i32 && raw.available == 1u32 && raw.name_len <= 128u32 && raw.arch_len <= 64u32 {
+            devices.push(HipDeviceInfo {
+                device_index: index,
+                name: std.text.from_utf8_lossy(raw.name[0u64..raw.name_len.to_u64()]),
+                arch: std.text.from_utf8_lossy(raw.arch[0u64..raw.arch_len.to_u64()]),
+                compute_units: raw.sm_or_core_count,
+                memory_bytes: raw.vram_bytes,
+                unified_memory: raw.unified_memory == 1u32,
+                clock_mhz: raw.current_clock_mhz,
+            })
+        }
+        index += 1u32
+    }
+    devices
+}
+
+/// Format one discovery line per device, with memory rounded to the nearest tenth of a GiB.
+pub fn discover_lines(devices: [HipDeviceInfo]) -> str {
+    if devices.is_empty() { return "[6] AMD HIP:               unavailable on this host\n" }
+    let out = ""
+    let gib = 1073741824u64
+    for d in devices {
+        let tenths = (d.memory_bytes / gib) * 10u64 + ((d.memory_bytes % gib) * 10u64 + gib / 2u64) / gib
+        out.push("[6] AMD HIP [dev${d.device_index}]:        FOUND  | ${d.name} (${d.arch}, ${d.compute_units} CUs, mem=${tenths / 10u64}.${tenths % 10u64} GiB)\n")
+    }
+    out
+}
+
+/// Where `libbloodengine_hip` may be when the user names no path, best first.
+pub fn engine_lib_candidates() -> Vec<str> {
+    [
+        "$$ORIGIN/libbloodengine_hip.so",
+        // The unpacked release archive.
+        "$$ORIGIN/lib/libbloodengine_hip.so",
+        "$$ORIGIN/../lib/libbloodengine_hip.so",
+        "$$ORIGIN/../lib/bloodengine/libbloodengine_hip.so",
+        // The program in the source folder.
+        "$$ORIGIN/native/hip/build/libbloodengine_hip.so",
+        "$$ORIGIN/build/libbloodengine_hip.so",
+        "~/.bloodengine/lib/libbloodengine_hip.so",
+        "/usr/local/lib/libbloodengine_hip.so",
+        "libbloodengine_hip.so",
+    ]
+}

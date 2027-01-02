@@ -8,10 +8,12 @@ test "discover roofline and model plan reports render cleanly" {
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
         bloodengine.hexagon.HexagonSys,
+        bloodengine.hip.HipSys,
     } {
         let disc = format_discover_report()
         assert disc.contains("[4] Vulkan")
         assert disc.contains("[5] Hexagon NPU")
+        assert disc.contains("[6] AMD HIP")
         assert disc.contains("Metal Engine")
         assert disc.contains("CUDA Spark (GB10)")
         assert disc.contains("CUDA Blackwell")
@@ -1209,10 +1211,12 @@ test "--backend takes any spelling of its names and refuses others" {
     provide { std.sys.Host } {
         let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
         assert upper is .Ok(u) && u.backend == "metal"
+        let hip_upper = parse_run_config(["serve", "--model", "/m", "--backend", "HIP"], true)
+        assert hip_upper is .Ok(h) && h.backend == "hip"
         // No engine, for trying the server alone.
         assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
         let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
-        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan") && w.contains("hip")
     }
 }
 
@@ -1502,5 +1506,15 @@ test "the startup line shows spec off when the Metal engine turns auto off when 
                 assert format_run_config_summary(cfg).contains(" spec=${cfg.spec}(k=${cfg.draft_k}) ")
             }
         }
+    }
+}
+
+test "--backend hip missing-library diagnostic names the HIP build and override" {
+    provide { std.sys.Host } {
+        let cfg = parse_run_config(["run", "--backend", "hip", "--model", "model.gguf"], false)
+        assert cfg is .Ok(c) && c.backend == "hip"
+        let problem = missing_engine_problem("", .Hip)
+        assert problem.contains("cmake -S native/hip") && problem.contains("BLOODENGINE_HIP_LIB")
+        assert problem.contains("--engine-lib") && problem.contains("docs/HIP.md")
     }
 }
