@@ -1,0 +1,134 @@
+#version 450
+// K-parallel + M-tiled (TM=4) GEMV/GEMM for BF16 (K % 8 == 0) and 4-bit affine (gs % 32 == 0).
+// 32 threads cooperate across K per output row (coalesced 16-byte weight loads),
+// 4 rows share a workgroup, and up to 4 tokens reuse each loaded weight in registers.
+// Every (m, n) uses the exact same 32-lane reduction order regardless of M or BE_PREFILL_CHUNK.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer InW { uvec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer InS { uint s_raw[]; };
+layout(set = 0, binding = 3) readonly buffer InB { uint b_raw[]; };
+layout(set = 0, binding = 4) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint fmt;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint sb_fmt;
+    uint y_stride;
+    uint row0;
+    uint x_row0;
+    float y_scale;
+} p;
+
+shared float s_red[4][32];
+
+float half_word(uint word, uint i) {
+    if (p.sb_fmt == 0u) return uintBitsToFloat((i & 1u) == 0u ? word << 16u : word & 0xFFFF0000u);
+    if (p.sb_fmt == 1u) { vec2 two = unpackHalf2x16(word); return (i & 1u) == 0u ? two.x : two.y; }
+    return uintBitsToFloat(word);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ry  = gl_LocalInvocationID.y;
+    uint n   = gl_WorkGroupID.x * 4u + ry;
+    uint m0  = gl_WorkGroupID.y * 4u;
+    uint tm_count = (m0 < p.M) ? min(4u, p.M - m0) : 0u;
+    uint k4 = p.K >> 2u;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    if (tm_count > 0u && n < p.N) {
+        uint xb0 = (p.x_row0 + m0) * k4;
+        uint xb1 = xb0 + (tm_count > 1u ? k4 : 0u);
+        uint xb2 = xb0 + (tm_count > 2u ? 2u * k4 : 0u);
+        uint xb3 = xb0 + (tm_count > 3u ? 3u * k4 : 0u);
+
+        if (p.fmt == 0u) {
+            uint v = p.K >> 3u;
+            uint row = n * v;
+            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+            for (uint i = tid; i < v; i += 32u) {
+                uvec4 q = w[row + i];
+                vec4 lo = uintBitsToFloat(q << 16u), hi = uintBitsToFloat(q & 0xFFFF0000u);
+                vec4 w0 = vec4(lo.x, hi.x, lo.y, hi.y);
+                vec4 w1 = vec4(lo.z, hi.z, lo.w, hi.w);
+                uint o0 = 2u * i;
+                uint o1 = o0 + 1u;
+                s0 = fma(x[xb0 + o0], w0, s0); s0 = fma(x[xb0 + o1], w1, s0);
+                if (tm_count > 1u) { s1 = fma(x[xb1 + o0], w0, s1); s1 = fma(x[xb1 + o1], w1, s1); }
+                if (tm_count > 2u) { s2 = fma(x[xb2 + o0], w0, s2); s2 = fma(x[xb2 + o1], w1, s2); }
+                if (tm_count > 3u) { s3 = fma(x[xb3 + o0], w0, s3); s3 = fma(x[xb3 + o1], w1, s3); }
+            }
+            acc0 = dot(s0, vec4(1.0));
+            if (tm_count > 1u) acc1 = dot(s1, vec4(1.0));
+            if (tm_count > 2u) acc2 = dot(s2, vec4(1.0));
+            if (tm_count > 3u) acc3 = dot(s3, vec4(1.0));
+        } else {
+            uint v = p.gs >> 5u;
+            uint total_v = p.gpr * v;
+            uint row = n * (p.wpr >> 2u);
+            for (uint i = tid; i < total_v; i += 32u) {
+                uvec4 q = w[row + i];
+                vec4 xq0 = vec4(0.0), xs0 = vec4(0.0);
+                vec4 xq1 = vec4(0.0), xs1 = vec4(0.0);
+                vec4 xq2 = vec4(0.0), xs2 = vec4(0.0);
+                vec4 xq3 = vec4(0.0), xs3 = vec4(0.0);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint t = q[j];
+                    vec4 qlo = vec4((uvec4(t) >> uvec4(0u, 4u, 8u, 12u)) & 15u);
+                    vec4 qhi = vec4((uvec4(t) >> uvec4(16u, 20u, 24u, 28u)) & 15u);
+                    uint o0 = 8u * i + 2u * j;
+                    uint o1 = o0 + 1u;
+                    vec4 a0 = x[xb0 + o0], b0 = x[xb0 + o1];
+                    xq0 = fma(a0, qlo, xq0); xq0 = fma(b0, qhi, xq0); xs0 += a0 + b0;
+                    if (tm_count > 1u) {
+                        vec4 a1 = x[xb1 + o0], b1 = x[xb1 + o1];
+                        xq1 = fma(a1, qlo, xq1); xq1 = fma(b1, qhi, xq1); xs1 += a1 + b1;
+                    }
+                    if (tm_count > 2u) {
+                        vec4 a2 = x[xb2 + o0], b2 = x[xb2 + o1];
+                        xq2 = fma(a2, qlo, xq2); xq2 = fma(b2, qhi, xq2); xs2 += a2 + b2;
+                    }
+                    if (tm_count > 3u) {
+                        vec4 a3 = x[xb3 + o0], b3 = x[xb3 + o1];
+                        xq3 = fma(a3, qlo, xq3); xq3 = fma(b3, qhi, xq3); xs3 += a3 + b3;
+                    }
+                }
+                uint g = i / v;
+                uint gi = n * p.gpr + g;
+                uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                float sc = half_word(s_raw[wi], gi);
+                float bi = half_word(b_raw[wi], gi);
+                acc0 = fma(sc, dot(xq0, vec4(1.0)), acc0); acc0 = fma(bi, dot(xs0, vec4(1.0)), acc0);
+                if (tm_count > 1u) { acc1 = fma(sc, dot(xq1, vec4(1.0)), acc1); acc1 = fma(bi, dot(xs1, vec4(1.0)), acc1); }
+                if (tm_count > 2u) { acc2 = fma(sc, dot(xq2, vec4(1.0)), acc2); acc2 = fma(bi, dot(xs2, vec4(1.0)), acc2); }
+                if (tm_count > 3u) { acc3 = fma(sc, dot(xq3, vec4(1.0)), acc3); acc3 = fma(bi, dot(xs3, vec4(1.0)), acc3); }
+            }
+        }
+    }
+
+    float vals[4] = float[4](acc0, acc1, acc2, acc3);
+    for (uint t = 0u; t < tm_count; ++t) {
+        s_red[ry][tid] = vals[t];
+        barrier();
+        if (tid < 16u) s_red[ry][tid] += s_red[ry][tid + 16u];
+        barrier();
+        if (tid < 8u)  s_red[ry][tid] += s_red[ry][tid + 8u];
+        barrier();
+        if (tid < 4u)  s_red[ry][tid] += s_red[ry][tid + 4u];
+        barrier();
+        if (tid < 2u)  s_red[ry][tid] += s_red[ry][tid + 2u];
+        barrier();
+        if (tid == 0u && n < p.N) {
+            y[(m0 + t) * p.y_stride + p.row0 + n] = (s_red[ry][0] + s_red[ry][1]) * p.y_scale;
+        }
+        barrier();
+    }
+}

@@ -64,7 +64,7 @@ struct Buf {
 };
 
 enum PipeId : uint32_t {
-    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_LINEAR_SPLITK, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
     PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_ADD,
@@ -91,6 +91,7 @@ class Context {
 public:
     /* Limits the shaders and the splitting of big matrices depend on. */
     uint64_t max_buffer = 0;
+    uint32_t max_groups_x() const { return max_groups_[0]; }
     uint64_t device_bytes = 0, host_bytes = 0; /* memory in use, by kind of heap */
     be_device_info_t info{};
 
@@ -451,6 +452,7 @@ private:
 #define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
         PIPE(PIPE_LINEAR, linear, 5, 52);
         PIPE(PIPE_LINEAR_WIDE, linear_wide, 5, 52);
+        PIPE(PIPE_LINEAR_SPLITK, linear_splitk, 5, 52);
         PIPE(PIPE_EMBED, embed, 5, 44);
         PIPE(PIPE_ADD_BIAS, add_bias, 2, 8);
         PIPE(PIPE_RMSNORM, rmsnorm, 3, 20);

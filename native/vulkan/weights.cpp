@@ -45,14 +45,20 @@ bool wide_reads(const Matrix& m) {
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
-    const PipeId pipe = wide_reads(m) ? PIPE_LINEAR_WIDE : PIPE_LINEAR;
+    static const bool splitk_on = env_u64("BE_VULKAN_SPLITK", 1) != 0;
+    const bool wide = wide_reads(m);
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
         /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
         const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
         const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        const uint32_t gx_sk = (p.rows + 3u) / 4u;
+        if (wide && splitk_on && gx_sk <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
+        } else {
+            ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        }
     }
     if (m.bias.buf) {
         ctx.compute_barrier(cb);
