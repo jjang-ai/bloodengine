@@ -704,6 +704,17 @@ test "wave20c: nemochonk mistral5 mistral_large4 deepseek_v41 gguf arch bg4_v3 a
     let bg4_schemes = detect_module_schemes(bg4_entries)
     assert bg4_schemes.len() == 1u64 && bg4_schemes[0].scheme == .JangHT { avg_bits_x10: 30u16 }
 
+    // Weight normalization: one module per `weight_g` / `weight_v` pair, none for the Snake `alpha` of the same file
+    let wn_entries: Vec<SafetensorEntry> = [
+        SafetensorEntry { name: "decoder.layers.0.bias", dtype_tag: "BF16", shape: [137u64], data_start: 0u64, data_end: 274u64, file_offset: 64u64 },
+        SafetensorEntry { name: "decoder.layers.0.weight_g", dtype_tag: "BF16", shape: [137u64, 1u64, 1u64], data_start: 274u64, data_end: 548u64, file_offset: 338u64 },
+        SafetensorEntry { name: "decoder.layers.0.weight_v", dtype_tag: "BF16", shape: [137u64, 3u64, 7u64], data_start: 548u64, data_end: 6302u64, file_offset: 612u64 },
+        SafetensorEntry { name: "decoder.layers.1.layers.0.alpha", dtype_tag: "BF16", shape: [137u64], data_start: 6302u64, data_end: 6576u64, file_offset: 6366u64 },
+    ]
+    let wn_schemes = detect_module_schemes(wn_entries)
+    assert wn_schemes.len() == 1u64
+    assert wn_schemes[0].module_prefix == "decoder.layers.0" && wn_schemes[0].scheme == .DenseBF16
+
     let tq2_v2_entries: Vec<SafetensorEntry> = [
         SafetensorEntry { name: "model.layers.3.mlp.experts.gate_proj.tq2_packed", dtype_tag: "U32", shape: [512u64, 1024u64], data_start: 0u64, data_end: 64u64, file_offset: 64u64 },
         SafetensorEntry { name: "model.layers.3.mlp.experts.gate_proj.tq2_scales", dtype_tag: "F16", shape: [512u64, 32u64], data_start: 64u64, data_end: 96u64, file_offset: 128u64 },
