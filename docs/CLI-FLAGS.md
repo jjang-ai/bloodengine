@@ -69,7 +69,7 @@ parameters); temperature zero alone does not disable repetition penalties.
 | `--engram <mode>` | `--engram-vram` (`vram`) | `auto\|vram\|ram\|ssd\|off` | Placement for Engram N-gram tables (`auto` uses `MemAvailable` guard) |
 | `--engram-dir <dir>` | — | path | Directory containing Engram shards (`512 B` `STATX_DIOALIGN` `io_uring`) |
 | `--engram-ram-gb <G>` | `BE_ENGRAM_RAM_GB` | float (`auto`) | Chunked 64-way LRU RAM cache budget for SSD Engram |
-| `--ple <mode>` | — | `auto\|vram\|ssd` | Per-Layer Embeddings placement (`*-ple-*.gguf` / sidecar shards) |
+| `--ple <mode>` | — | `auto\|vram\|ssd\|off` | Per-Layer Embeddings placement (`*-ple-*.gguf` / sidecar shards); `off` runs without PLE tables |
 
 ### Speculative Decoding (Rule-0 Adaptive)
 | Canonical Flag | Legacy Alias | Values / Default | Meaning |

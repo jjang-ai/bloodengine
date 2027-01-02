@@ -99,6 +99,7 @@ extern "C" {
 #define BE_PLE_MODE_AUTO 0u
 #define BE_PLE_MODE_SSD  1u
 #define BE_PLE_MODE_VRAM 2u
+#define BE_PLE_MODE_OFF  3u
 
 /* Standardized speculative decoding modes (be_runtime_config_v2_t.spec_mode) */
 #define BE_SPEC_MODE_AUTO    0u

@@ -7217,7 +7217,11 @@ struct Qwen4Runtime {
                 : (q4_find_matrix(ts, side_ts, { pp + ".key_proj" }, &kp_ts, kp_name) &&
                    q4_find_matrix(ts, side_ts, { pp + ".value_proj" }, &vp_ts, vp_name));
 
-            if (has_ple_kv) {
+            const char* ple_env_off = std::getenv("BE_PLE_MODE");
+            const bool ple_disabled = (ple_env_off != nullptr &&
+                (std::strcmp(ple_env_off, "off") == 0 || std::strcmp(ple_env_off, "OFF") == 0));
+
+            if (has_ple_kv && !ple_disabled) {
                 ple.layer_idx = ple_li;
                 ple.is_unsigned = is_gguf ? 1u : 0u;
                 ple.hist.reset(ple.eos_id);

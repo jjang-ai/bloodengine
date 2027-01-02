@@ -1249,7 +1249,11 @@ test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupporte
         assert r_vbad.is_err()
 
         let r_poff = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "off"], false)
-        assert r_poff.is_err()
+        assert r_poff.is_ok()
+        if r_poff is .Ok(c_poff) {
+            let rt_poff = build_metal_runtime_config(c_poff)
+            assert rt_poff.ple_mode == bloodengine.metal.BE_PLE_MODE_OFF
+        }
 
         let r_pssd = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "ssd"], false)
         assert r_pssd.is_ok()
@@ -1257,6 +1261,9 @@ test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupporte
             let rt_pssd = build_metal_runtime_config(c_pssd)
             assert rt_pssd.ple_mode == bloodengine.metal.BE_PLE_MODE_SSD
         }
+
+        let r_pbad = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "bogus"], false)
+        assert r_pbad.is_err()
     }
 }
 
