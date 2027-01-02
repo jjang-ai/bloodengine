@@ -228,6 +228,7 @@ struct PleHistoryState {
 }
 
 struct Qwen4Runtime {
+    bool idx_rewind_blocked(uint32_t) const { return false; } // only for chats restored from a partial save
     struct Layer {
         bool is_qsa = false;
         float* d_gdn_conv_st = nullptr;
