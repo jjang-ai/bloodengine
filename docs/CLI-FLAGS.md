@@ -56,12 +56,13 @@ parameters); temperature zero alone does not disable repetition penalties.
 | `--expert-lookahead <on\|off>` | `BE_EXPERT_LOOKAHEAD` | `on` | Enable `LookaheadRouter` + `PrefillSsdAhead` layer-ahead prefetch |
 
 ### SSD Prefix Caching (Terminal-Wait 4K-Delta O(1) Eviction)
-| Canonical Flag | Legacy Alias | Values / Default | Meaning |
+| Canonical Flag | Legacy Alias / Env | Values / Default | Meaning |
 |---|---|---|---|
 | `--prefix-cache <mode>` | — | `auto\|ram\|ssd\|off` | Prefix cache residency mode |
 | `--prefix-cache-dir <dir>` | `--ssd-cache-dir` | path | Bounded O(1) oldest-entry evicting SSD prefix cache directory |
 | `--prefix-cache-gb <G>` | `--ssd-cache-mb` (`MiB`) | float (`4.0` GiB default) | Disk quota for SSD prefix cache (`O_DIRECT` / `F_NOCACHE` + 4K-delta slab recycling) |
 | `--prefix-file <path>` | `--ssd-prefix` | path | Explicit single-session prefix checkpoint save/restore file |
+| - | `BE_PREFIX_PINNED_CAP_MB` | integer MiB (`512` default, `0` disables, max `16384`) | Non-Windows CUDA cap for reusable pinned host staging on `BEK3`/`BEK4` prefix loads (`0` disables pinned staging and falls back to pageable reads; files larger than the cap also fall back to pageable reads) |
 
 ### Engram & PLE Conditional Memory
 | Canonical Flag | Legacy Alias | Values / Default | Meaning |
