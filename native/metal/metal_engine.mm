@@ -9930,6 +9930,7 @@ struct BeV2ServiceBridge {
     uint32_t top_logprobs_k = 0u;
     BeTopLogprob* out_top_logprobs = nullptr;
     std::vector<float> draw_logits; /* scores of the last word when it is drawn on the CPU */
+    bool eval_reads_word = false;   /* EVAL_LOGITS reads last_token even if it is the prompt's last word again */
 
     /* Response outputs */
     int32_t out_first_token = -1;
@@ -14704,7 +14705,7 @@ static int be_metal_run_deepseek_v41(
                 }
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
-                if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
+                if (!(just_pf && tin == last_pf_tok && !v2_bridge->eval_reads_word) && tin >= 0) {
                     was_loaded = false;
                     (void)ds41_forward(&tin, 1u, cur_pos, true, false, true);
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
@@ -17518,7 +17519,7 @@ static int be_metal_run_nemochonk(
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
                 if (tin >= 0) {
-                    if (!(just_pf && tin == last_pf_tok)) {
+                    if (!(just_pf && tin == last_pf_tok && !v2_bridge->eval_reads_word)) {
                         was_loaded = false;
                         (void)nc_forward(&tin, 1u, cur_pos, true, true);
                         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
@@ -45404,6 +45405,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (v2_cert_sampler.ready) return true;
                 return v2_cert_sampler.init(dev, &aot_cache);
             };
+            /* Inkling-2's output layer has rows behind the vocabulary: no draw may see them, as in the step's own pick,
+             * and EVAL_LOGITS doesn't hand them out */
+            const uint32_t v2_draw_V = (is_inkling2_model && ink_unpadded_vocab > 0u && ink_unpadded_vocab <= V) ? ink_unpadded_vocab : V;
             /* DECODE's word, drawn from the scores of the step that has just run. The step's own sampler sees only
              * the 128 best of a few words per part of the vocabulary, and no top_k. */
             auto v2_draw_next = [&](uint32_t pos, int32_t& tok, uint32_t row = 0u) -> bool {
@@ -45414,7 +45418,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 sp.temperature = v2_bridge->temperature;
                 sp.top_p       = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
                 sp.top_k       = v2_bridge->top_k;
-                return v2_cert_sampler.sample_with_logprobs(queue, b_log, (NSUInteger)row * V * 4u, &sp, V, 0u, pos, &tok, nullptr, nullptr, nullptr);
+                return v2_cert_sampler.sample_with_logprobs(queue, b_log, (NSUInteger)row * V * 4u, &sp, v2_draw_V, 0u, pos, &tok, nullptr, nullptr, nullptr);
             };
             /* Checks k guesses. With a temperature every place draws its own word, with the numbers a plain step uses there,
              * and a guess is kept when it is that word: the same seed gives the same reply, whatever was guessed. */
@@ -46581,12 +46585,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 logits_row = 0u;
                             }
                             if (rc == BE_OK) {
-                                const uint32_t copy_n = std::min<uint32_t>(V, v2_bridge->vocab_cap);
+                                const uint32_t copy_n = std::min<uint32_t>(v2_draw_V, v2_bridge->vocab_cap);
                                 if (copy_n > 0u && v2_bridge->out_logits_f32) {
                                     const float* lf = (const float*)[b_log contents] + (size_t)logits_row * V;
                                     memcpy(v2_bridge->out_logits_f32, lf, (size_t)copy_n * sizeof(float));
                                 }
-                                v2_bridge->out_vocab_len = V;
+                                v2_bridge->out_vocab_len = v2_draw_V;
                                 double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                                 memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
                                 v2_bridge->out_stats.emitted_count = (tok_in >= 0) ? 1u : 0u;
@@ -46767,7 +46771,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 uint32_t top_cnt = 0u;
                                 const BeSampleParams* p_ptr = v2_bridge->has_logprobs_params ? &v2_bridge->logprobs_params : nullptr;
                                 if (!v2_cert_sampler.sample_with_logprobs(
-                                        queue, b_log, 0u, p_ptr, V, want_k, tok_pos,
+                                        queue, b_log, 0u, p_ptr, v2_draw_V, want_k, tok_pos,
                                         &next_tok, &chosen_lp, v2_bridge->out_top_logprobs, &top_cnt)) {
                                     rc = BE_ERR_DISPATCH_FAILED;
                                 } else {
@@ -46865,7 +46869,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         int32_t sampled_tok = -1;
                                         const NSUInteger row_off = (NSUInteger)((size_t)i * (size_t)V * sizeof(float));
                                         if (!v2_cert_sampler.sample_with_logprobs(
-                                                queue, b_log, row_off, &sp_eff, V, 0u, (uint64_t)bm.pos[i],
+                                                queue, b_log, row_off, &sp_eff, v2_draw_V, 0u, (uint64_t)bm.pos[i],
                                                 &sampled_tok, nullptr, nullptr, nullptr)) {
                                             rc = BE_ERR_DISPATCH_FAILED;
                                             break;
@@ -46913,7 +46917,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         }
                                         int32_t sampled_tok = -1;
                                         if (!v2_cert_sampler.sample_with_logprobs(
-                                                queue, b_log, 0u, &sp_eff, V, 0u, tok_pos,
+                                                queue, b_log, 0u, &sp_eff, v2_draw_V, 0u, tok_pos,
                                                 &sampled_tok, nullptr, nullptr, nullptr)) {
                                             rc = BE_ERR_DISPATCH_FAILED;
                                             break;
@@ -49364,20 +49368,24 @@ BE_V2_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
     return engine ? engine->bridge.context_tokens : 0u;
 }
 
-/* Reads `token_id` (or, right after a prompt, only its scores) and draws the next word from the scores.
+/* Reads `token_id` and draws the next word from the scores. With `prompt_scores` the word is the prompt's last one, already
+ * read: then only its scores are taken. A reply's first word can be that same word again, so the caller says which it is.
  * For the prompt pass, which takes the best word, and for the loops without a sampler of their own.
  * The caller holds `call_mu`. */
 static int32_t be_v2_eval_and_draw(
     be_engine_v2_t *engine, uint64_t session_id, int32_t token_id,
-    float temperature, float top_p, uint32_t top_k, float min_p, uint64_t seed, int32_t *out_token)
+    float temperature, float top_p, uint32_t top_k, float min_p, uint64_t seed, int32_t *out_token, bool prompt_scores)
 {
+    const auto t0 = std::chrono::steady_clock::now();
     auto& b = engine->bridge;
     if (b.draw_logits.empty()) b.draw_logits.resize(size_t(1) << 20u);
     b.session_id = session_id;
     b.last_token = token_id;
     b.out_logits_f32 = b.draw_logits.data();
     b.vocab_cap = (uint32_t)b.draw_logits.size();
+    b.eval_reads_word = !prompt_scores;
     const int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_EVAL_LOGITS);
+    b.eval_reads_word = false;
     b.out_logits_f32 = nullptr;
     b.vocab_cap = 0u;
     if (rc != BE_OK) return rc;
@@ -49389,6 +49397,7 @@ static int32_t be_v2_eval_and_draw(
                               seed, 1ULL, b.out_stats.total_tokens_in_ctx - 1u), /* the place of the word just read, as in the other steps */
         &res);
     *out_token = res.sampled_token_id;
+    b.out_stats.ttft_or_step_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(); /* with the draw */
     return BE_OK;
 }
 
@@ -49459,10 +49468,11 @@ BE_V2_EXPORT int32_t be_engine_v2_prefill_sampled(
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
     if (rc != BE_OK) return rc;
     *out_first_token = engine->bridge.out_first_token;
-    const be_session_step_out_v2_t st = engine->bridge.out_stats;
+    be_session_step_out_v2_t st = engine->bridge.out_stats;
     if (sampling && sampling->temperature > 1e-6f && sampling->top_k != 1u) {
         rc = be_v2_eval_and_draw(engine, session_id, prompt_ids[prompt_len - 1u], sampling->temperature, sampling->top_p,
-                                 sampling->top_k, sampling->min_p, sampling->rng_seed, out_first_token);
+                                 sampling->top_k, sampling->min_p, sampling->rng_seed, out_first_token, true);
+        st.ttft_or_step_us += engine->bridge.out_stats.ttft_or_step_us;
     }
     if (rc == BE_OK && out_stats) *out_stats = st;
     return rc;
@@ -49484,7 +49494,7 @@ BE_V2_EXPORT int32_t be_engine_v2_decode_next(
     std::lock_guard<std::mutex> clk(engine->call_mu);
     if (temperature > 1e-6f && top_k != 1u && !engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire)) {
         /* DeepSeek V4.1 and Mistral 5: their own DECODE always takes the best word. */
-        const int32_t rc = be_v2_eval_and_draw(engine, session_id, last_token, temperature, top_p, top_k, 0.0f, rng_seed, out_tokens);
+        const int32_t rc = be_v2_eval_and_draw(engine, session_id, last_token, temperature, top_p, top_k, 0.0f, rng_seed, out_tokens, false);
         if (rc == BE_OK && out_stats) {
             *out_stats = engine->bridge.out_stats;
             out_stats->emitted_count = 1u;
