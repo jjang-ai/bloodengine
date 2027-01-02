@@ -281,3 +281,52 @@ fn q_accounting(c: Queue) -> bool {
     let s = c.stats()
     s.completed + s.failed <= s.enqueued && s.submitted <= s.enqueued
 }
+
+// --- 9. Review regressions (PR #336 feedback).
+test "review: a caller id and a queue id never collide" {
+    let q = Queue.new(config_default())
+    let own = mk_req(0, 4096, 0)
+    own.id = 1
+    assert q.enqueue(own) == Enqueue.Ok
+    // Queue-assigned ids skip the caller id already in use.
+    assert q.enqueue(mk_req(4096, 4096, 0)) == Enqueue.Ok
+    assert q.submit() == 2
+    assert q.complete(1, false)
+    assert q.complete(2, false)
+    assert q.all_settled()
+    // Reusing the id while it is live is refused.
+    let dup = mk_req(8192, 4096, 0)
+    dup.id = 1
+    q.records.clear()
+    assert q.enqueue(own) == Enqueue.Ok
+    assert q.enqueue(dup) == Enqueue.DuplicateId
+}
+
+test "review: finished requests are forgotten" {
+    let q = Queue.new(config_default())
+    let i: u64 = 0
+    while i < 1000 {
+        assert q.enqueue(mk_req(i * 4096, 4096, 0)) == Enqueue.Ok
+        assert q.submit() == 1
+        assert q.complete(i + 1, false)
+        i += 1
+    }
+    assert q.records.len() == 0
+    // The most recent outcome is still readable; old ones age out.
+    assert q.state(1000) == RequestState.Done
+    assert q.state(1) == RequestState.Pending
+    assert q.all_settled()
+}
+
+test "review: little law depth uses a true ceiling" {
+    let cfg = config_default()
+    cfg.target_bytes_per_sec = 1000000
+    cfg.device_latency_us = 1.0005
+    cfg.io_size = 1
+    assert little_law_depth(cfg) == 2
+    let exact = config_default()
+    exact.target_bytes_per_sec = 2000000
+    exact.device_latency_us = 1.0
+    exact.io_size = 1
+    assert little_law_depth(exact) == 2
+}

@@ -31,8 +31,9 @@ test "sequential predictor prefetches the next layer top k" {
 }
 
 // --- 2. scheduleLayer: cold model -> everything missing -> prefetch
-// submitted -> internal reap marks lines Valid + pinned.
-test "schedule layer prefetches and pins on reap" {
+// submitted -> internal reap marks lines Valid but unpinned (the single use
+// pin is taken only when a layer's active set actually uses the line).
+test "schedule layer prefetches; reap marks lines valid and unpinned" {
     provide { CompleteAll } {
         let c = TieringScheduler.new(sched_config_default())
         let active = [0u64, 1]
@@ -46,12 +47,11 @@ test "schedule layer prefetches and pins on reap" {
         assert r.in_flight.len() == 2
         let st = c.stats()
         assert st.prefetches == 2
-        // The reap marked the prefetched lines Valid + pinned. probe()
-        // allocates first-free slots: key 8 -> slot 0, key 9 -> slot 1.
+        // probe() allocates first-free slots: key 8 -> slot 0, key 9 -> slot 1.
         assert c.cache_state(0) == LineState.Valid
         assert c.cache_state(1) == LineState.Valid
-        assert c.cache_refcount(0) == 1
-        assert c.cache_refcount(1) == 1
+        assert c.cache_refcount(0) == 0
+        assert c.cache_refcount(1) == 0
         assert c.placement(8).tier == Tier.Hot
         assert c.placement(9).tier == Tier.Hot
     }
@@ -77,16 +77,20 @@ test "resident keys are ready and pinned" {
         let st = c.stats()
         assert st.hot_hits == 2
         assert c.placement(8).tier == Tier.Hot
+        // Each used line carries exactly the one use pin.
+        assert c.cache_refcount(0) == 1
+        assert c.cache_refcount(1) == 1
     }
 }
 
-// --- 4. KV lanes: spill marks Warm, ensureHot counts fills.
+// --- 4. KV lanes: placement updates only when the backend completes the op.
 test "kv spill and fill lanes update tier and stats" {
     provide { CompleteAll } {
         let c = TieringScheduler.new(sched_config_default())
         assert c.spill_kv(500, 3) == Enqueue.Ok
         assert c.placement(500).tier == Tier.Warm
         assert c.ensure_hot(501, 1) == Enqueue.Ok
+        assert c.placement(501).tier == Tier.Hot
         let st = c.stats()
         assert st.kv_spills == 1
         assert st.kv_fills == 1
@@ -99,18 +103,275 @@ test "rebalance demotes unpinned hot shards only" {
         let c = TieringScheduler.new(sched_config_default())
         let first = c.schedule_layer(0, Vec.new())
         let _ = first
-        // Keys 8, 9 hot and pinned by the reap (slots 0, 1). Both pinned:
-        // nothing evicted.
-        let evicted = c.rebalance(2)
-        assert evicted.len() == 0
-        // Unpin both, rebalance again: both demoted to Warm.
-        c.cache_unpin(0)
-        c.cache_unpin(1)
-        let evicted2 = c.rebalance(2)
-        assert evicted2.len() == 2
-        assert c.placement(8).tier == Tier.Warm
+        // Prefetched keys 8, 9 are Valid and unpinned (slots 0, 1). Pin slot
+        // 0 as if a shader were using it: rebalance must skip it and demote
+        // only key 9.
+        c.cache_pin(0)
+        let evicted = c.rebalance(1)
+        assert evicted.len() == 1
         assert c.placement(9).tier == Tier.Warm
+        assert c.placement(8).tier == Tier.Hot
+        assert c.cache_state(0) == LineState.Valid
+        // Release the use pin; key 8 can now be demoted too.
+        c.cache_unpin(0)
+        let evicted2 = c.rebalance(1)
+        assert evicted2.len() == 1
+        assert c.placement(8).tier == Tier.Warm
         let st = c.stats()
         assert st.rebalances == 2
+    }
+}
+
+// --- Review regressions (PR #437 feedback): stateful backends exercise
+// submit_backend delivery, poll-result handling, key-derived offsets, KV
+// polling and pin discipline.
+
+pub struct RecordState {
+    pub submits: std.sync.Atomic<u64>
+    pub reqs: std.sync.Atomic<u64>
+    pub keys: std.sync.Atomic<u64>
+    pub offsets: std.sync.Atomic<u64>
+    pub sizes: std.sync.Atomic<u64>
+    pub bad_offsets: std.sync.Atomic<u64>
+}
+
+fn record_state_new() -> RecordState {
+    RecordState {
+        submits: std.sync.Atomic.new(0u64),
+        reqs: std.sync.Atomic.new(0u64),
+        keys: std.sync.Atomic.new(0u64),
+        offsets: std.sync.Atomic.new(0u64),
+        sizes: std.sync.Atomic.new(0u64),
+        bad_offsets: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Records every request it is given; completes nothing.
+pub layer Recording(rec: RecordState): StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 {
+        rec.submits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let i: u64 = 0
+        while i < batch.len() {
+            let r = batch[i]
+            rec.reqs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            rec.keys.fetch_add(r.shard_key, std.sync.Ordering.Relaxed)
+            rec.offsets.fetch_add(r.file_offset, std.sync.Ordering.Relaxed)
+            rec.sizes.fetch_add(r.size, std.sync.Ordering.Relaxed)
+            if r.file_offset != shard_file_offset(r.shard_key, r.size) {
+                rec.bad_offsets.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            i += 1
+        }
+        batch.len()
+    }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let _ = in_flight
+        (Vec.new(), Vec.new())
+    }
+    fn can_submit() -> bool { true }
+}
+
+fn run_recording(rec: RecordState) {
+    provide { Recording(rec) } {
+        let c = TieringScheduler.new(sched_config_default())
+        let r = c.schedule_layer(0, Vec.new())
+        assert r.in_flight.len() == 2
+        // Backend completed nothing: lines stay InFlight, never Valid/Hot.
+        assert c.cache_state(0) == LineState.InFlight
+        assert c.cache_state(1) == LineState.InFlight
+        assert c.placement(8).tier == Tier.Cold
+        assert c.placement(9).tier == Tier.Cold
+    }
+}
+
+test "review: prefetch reaches the backend with key-derived offsets" {
+    let rec = record_state_new()
+    run_recording(rec)
+    assert rec.submits.load(std.sync.Ordering.Relaxed) == 1
+    assert rec.reqs.load(std.sync.Ordering.Relaxed) == 2
+    assert rec.keys.load(std.sync.Ordering.Relaxed) == 17
+    assert rec.offsets.load(std.sync.Ordering.Relaxed) == 17 * WEIGHT_SHARD_BYTES
+    assert rec.sizes.load(std.sync.Ordering.Relaxed) == 2 * WEIGHT_SHARD_BYTES
+    assert rec.bad_offsets.load(std.sync.Ordering.Relaxed) == 0
+}
+
+pub struct SecondPollState { pub polls: std.sync.Atomic<u64> }
+
+/// Completes the supplied in-flight snapshot only from the second poll on.
+pub layer SecondPoll(st: SecondPollState): StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 { batch.len() }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let n = st.polls.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1
+        if n >= 2 { (in_flight.clone(), Vec.new()) } else { (Vec.new(), Vec.new()) }
+    }
+    fn can_submit() -> bool { true }
+}
+
+fn run_second_poll(st: SecondPollState) {
+    provide { SecondPoll(st) } {
+        let c = TieringScheduler.new(sched_config_default())
+        let r1 = c.schedule_layer(0, Vec.new())
+        assert r1.in_flight.len() == 2
+        // First poll returned nothing: lines stay InFlight.
+        assert c.cache_state(0) == LineState.InFlight
+        assert c.cache_state(1) == LineState.InFlight
+        let _r2 = c.schedule_layer(1, Vec.new())
+        // Second poll completed the earlier reads: only they became Valid.
+        assert c.cache_state(0) == LineState.Valid
+        assert c.cache_state(1) == LineState.Valid
+        assert c.placement(8).tier == Tier.Hot
+        assert c.placement(9).tier == Tier.Hot
+    }
+}
+
+test "review: a read becomes valid only after the poll that completes it" {
+    let st = SecondPollState { polls: std.sync.Atomic.new(0u64) }
+    run_second_poll(st)
+    assert st.polls.load(std.sync.Ordering.Relaxed) == 2
+}
+
+pub struct FailState { pub polls: std.sync.Atomic<u64> }
+
+/// Fails every read on the first poll.
+pub layer FailingReads(st: FailState): StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 { batch.len() }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        st.polls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        (Vec.new(), in_flight.clone())
+    }
+    fn can_submit() -> bool { true }
+}
+
+fn run_failing(st: FailState) {
+    provide { FailingReads(st) } {
+        let c = TieringScheduler.new(sched_config_default())
+        let r = c.schedule_layer(0, Vec.new())
+        assert r.in_flight.len() == 2
+        // Failed reads must not become Valid, Hot or pinned.
+        assert c.cache_state(0) == LineState.Invalid
+        assert c.cache_state(1) == LineState.Invalid
+        assert c.cache_refcount(0) == 0
+        assert c.cache_refcount(1) == 0
+        assert c.placement(8).tier == Tier.Cold
+        assert c.placement(9).tier == Tier.Cold
+        // The reserved slots were released, so later prefetches can reuse them.
+        let r2 = c.schedule_layer(1, Vec.new())
+        assert r2.in_flight.len() == 2
+    }
+}
+
+test "review: a failed read does not mark the line valid" {
+    let st = FailState { polls: std.sync.Atomic.new(0u64) }
+    run_failing(st)
+    assert st.polls.load(std.sync.Ordering.Relaxed) >= 2
+}
+
+pub struct KvState {
+    pub submits: std.sync.Atomic<u64>
+    pub reqs: std.sync.Atomic<u64>
+    pub bad_offsets: std.sync.Atomic<u64>
+    pub release: std.sync.Atomic<u64>
+}
+
+fn kv_state_new() -> KvState {
+    KvState {
+        submits: std.sync.Atomic.new(0u64),
+        reqs: std.sync.Atomic.new(0u64),
+        bad_offsets: std.sync.Atomic.new(0u64),
+        release: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// KV backend that holds requests until `release` is set, then settles the
+/// in-flight snapshot on poll.
+pub layer DeferredKv(st: KvState): StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 {
+        st.submits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let i: u64 = 0
+        while i < batch.len() {
+            let r = batch[i]
+            st.reqs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if r.file_offset != shard_file_offset(r.shard_key, r.size) {
+                st.bad_offsets.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            i += 1
+        }
+        batch.len()
+    }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        if st.release.load(std.sync.Ordering.Relaxed) != 0 {
+            return (in_flight.clone(), Vec.new())
+        }
+        (Vec.new(), Vec.new())
+    }
+    fn can_submit() -> bool { true }
+}
+
+fn run_deferred_kv(st: KvState) {
+    provide { DeferredKv(st) } {
+        let c = TieringScheduler.new(sched_config_default())
+        assert c.spill_kv(100, 1) == Enqueue.Ok
+        // Write still in flight: placement must not be Warm yet.
+        assert c.placement(100).tier == Tier.Cold
+        st.release.store(1u64, std.sync.Ordering.Relaxed)
+        assert c.ensure_hot(100, 1) == Enqueue.Ok
+        // Both the prior spill and the fill complete on this poll: the fill
+        // wins and the block is Hot.
+        assert c.placement(100).tier == Tier.Hot
+        let s = c.stats()
+        assert s.kv_spills == 1
+        assert s.kv_fills == 1
+    }
+}
+
+test "review: kv placement updates on completion, not on enqueue" {
+    let st = kv_state_new()
+    run_deferred_kv(st)
+    assert st.submits.load(std.sync.Ordering.Relaxed) == 2
+    assert st.reqs.load(std.sync.Ordering.Relaxed) == 2
+    assert st.bad_offsets.load(std.sync.Ordering.Relaxed) == 0
+}
+
+test "review: kv invalid size is returned as invalid, not full" {
+    provide { CompleteAll } {
+        let cfg = sched_config_default()
+        cfg.kv_block_bytes = 0
+        let c = TieringScheduler.new(cfg)
+        assert c.spill_kv(1, 1) == Enqueue.Invalid
+        assert c.ensure_hot(1, 1) == Enqueue.Invalid
+        assert c.placement(1).tier == Tier.Cold
+    }
+}
+
+test "review: kv lane polls so repeated spills do not wedge at the cap" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        let i: u64 = 0
+        while i < 100 {
+            assert c.spill_kv(i, 1) == Enqueue.Ok
+            assert c.placement(i).tier == Tier.Warm
+            i += 1
+        }
+        assert c.stats().kv_spills == 100
+    }
+}
+
+test "review: prefetched lines are never left pinned across layers" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        let layer: u64 = 0
+        while layer < 31 {
+            let r = c.schedule_layer(layer, Vec.new())
+            // With capacity 16 and 2 prefetches per layer, an extra pin per
+            // prefetch would fill all slots after 8 layers and stop prefetching.
+            assert r.in_flight.len() == 2
+            layer += 1
+        }
+        let s: u64 = 0
+        while s < 16 {
+            assert c.cache_refcount(s) == 0
+            s += 1
+        }
+        assert c.stats().prefetches == 62
     }
 }

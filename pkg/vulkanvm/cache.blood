@@ -20,6 +20,11 @@
 //     stateful service seam is future work).
 //   - No atomics/mutex: single-threaded v1 (the C++ atomics guard loader vs
 //     poller threads; the pool layer PR adds concurrency).
+//   - Hardening beyond the C++: evict() on an Invalid line returns early
+//     (it used to erase whichever index entry matched the stale key); clock
+//     victim search runs two hand sweeps so reference bits cleared in the
+//     first sweep do not report Full; InFlight lines are never victims (a
+//     read still in flight cannot be replaced before its complete()).
 
 namespace vulkanvm
 
@@ -53,6 +58,39 @@ const NO_KEY: u64 = std.u64.MAX
 const NO_SLOT: u64 = std.u64.MAX
 
 /// One cache line (residency + pinning; the clock bit lives in the cache).
+/// Insert `e` at `idx`: rebuild into a fresh Vec (Copy elements), then
+/// swap back - no raising calls, no aliased borrows. (Package-local helpers
+/// live in chonk.blood on the chonk PR; renamed here so the independent
+/// PRs never collide at merge time.)
+fn vv_insert_at<T: Copy>(mut xs: Vec<T>, idx: u64, e: T) {
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    let placed = false
+    while i < xs.len() {
+        if i == idx {
+            out.push(e)
+            placed = true
+        }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    if !placed { out.push(e) }
+    xs = out
+}
+
+/// Remove the element at `idx`: rebuild into a fresh Vec, then swap back.
+fn vv_remove_at<T: Copy>(mut xs: Vec<T>, idx: u64) -> T {
+    let removed = xs[idx].clone()
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i != idx { out.push(xs[i].clone()) }
+        i += 1
+    }
+    xs = out
+    removed
+}
+
 @derive(Copy)
 pub struct Line {
     priv key: u64
@@ -110,38 +148,6 @@ pub fn ShardCache.new(cfg: CacheConfig) -> ShardCache {
 
 pub fn ShardCache.capacity(c: ShardCache) -> u64 { c.cfg.capacity }
 
-/// Insert `e` at `idx`: rebuild into a fresh Vec (Copy elements), then
-/// swap back - no raising calls, no aliased borrows. (Package-local: the
-/// chonk PR has the same helpers under pair_* names; renamed here so the
-/// independent PRs never collide at merge time.)
-fn vv_insert_at<T: Copy>(mut xs: Vec<T>, idx: u64, e: T) {
-    let out: Vec<T> = Vec.new()
-    let i: u64 = 0
-    let placed = false
-    while i < xs.len() {
-        if i == idx {
-            out.push(e)
-            placed = true
-        }
-        out.push(xs[i].clone())
-        i += 1
-    }
-    if !placed { out.push(e) }
-    xs = out
-}
-
-/// Remove the element at `idx`: rebuild into a fresh Vec, then swap back.
-fn vv_remove_at<T: Copy>(mut xs: Vec<T>, idx: u64) -> T {
-    let removed = xs[idx].clone()
-    let out: Vec<T> = Vec.new()
-    let i: u64 = 0
-    while i < xs.len() {
-        if i != idx { out.push(xs[i].clone()) }
-        i += 1
-    }
-    xs = out
-    removed
-}
 fn index_find(c: ShardCache, key: u64) -> Option<u64> {
     let i: u64 = 0
     while i < c.index.len() {
@@ -207,13 +213,14 @@ pub fn ShardCache.complete(mut c: ShardCache, slot: u64) { c.lines[slot].state =
 /// C++ erases whatever index entry currently maps that key - orphaning a
 /// different resident line. Here an Invalid-line evict touches nothing.
 pub fn ShardCache.evict(mut c: ShardCache, slot: u64) -> Option<u64> {
-    let st = c.lines[slot].state
+    // Return before touching the index or policy state: an Invalid line can
+    // carry a stale key whose index entry now belongs to another line.
+    if c.lines[slot].state == LineState.Invalid { return .None }
     let key = c.lines[slot].key
     index_erase(mut c, key)
     policy_on_evict(mut c, slot)
     c.lines[slot].state = LineState.Invalid
     c.lines[slot].dirty = false
-    if st == LineState.Invalid { return .None }
     .Some(key)
 }
 
@@ -288,18 +295,28 @@ fn policy_on_evict(mut c: ShardCache, slot: u64) {
     }
 }
 
-/// Victim selection per policy; skips pinned slots. Returns .None only when
-/// every slot is pinned (clock: or referenced with no second-chance pass).
+/// Can this slot be taken as a victim? Pinned lines are never evicted, and
+/// an InFlight line still being filled must not be replaced either (its read
+/// would otherwise complete over another key's slot).
+fn slot_is_victim(c: ShardCache, slot: u64) -> bool {
+    c.lines[slot].refcount == 0 && c.lines[slot].state != LineState.InFlight
+}
+
+/// Victim selection per policy; skips pinned and InFlight slots. Returns
+/// .None when no unpinned, settled slot can be evicted (clock: within two
+/// full hand sweeps, so one sweep clearing all reference bits still finds a
+/// victim on the second sweep).
 fn policy_victim(mut c: ShardCache) -> Option<u64> {
     match c.cfg.policy {
         EvictionKind.Clock => {
             // BaM clock (Corbato '68): global hand + per-line reference bit.
+            // Two rounds: the first may only clear reference bits.
             let i: u64 = 0
-            while i < c.cfg.capacity {
+            while i < c.cfg.capacity * 2 {
                 let cand = c.clock_hand % c.cfg.capacity
                 c.clock_hand += 1
                 i += 1
-                if c.lines[cand].refcount != 0 { continue }   // pinned - never evict
+                if !slot_is_victim(c, cand) { continue }
                 if c.clock_ref[cand] {
                     c.clock_ref[cand] = false                  // second chance
                     continue
@@ -309,21 +326,21 @@ fn policy_victim(mut c: ShardCache) -> Option<u64> {
             .None
         }
         EvictionKind.Lru => {
-            // Walk from the back (least recently used), skip pinned.
+            // Walk from the back (least recently used), skip pinned/InFlight.
             let i = c.lru_order.len()
             while i > 0 {
                 i -= 1
                 let slot = c.lru_order[i]
-                if c.lines[slot].refcount == 0 { return .Some(slot) }
+                if slot_is_victim(c, slot) { return .Some(slot) }
             }
             .None
         }
         EvictionKind.Fifo => {
-            // Rotate past pinned slots; front age-order preserved.
+            // Rotate past pinned/InFlight slots; front age-order preserved.
             let i: u64 = 0
             while i < c.fifo_order.len() {
                 let front = c.fifo_order[0]
-                if c.lines[front].refcount == 0 { return .Some(front) }
+                if slot_is_victim(c, front) { return .Some(front) }
                 let dropped = vv_remove_at(mut c.fifo_order, 0)
                 c.fifo_order.push(dropped)
                 i += 1
