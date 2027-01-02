@@ -1620,6 +1620,7 @@ struct SparkStrataGpuConfig {
     /* Hardware-Physics NVMe Controls (GB10 Gen5 NVMe: MDTS=128 KiB, io_poll=0, APST auto, mod-8 IC) */
     bool     enable_mdts_stripe    = true; /* k=1 demand miss 128 KiB MDTS striping; k>=2 whole-expert */
     bool     enable_mod8_pad       = true; /* Pad batch 128 KiB NVMe cmds to == 0 (mod 8) with 4K O_DIRECT */
+    bool     enable_buffered_expert_reads = false; /* Opt-in Linux page cache for discrete GPUs; not a RAM tier. */
     bool     enable_nvme_keepalive = true; /* 7 ms rotating-LBA 4 KiB O_DIRECT APST keepalive */
     uint32_t keepalive_interval_ms = 0u;   /* 0 => env BE_NVME_KEEPALIVE_MS else 7 ms default */
     uint32_t mdts_bytes            = 128u * 1024u;
@@ -2666,7 +2667,9 @@ public:
         sh.dio_align  = BE_STRATA_DEFAULT_DIO_ALIGN;
 
 #if defined(__linux__) && defined(O_DIRECT)
-        sh.fd = ::open(path_str, O_RDONLY | O_DIRECT);
+        /* Explicit buffered reads use the existing O_DIRECT-open fallback, including telemetry
+         * and disabling fixed-buffer direct I/O and NVMe keepalive. */
+        sh.fd = cfg_.enable_buffered_expert_reads ? -1 : ::open(path_str, O_RDONLY | O_DIRECT);
         if (sh.fd >= 0) {
             sh.dio_align = be_strata_query_dio_align(sh.fd);
             void* probe = nullptr;

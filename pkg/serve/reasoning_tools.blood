@@ -1575,6 +1575,15 @@ priv fn drop_incomplete_trailing_muse_header(mut holdback: Vec<u8>) {
     if holdback.is_empty() {
         return
     }
+    // "t" and "to" are ambiguous prefixes, not proven recipient syntax.
+    // Preserve literal terminal text unless the complete "to=" prefix exists.
+    let pos = if holdback[0u64] == 32u8 { 1u64 } else { 0u64 }
+    if holdback.len() - pos < 3u64 {
+        return
+    }
+    if holdback[pos] != 116u8 || holdback[pos + 1u64] != 111u8 || holdback[pos + 2u64] != 61u8 {
+        return
+    }
     let info0 = inspect_muse_header_at(holdback, 0u64, true)
     if info0.0 == 1u8 {
         holdback.clear()
@@ -4284,6 +4293,8 @@ priv struct XmlInvokeDelims {
     param_close: str,
     /// A `string="true"` value is the text between its tags, line ends included.
     literal_strings: bool = false,
+    /// Every value is the text between its tags, line ends included. Only values that aren't strings get trimmed.
+    verbatim: bool = false,
 }
 
 /// Shared XML `<invoke>` + `<parameter>` multi-call parser powering MiniMax, MiniMax-M3, ATEM,
@@ -4396,7 +4407,7 @@ priv fn parse_namespaced_invoke_xml(
                 .None => .Any,
             }
             let between = inner[(pgt + 1u64)..pc]
-            let pval = if delims.literal_strings && explicit_ty == .String {
+            let pval = if delims.verbatim || (delims.literal_strings && explicit_ty == .String) {
                 between.clone()
             } else {
                 strip_single_framing_newlines(between)
@@ -6103,6 +6114,13 @@ priv fn emit_parsed_batch(
     }
 }
 
+/// Muse's calls: `to=<name><|message|><atem:function_calls>..`. The same words inside an argument don't count.
+priv fn is_atem_message(body: str) -> bool {
+    let .Some(pos) = opt_find(body, "<|message|>") else { return false }
+    let text = body[(pos + 11u64)..body.len()].trim()
+    text.starts_with("<atem:function_calls>") || text.starts_with("<atem:invoke")
+}
+
 priv fn dispatch_completed_block(
     mut parser: StreamingToolParser,
     kind: ActiveToolBlockKind,
@@ -6149,8 +6167,7 @@ priv fn dispatch_completed_block(
             }
             emit_parsed_batch(mut parser, batch, rej, mut out_calls)
         }
-        .HarmonyCommentary if body_str.contains("<atem:invoke") => {
-            // Muse's calls: `to=<name><|message|><atem:function_calls>..`.
+        .HarmonyCommentary if is_atem_message(body_str) => {
             let res = parse_namespaced_invoke_xml(
                 body_str,
                 XmlInvokeDelims {
@@ -6158,6 +6175,7 @@ priv fn dispatch_completed_block(
                     invoke_close: "</atem:invoke>",
                     param_open: "<atem:parameter",
                     param_close: "</atem:parameter>",
+                    verbatim: true,
                 },
                 false,
                 parser.tool_schemas,
@@ -6200,6 +6218,7 @@ priv fn dispatch_completed_block(
                     invoke_close: "</atem:invoke>",
                     param_open: "<atem:parameter",
                     param_close: "</atem:parameter>",
+                    verbatim: true,
                 },
                 false,
                 parser.tool_schemas,

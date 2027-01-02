@@ -357,6 +357,14 @@ pub extern service MetalV2Sys {
         mut out_tok: i32,
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_prefill_sampled"
+    fn v2_prefill_part(
+        handle: u64,
+        session_id: u64,
+        @ptr ids: [i32],
+        n: u32,
+        end_pos: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_prefill_part"
     fn v2_decode_next(
         handle: u64,
         session_id: u64,
@@ -641,6 +649,25 @@ pub fn MetalEngineV2Handle.prefill_ids_sampled(
         fail map_status(rc)
     }
     .Some((first_tok, stats))
+}
+
+/// Read a long prompt on to `end_pos` without a first token. Pass the WHOLE prompt, so a saved beginning of any
+/// length is found; `total_tokens_in_ctx` is the position reached. Finish with `prefill_ids` on the same prompt.
+pub fn MetalEngineV2Handle.prefill_part(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    prompt_ids: [i32],
+    end_pos: u32,
+) -> BeSessionStepOutV2 needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || prompt_ids.is_empty() {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_prefill_part(h.raw, session_id, prompt_ids, prompt_ids.len().to_u32(), end_pos, mut stats)
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    stats
 }
 
 /// Run one autoregressive or multi-token SpecDec decode step into `out_tokens`, returning `(emitted, stats)`.

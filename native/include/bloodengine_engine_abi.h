@@ -377,6 +377,21 @@ int32_t be_engine_v2_prefill_ids(
     be_session_step_out_v2_t *out_stats
 );
 
+/*
+ * Optional (dlsym may return NULL): read a long prompt in parts, so that other chats get their turn in between.
+ * Always pass the WHOLE prompt: the saved-prefix lookup sees all of it, and the engine reads on to `end_pos`
+ * (< prompt_len) without producing a token. `out_stats->total_tokens_in_ctx` is the position reached, which is
+ * past `end_pos` after a longer saved prefix. Finish with be_engine_v2_prefill_ids on the same prompt.
+ */
+int32_t be_engine_v2_prefill_part(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    uint32_t end_pos,
+    be_session_step_out_v2_t *out_stats
+);
+
 int32_t be_engine_v2_decode_next(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -550,6 +565,14 @@ uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine);
 /* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
 uint32_t be_metal_v2_batch_slots(uint64_t handle);
 uint32_t be_metal_v2_context_tokens(uint64_t handle);
+int32_t be_metal_v2_prefill_part(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    uint32_t end_pos,
+    be_session_step_out_v2_t *out_stats
+);
 
 int32_t be_metal_v2_eval_logits(
     uint64_t handle,

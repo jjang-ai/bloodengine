@@ -2052,6 +2052,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const u
 typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
     be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const BeSampleParams *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
+typedef int32_t  (*fn_be_v2_prefill_part)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, uint32_t, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
@@ -2091,6 +2092,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_decode_batch_sampled_v2 decode_batch_sampled_v2;
     fn_be_v2_batch_slots batch_slots;
     fn_be_v2_context_tokens context_tokens;
+    fn_be_v2_prefill_part prefill_part;
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
     fn_be_v2_set_prefix_controls set_prefix_controls;
     fn_be_v2_unload unload;
@@ -2152,6 +2154,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
         (fn_be_v2_decode_batch_sampled_v2)dlsym(h, "be_engine_v2_decode_batch_sampled_v2");
     g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
     g_v2_api.context_tokens = (fn_be_v2_context_tokens)dlsym(h, "be_engine_v2_context_tokens");
+    g_v2_api.prefill_part = (fn_be_v2_prefill_part)dlsym(h, "be_engine_v2_prefill_part");
     g_v2_api.decode_next_logprobs =
         (fn_be_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
     g_v2_api.set_prefix_controls =
@@ -2435,6 +2438,27 @@ int32_t be_metal_v2_prefill_sampled(
         out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
     }
     return rc;
+}
+
+int32_t be_metal_v2_prefill_part(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    uint32_t end_pos,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ids || n == 0u) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_prefill_part fn = g_v2_api.prefill_part;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+    return fn(eng, session_id, ids, n, end_pos, out_stats);
 }
 
 int32_t be_metal_v2_decode_next(

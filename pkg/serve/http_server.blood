@@ -89,6 +89,9 @@ pub struct HttpServerConfig {
 /// Maximum concurrent continuous-batching slots supported by `ConcurrentBatchServerLoop` (`B = 1..128`).
 pub const MAX_CONCURRENT_BATCH_SLOTS: u32 = 128u32
 
+/// Steps the running chats may write between two parts of somebody else's prompt.
+priv const WRITE_STEPS_PER_PROMPT_PART: u32 = 4u32
+
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
 pub const LIVE_SPECDEC_MAX_BURST_TOKENS: u32 = 16u32
 
@@ -168,6 +171,13 @@ pub struct LivePrefillResult {
     pub ok: bool,
     pub first_token: i32,
     pub stats: LiveStepTelemetry,
+}
+
+/// Answer of an engine that can't read a prompt in parts: the server then sends its growing beginnings instead.
+pub fn LivePrefillResult.unsupported() -> LivePrefillResult {
+    let st = LiveStepTelemetry.zero()
+    st.status_code = -10i32
+    LivePrefillResult { ok: false, first_token: -1i32, stats: st }
 }
 
 /// Result of a live autoregressive or multi-token SpecDec decode call across C ABI v2.
@@ -329,6 +339,15 @@ pub enum LiveEngineCmd {
         prefix_save_cutoff_tokens: u32 = 0u32,
         /// How to draw `first_token`. `.None` takes the best word.
         first_draw: Option<LiveFirstTokenDraw> = .None,
+    },
+    /// Read the WHOLE prompt's beginning up to `end_pos`, no first token. Engines without it answer status `-10`.
+    PrefillPart {
+        engine_handle: u64,
+        session_id: u64,
+        prompt_ids: Vec<i32>,
+        end_pos: u32,
+        cache_salt_hash: u64 = 0u64,
+        bypass_cache_read: bool = false,
     },
     Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
     SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str, cache_salt_hash: u64 = 0u64 },
@@ -1019,7 +1038,8 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
     } else {
         let add_sp = add_space_prefix ?? false
         w.key("pre_tokenizer")
-        if std.text.ascii_lower_str(tok_pre.trim()) == "qwen2" {
+        let pre_kind = std.text.ascii_lower_str(tok_pre.trim())
+        if pre_kind == "qwen2" || pre_kind == "inkling2" {
             w.begin_object()
             w.field_str("type", "Sequence")
             w.key("pretokenizers")
@@ -1028,7 +1048,11 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
             w.field_str("type", "Split")
             w.key("pattern")
             w.begin_object()
-            w.field_str("Regex", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            if pre_kind == "inkling2" {
+                w.field_str("Regex", "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            } else {
+                w.field_str("Regex", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            }
             w.end_object()
             w.field_str("behavior", "Isolated")
             w.field_bool("invert", false)
@@ -1164,7 +1188,7 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
         w.field_str("end_of_word_suffix", "")
         w.field_bool("fuse_unk", false)
         w.field_bool("byte_fallback", has_byte_fallback)
-        w.field_bool("ignore_merges", false)
+        w.field_bool("ignore_merges", std.text.ascii_lower_str(tok_pre.trim()) == "inkling2")
         w.key("vocab")
         w.begin_object()
         let seen_v: Set<str> = Set.new()
@@ -10970,6 +10994,9 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
             let _ = prefix_save_cutoff_tokens
             .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
         },
+        .PrefillPart { .. } => {
+            .Prefill { res: LivePrefillResult.unsupported() }
+        },
         .Decode { engine_handle, session_id, req } => {
             if req.want_logprobs || req.top_logprobs_k > 0u32 {
                 let fused = LiveInferenceEngine.decode_next_logprobs(engine_handle, session_id, req)
@@ -11903,13 +11930,13 @@ priv fn try_stream_live_tcp_request(
         }
         count_prefill_reuse(mut state, session_id)
     }
+    let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 { pf.stats.kv_bytes_resident } else { prompt_tokens.to_u64() * 256u64 }
     if pf.stats.phys_footprint_bytes > 0u64 {
         state.last_phys_footprint_bytes = pf.stats.phys_footprint_bytes
     }
 
-    let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let ct_hdr = if is_ollama { "application/x-ndjson" } else { "text/event-stream" }
     let disconnected = !try_send_bytes(peer, build_streaming_http_headers(ct_hdr, req_id_hdr, cors_origin))
 
@@ -13482,6 +13509,11 @@ pub linear struct ConcurrentBatchServerLoop {
     pub single_crossing_batch_steps: u64,
     pub peak_concurrent_slots: u32,
     pub solo_to_batch_promotions: u64,
+    /// The session whose prompt is read first in the next step, then those after it, then the older ones.
+    next_prefill_session: u64,
+    /// Writing steps since a part was read that left more of its prompt to read. Full otherwise, so a short prompt
+    /// doesn't wait beside a running reply.
+    steps_since_part: u32,
     pub batch_to_solo_collapses: u64,
     pub disconnect_cancellations: u64,
 }
@@ -13528,6 +13560,8 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         single_crossing_batch_steps: 0u64,
         peak_concurrent_slots: 0u32,
         solo_to_batch_promotions: 0u64,
+        next_prefill_session: 0u64,
+        steps_since_part: WRITE_STEPS_PER_PROMPT_PART,
         batch_to_solo_collapses: 0u64,
         disconnect_cancellations: 0u64,
     }
@@ -15086,9 +15120,32 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
     // 2A. Aligned chunked prefill phase (with full-prompt SSD LCP probe before chunking + fused logprobs!)
     let prefill_budget = bloodengine.runtime.snap_canonical_prefill_boundary(srv.scheduler.prefill_chunk_size)
-    let rem_budget = prefill_budget
+    // A part takes as long as many writing steps. One word per part made a running chat crawl until the long prompt
+    // was read, so the chats write a few words between two parts.
+    let write_first = live_decodes > 0u32 && srv.steps_since_part < WRITE_STEPS_PER_PROMPT_PART
+    if write_first { srv.steps_since_part += 1u32 }
+    let rem_budget = if write_first { 0u32 } else { prefill_budget }
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    for pidx in prefill_peers {
+    // Take turns: one part of a long prompt uses up a step, so always starting with the first connection would make
+    // a short prompt wait until the long one is read completely.
+    let waiting: Vec<(bool, u64, u64)> = []
+    for p in prefill_peers {
+        let sid = srv.peers[p].stream_opt[0].session_id
+        waiting.push((sid < srv.next_prefill_session, sid, p))
+    }
+    let in_turn: Vec<u64> = []
+    while !waiting.is_empty() {
+        let best: u64 = 0u64
+        for k in 1u64..waiting.len() {
+            let (old_k, sid_k, _) = waiting[k]
+            let (old_b, sid_b, _) = waiting[best]
+            if (!old_k && old_b) || (old_k == old_b && sid_k < sid_b) { best = k }
+        }
+        in_turn.push(waiting[best].2)
+        waiting[best] = waiting[waiting.len() - 1u64]
+        waiting.truncate(waiting.len() - 1u64)
+    }
+    for pidx in in_turn {
         if rem_budget == 0u32 || pidx >= srv.peers.len() || srv.peers[pidx].stream_opt.is_empty() {
             continue
         }
@@ -15192,6 +15249,64 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         }
 
         let explicit_delta = srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta
+        let cut = bloodengine.runtime.plan_batch_aligned_prefill_cut(
+            comp,
+            target_end,
+            srv.scheduler.prefill_chunk_size,
+            live_decodes,
+            25.0,
+            16000.0,
+        )
+        // Parts carry the whole prompt: the engine finds a saved beginning of any length, other chats get their turn
+        // in between, and it may come back further along than asked. The last part goes the ordinary way below.
+        if use_live && !cut.is_final_tail && cut.chunk_tokens > 0u32 {
+            if cut.chunk_tokens > rem_budget {
+                // It is first in the next step: short prompts that keep arriving must not pass it again and again.
+                srv.next_prefill_session = sess_id
+                break
+            }
+            let bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
+            let salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
+            // The same cold start as before an ordinary first read below.
+            if comp == 0u32 && !explicit_delta && (bypass || (salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
+            }
+            let part = match on_engine(.PrefillPart {
+                engine_handle: state.engine_handle,
+                session_id: sess_id,
+                prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.clone(),
+                end_pos: cut.end_pos,
+                cache_salt_hash: compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group),
+                bypass_cache_read: comp == 0u32 && bypass,
+            }) {
+                .Prefill { res } => res,
+                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+            }
+            if part.ok {
+                work += 1u32
+                rem_budget -= cut.chunk_tokens
+                srv.steps_since_part = 0u32
+                srv.next_prefill_session = sess_id + 1u64
+                srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta = false
+                srv.peers[pidx].stream_opt[0].prefill_us = srv.peers[pidx].stream_opt[0].prefill_us + part.stats.ttft_or_step_us
+                if srv.peers[pidx].stream_opt[0].cached_tokens == 0u32 && part.stats.prefix_hit_tokens > 0u32 && comp == 0u32 && !bypass {
+                    srv.peers[pidx].stream_opt[0].cached_tokens = part.stats.prefix_hit_tokens
+                    count_prefill_reuse(mut state, sess_id)
+                }
+                let reached = part.stats.total_tokens_in_ctx.to_u32()
+                srv.peers[pidx].stream_opt[0].prefill_cursor = if reached > cut.end_pos && reached < ptok { reached } else { cut.end_pos }
+                continue
+            }
+            if part.stats.status_code != LivePrefillResult.unsupported().stats.status_code {
+                // The engine may have lost the beginning it held, so the rest alone must not follow.
+                work += 1u32
+                srv.peers[pidx].stream_opt[0].stopped_early = true
+                srv.peers[pidx].stream_opt[0].prefill_or_decode_failed = true
+                finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+                continue
+            }
+        }
+
         let full_probe_solo = !explicit_delta
             && use_live
             && comp == 0u32
@@ -15207,25 +15322,23 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         } else if full_probe_solo {
             srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, target_end.to_u64())
         } else {
-            let cut = bloodengine.runtime.plan_batch_aligned_prefill_cut(
-                comp,
-                target_end,
-                srv.scheduler.prefill_chunk_size,
-                live_decodes,
-                25.0,
-                16000.0,
-            )
-            if cut.chunk_tokens == 0u32 || cut.chunk_tokens > rem_budget {
+            if cut.chunk_tokens == 0u32 {
                 continue
+            }
+            if cut.chunk_tokens > rem_budget {
+                srv.next_prefill_session = sess_id
+                break
             }
             rem_budget -= cut.chunk_tokens
             cut_end = cut.end_pos
             is_final_tail = cut.is_final_tail
+            if !is_final_tail { srv.steps_since_part = 0u32 }
             // Pass cumulative prefix `[0..cut_end]` into `.Prefill` so chunk 1+ matches `lcp == cut.start_pos`
             // and appends ONLY `[cut.start_pos..cut_end]` without wiping prior chunks' KV cache!
             srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, cut_end.to_u64())
         }
         work += 1u32
+        srv.next_prefill_session = sess_id + 1u64
 
         if use_live {
             let slot_bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
@@ -15862,6 +15975,7 @@ test "w24a_spark_streaming_fused_decode_next_logprobs_avoids_eval_logits" {
 
     let resp = dispatch_http_request_with(mut st, req) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2401u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { req, .. } => {
@@ -15932,6 +16046,7 @@ test "w24a_spark_streaming_fused_decode_next_logprobs_avoids_eval_logits" {
     }
     let resp_fb = dispatch_http_request_with(mut st, req_fb) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2401u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => {

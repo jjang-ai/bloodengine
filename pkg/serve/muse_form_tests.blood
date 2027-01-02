@@ -78,3 +78,43 @@ test "muse glimmer replies that follow a schema get their recipient from the pro
         assert rendered_chat("muse_glimmer", "{${chat}${extra},\"enable_thinking\":false}").ends_with("<|start|>assistant to=user<|message|>")
     }
 }
+
+test "muse glimmer text values keep the line ends at their start and end" {
+    let schemas: Vec<ToolSchemaDef> = [
+        ToolSchemaDef {
+            name: "write_file",
+            params: [
+                ToolParamSchema { name: "text", param_type: .String },
+                ToolParamSchema { name: "mode", param_type: .Integer },
+                ToolParamSchema { name: "tags", param_type: .Array },
+            ],
+        },
+    ]
+    let call = "<atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"text\">\n  one\n\n</atem:parameter>\n<atem:parameter name=\"mode\">\n7\n</atem:parameter>\n<atem:parameter name=\"tags\">\n[\"a\"]\n</atem:parameter>\n<atem:parameter name=\"note\">x\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    for head in [" to=write_file<|message|>", " to=user<|message|>"] {
+        for step in [1u64, 7u64, 1000u64] {
+            let pipe = StreamingTurnPipeline.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [], true)
+            pipe.tools.set_tool_schemas(schemas)
+            let text = "${head}${call}"
+            let calls: Vec<ParsedToolCall> = []
+            let i: u64 = 0u64
+            while i < text.len() {
+                let end = if i + step < text.len() { i + step } else { text.len() }
+                let ev = pipe.feed(text[i..end])
+                for c in move ev.tool_calls { calls.push(move c) }
+                i = end
+            }
+            let fin = pipe.finish_with_stop_reason("stop")
+            for c in move fin.tool_calls { calls.push(move c) }
+            assert calls.len() == 1u64
+            assert calls[0].arguments_json == "{\"text\":\"\\n  one\\n\\n\",\"mode\":7,\"tags\":[\"a\"],\"note\":\"x\\n\"}"
+        }
+    }
+}
+
+test "a harmony call that carries muse's words in an argument stays a harmony call" {
+    let args = "{\"text\":\"use <|message|><atem:invoke name=\\\"x\\\"></atem:invoke>\"}"
+    let (_, calls, rejected, _) = feed_tool_1byte(true, "<|start|>assistant<|channel|>commentary to=functions.save<|constrain|>json<|message|>${args}<|call|>")
+    assert rejected == 0u32 && calls.len() == 1u64
+    assert calls[0].name == "save" && calls[0].arguments_json == args
+}

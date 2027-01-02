@@ -698,6 +698,7 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
         std.sys.Net.close_quiet(move c1)
         serve_single_tcp_connection_with(move p1, mut st_tcp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => {
                     cmd_trace.push("Prefill")
@@ -729,6 +730,7 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
         std.sys.Net.close_quiet(move c2)
         serve_single_tcp_connection_with(move p2, mut st_tcp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [66i32], stats: LiveStepTelemetry.zero() } },
@@ -783,6 +785,7 @@ test "wave27d-p1-6: disconnect prompt-KV salvage on single-TCP & concurrent batc
         let spins: u32 = 0u32
         while spins < 400u32 {
             let _ = srv.poll_and_step(mut st_b, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => {
                     batch_trace.push("Prefill")
@@ -932,6 +935,7 @@ test "wave27d-p1-7: SystemOne HTTP API wiring, per-request speculative_decoding 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } },
             .Decode { req, .. } => {

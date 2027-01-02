@@ -4366,6 +4366,18 @@ priv fn run_reasoning_chunk_size(
     (r_out, v_out)
 }
 
+test "muse visible terminal suffix regression" {
+    for chunk in [1u64, 7u64, 1000u64] {
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>t").1 == "t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|> t").1 == " t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>to").1 == "to"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>prefix t").1 == "prefix t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>return result").1 == "return result"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>go to").1 == "go to"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>Done<|eom|>to=sel").1 == "Done"
+    }
+}
+
 test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant streaming & ReasoningSyntax.Disabled" {
     // 1. Exact no-think assistant prefill across XML think (`Qwen3`, `DeepSeek`, `MiniCPM5`), `KimiThink`, `Gemma4Thought`, `Disabled`!
     assert render_no_think_assistant_prefill(.Qwen3Think) == "<think>\n\n</think>\n"
@@ -4437,6 +4449,7 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1601u64 },
             .Prefill { prompt_ids, .. } => {
                 let decoded_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -4601,6 +4614,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         let peer1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peer1, mut st_burst, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -4649,6 +4663,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         let peer2 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peer2, mut st_burst, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode {
@@ -4683,6 +4698,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         let peer3 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peer3, mut st_burst, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => {
@@ -4738,6 +4754,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
             make_test_http_req(.Post, path, payload, [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1655u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -5122,6 +5139,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
     let oa_req_body = "{\"model\":\"Qwen/Qwen3-32B\",\"prompt\":\"weather\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],\"stream\":false,\"max_tokens\":32}"
     let oa_resp = dispatch_http_request_with(mut st_oa, make_test_http_req(.Post, "/v1/chat/completions", oa_req_body, [], true)) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1701u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode {
@@ -5168,6 +5186,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         let peera = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peera, mut st_tcp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 93i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => {
@@ -5202,6 +5221,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         let peerb = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peerb, mut st_tcp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode {
@@ -5229,6 +5249,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         let peerc = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cc); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peerc, mut st_tcp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
                 // `messages` pre-opens `<think>\n`; emit single token `1` (`"plan"`) + EOS `99` so `"plan"`'s held last char flushes in `tail_events` (with `anth_think_open` test)!
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
@@ -5265,6 +5286,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1703u64 },
             .Prefill { prompt_ids, .. } => {
                 prefill_calls += 1u32
@@ -5354,6 +5376,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         while !std.text.from_utf8_lossy(rx.view_of()).contains("data: [DONE]") && std.perf.now_ns() < deadline {
             let _ = srv.poll_and_step(mut st_loop, { cmd =>
                 match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1704u64 },
                     .Prefill { prompt_ids, .. } => {
                         if prompt_ids[prompt_ids.len() - 1u64] != 92i32 {
@@ -5405,6 +5428,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         let whole5 = false
         serve_single_tcp_connection_with(move peer, mut st_one, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { prompt_ids, .. } => {
                     if prompt_ids[prompt_ids.len() - 1u64] != 92i32 {
@@ -5594,6 +5618,21 @@ test "qwen2 GGUF embedded tokenizer preserves code and whitespace boundaries" {
     }
 }
 
+test "inkling2 GGUF embedded tokenizer preserves O200k code and digit boundaries" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "synthetic-inkling2-gguf",
+        model_arch: "generic",
+        prefix_cache_mode: "off",
+    })
+    assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf("inkling2")) == .Ok(())
+    assert st.tokenizers[0].encode("(a)\n20") == [2i32, 5i32, 8i32]
+    assert st.tokenizers[0].encode("\ta") == [12i32]
+    let resp = dispatch_http_request(mut st, make_test_http_req(
+        .Post, "/tokenize", "{\"content\":\"(a)\\n20\",\"add_special_tokens\":false}", [], true))
+    assert resp.status == 200u16
+    assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,8]")
+}
+
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
     let gguf_bytes = build_w18c_minimal_gguf_v3()
 
@@ -5655,6 +5694,7 @@ test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokeni
             ),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1801u64 },
                 .Prefill { prompt_ids, .. } => {
                     if prompt_ids.contains(8i32) {
@@ -5736,6 +5776,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5772,6 +5813,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5810,6 +5852,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5848,6 +5891,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         make_test_http_req(.Post, "/v1/chat/completions", fsm_req, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 11i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5908,6 +5952,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 9i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5943,6 +5988,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 9i32, stats: LiveStepTelemetry.zero() } },
             .EvalLogits { .. } => {
@@ -5995,6 +6041,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1802u64 },
             .Prefill { .. } => {
                 rr_doc_call += 1u32
@@ -6248,7 +6295,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             }
         }
         let _ = try std.sys.Net.set_nonblocking(c0, true)
-        let p0 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":12}"
+        let p0 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":64}"
         let w0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p0.len()}\r\n\r\n${p0}"
         let _ = try std.sys.Net.send(c0, std.bytes.of_str(w0))
         std.Vec.push_linear(mut client_fds, move c0)
@@ -6257,8 +6304,9 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
 
         // Phase A: Pump Client 0 alone until it completes prefill and enters `.SoloDecode`!
         let spins: u32 = 0u32
-        while (srv.active_batch_slots() != 1u32 || srv.scheduler.exec_mode != .SoloDecode) && spins < 500u32 {
+        while (srv.active_batch_slots() != 1u32 || srv.scheduler.exec_mode != .SoloDecode) && spins < 50000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -6295,7 +6343,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             }
         }
         let _ = try std.sys.Net.set_nonblocking(c1, true)
-        let p1 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6}"
+        let p1 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
         let w1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p1.len()}\r\n\r\n${p1}"
         let _ = try std.sys.Net.send(c1, std.bytes.of_str(w1))
         std.Vec.push_linear(mut client_fds, move c1)
@@ -6303,8 +6351,9 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
         client_id_tag.push(1u32)
 
         spins = 0u32
-        while srv.solo_to_batch_promotions == 0u64 && spins < 500u32 {
+        while srv.solo_to_batch_promotions == 0u64 && spins < 50000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -6348,7 +6397,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                 }
             }
             let _ = try std.sys.Net.set_nonblocking(ck, true)
-            let mt: u32 = if k == 3u32 { 20u32 } else { 6u32 } // Client 3 gets disconnected mid-stream!
+            let mt: u32 = if k == 3u32 { 80u32 } else { 16u32 } // Client 3 gets disconnected mid-stream!
             let pk = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":${mt}}"
             let wk = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pk.len()}\r\n\r\n${pk}"
             let _ = try std.sys.Net.send(ck, std.bytes.of_str(wk))
@@ -6358,11 +6407,20 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             k += 1u32
         }
 
+        // Ensure all 8 loopback clients are accepted by the listener before stepping decode so
+        // peak_concurrent_slots == 8 is deterministic even under heavy parallel test CPU load.
+        let acc_spins: u32 = 0u32
+        while srv.active_connections() < 8u32 && acc_spins < 50000u32 {
+            let _ = srv.accept_pending()
+            acc_spins += 1u32
+        }
+
         // Pump until all 8 clients are admitted AND at least one single-crossing `DecodeBatch` executes!
         let disconnected_c3 = false
         spins = 0u32
-        while (srv.active_connections() > 0u32 || !client_fds.is_empty()) && spins < 3000u32 {
+        while (srv.active_connections() > 0u32 || !client_fds.is_empty()) && spins < 100000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -6482,16 +6540,22 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                 }
             }
             let _ = try std.sys.Net.set_nonblocking(cf, true)
-            let pf = "{\"model\":\"w18c-batch-fallback\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4}"
+            let pf = "{\"model\":\"w18c-batch-fallback\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
             let wf = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pf.len()}\r\n\r\n${pf}"
             let _ = try std.sys.Net.send(cf, std.bytes.of_str(wf))
             std.Vec.push_linear(mut fb_fds, move cf)
             fb_rx.push(std.bytes.Bytes.with_capacity(2048u64))
             fbi += 1u32
         }
+        let fb_acc_spins: u32 = 0u32
+        while srv_fb.active_connections() < 2u32 && fb_acc_spins < 50000u32 {
+            let _ = srv_fb.accept_pending()
+            fb_acc_spins += 1u32
+        }
         spins = 0u32
         while (srv_fb.active_connections() > 0u32 || !fb_fds.is_empty()) && spins < 50000u32 {
             let _ = srv_fb.poll_and_step(mut st_fb, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1809u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
@@ -6587,6 +6651,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
             make_test_http_req(.Post, "/v1/chat/completions", req_body, [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1801u64 },
                 .LoadPrefixSsd { cache_key_hex, .. } => {
                     if ssd_store.lookup(cache_key_hex) is .Some(saved_vec) {
@@ -6693,6 +6758,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         make_test_http_req(.Post, "/v1/chat/completions", req_t7, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd_store.lookup(cache_key_hex) is .Some(sv) {
@@ -6745,6 +6811,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
             ),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 // Simulate corrupted / post-completion SSD entry returning `target_len + 100` tokens!
                 .LoadPrefixSsd { .. } => .LoadPrefix {
@@ -6791,6 +6858,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
             make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":${m_payload},\"max_tokens\":2}", [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { prompt_ids, .. } => {
                     seen_prompts.push(decode_bytes_fallback_all(prompt_ids))
@@ -6826,6 +6894,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 kept_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -6862,6 +6931,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         make_test_http_req(.Post, "/v1/chat/completions", vl_t1, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
             .Prefill { prompt_ids, .. } => {
@@ -6890,6 +6960,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         make_test_http_req(.Post, "/v1/chat/completions", vl_t2, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if vl_ssd.lookup(cache_key_hex) is .Some(n) {
@@ -6939,6 +7010,7 @@ test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ign
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode {
@@ -6973,6 +7045,7 @@ test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ign
         let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move peer, mut st_sp, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode {
@@ -7010,6 +7083,7 @@ test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ign
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 11i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode {
@@ -7047,6 +7121,7 @@ test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ign
         make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 11i32, stats: LiveStepTelemetry.zero() } }, // "Hi"
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } }, // <|im_end|>
@@ -7067,6 +7142,7 @@ test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ign
         make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }, // "deep"
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [11i32], stats: LiveStepTelemetry.zero() } },
@@ -7115,6 +7191,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 captured_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -7168,6 +7245,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         make_test_http_req(.Post, "/v1/messages", anth_hist_req, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 anth_hist_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -7197,6 +7275,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         make_test_http_req(.Post, "/v1/responses", resp_hist_req, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 resp_hist_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -7221,6 +7300,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"explain\"}],\"enable_thinking\":false,\"max_tokens\":128}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
@@ -7240,6 +7320,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"explain\"}],\"enable_thinking\":false,${ref_tools},\"tool_choice\":\"none\",\"max_tokens\":128}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
@@ -7267,6 +7348,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
@@ -7291,6 +7373,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: two_calls[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: two_calls.slice(1u64, two_calls.len()), stats: LiveStepTelemetry.zero() } },
@@ -7320,6 +7403,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: cutoff_tc[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: cutoff_tc.slice(1u64, cutoff_tc.len()), stats: LiveStepTelemetry.zero() } },
@@ -7508,6 +7592,7 @@ test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok
         std.sys.Net.close_quiet(move c_disc)
         serve_single_tcp_connection_with(move p_disc, mut st_err, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 98i32, stats: LiveStepTelemetry.zero() } }, // 'a'
                 .Decode { .. } => {
@@ -7541,6 +7626,7 @@ test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }, // 'O'
             .Decode { req, .. } => {
@@ -7675,6 +7761,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 let p_s = decode_bytes_fallback_all(prompt_ids)
@@ -7710,6 +7797,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
         make_test_http_req(.Post, "/v1/responses", "{\"input\":\"call ping\",${ping_tools},\"store\":true,\"max_output_tokens\":256}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: resp_fc_ids[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: resp_fc_ids.slice(1u64, resp_fc_ids.len()), stats: LiveStepTelemetry.zero() } },
@@ -7755,6 +7843,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { prompt_ids, .. } => {
                 chained_prompt = decode_bytes_fallback_all(prompt_ids)
@@ -7785,6 +7874,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: anth_stream_ids[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: anth_stream_ids.slice(1u64, anth_stream_ids.len()), stats: LiveStepTelemetry.zero() } },
@@ -7815,6 +7905,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: inc_stop_ids[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: inc_stop_ids.slice(1u64, inc_stop_ids.len()), stats: LiveStepTelemetry.zero() } },
@@ -8658,6 +8749,7 @@ test "a key the engine finds but reads only with its prompt counts as one load" 
             make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"ABCDEFGH\",\"max_tokens\":1}", [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { prompt_ids, .. } => {
                     assert prompt_ids.len() == 8u64
@@ -8708,6 +8800,7 @@ test "wave27a_g01_output_token_budget_and_context_subtraction" {
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => { dec_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
@@ -8730,6 +8823,7 @@ test "wave27a_g01_output_token_budget_and_context_subtraction" {
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":9999}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => { cap_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
@@ -8751,6 +8845,7 @@ test "wave27a_g01_output_token_budget_and_context_subtraction" {
             make_test_http_req(.Post, "/api/chat", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think\":false,\"stream\":false,\"options\":{\"num_predict\":${np_str}}}", [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => { o_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
@@ -8859,6 +8954,7 @@ test "wave27a_g02_streaming_json_schema_fsm_and_custom_logit_samplers" {
         let p1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
         serve_single_tcp_connection_with(move p1, mut st, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .EvalLogits { .. } => {
@@ -8891,6 +8987,7 @@ test "wave27a_g02_streaming_json_schema_fsm_and_custom_logit_samplers" {
         let dl2 = std.perf.now_ns() + 5_000_000_000u64
         while !std.text.from_utf8_lossy(rx2.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl2 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .EvalLogits { .. } => {
@@ -8924,6 +9021,7 @@ test "wave27a_g02_streaming_json_schema_fsm_and_custom_logit_samplers" {
         let dl3 = std.perf.now_ns() + 5_000_000_000u64
         while !std.text.from_utf8_lossy(rx3.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl3 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .EvalLogits { .. } => {
@@ -8994,6 +9092,7 @@ test "wave27a_g03_finish_reason_precedence_and_final_flush_stop_scan" {
     for (path, body, expect1, expect2) in cases {
         let resp = dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true)) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: tc_ids[0], stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: tc_ids.slice(1u64, tc_ids.len()), stats: LiveStepTelemetry.zero() } },
@@ -9029,6 +9128,7 @@ test "wave27a_g03_finish_reason_precedence_and_final_flush_stop_scan" {
         make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stop\":[\"<END\"],\"max_tokens\":${stop_ids.len()}}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: stop_ids[0], stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: stop_ids.slice(1u64, stop_ids.len()), stats: LiveStepTelemetry.zero() } },
@@ -9065,6 +9165,7 @@ test "wave27a_g04_streaming_tool_choice_required_and_named_enforcement" {
         let peer1 = std.sys.Net.accept(l1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
         serve_single_tcp_connection_with(move peer1, mut st, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
@@ -9091,6 +9192,7 @@ test "wave27a_g04_streaming_tool_choice_required_and_named_enforcement" {
         let dl2 = std.perf.now_ns() + 5_000_000_000u64
         while !std.text.from_utf8_lossy(rx2.view_of()).contains("response.failed") && std.perf.now_ns() < dl2 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
@@ -9266,6 +9368,7 @@ test "wave27a_g07_responses_terminal_output_usage_provisional_clear_chaining_and
         make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\",\"instructions\":\"OLD_SYS\",\"reasoning\":{\"effort\":\"none\"},\"store\":true,\"max_output_tokens\":2}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => {
                 let s = LiveStepTelemetry.zero()
@@ -9314,6 +9417,7 @@ test "wave27a_g07_responses_terminal_output_usage_provisional_clear_chaining_and
         let peer1 = std.sys.Net.accept(l1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
         serve_single_tcp_connection_with(move peer1, mut st, true) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32, 99i32], stats: LiveStepTelemetry.zero() } },
@@ -9367,6 +9471,7 @@ test "wave27a_g08_thinking_budgets_unclosed_think_gemma4_glm5_and_thinking_alias
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_token_budget\":2,\"max_tokens\":16}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => {
                 pf_cnt_ns += 1u32
@@ -9403,6 +9508,7 @@ test "wave27a_g08_thinking_budgets_unclosed_think_gemma4_glm5_and_thinking_alias
         let dl = std.perf.now_ns() + 5_000_000_000u64
         while !std.text.from_utf8_lossy(rx_b.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { .. } => .Avail { ok: true },
                 .Prefill { .. } => {
                     pf_cnt_b += 1u32
@@ -9467,6 +9573,7 @@ test "wave27a_g09_default_no_heuristic_visible_repetition_abort" {
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-norep\",\"messages\":[{\"role\":\"user\",\"content\":\"table\"}],\"enable_thinking\":false,\"max_tokens\":200}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => {

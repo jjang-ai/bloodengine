@@ -76,6 +76,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
         make_test_http_req(.Post, "/v1/chat/completions", body_think_on, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(v) {
@@ -125,6 +126,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
         make_test_http_req(.Post, "/v1/chat/completions", body_think_on, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(v) {
@@ -162,6 +164,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
         make_test_http_req(.Post, "/v1/chat/completions", body_think_off, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(v) {
@@ -209,6 +212,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
         make_test_http_req(.Post, "/v1/chat/completions", q3mt_t1, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
             .Prefill { prompt_ids, .. } => {
@@ -252,6 +256,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
         make_test_http_req(.Post, "/v1/chat/completions", q3mt_t2, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if q3mt_ssd.lookup(cache_key_hex) is .Some(v) {
@@ -304,6 +309,7 @@ test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
             let dl = std.perf.now_ns() + 10_000_000_000u64
             while std.perf.now_ns() < dl {
                 let _ = srv.poll_and_step(mut st_bs, |cmd| match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 93i32, stats: LiveStepTelemetry.zero() } },
@@ -370,6 +376,7 @@ test "wave27g_bug2_skip_prefix_cache_over_2048_never_reports_cached_tokens_and_r
             let dl = std.perf.now_ns() + 10_000_000_000u64
             while std.perf.now_ns() < dl {
                 let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => {
                         load_calls += 1u32
@@ -424,6 +431,7 @@ test "wave27g_bug2_skip_prefix_cache_over_2048_never_reports_cached_tokens_and_r
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-8B\",\"prompt\":\"aaaa\",\"skip_prefix_cache\":true,\"enable_thinking\":false,\"max_tokens\":2}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .ResetSession { .. } => {
                 if !ns_prefilled { ns_reset_before = true }
@@ -468,6 +476,7 @@ test "wave27g_bug3_cache_salt_isolation_reset_and_prefill_salt_hash" {
     let body_a = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"cache_salt\":\"salt_alpha_A\",\"enable_thinking\":true,\"temperature\":0,\"max_tokens\":4}"
     let ra1 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_a, [], true)) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(n) {
@@ -512,6 +521,7 @@ test "wave27g_bug3_cache_salt_isolation_reset_and_prefill_salt_hash" {
     let body_b = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"cache_salt\":\"salt_beta_B\",\"enable_thinking\":true,\"temperature\":0,\"max_tokens\":4}"
     let rb1 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_b, [], true)) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(n) {
@@ -554,6 +564,7 @@ test "wave27g_bug3_cache_salt_isolation_reset_and_prefill_salt_hash" {
     let a2_hash: u64 = 0u64
     let ra2 = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body_a, [], true)) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { cache_key_hex, .. } => {
                 if ssd.lookup(cache_key_hex) is .Some(n) {
@@ -592,6 +603,7 @@ test "wave27g_bug3_cache_salt_isolation_reset_and_prefill_salt_hash" {
         make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U2\"}],\"max_tokens\":2}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
             .Prefill { cache_salt_hash, .. } => {
@@ -695,6 +707,7 @@ test "wave27g_bug5_qwen_tool_wrapper_reasoning_clamp_and_streaming_responses_pre
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => {
                 pf_calls += 1u32
@@ -741,6 +754,7 @@ test "wave27g_bug5_qwen_tool_wrapper_reasoning_clamp_and_streaming_responses_pre
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => {
                 pf2 += 1u32
@@ -788,6 +802,7 @@ test "wave27g_bug5_qwen_tool_wrapper_reasoning_clamp_and_streaming_responses_pre
         make_test_http_req(.Post, "/v1/responses", "{\"model\":\"Qwen/Qwen3-8B\",\"input\":\"U1\",\"enable_thinking\":false,\"store\":true,\"max_tokens\":4}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32], stats: LiveStepTelemetry.zero() } },
@@ -816,6 +831,7 @@ test "wave27g_bug5_qwen_tool_wrapper_reasoning_clamp_and_streaming_responses_pre
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32], stats: LiveStepTelemetry.zero() } },
@@ -848,6 +864,7 @@ test "wave27g_bug5_qwen_tool_wrapper_reasoning_clamp_and_streaming_responses_pre
             let dl = std.perf.now_ns() + 10_000_000_000u64
             while std.perf.now_ns() < dl {
                 let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
@@ -898,6 +915,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
         make_test_http_req(.Post, "/v1/responses", "{\"model\":\"Qwen/Qwen3-8B\",\"input\":\"U1\",\"enable_thinking\":false,\"store\":true,\"max_tokens\":4}", [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { .. } => .Avail { ok: true },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32], stats: LiveStepTelemetry.zero() } },
@@ -927,6 +945,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
             let p1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
             serve_single_tcp_connection_with(move p1, mut st, true) { cmd =>
                 match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .ResetSession { .. } => {
@@ -962,6 +981,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
             let p2 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
             serve_single_tcp_connection_with(move p2, mut st, true) { cmd =>
                 match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .ResetSession { .. } => {
@@ -993,6 +1013,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
             let p3 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
             serve_single_tcp_connection_with(move p3, mut st, true) { cmd =>
                 match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } },
@@ -1015,6 +1036,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
             let p4 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c4); std.sys.Net.close_quiet(move listener); fail e } }
             serve_single_tcp_connection_with(move p4, mut st, true) { cmd =>
                 match cmd {
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                     .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
@@ -1064,6 +1086,7 @@ test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2780u64 },
             .LoadPrefixSsd { cache_salt_hash, .. } => {
                 load_salt = cache_salt_hash
@@ -1100,6 +1123,7 @@ test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2780u64 },
             .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
             .Prefill { bypass_cache_read, .. } => {
@@ -1182,6 +1206,7 @@ test "serve_sse_stream_tracks_specdec_accept_rate_and_phys_footprint" {
                 let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                     .IsAvailable { .. } => .Avail { ok: true },
                     .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                    .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                     .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } },
                     .Decode { .. } => {
                         step_no += 1u32
@@ -1242,6 +1267,7 @@ priv fn note_first_draw(cmd: LiveEngineCmd, mut asked: Vec<Option<LiveFirstToken
         .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
         .ResetSession { .. } => .Reset { code: 0i32 },
         .PhysFootprint => .Footprint { bytes: 0u64 },
+        .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
         .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
     }
 }

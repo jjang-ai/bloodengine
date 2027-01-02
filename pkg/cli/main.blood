@@ -2058,6 +2058,37 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
+        .PrefillPart { engine_handle, session_id, prompt_ids, end_pos, cache_salt_hash, bypass_cache_read } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
+            match try h.prefill_part(session_id, prompt_ids, end_pos) {
+                .Ok(st) => .Prefill {
+                    res: bloodengine.serve.LivePrefillResult {
+                        ok: true,
+                        first_token: -1i32,
+                        stats: bloodengine.serve.LiveStepTelemetry {
+                            emitted_count: st.emitted_count,
+                            specdec_accepted: st.specdec_accepted,
+                            prefix_hit_tokens: st.prefix_hit_tokens,
+                            status_code: st.status_code,
+                            ttft_or_step_us: st.ttft_or_step_us,
+                            phys_footprint_bytes: st.phys_footprint_bytes,
+                            kv_bytes_resident: st.kv_bytes_resident,
+                            ssd_read_bytes: st.ssd_read_bytes,
+                            ssd_write_bytes: st.ssd_write_bytes,
+                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+                        },
+                    },
+                },
+                .Err(e) => .Prefill {
+                    res: bloodengine.serve.LivePrefillResult {
+                        ok: false,
+                        first_token: -1i32,
+                        stats: failed_step_telemetry(e),
+                    },
+                },
+            }
+        },
         .Decode { engine_handle, session_id, req } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             if req.async_overlap_await_ticket != 0u64 {
@@ -3393,7 +3424,7 @@ priv fn disabled_live_engine_cmd(
 ) -> bloodengine.serve.LiveEngineReply {
     match cmd {
         .IsAvailable { .. } => .Avail { ok: false },
-        .Prefill { .. } => .Prefill {
+        .Prefill { .. } | .PrefillPart { .. } => .Prefill {
             res: bloodengine.serve.LivePrefillResult {
                 ok: false,
                 first_token: -1i32,

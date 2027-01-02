@@ -176,6 +176,7 @@ priv fn run_three_chats(places: u32) -> PlacesRun needs { std.sys.Net } fails { 
     let deadline = std.perf.now_ns() + 10_000_000_000u64
     while out.good_replies < 3u32 && std.perf.now_ns() < deadline {
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
             .Prefill { session_id, .. } => {
                 let known = false
@@ -296,6 +297,7 @@ test "waiting chats get a free place in the order they arrived" {
                 client_rx.push(std.bytes.Bytes.with_capacity(8192u64))
             }
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
@@ -372,6 +374,7 @@ test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadP
         let spins: u32 = 0u32
         while srv.active_batch_slots() != 1u32 && spins < 300u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2103u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
@@ -416,6 +419,7 @@ test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadP
         spins = 0u32
         while (srv.active_batch_slots() > 0u32 || !saw_two_concurrent) && spins < 600u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2103u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
@@ -500,6 +504,7 @@ test "wave21e-live-bug4: chunked >2048-token SSE prefill passes cumulative prefi
         let spins: u32 = 0u32
         while spins < 800u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2104u64 },
                 .Prefill { prompt_ids, .. } => {
                     prefill_lens.push(prompt_ids.len())
@@ -629,6 +634,7 @@ test "wave21e-live-bug5: DeepSeek-V2-Lite-Chat non-R1 detection, GGUF chat_templ
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2105u64 },
             .Prefill { prompt_ids, .. } => {
                 for pid in prompt_ids { captured_prompt.push(pid) }
@@ -763,6 +769,7 @@ test "wave21e-stops-usage-timings: stop-sequence holdback never leaks partial st
         make_test_http_req(.Post, "/v1/chat/completions", req_body, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
             .Prefill { .. } => {
                 step_idx = 0u32
@@ -896,6 +903,7 @@ test "wave21e-tools-params-effort: tool_choice, parallel_tool_calls early stop, 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
             .Prefill { .. } => {
                 decode_calls = 0u32
@@ -932,6 +940,7 @@ test "wave21e-tools-params-effort: tool_choice, parallel_tool_calls early stop, 
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
@@ -1020,6 +1029,7 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
         make_test_http_req(.Post, "/v1/messages", anth_body, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_a = 0u32
@@ -1069,6 +1079,7 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 7i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
@@ -1091,6 +1102,7 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
         make_test_http_req(.Post, "/v1/responses", r2_body, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_r2 = 0u32
@@ -1129,6 +1141,7 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
         make_test_http_req(.Post, "/api/generate", og_body, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_og = 0u32
@@ -1178,6 +1191,7 @@ test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previo
         make_test_http_req(.Post, "/api/generate", og_ns_body, [], true),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
             .Prefill { .. } => {
                 step_og_ns = 0u32
@@ -1380,6 +1394,7 @@ priv fn w21e_three_chats(temperature: str) -> (u32, u32) needs { std.sys.Net } f
     let spins: u32 = 0u32
     while spins < 600u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
             .Decode { req, .. } => {
@@ -1462,6 +1477,7 @@ test "w24b_mixed_greedy_and_sampled_chats_batch_into_single_sampled_step" {
         let spins: u32 = 0u32
         while spins < 800u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2402u64 },
                 .Prefill { .. } => {
                     live_prefilled += 1u32
@@ -1592,6 +1608,7 @@ test "w24b_sampled_batch_unsupported_falls_back_to_pr89_greedy_batch_plus_warm_d
         let spins: u32 = 0u32
         while spins < 800u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2403u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -1760,6 +1777,7 @@ test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_
     )
     let resp = dispatch_http_request_with(mut st, req) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2404u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { req, .. } => {
@@ -1817,6 +1835,7 @@ test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_
     )
     let resp_fb = dispatch_http_request_with(mut st, req_fb) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2404u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => {
@@ -1856,6 +1875,7 @@ test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_
 priv fn w25_small_context_engine(cmd: LiveEngineCmd, mut pos: u32) -> LiveEngineReply {
     let full: u32 = 40u32
     match cmd {
+        .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
         .IsAvailable { .. } => .Avail { ok: true },
         .Prefill { prompt_ids, .. } => {
             pos = prompt_ids.len().to_u32()
@@ -2000,6 +2020,7 @@ test "w25a_bug1_qwen3_non_thinking_instruct_2507_no_think_injection" {
             make_test_http_req(.Post, "/v1/chat/completions", payloads[ci], [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2501u64 },
                 .Prefill { prompt_ids, .. } => {
                     for tid in prompt_ids {
@@ -2134,6 +2155,7 @@ test "w25a_bug3_streaming_fused_logprobs_live_batch_and_exact_alignment_holdback
         let spins: u32 = 0u32
         while spins < 400u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2503u64 },
                 .Prefill { session_id, prompt_ids, .. } => {
                     // Identify logprobs stream (which has enable_thinking:true / <think> prompt) vs plain stream
@@ -2215,6 +2237,7 @@ test "w25a_bug3_streaming_fused_logprobs_live_batch_and_exact_alignment_holdback
             make_test_http_req(.Post, "/v1/chat/completions", body_lp, [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2503u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { req, .. } => {
@@ -2316,6 +2339,7 @@ test "w25a_bug4_max_batch_2_decouples_tcp_accept_and_props_total_slots" {
         let spins: u32 = 0u32
         while spins < 800u32 && done_chats < 4u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2504u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
                 .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
@@ -2397,6 +2421,7 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let dl1 = std.perf.now_ns() + 10_000_000_000u64
         while std.perf.now_ns() < dl1 {
             let _ = srv1.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => {
                     c1_load_calls += 1u32
@@ -2438,6 +2463,7 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let dl2 = std.perf.now_ns() + 10_000_000_000u64
         while std.perf.now_ns() < dl2 {
             let _ = srv2.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
                 .Prefill { prompt_ids, .. } => {
@@ -2483,6 +2509,7 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let dl3 = std.perf.now_ns() + 10_000_000_000u64
         while std.perf.now_ns() < dl3 {
             let _ = srv3.poll_and_step(mut st, |cmd| match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: 512u32, stats: LiveStepTelemetry.zero() } },
                 .Prefill { prompt_ids, .. } => {
@@ -2551,6 +2578,7 @@ test "w25d-ssd-exact-replay-probes-full-prompt-alias-before-turn-minus-1" {
             make_test_http_req(.Post, "/v1/chat/completions", bodies[bi].clone(), [], true),
         ) { cmd =>
             match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2501u64 },
                 .Prefill { prompt_ids, .. } => {
                     last_pf_len = prompt_ids.len().to_u32()
@@ -2622,6 +2650,7 @@ test "w25d-split-utf8-emoji-logprobs-emit-raw-bpe-bytes-not-fffd" {
         ),
     ) { cmd =>
         match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2502u64 },
             .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
             .Decode { .. } => {
@@ -2644,4 +2673,243 @@ test "w25d-split-utf8-emoji-logprobs-emit-raw-bpe-bytes-not-fffd" {
     assert body_s.contains("\"bytes\":[154]")
     assert body_s.contains("\"bytes\":[128]")
     assert !body_s.contains("[239,191,189]")
+}
+
+/// One streamed chat with a long prompt. Returns every read the engine was asked for as (tokens passed, part end or 0).
+/// `part_code` is what reading a part returns: 0 works, -10 is an engine that doesn't know parts.
+priv fn long_prompt_reads(part_code: i32, saved: u32, by_key: bool) -> Vec<(u32, u32)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let reads: Vec<(u32, u32)> = []
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return reads }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "long-prompt",
+        model_arch: "qwen3",
+        max_context: 32768u32,
+        prefix_cache_mode: if by_key { "ssd" } else { "off" },
+        max_batch_slots: 16u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2109u64)
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+        e => { srv.close(); fail e }
+    }
+    let long_text = "h".repeat(5000u64)
+    let body = "{\"model\":\"long-prompt\",\"messages\":[{\"role\":\"user\",\"content\":\"${long_text}\"}],\"enable_thinking\":false,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":2,\"temperature\":0}"
+    let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+    let resets: u32 = 0u32
+    let spins: u32 = 0u32
+    while spins < 600u32 && (resets < 1u32 || srv.active_batch_slots() > 0u32) {
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2109u64 },
+            .PrefillPart { prompt_ids, end_pos, .. } => {
+                if part_code == -10i32 {
+                    .Prefill { res: LivePrefillResult.unsupported() }
+                } else if part_code != 0i32 {
+                    reads.push((prompt_ids.len().to_u32(), end_pos))
+                    let s = LiveStepTelemetry.zero()
+                    s.status_code = part_code
+                    .Prefill { res: LivePrefillResult { ok: false, first_token: -1i32, stats: s } }
+                } else {
+                    let first = reads.is_empty()
+                    reads.push((prompt_ids.len().to_u32(), end_pos))
+                    let s = LiveStepTelemetry.zero()
+                    s.prefix_hit_tokens = if first { saved } else { 0u32 }
+                    s.total_tokens_in_ctx = if first && saved > end_pos { saved.to_u64() } else { end_pos.to_u64() }
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: -1i32, stats: s } }
+                }
+            },
+            .Prefill { prompt_ids, .. } => {
+                reads.push((prompt_ids.len().to_u32(), 0u32))
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: by_key, restored_tokens: if by_key { saved } else { 0u32 }, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => { resets += 1u32; .Reset { code: 0i32 } },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        }, |_| .Unavailable)
+        spins += 1u32
+    }
+    if part_code == 0i32 && !by_key { assert st.prefix_cache_hits == (if saved > 0u32 { 1u64 } else { 0u64 }) }
+    std.sys.Net.close_quiet(move c)
+    srv.close()
+    reads
+}
+
+test "a streamed long prompt goes to the engine in parts that each carry the whole prompt" {
+    provide { std.sys.Net.Live } {
+        // Nothing saved: 2048, 4096, then the whole prompt for the first token.
+        let cold = long_prompt_reads(0i32, 0u32, false)?
+        assert cold.len() == 3u64
+        let whole = cold[2].0
+        assert whole > 5000u32 && whole < 6144u32
+        assert cold[0] == (whole, 2048u32) && cold[1] == (whole, 4096u32) && cold[2] == (whole, 0u32)
+
+        // The engine finds a longer saved beginning: the server goes on from there.
+        let warm = long_prompt_reads(0i32, 4500u32, false)?
+        assert warm.len() == 2u64
+        assert warm[0] == (whole, 2048u32) && warm[1] == (whole, 0u32)
+
+        // An engine without parts still gets growing beginnings.
+        let old = long_prompt_reads(-10i32, 0u32, false)?
+        assert old.len() == 3u64
+        assert old[0] == (2048u32, 0u32) && old[1] == (4096u32, 0u32) && old[2] == (whole, 0u32)
+    }
+}
+
+test "after a saved beginning is restored by key the prompt is not read twice" {
+    provide { std.sys.Net.Live } {
+        // With parts: the whole prompt, so the engine can tell what it already holds.
+        let parts = long_prompt_reads(0i32, 3000u32, true)?
+        assert parts.len() == 2u64
+        let whole = parts[0].0
+        assert parts[0].1 == 4096u32 && parts[1] == (whole, 0u32)
+        // Saved beginning inside the last part: only the rest, which the engine appends.
+        let tail = long_prompt_reads(0i32, 4500u32, true)?
+        assert tail.len() == 1u64 && tail[0] == (whole - 4500u32, 0u32)
+        // Without parts the same, in one go.
+        let old = long_prompt_reads(-10i32, 3000u32, true)?
+        assert old.len() == 1u64 && old[0] == (whole - 3000u32, 0u32)
+        // A part that fails ends the reply. The rest alone would be read without its beginning.
+        for by_key in [true, false] {
+            let failed = long_prompt_reads(-5i32, if by_key { 3000u32 } else { 0u32 }, by_key)?
+            assert failed.len() == 1u64 && failed[0].1 > 0u32
+        }
+    }
+}
+
+/// A long streamed chat, then one new short chat before every step, `shorts` in all. Returns the reads in order, as
+/// (tokens passed, part end or 0), and every writing step as (0, 1). With one word each, no reply being written makes
+/// the parts smaller.
+priv fn long_then_short_reads(first_len: u64, shorts: u32, words: u32) -> Vec<(u32, u32)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let reads: Vec<(u32, u32)> = []
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return reads }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "long-prompt",
+        model_arch: "qwen3",
+        max_context: 32768u32,
+        prefix_cache_mode: "off",
+        max_batch_slots: 16u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2109u64)
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let fds = Vec.new_linear<std.os.Fd>()
+    let resets: u32 = 0u32
+    let spins: u32 = 0u32
+    let sent: u32 = 0u32
+    while spins < 600u32 && (resets <= shorts || srv.active_batch_slots() > 0u32) {
+        if sent <= shorts {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                e => {
+                    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                    srv.close()
+                    fail e
+                }
+            }
+            let text = "h".repeat(if sent == 0u32 { first_len } else { 5u64 })
+            let body = "{\"model\":\"long-prompt\",\"messages\":[{\"role\":\"user\",\"content\":\"${text}\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":${words},\"temperature\":0}"
+            let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+            std.Vec.push_linear(mut fds, move c)
+            sent += 1u32
+        }
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2109u64 },
+            .PrefillPart { prompt_ids, end_pos, .. } => {
+                reads.push((prompt_ids.len().to_u32(), end_pos))
+                let s = LiveStepTelemetry.zero()
+                s.prefix_hit_tokens = 0u32
+                s.total_tokens_in_ctx = end_pos.to_u64()
+                .Prefill { res: LivePrefillResult { ok: true, first_token: -1i32, stats: s } }
+            },
+            .Prefill { prompt_ids, .. } => {
+                reads.push((prompt_ids.len().to_u32(), 0u32))
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                reads.push((0u32, 1u32))
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+            },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => { resets += 1u32; .Reset { code: 0i32 } },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        }, |_| .Unavailable)
+        spins += 1u32
+    }
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    srv.close()
+    reads
+}
+
+test "a short prompt is read between the parts of a long one" {
+    provide { std.sys.Net.Live } {
+        let reads = long_then_short_reads(5000u64, 1u32, 1u32)?
+        let short_at: u64 = 99u64
+        let long_end: u64 = 99u64
+        for k in 0u64..reads.len() {
+            if reads[k].1 == 0u32 && reads[k].0 < 2048u32 { short_at = k }
+            if reads[k].1 == 0u32 && reads[k].0 > 2048u32 { long_end = k }
+        }
+        assert short_at < long_end && long_end < 99u64
+    }
+}
+
+test "a long prompt gets its turn while short ones keep arriving" {
+    provide { std.sys.Net.Live } {
+        let reads = long_then_short_reads(5000u64, 14u32, 1u32)?
+        let long_end: u64 = 99u64
+        let shorts_after: u32 = 0u32
+        for k in 0u64..reads.len() {
+            if reads[k].1 == 0u32 && reads[k].0 > 2048u32 { long_end = k } else if long_end < 99u64 { shorts_after += 1u32 }
+        }
+        assert long_end < 99u64 && shorts_after >= 5u32
+    }
+}
+
+test "a short prompt beside a running reply is read in the next step" {
+    provide { std.sys.Net.Live } {
+        let reads = long_then_short_reads(5u64, 3u32, 30u32)?
+        let most: u32 = 0u32
+        let in_a_row: u32 = 0u32
+        let prompts: u32 = 0u32
+        for r in reads {
+            if r.1 == 0u32 {
+                prompts += 1u32
+                if in_a_row > most { most = in_a_row }
+                in_a_row = 0u32
+            } else {
+                in_a_row += 1u32
+            }
+        }
+        assert prompts == 4u32
+        // One chat arrives per step, and up to three are writing then.
+        assert most <= 3u32
+    }
+}
+
+test "a running chat writes several words between two parts of a long prompt" {
+    provide { std.sys.Net.Live } {
+        let reads = long_then_short_reads(5000u64, 1u32, 30u32)?
+        let in_a_row: u32 = 0u32
+        let most: u32 = 0u32
+        for r in reads {
+            if r.0 > 2048u32 && r.1 == 0u32 { break }
+            in_a_row = if r == (0u32, 1u32) { in_a_row + 1u32 } else { 0u32 }
+            if in_a_row > most { most = in_a_row }
+        }
+        assert most == 5u32
+    }
 }
