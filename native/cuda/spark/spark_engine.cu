@@ -1321,6 +1321,15 @@ static bool load_vec_f32(const TensorStore& ts, const std::string& name, float**
     return true;
 }
 
+/* Muse stores its layer norms as weight - 1, but its last norm plain. Where every pass adds 1 to both, take it off here. */
+static void muse_last_norm_plain(float* d_norm, uint32_t n, bool passes_add_one) {
+    if (!d_norm || !passes_add_one) return;
+    std::vector<float> w(n);
+    if (cudaMemcpy(w.data(), d_norm, size_t(n) * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) throw TensorLoadError{"norm.weight"};
+    for (float& v : w) v -= 1.0f;
+    if (cudaMemcpy(d_norm, w.data(), size_t(n) * 4u, cudaMemcpyHostToDevice) != cudaSuccess) throw TensorLoadError{"norm.weight"};
+}
+
 static inline uint16_t host_f32_to_bf16(float v) {
     uint32_t u = 0;
     memcpy(&u, &v, 4);
@@ -9954,24 +9963,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
         if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{"token_embd.weight"};
         if (!e->d_final_norm) throw TensorLoadError{"output_norm.weight"};
-        if (is_gguf_muse && !e->rmsnorm_unit_offset && e->d_final_norm) {
-            if (const TensorEntry* on = ts.get("output_norm.weight")) {
-                std::vector<uint8_t> rn;
-                if (ts.read_tensor_host("output_norm.weight", rn) && !on->shape.empty()) {
-                    const size_t cnt = static_cast<size_t>(on->shape[0]);
-                    std::vector<float> vf(cnt);
-                    double s = 0.0;
-                    for (size_t i = 0; i < cnt; ++i) {
-                        vf[i] = host_elem_to_f32(rn.data(), on->dtype, i);
-                        s += static_cast<double>(vf[i]);
-                    }
-                    if ((s / static_cast<double>(cnt)) <= 0.50) {
-                        for (size_t i = 0; i < cnt; ++i) vf[i] += 1.0f;
-                        cudaMemcpy(e->d_final_norm, vf.data(), cnt * sizeof(float), cudaMemcpyHostToDevice);
-                    }
-                }
-            }
-        }
+        if (is_gguf_muse) muse_last_norm_plain(e->d_final_norm, e->info.hidden_size, e->rmsnorm_unit_offset);
         if (ts.has("output.weight")) {
             const bool shard_lm = (e->opts.tp_world_size > 1u) && ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u);
             e->lm_head_sharded_b16 = shard_lm;
@@ -10679,9 +10671,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             } else {
                 e->tie_embeddings = true;
             }
-            /* MLX-converted Qwen3.5 / Bonsai exports pre-shift RMSNorm weights to 1.0-centered (mean > 0.85),
+            /* MLX-converted Qwen3.5 / Bonsai and some Muse exports pre-shift RMSNorm weights to 1.0-centered (mean > 0.85),
              * whereas raw HuggingFace Qwen3.5 exports store 0.0-centered weights (mean <= 0.85). */
-            if (is_q35 && ts.has(mpref + "layers.0.input_layernorm.weight")) {
+            if ((is_q35 || (is_muse && e->rmsnorm_unit_offset)) && ts.has(mpref + "layers.0.input_layernorm.weight")) {
                 std::vector<uint8_t> rn;
                 const TensorEntry* ne = ts.get(mpref + "layers.0.input_layernorm.weight");
                 if (ne && ts.read_tensor_host(mpref + "layers.0.input_layernorm.weight", rn) && !ne->shape.empty()) {
@@ -10691,6 +10683,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     e->rmsnorm_unit_offset = ((s / static_cast<double>(cnt)) <= 0.85);
                 }
             }
+            if (is_muse) muse_last_norm_plain(e->d_final_norm, e->info.hidden_size, e->rmsnorm_unit_offset);
 
             // SmolLM3 stores one enable bit per layer. Zero means no rotation.
             const JVal* rope_mask = mt == "smollm3" ? cfg->get("no_rope_layers") : nullptr;
