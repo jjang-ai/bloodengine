@@ -140,12 +140,7 @@ priv fn parse_safetensors_header_with_limit(
             let .Some(ec) = elem_opt else { break }
             let u_dim_opt: Option<u64> = try ec.as_u64()
             let dim = match u_dim_opt {
-                .Some(d) => {
-                    if d == 0u64 {
-                        fail .InvalidTensorOffset { name: key }
-                    }
-                    d
-                },
+                .Some(d) => { d },
                 .None => {
                     let i_dim_opt: Option<i64> = try ec.as_i64()
                     if i_dim_opt is .Some(_) {
@@ -154,7 +149,7 @@ priv fn parse_safetensors_header_with_limit(
                     fail .InvalidJson { msg: "tensor shape dimension must be an integer" }
                 },
             }
-            if elem_prod > std.u64.MAX / dim {
+            if dim != 0u64 && elem_prod > std.u64.MAX / dim {
                 fail .InvalidTensorOffset { name: key }
             }
             elem_prod = elem_prod * dim
@@ -195,6 +190,10 @@ priv fn parse_safetensors_header_with_limit(
         let start = parse_safetensors_offset_u64(s_cur, key)?
         let end = parse_safetensors_offset_u64(e_cur, key)?
         if end < start {
+            fail .InvalidTensorOffset { name: key }
+        }
+        // Empty tensors (a dimension of 0) are valid, for example ComfyUI's `scaled_fp8` marker, but hold no data.
+        if elem_prod == 0u64 && end != start {
             fail .InvalidTensorOffset { name: key }
         }
         if start > std.u64.MAX - data_base || end > std.u64.MAX - data_base {

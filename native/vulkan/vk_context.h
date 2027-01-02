@@ -64,10 +64,11 @@ struct Buf {
 };
 
 enum PipeId : uint32_t {
-    PIPE_LINEAR, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
+    PIPE_LINEAR, PIPE_LINEAR_WIDE, PIPE_EMBED, PIPE_ADD_BIAS, PIPE_RMSNORM, PIPE_ROPE_KV, PIPE_SDPA,
     PIPE_ROPE_KV_F16, PIPE_SDPA_F16,
     PIPE_SWIGLU, PIPE_GEGLU, PIPE_RESIDUAL_ADD, PIPE_ARGMAX,
-    PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_ADD, PIPE_COUNT
+    PIPE_EXPERT_CHOOSE, PIPE_EXPERT_LINEAR, PIPE_EXPERT_ADD,
+    PIPE_QWEN4_CONV1D_SILU, PIPE_QWEN4_GDN_RECURRENCE, PIPE_QWEN4_GATED_RMSNORM, PIPE_COUNT
 };
 
 #define BE_VK_INSTANCE_FUNCS(X) \
@@ -449,6 +450,7 @@ private:
 
 #define PIPE(id, name, binds, push) make_pipe(id, spv::k_##name, sizeof(spv::k_##name), binds, push)
         PIPE(PIPE_LINEAR, linear, 5, 52);
+        PIPE(PIPE_LINEAR_WIDE, linear_wide, 5, 52);
         PIPE(PIPE_EMBED, embed, 5, 44);
         PIPE(PIPE_ADD_BIAS, add_bias, 2, 8);
         PIPE(PIPE_RMSNORM, rmsnorm, 3, 20);
@@ -463,6 +465,9 @@ private:
         PIPE(PIPE_EXPERT_CHOOSE, expert_choose, 3, 16);
         PIPE(PIPE_EXPERT_LINEAR, expert_linear, 6, 52);
         PIPE(PIPE_EXPERT_ADD, expert_add, 3, 12);
+        PIPE(PIPE_QWEN4_CONV1D_SILU, qwen4_conv1d_silu, 4, 16);
+        PIPE(PIPE_QWEN4_GDN_RECURRENCE, qwen4_gdn_recurrence, 7, 28);
+        PIPE(PIPE_QWEN4_GATED_RMSNORM, qwen4_gated_rmsnorm, 4, 20);
 #undef PIPE
     }
 

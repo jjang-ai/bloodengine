@@ -4946,8 +4946,21 @@ struct SparkFp8PrefillEngine {
         return ins.first->second.valid ? &ins.first->second : nullptr;
     }
 
+    /* BE_PREFILL_FP8=0: passes of 17 rows or more multiply by the BF16 values through cuBLASLt, not by FP8 copies.
+     * Off by default. Slower, but the answer behind a prompt is the model's own; formats the BF16 path can't take keep FP8. */
+    static bool prefill_in_bf16() {
+        static const bool on = [] {
+            const char* v = std::getenv("BE_PREFILL_FP8");
+            return v && std::strcmp(v, "0") == 0;
+        }();
+        return on;
+    }
+
     static bool matrix_fp8_eligible(const BeMatrix& w) {
         if (w.kind == MAT_NONE || w.kind == MAT_JANGT) return false;
+        if (prefill_in_bf16() && (w.K & 7u) == 0u && (w.N & 7u) == 0u &&
+            (w.kind == MAT_BF16 || w.kind == MAT_BF12 || w.kind == MAT_JANG_AFFINE || w.kind == MAT_JANGH2 || w.kind == MAT_MXFP8 ||
+             w.kind == MAT_BLOCK_FP8 || w.kind == MAT_FP4_MICRO || w.kind == MAT_NF4)) return false;
         if ((w.K & 15u) != 0u || (w.N & 15u) != 0u) return false;
         if (w.d_signs != nullptr && w.had_block >= 64u) return false;
         if ((w.kind == MAT_GGUF_Q2_K || w.kind == MAT_GGUF_Q3_K || w.kind == MAT_GGUF_Q4_K ||

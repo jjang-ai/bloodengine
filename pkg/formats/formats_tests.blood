@@ -527,6 +527,15 @@ test "corrupt gguf safetensors and config fail closed without panicking or unbou
     let st_zdim_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_zdim)
     assert st_zdim_res.err() == .Some(.InvalidTensorOffset { name: "w.weight" })
 
+    // An empty tensor without data is valid (ComfyUI fp8_scaled files carry a `scaled_fp8` marker of shape [0])
+    let st_empty = build_test_safetensors("{\"w.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"scaled_fp8\":{\"dtype\":\"F8_E4M3\",\"shape\":[0],\"data_offsets\":[8,8]},\"e.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[0,3,0],\"data_offsets\":[8,8]}}", 8u64)
+    let st_empty_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_empty)
+    assert st_empty_res.is_ok()
+    if st_empty_res is .Ok(st_empty_hdr) {
+        assert st_empty_hdr.tensors.len() == 3u64
+        assert st_empty_hdr.total_tensor_bytes == 8u64
+    }
+
     let st_dup = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}", 32u64)
     let dup_opt: Option<SafetensorsHeader> = try parse_safetensors_header(st_dup)
     assert dup_opt.is_none()

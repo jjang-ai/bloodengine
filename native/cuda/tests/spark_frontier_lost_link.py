@@ -217,6 +217,8 @@ struct Qwen4Runtime {
 #undef cudaGraphLaunch
 
 struct Hy41Runtime {
+    bool use_bf16_act = false;
+    void presubmit_engram_for_verify(uint32_t, int32_t, const std::vector<int32_t>&) {}
     struct {
         int32_t h_draft_out_pin[8]{5, 6, 7, 8, 9, 10, 11, 12};
         float h_conf_pin[8]{1, 1, 1, 1, 1, 1, 1, 1};
@@ -248,7 +250,7 @@ struct Hy41Runtime {
         if (compute_logits && e->d_argmax) e->d_argmax[0] = 5;
         return true;
     }
-    bool dfly_propose(be_engine* e, int32_t, uint32_t, uint32_t K, std::vector<int32_t>& out_draft) {
+    bool dfly_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
         if (g_drop_phase == 3) { out_draft.clear(); return false; }
         const uint32_t W = std::min<uint32_t>(K, 2u);
         const bool run_conf = false;

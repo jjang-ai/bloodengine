@@ -356,6 +356,9 @@ int main() {
         linear(t, FMT_F32, 0, 1, 64, 130, 0);
         linear(t, FMT_FP8, 0, 2, 17, 75, 0);
         fp8_codes(t);
+        linear(t, FMT_BF16, 0, 3, 67, 136, 0);       /* wide reads */
+        linear(t, FMT_AFFINE, 4, 2, 67, 192, 32);    /* wide reads */
+        linear(t, FMT_AFFINE, 4, 2, 67, 192, 16);    /* groups too small for them */
         for (const uint32_t bits : {2u, 3u, 4u, 5u, 6u, 8u}) linear(t, FMT_AFFINE, bits, 2, 67, 192, bits == 5 ? 32 : 64);
         attention(t, 4, 2, 16, 0, 0);
         attention(t, 3, 1, 62, 1023, 0);

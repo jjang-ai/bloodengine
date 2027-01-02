@@ -1,0 +1,41 @@
+{
+  "name": "bloodengine",
+  "version": "0.1.0-beta.1",
+  "description": "Native hardware-first LLM & omnimodal inference engine written in Blood (Metal, DGX Spark, Blackwell, Vulkan)",
+  "license": "MIT",
+  "homepage": "https://bloodengine.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jjang-ai/bloodengine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jjang-ai/bloodengine/issues"
+  },
+  "keywords": [
+    "llm",
+    "inference",
+    "metal",
+    "cuda",
+    "blackwell",
+    "vulkan",
+    "gguf",
+    "exl3",
+    "jang",
+    "blood"
+  ],
+  "bin": {
+    "bloodengine": "bin/bloodengine.js"
+  },
+  "files": [
+    "bin/bloodengine.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@bloodengine/darwin-arm64": "0.1.0-beta.1",
+    "@bloodengine/linux-x64": "0.1.0-beta.1",
+    "@bloodengine/linux-arm64": "0.1.0-beta.1"
+  }
+}

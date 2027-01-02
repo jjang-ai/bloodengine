@@ -1,0 +1,1311 @@
+{
+  "schema_version": 1,
+  "repository": "jjang-ai/bloodengine",
+  "generated_at": "2027-01-02T08:47:40Z",
+  "latest_release": "v0.1.0-beta.1",
+  "excluded_coowners": [
+    "jjang-ai",
+    "Blackwellboy"
+  ],
+  "stats": {
+    "contributor_count": 16,
+    "total_merged_prs": 25,
+    "total_reports": 36,
+    "release_count": 1,
+    "hardware_category_count": 9
+  },
+  "categories": [
+    {
+      "id": "vulkan",
+      "group": "hardware",
+      "label": "Vulkan",
+      "count": 7
+    },
+    {
+      "id": "amd",
+      "group": "hardware",
+      "label": "AMD Radeon",
+      "count": 3
+    },
+    {
+      "id": "intel",
+      "group": "hardware",
+      "label": "Intel Arc",
+      "count": 1
+    },
+    {
+      "id": "android",
+      "group": "hardware",
+      "label": "Android",
+      "count": 1
+    },
+    {
+      "id": "dgx-spark",
+      "group": "hardware",
+      "label": "DGX Spark",
+      "count": 4
+    },
+    {
+      "id": "blackwell",
+      "group": "hardware",
+      "label": "Blackwell",
+      "count": 6
+    },
+    {
+      "id": "ampere-nvidia",
+      "group": "hardware",
+      "label": "Older NVIDIA",
+      "count": 2
+    },
+    {
+      "id": "apple-m1-m3",
+      "group": "hardware",
+      "label": "Apple M1-M3",
+      "count": 1
+    },
+    {
+      "id": "windows",
+      "group": "hardware",
+      "label": "Windows",
+      "count": 4
+    },
+    {
+      "id": "serving-api",
+      "group": "area",
+      "label": "Serving & API",
+      "count": 7
+    },
+    {
+      "id": "formats-quant",
+      "group": "area",
+      "label": "Formats & Quant",
+      "count": 7
+    },
+    {
+      "id": "tokenizer-schema",
+      "group": "area",
+      "label": "Tokenizer & Schema",
+      "count": 2
+    },
+    {
+      "id": "specdec-cache",
+      "group": "area",
+      "label": "SpecDec & Cache",
+      "count": 4
+    },
+    {
+      "id": "benchmarks-qa",
+      "group": "area",
+      "label": "Benchmarks & QA",
+      "count": 10
+    },
+    {
+      "id": "security-audit",
+      "group": "area",
+      "label": "Security & Audit",
+      "count": 1
+    },
+    {
+      "id": "docs",
+      "group": "area",
+      "label": "Docs",
+      "count": 1
+    }
+  ],
+  "releases": [
+    {
+      "tag": "next",
+      "name": "Upcoming (in main)",
+      "published_at": "2027-01-02",
+      "url": "https://github.com/jjang-ai/bloodengine/commits/main",
+      "prerelease": true,
+      "contributor_count": 14
+    },
+    {
+      "tag": "v0.1.0-beta.1",
+      "name": "BloodEngine v0.1.0-beta.1",
+      "published_at": "2027-01-01",
+      "url": "https://github.com/jjang-ai/bloodengine/releases/tag/v0.1.0-beta.1",
+      "prerelease": true,
+      "contributor_count": 2
+    }
+  ],
+  "contributors": [
+    {
+      "login": "stamsam",
+      "name": "stamsam",
+      "avatar_url": "/assets/avatars/stamsam.jpg",
+      "profile_url": "https://github.com/stamsam",
+      "pr_count": 8,
+      "open_pr_count": 0,
+      "report_count": 6,
+      "total_contributions": 14,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "blackwell",
+        "ampere-nvidia",
+        "serving-api",
+        "formats-quant",
+        "tokenizer-schema",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "RTX 5060 Ti",
+        "AMD BC-250",
+        "RTX A4500"
+      ],
+      "summary": "Discrete Blackwell CUDA optimizations, toolkit discovery, AMD BC-250 & RTX A4500 Vulkan verification, pinned Qwen2 accuracy runner, and SSE benchmark timing fixes.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 205,
+          "title": "perf(cuda): bound Mistral5 paged MoE scratch to execution window",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/205",
+          "release": "next",
+          "categories": [],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 196,
+          "title": "Reproducible 126K Nano prefill reference on RTX 5060 Ti (Basalt)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/196",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 194,
+          "title": "Mistral5 CUDA: investigate grouped expert prefill on discrete GPUs",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/194",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 191,
+          "title": "fix(serve): stream repetition-only CPU EvalLogits requests",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/191",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 184,
+          "title": "feat(cuda): opt into buffered Mistral5 expert reads on discrete GPUs",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/184",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 167,
+          "title": "fix(serve): emit indexed tool-call deltas for secondary choices",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/167",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 166,
+          "title": "test: add deterministic pinned Qwen2 accuracy runner",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/166",
+          "release": "next",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 165,
+          "title": "fix(gguf): preserve validated embedded sampling defaults",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/165",
+          "release": "next",
+          "categories": [
+            "formats-quant",
+            "tokenizer-schema"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 164,
+          "title": "fix(benchmark): separate generation timing from SSE delivery",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/164",
+          "release": "next",
+          "categories": [
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 163,
+          "title": "fix(cuda): discover toolkit and guard conditional declarations",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/163",
+          "release": "next",
+          "categories": [],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 160,
+          "title": "Qwen2 BF16 GGUF on RTX 5060 Ti: native CUDA raw output differs from equivalent safetensors",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/160",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 159,
+          "title": "T6 on RTX 5060 Ti: reported decode >300K tok/s when stream arrives in a burst",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/159",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 158,
+          "title": "RTX 5060 Ti / CUDA 13.5: sm_120a build fails on unused-variable warnings and CUDA include discovery",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/158",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 157,
+          "title": "V3: Real AMD BC-250 and RTX A4500 Vulkan results (PR #138)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/157",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd",
+            "ampere-nvidia"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "afterhours84",
+      "name": "screenrot",
+      "avatar_url": "/assets/avatars/afterhours84.jpg",
+      "profile_url": "https://github.com/afterhours84",
+      "pr_count": 10,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 11,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "serving-api",
+        "formats-quant",
+        "tokenizer-schema",
+        "specdec-cache"
+      ],
+      "hardware_chips": [],
+      "summary": "Vulkan GGUF Q4_K_M & Q8_0 weight loading, Responses API stability, GGUF tokenizer metadata, and strict JSON Schema validation.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 226,
+          "title": "feat(vulkan): load dense Qwen3 Q4_K_M GGUF weights",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/226",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 193,
+          "title": "feat(vulkan): load dense Qwen3 Q8_0 GGUF weights",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/193",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 190,
+          "title": "fix(serve): preserve literal Muse terminal suffixes",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/190",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 183,
+          "title": "fix(tokenizer): honor Inkling2 GGUF tokenizer metadata",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/183",
+          "release": "next",
+          "categories": [
+            "formats-quant",
+            "tokenizer-schema"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 176,
+          "title": "fix(serve): keep Responses IDs and timestamps stable on retrieval",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/176",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 175,
+          "title": "V4: Plan and coordinate GGUF support for Vulkan",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/175",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 174,
+          "title": "fix(vulkan): reject unsupported prefix cache modes",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/174",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 154,
+          "title": "fix(schema): intersect numeric enum choices with bounds",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/154",
+          "release": "next",
+          "categories": [
+            "tokenizer-schema"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 153,
+          "title": "fix(schema): reject unsupported compound const and enum values",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/153",
+          "release": "next",
+          "categories": [
+            "tokenizer-schema"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 145,
+          "title": "fix(serve): evict rich response records with FIFO entries",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/145",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 144,
+          "title": "fix(tokenizer): respect Qwen2 GGUF pre-tokenization metadata",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/144",
+          "release": "next",
+          "categories": [
+            "formats-quant",
+            "tokenizer-schema"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "mdobro",
+      "name": "Michael Dobrowolski",
+      "avatar_url": "/assets/avatars/mdobro.jpg",
+      "profile_url": "https://github.com/mdobro",
+      "pr_count": 3,
+      "open_pr_count": 3,
+      "report_count": 8,
+      "total_contributions": 11,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "android",
+        "dgx-spark",
+        "blackwell",
+        "apple-m1-m3",
+        "windows",
+        "serving-api",
+        "formats-quant",
+        "specdec-cache",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Galaxy S23 Ultra (Adreno 740)",
+        "RTX 5070 Ti",
+        "Apple M2 Pro"
+      ],
+      "summary": "First Android Vulkan verification (Galaxy S23 Ultra), native Windows NVIDIA build work, Apple M2 Pro & RTX 5070 Ti benchmarks, server smoke test, and Spark GGUF fixes.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 243,
+          "title": "V9: Galaxy S23 Ultra (Adreno 740), Android 16, llama.cpp speed and vulkaninfo",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/243",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "android",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 242,
+          "title": "V3: Galaxy S23 Ultra (Adreno 740), Android 16",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/242",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "android"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 235,
+          "title": "T6: benchmark figures for RTX 5070 Ti (Windows and WSL) and M2 Pro",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/235",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "apple-m1-m3",
+            "windows",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 230,
+          "title": "A repeated question gets a different answer with the prompt cache on",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/230",
+          "release": "next",
+          "categories": [
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 182,
+          "title": "spark: Qwen4 is slow on cards it doesn't fit (16 GB): keep busy experts on the card, the rest in RAM",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/182",
+          "release": "next",
+          "categories": [
+            "dgx-spark"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 173,
+          "title": "spark: GGUF prompts over 16 tokens no longer read stale input",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/173",
+          "release": "next",
+          "categories": [
+            "dgx-spark",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 162,
+          "title": "X3: native Windows build, NVIDIA cards first",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/162",
+          "release": "next",
+          "categories": [
+            "windows"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 151,
+          "title": "tests: check the chat server with a small real model (T3)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/151",
+          "release": "next",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 150,
+          "title": "T3: server test with a tiny real model",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/150",
+          "release": "next",
+          "categories": [
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 148,
+          "title": "serve: say why chat is off and how to fix it (A6)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/148",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 146,
+          "title": "A6: clear start-up errors",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/146",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "Gavinbombay",
+      "name": "Gavinbombay",
+      "avatar_url": "/assets/avatars/gavinbombay.jpg",
+      "profile_url": "https://github.com/Gavinbombay",
+      "pr_count": 1,
+      "open_pr_count": 6,
+      "report_count": 3,
+      "total_contributions": 4,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "intel",
+        "docs"
+      ],
+      "hardware_chips": [
+        "Intel Arc 140T"
+      ],
+      "summary": "Intel Arc 140T Linux Vulkan verification, Vulkan V5 shader optimization roadmap, and Mesa lavapipe CI planning.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 234,
+          "title": "docs: record Intel Arc 140T passing Vulkan checks (#201)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/234",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "intel",
+            "docs"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 206,
+          "title": "V5: Plan for Vulkan speed (K-parallel decode, tiled/coopmat prefill, and optional extensions)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/206",
+          "release": "next",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 202,
+          "title": "V8: Run Vulkan shader, model, and CLI checks in CI on Mesa lavapipe",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/202",
+          "release": "next",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 201,
+          "title": "V3 / V9: Intel Arc 140T (Arrow Lake-P), Ubuntu 26.04 Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/201",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "intel"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "Kostastakis",
+      "name": "Konstantinos Arvanitakis",
+      "avatar_url": "/assets/avatars/kostastakis.png",
+      "profile_url": "https://github.com/Kostastakis",
+      "pr_count": 1,
+      "open_pr_count": 0,
+      "report_count": 3,
+      "total_contributions": 4,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "ampere-nvidia",
+        "windows",
+        "formats-quant",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Quadro RTX 4000"
+      ],
+      "summary": "Quadro RTX 4000 Windows Vulkan verification, llama.cpp baseline benchmarks, and empty safetensors tensor support (ComfyUI scaled_fp8).",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 236,
+          "title": "formats: accept empty safetensors tensors (ComfyUI scaled_fp8)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/236",
+          "release": "next",
+          "categories": [
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 228,
+          "title": "T9: inspect refuses a valid safetensors file with an empty tensor (ComfyUI fp8_scaled), plus three smaller finds",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/228",
+          "release": "next",
+          "categories": [
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 225,
+          "title": "V9: Quadro RTX 4000, Windows 11, llama.cpp speed and vulkaninfo",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/225",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "ampere-nvidia",
+            "windows",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 198,
+          "title": "V3: Quadro RTX 4000, Windows 11, all Vulkan checks passed",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/198",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "ampere-nvidia",
+            "windows"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "ywageeh",
+      "name": "ywageeh",
+      "avatar_url": "/assets/avatars/ywageeh.png",
+      "profile_url": "https://github.com/ywageeh",
+      "pr_count": 1,
+      "open_pr_count": 1,
+      "report_count": 2,
+      "total_contributions": 3,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "windows",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "AMD RX 7900 XTX"
+      ],
+      "summary": "AMD RX 7900 XTX Windows Vulkan verification and Qwen4 GDN linear-attention Vulkan shaders with FP64 parity tests.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 197,
+          "title": "vulkan: add Qwen4 GDN linear-attention shaders and FP64 tests (#192)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/197",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 192,
+          "title": "V7: Plan for Qwen4 on Vulkan",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/192",
+          "release": "next",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 178,
+          "title": "V9: RX 7900 XTX, Windows 11",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/178",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd",
+            "windows"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "DecentralizedDaddy",
+      "name": "DecentralizedDaddy",
+      "avatar_url": "/assets/avatars/decentralizeddaddy.jpg",
+      "profile_url": "https://github.com/DecentralizedDaddy",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "blackwell",
+        "formats-quant"
+      ],
+      "hardware_chips": [
+        "RTX 5080",
+        "RTX 5060 Ti"
+      ],
+      "summary": "RTX 5080 & RTX 5060 Ti multi-GPU Blackwell testing and Qwen4-35B EXL3 decode verification on 16 GB VRAM.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 241,
+          "title": "RTX 5080: Cyber-Frost-35B (Qwen4-35B-A3B, EXL3 v2) runs at ~84 tok/s decode with vision/spec off",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/241",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 229,
+          "title": "RTX 5080 + RTX 5060 Ti (sm_120a): CWC-Mistral-Nemo-12B runs pinned per card; fails with \"not enough memory for scratch buffers\" when both GPUs are visible",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/229",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "qybyt",
+      "name": "qybyt",
+      "avatar_url": "/assets/avatars/qybyt.png",
+      "profile_url": "https://github.com/qybyt",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "windows",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "AMD RX 9060 XT"
+      ],
+      "summary": "AMD Radeon RX 9060 XT (16 GB) Windows 11 native Vulkan verification and llama.cpp baseline benchmarks.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 256,
+          "title": "V9: Radeon RX 9060 XT 16 GB, Windows 11, llama.cpp Vulkan benchmark",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/256",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd",
+            "windows",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 255,
+          "title": "V3: Radeon RX 9060 XT 16 GB, Windows 11, native Vulkan checks passed",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/255",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd",
+            "windows"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "scottleimroth",
+      "name": "scottleimroth",
+      "avatar_url": "/assets/avatars/scottleimroth.jpg",
+      "profile_url": "https://github.com/scottleimroth",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "dgx-spark",
+        "serving-api",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "DGX Spark GB10"
+      ],
+      "summary": "DGX Spark GB10 24-hour soak testing and third-party client application compatibility reports.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 204,
+          "title": "T8: 24-hour soak test on 1x NVIDIA DGX Spark GB10",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/204",
+          "release": "next",
+          "categories": [
+            "dgx-spark",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 203,
+          "title": "A4: App reports on 1x NVIDIA DGX Spark GB10",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/203",
+          "release": "next",
+          "categories": [
+            "dgx-spark",
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "visorcraft",
+      "name": "visorcraft",
+      "avatar_url": "/assets/avatars/visorcraft.jpg",
+      "profile_url": "https://github.com/visorcraft",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "blackwell",
+        "formats-quant",
+        "specdec-cache",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "RTX PRO 6000 Blackwell",
+        "RTX 5080",
+        "RTX 5080 Laptop"
+      ],
+      "summary": "RTX PRO 6000 Blackwell Server Edition (96 GB) & RTX 5080 Laptop live testing plus MongrelKV saved-prompt RFC & benchmarks.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 232,
+          "title": "RFC / Benchmark: Opt-in MongrelKV (.mhsp v2) saved-prompt format for Qwen4-35B-A3B (3-way RTX PRO 6000 & RTX 5080 results)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/232",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "formats-quant",
+            "specdec-cache",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 231,
+          "title": "A3: RTX PRO 6000 Blackwell Server Edition (96 GB), Ubuntu 24.04 Linux (+ RTX 5080 Laptop 16 GB)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/231",
+          "release": "next",
+          "categories": [
+            "blackwell"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "chris-wozniczek",
+      "name": "chris-wozniczek",
+      "avatar_url": "/assets/avatars/chris-wozniczek.png",
+      "profile_url": "https://github.com/chris-wozniczek",
+      "pr_count": 1,
+      "open_pr_count": 1,
+      "report_count": 0,
+      "total_contributions": 1,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [],
+      "summary": "Shared cross-machine benchmark runner (T6) and Apple Metal GGUF multimodal architecture preservation.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 142,
+          "title": "T6: shared benchmark script — one command, machine+commit+model+flags+median",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/142",
+          "release": "next",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "AJaeger74",
+      "name": "AJaeger74",
+      "avatar_url": "/assets/avatars/ajaeger74.jpg",
+      "profile_url": "https://github.com/AJaeger74",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "blackwell",
+        "formats-quant"
+      ],
+      "hardware_chips": [
+        "RTX 5090"
+      ],
+      "summary": "RTX 5090 (sm_120a): GGUF path lacks GDN layer detection + ssm_* tensor mapping for hybrid MoE models",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 260,
+          "title": "RTX 5090 (sm_120a): GGUF path lacks GDN layer detection + ssm_* tensor mapping for hybrid MoE models",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/260",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "clara-knight",
+      "name": "clara-knight",
+      "avatar_url": "/assets/avatars/clara-knight.png",
+      "profile_url": "https://github.com/clara-knight",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "blackwell",
+        "serving-api",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "RTX 5060"
+      ],
+      "summary": "RTX 5060 8 GB, Debian 13 — Qwen3-4B Q4_K_M benchmark + server test",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 261,
+          "title": "RTX 5060 8 GB, Debian 13 — Qwen3-4B Q4_K_M benchmark + server test",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/261",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "ExileAI",
+      "name": "ExileAI",
+      "avatar_url": "/assets/avatars/exileai.jpg",
+      "profile_url": "https://github.com/ExileAI",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.1"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.1",
+      "latest_release": "v0.1.0-beta.1",
+      "latest_date": "2027-01-01",
+      "categories": [
+        "dgx-spark",
+        "serving-api",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "DGX Spark GB10"
+      ],
+      "summary": "First independent live DGX Spark (GB10) build, selftest, and serving verification report driving Spark build & CORS docs.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 109,
+          "title": "Independent GB10 (DGX Spark) verification report — build, selftest, serve & live benchmarks (Qwen4-35B-A3B-UNCENSORED-JANGHT2.3)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/109",
+          "release": "v0.1.0-beta.1",
+          "categories": [
+            "dgx-spark",
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-01"
+        }
+      ]
+    },
+    {
+      "login": "GottZ",
+      "name": "Jan-Stefan Janetzky",
+      "avatar_url": "/assets/avatars/gottz.jpg",
+      "profile_url": "https://github.com/GottZ",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.1"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.1",
+      "latest_release": "v0.1.0-beta.1",
+      "latest_date": "2027-01-01",
+      "categories": [
+        "serving-api",
+        "security-audit"
+      ],
+      "hardware_chips": [],
+      "summary": "Fail-closed HTTP protocol & security audit (#65) and C ABI v2 logprobs contract verification.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 65,
+          "title": "serve: return an error instead of placeholder values for logprobs, rerank, embeddings and failed prefill",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/65",
+          "release": "v0.1.0-beta.1",
+          "categories": [
+            "serving-api",
+            "security-audit"
+          ],
+          "date": "2027-01-01"
+        }
+      ]
+    },
+    {
+      "login": "TrickRiggin",
+      "name": "Austin",
+      "avatar_url": "/assets/avatars/trickriggin.png",
+      "profile_url": "https://github.com/TrickRiggin",
+      "pr_count": 0,
+      "open_pr_count": 1,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "dgx-spark",
+        "specdec-cache"
+      ],
+      "hardware_chips": [],
+      "summary": "DGX Spark exact-retry prompt & first-prediction reuse investigation and PR.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 207,
+          "title": "Spark: reuse the full prompt and first prediction on exact retries",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/207",
+          "release": "next",
+          "categories": [
+            "dgx-spark",
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    }
+  ]
+}

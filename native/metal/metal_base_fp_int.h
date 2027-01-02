@@ -4169,7 +4169,8 @@ kernel void be_m5_fpi_int_grp_nax_128x64(
 
 /* ============================================================================
  * 2G. Sorted-MoE NAX BM=64 for MXFP4 / NVFP4 (with optional per-expert bias!)
- *     TG SRAM: sX[64 * 40] + sW[64 * 40] = 10,240 B (10.0 KiB), 0 b_nax_w!
+ *     Sprint 36A: Double-Buffered (1 barrier/K=32!) + float4/bfloat4 vectorized
+ *     sX[2][64*40] + sW[2][64*40] = 20,480 B (20.0 KiB), 0 b_nax_w, 0 WAR races!
  * ============================================================================ */
 kernel void be_m5_fpi_moe_gu_fp4_nax(
     device const uint *gw [[buffer(0)]], device const uint8_t *gs [[buffer(1)]], device const float *ggm [[buffer(2)]],
@@ -4181,10 +4182,10 @@ kernel void be_m5_fpi_moe_gu_fp4_nax(
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    constexpr uint LD = 40u;
-    threadgroup bfloat sBuf[128 * LD] __attribute__((aligned(16))); /* 10,240 B */
-    threadgroup bfloat *sX = sBuf;
-    threadgroup bfloat *sW = sBuf + 64u * LD;
+    constexpr uint LD = 40u, STR = 64u * LD;
+    threadgroup bfloat sBuf[4u * STR] __attribute__((aligned(16))); /* 20,480 B DB (2x sX + 2x sW) */
+    threadgroup bfloat *sX0 = sBuf;
+    threadgroup bfloat *sW0 = sBuf + 2u * STR;
 
     uint n0 = tgid.x * 32u, ti = tgid.y;
     if (n0 >= p.N || ti >= total_tiles[0]) return;
@@ -4218,36 +4219,48 @@ kernel void be_m5_fpi_moe_gu_fp4_nax(
     const uint sg_m = sg >> 1u, sg_n = sg & 1u;
     const uint r_base = sg_m * 32u, w_base = sg_n * 32u;
     const bool sg_act = (r_base < rc);
+    const uint k_steps = p.K >> 5u;
 
-    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        threadgroup bfloat *dx = sX + xr * LD + xh;
-        if (xr < rc) {
-            for (uint j = 0u; j < 16u; ++j) dx[j] = fpn_f32_to_bf16_ns(xrow[k0 + xh + j]);
-        } else {
-            for (uint j = 0u; j < 16u; ++j) dx[j] = bfloat(0.0f);
+    #define FPI_MOE_GU_LOAD_STAGE(STAGE, K0) do { \
+        threadgroup bfloat4 *dx4 = (threadgroup bfloat4 *)(sX0 + (STAGE) * STR + xr * LD + xh); \
+        if (xr < rc) { \
+            device const float4 *xf = (device const float4 *)(xrow + (K0) + xh); \
+            dx4[0] = bfloat4(xf[0]); dx4[1] = bfloat4(xf[1]); \
+            dx4[2] = bfloat4(xf[2]); dx4[3] = bfloat4(xf[3]); \
+        } else { \
+            bfloat4 z(bfloat(0.0f)); dx4[0] = z; dx4[1] = z; dx4[2] = z; dx4[3] = z; \
+        } \
+        threadgroup bfloat4 *dw4 = (threadgroup bfloat4 *)(sW0 + (STAGE) * STR + (is_up * 32u + lr32) * LD + h16 * 16u); \
+        if (vr) { \
+            uint col = (K0) + h16 * 16u; \
+            uint2 q = uint2(*(device const packed_uint2 *)(wrow + (col >> 3u))); \
+            float sc = is_nv ? fpn_fp8_e4m3_ns(srow[col >> 4u]) : fpn_ue8m0_ns(srow[col >> 5u]); \
+            dw4[0] = bfloat4(fpn_e2m1x4_f4(q.x) * sc); \
+            dw4[1] = bfloat4(fpn_e2m1x4_f4(q.x >> 16u) * sc); \
+            dw4[2] = bfloat4(fpn_e2m1x4_f4(q.y) * sc); \
+            dw4[3] = bfloat4(fpn_e2m1x4_f4(q.y >> 16u) * sc); \
+        } else { \
+            bfloat4 z(bfloat(0.0f)); dw4[0] = z; dw4[1] = z; dw4[2] = z; dw4[3] = z; \
+        } \
+    } while (0)
+
+    FPI_MOE_GU_LOAD_STAGE(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0u; ks < k_steps; ++ks) {
+        const uint cur = ks & 1u, nxt = cur ^ 1u;
+        const bool more = (ks + 1u < k_steps);
+        if (more) {
+            FPI_MOE_GU_LOAD_STAGE(nxt, (ks + 1u) << 5u);
         }
-        threadgroup bfloat *dw = sW + (is_up * 32u + lr32) * LD + h16 * 16u;
-        if (vr) {
-            uint col = k0 + h16 * 16u;
-            uint2 q = uint2(*(device const packed_uint2 *)(wrow + (col >> 3u)));
-            float sc = is_nv ? fpn_fp8_e4m3_ns(srow[col >> 4u]) : fpn_ue8m0_ns(srow[col >> 5u]);
-            float4 v0 = fpn_e2m1x4_f4(q.x) * sc, v1 = fpn_e2m1x4_f4(q.x >> 16u) * sc;
-            float4 v2 = fpn_e2m1x4_f4(q.y) * sc, v3 = fpn_e2m1x4_f4(q.y >> 16u) * sc;
-            dw[0]=fpn_f32_to_bf16_ns(v0.x); dw[1]=fpn_f32_to_bf16_ns(v0.y); dw[2]=fpn_f32_to_bf16_ns(v0.z); dw[3]=fpn_f32_to_bf16_ns(v0.w);
-            dw[4]=fpn_f32_to_bf16_ns(v1.x); dw[5]=fpn_f32_to_bf16_ns(v1.y); dw[6]=fpn_f32_to_bf16_ns(v1.z); dw[7]=fpn_f32_to_bf16_ns(v1.w);
-            dw[8]=fpn_f32_to_bf16_ns(v2.x); dw[9]=fpn_f32_to_bf16_ns(v2.y); dw[10]=fpn_f32_to_bf16_ns(v2.z); dw[11]=fpn_f32_to_bf16_ns(v2.w);
-            dw[12]=fpn_f32_to_bf16_ns(v3.x); dw[13]=fpn_f32_to_bf16_ns(v3.y); dw[14]=fpn_f32_to_bf16_ns(v3.z); dw[15]=fpn_f32_to_bf16_ns(v3.w);
-        } else {
-            for (uint j = 0u; j < 16u; ++j) dw[j] = bfloat(0.0f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_act) {
-            a_ten tA(sX + r_base * LD, a_ext(), array<int, 2>{1, int(LD)});
-            b_ten tB(sW + w_base * LD, b_ext(), array<int, 2>{1, int(LD)});
+            a_ten tA(sX0 + cur * STR + r_base * LD, a_ext(), array<int, 2>{1, int(LD)});
+            b_ten tB(sW0 + cur * STR + w_base * LD, b_ext(), array<int, 2>{1, int(LD)});
             op.run(tA, tB, ct);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    #undef FPI_MOE_GU_LOAD_STAGE
 
     float g_gm = is_nv ? ggm[eid] : 1.0f;
     float u_gm = is_nv ? ugm[eid] : 1.0f;
@@ -4281,9 +4294,9 @@ kernel void be_m5_fpi_moe_dn_fp4_nax(
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    constexpr uint LD = 40u;
-    threadgroup bfloat sX[64 * LD] __attribute__((aligned(16)));
-    threadgroup bfloat sW[64 * LD] __attribute__((aligned(16))); /* 10,240 B */
+    constexpr uint LD = 40u, STR = 64u * LD;
+    threadgroup bfloat sX0[2u * STR] __attribute__((aligned(16)));
+    threadgroup bfloat sW0[2u * STR] __attribute__((aligned(16))); /* 20,480 B DB! */
     uint n0 = tgid.x * 64u, ti = tgid.y;
     if (n0 >= p.N || ti >= total_tiles[0]) return;
     uint4 tinfo = tile_table[ti];
@@ -4311,33 +4324,48 @@ kernel void be_m5_fpi_moe_dn_fp4_nax(
     const uint sg_m = sg >> 1u, sg_n = sg & 1u;
     const uint r_base = sg_m * 32u, c_base = sg_n * 32u;
     const bool sg_act = (r_base < rc) && (n0 + c_base < p.N);
+    const uint k_steps = p.K >> 5u;
 
-    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        threadgroup bfloat *dx = sX + xr * LD + xh;
-        if (xr < rc) { for (uint j = 0u; j < 16u; ++j) dx[j] = fpn_f32_to_bf16_ns(xrow[k0 + xh + j]); }
-        else         { for (uint j = 0u; j < 16u; ++j) dx[j] = bfloat(0.0f); }
-        threadgroup bfloat *dw = sW + lr * LD + h16 * 16u;
-        if (vr) {
-            uint col = k0 + h16 * 16u;
-            uint2 q = uint2(*(device const packed_uint2 *)(wrow + (col >> 3u)));
-            float sc = is_nv ? fpn_fp8_e4m3_ns(srow[col >> 4u]) : fpn_ue8m0_ns(srow[col >> 5u]);
-            float4 v0 = fpn_e2m1x4_f4(q.x) * sc, v1 = fpn_e2m1x4_f4(q.x >> 16u) * sc;
-            float4 v2 = fpn_e2m1x4_f4(q.y) * sc, v3 = fpn_e2m1x4_f4(q.y >> 16u) * sc;
-            dw[0]=fpn_f32_to_bf16_ns(v0.x); dw[1]=fpn_f32_to_bf16_ns(v0.y); dw[2]=fpn_f32_to_bf16_ns(v0.z); dw[3]=fpn_f32_to_bf16_ns(v0.w);
-            dw[4]=fpn_f32_to_bf16_ns(v1.x); dw[5]=fpn_f32_to_bf16_ns(v1.y); dw[6]=fpn_f32_to_bf16_ns(v1.z); dw[7]=fpn_f32_to_bf16_ns(v1.w);
-            dw[8]=fpn_f32_to_bf16_ns(v2.x); dw[9]=fpn_f32_to_bf16_ns(v2.y); dw[10]=fpn_f32_to_bf16_ns(v2.z); dw[11]=fpn_f32_to_bf16_ns(v2.w);
-            dw[12]=fpn_f32_to_bf16_ns(v3.x); dw[13]=fpn_f32_to_bf16_ns(v3.y); dw[14]=fpn_f32_to_bf16_ns(v3.z); dw[15]=fpn_f32_to_bf16_ns(v3.w);
-        } else {
-            for (uint j = 0u; j < 16u; ++j) dw[j] = bfloat(0.0f);
+    #define FPI_MOE_DN_LOAD_STAGE(STAGE, K0) do { \
+        threadgroup bfloat4 *dx4 = (threadgroup bfloat4 *)(sX0 + (STAGE) * STR + xr * LD + xh); \
+        if (xr < rc) { \
+            device const float4 *xf = (device const float4 *)(xrow + (K0) + xh); \
+            dx4[0] = bfloat4(xf[0]); dx4[1] = bfloat4(xf[1]); \
+            dx4[2] = bfloat4(xf[2]); dx4[3] = bfloat4(xf[3]); \
+        } else { \
+            bfloat4 z(bfloat(0.0f)); dx4[0] = z; dx4[1] = z; dx4[2] = z; dx4[3] = z; \
+        } \
+        threadgroup bfloat4 *dw4 = (threadgroup bfloat4 *)(sW0 + (STAGE) * STR + lr * LD + h16 * 16u); \
+        if (vr) { \
+            uint col = (K0) + h16 * 16u; \
+            uint2 q = uint2(*(device const packed_uint2 *)(wrow + (col >> 3u))); \
+            float sc = is_nv ? fpn_fp8_e4m3_ns(srow[col >> 4u]) : fpn_ue8m0_ns(srow[col >> 5u]); \
+            dw4[0] = bfloat4(fpn_e2m1x4_f4(q.x) * sc); \
+            dw4[1] = bfloat4(fpn_e2m1x4_f4(q.x >> 16u) * sc); \
+            dw4[2] = bfloat4(fpn_e2m1x4_f4(q.y) * sc); \
+            dw4[3] = bfloat4(fpn_e2m1x4_f4(q.y >> 16u) * sc); \
+        } else { \
+            bfloat4 z(bfloat(0.0f)); dw4[0] = z; dw4[1] = z; dw4[2] = z; dw4[3] = z; \
+        } \
+    } while (0)
+
+    FPI_MOE_DN_LOAD_STAGE(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0u; ks < k_steps; ++ks) {
+        const uint cur = ks & 1u, nxt = cur ^ 1u;
+        const bool more = (ks + 1u < k_steps);
+        if (more) {
+            FPI_MOE_DN_LOAD_STAGE(nxt, (ks + 1u) << 5u);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_act) {
-            a_ten tA(sX + r_base * LD, a_ext(), array<int, 2>{1, int(LD)});
-            b_ten tB(sW + c_base * LD, b_ext(), array<int, 2>{1, int(LD)});
+            a_ten tA(sX0 + cur * STR + r_base * LD, a_ext(), array<int, 2>{1, int(LD)});
+            b_ten tB(sW0 + cur * STR + c_base * LD, b_ext(), array<int, 2>{1, int(LD)});
             op.run(tA, tB, ct);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    #undef FPI_MOE_DN_LOAD_STAGE
     if (sg_act) {
         float d_gm = is_nv ? gm[eid] : 1.0f;
         uint cols = min(32u, p.N - (n0 + c_base));

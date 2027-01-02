@@ -2221,6 +2221,8 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
             char cand[PATH_MAX];
             static const char *kExeSuffixes[] = {
                 "libbloodengine_metal.dylib",
+                "../lib/libbloodengine_metal.dylib",
+                "../lib/bloodengine/libbloodengine_metal.dylib",
                 "../native/metal/build/libbloodengine_metal.dylib",
                 "../build/libbloodengine_metal.dylib",
             };
@@ -2234,11 +2236,30 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         }
     }
 
-    /* 4. Standard CWD and system fallback paths */
+    /* 4. User install dir ($BLOODENGINE_HOME/lib, ~/.bloodengine/lib), CWD, Homebrew, and system fallback paths */
+    const char *be_home = getenv("BLOODENGINE_HOME");
+    if (be_home && be_home[0] != '\0') {
+        char home_cand[PATH_MAX];
+        snprintf(home_cand, sizeof(home_cand), "%s/lib/libbloodengine_metal.dylib", be_home);
+        if (try_bind_v2_dylib_locked(home_cand) == BE_OK) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char user_cand[PATH_MAX];
+        snprintf(user_cand, sizeof(user_cand), "%s/.bloodengine/lib/libbloodengine_metal.dylib", home);
+        if (try_bind_v2_dylib_locked(user_cand) == BE_OK) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+    }
     static const char *kFallbackPaths[] = {
         "./native/metal/build/libbloodengine_metal.dylib",
         "./build/libbloodengine_metal.dylib",
         "./libbloodengine_metal.dylib",
+        "/opt/homebrew/lib/libbloodengine_metal.dylib",
         "/usr/local/lib/libbloodengine_metal.dylib",
     };
     for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
