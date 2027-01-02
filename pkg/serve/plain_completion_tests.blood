@@ -1,6 +1,6 @@
 namespace bloodengine.serve
 
-/// A stand-in engine that writes `text`, one byte a step.
+/// A stand-in engine that writes `text`, one byte a step, and then token 200.
 priv fn writes_text(cmd: LiveEngineCmd, text: str, mut at: u64) -> LiveEngineReply {
     let raw: [u8] = text
     match cmd {
@@ -10,7 +10,7 @@ priv fn writes_text(cmd: LiveEngineCmd, text: str, mut at: u64) -> LiveEngineRep
             .Prefill { res: LivePrefillResult { ok: true, first_token: raw[0].to_i32(), stats: LiveStepTelemetry.zero() } }
         },
         .Decode { .. } => {
-            let b: u8 = if at < raw.len() { raw[at] } else { 33u8 }
+            let b: u8 = if at < raw.len() { raw[at] } else { 200u8 }
             at += 1u64
             .Decode { res: LiveDecodeResult { ok: true, tokens: [b.to_i32()], stats: LiveStepTelemetry.zero() } }
         },
@@ -24,7 +24,8 @@ priv fn writes_text(cmd: LiveEngineCmd, text: str, mut at: u64) -> LiveEngineRep
     }
 }
 
-priv fn thinking_model() -> HttpServerState {
+/// `words`: with a tokenizer that has one token per printable letter, its number in ASCII, and 200 as the end sign.
+priv fn thinking_model(words: bool) -> HttpServerState {
     let st = HttpServerState.new(HttpServerConfig {
         host: "127.0.0.1",
         port: 0u16,
@@ -33,12 +34,30 @@ priv fn thinking_model() -> HttpServerState {
         prefix_cache_mode: "off",
     })
     st.attach_live_engine(2702u64)
+    if words {
+        provide { std.sys.MemFs } {
+            let vocab = ""
+            let b: u8 = 33u8
+            while b < 127u8 {
+                let one: Vec<u8> = [b]
+                if b > 33u8 { vocab.push(",") }
+                vocab.push("${std.json.encode(std.text.from_utf8_lossy(one))}:${b}")
+                b += 1u8
+            }
+            let file = "{\"model\":{\"type\":\"BPE\",\"vocab\":{${vocab}},\"merges\":[]},\"added_tokens\":[{\"id\":200,\"content\":\"<|im_end|>\",\"special\":true}]}"
+            let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str(file))
+            if load_tokenizer_json_file("tokenizer.json") is .Ok(tok) {
+                tok.eos_token_ids = [200i32]
+                st.attach_tokenizer(move tok)
+            }
+        }
+    }
     st
 }
 
-/// The text of a reply to `path`, put together from its pieces when it is streamed.
-priv fn reply_text(path: str, body: str, written: str, streamed: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
-    let st = thinking_model()
+/// The text of a reply to `path`, put together from its pieces when it is streamed. Quotes come as `'`, and an error as "ERROR".
+priv fn reply_text(path: str, body: str, written: str, streamed: bool, words: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let st = thinking_model(words)
     let at: u64 = 0u64
     let rx = ""
     if streamed {
@@ -63,7 +82,8 @@ priv fn reply_text(path: str, body: str, written: str, streamed: bool) -> str ne
         rx = std.text.from_utf8_lossy(dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true), |cmd| writes_text(cmd, written, mut at)).body)
     }
     let out = ""
-    let parts = rx.split("\"text\":\"")
+    if rx.contains("\"error\":") { return "ERROR" }
+    let parts = rx.replace("\\\"", "'").split("\"text\":\"")
     let i: u64 = 1u64
     while i < parts.len() {
         out.push(parts[i].split("\"")[0])
@@ -78,7 +98,7 @@ test "a text completion keeps thinking and calls as the model wrote them" {
         for written in ["<think>why not</think>Yes.", "<think>still thinking", "A <tool_call>x</tool_call> b", "plain words"] {
             for streamed in [false, true] {
                 let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"Go on: \",\"max_tokens\":${written.len()},\"stream\":${streamed}}"
-                assert reply_text("/v1/completions", body, written, streamed)? == written
+                assert reply_text("/v1/completions", body, written, streamed, false)? == written
             }
         }
     }
@@ -162,10 +182,14 @@ test "a JSON schema for a text completion waits for the end of the thinking the 
     provide { std.sys.Net.Live } {
         let schema = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"],\"additionalProperties\":false}}}"
         let written = "why</think>{\"x\":1}"
-        for streamed in [false, true] {
-            let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"hi<think>\",\"max_tokens\":${written.len()},\"stream\":${streamed},${schema}}"
-            // The quotes of the JSON are escaped in the reply, and `reply_text` cuts at the first of each piece.
-            assert reply_text("/v1/completions", body, written, streamed)?.starts_with("why</think>{")
+        // Cut off with the last brace, or ended by itself, one token or many before `max_tokens`.
+        for spare in [0u64, 1u64, 40u64] {
+            for streamed in [false, true] {
+                let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"hi<think>\",\"max_tokens\":${written.len() + spare},\"stream\":${streamed},${schema}}"
+                assert reply_text("/v1/completions", body, written, streamed, true)? == "why</think>{'x':1}"
+            }
         }
     }
+    assert schema_part("a</think>{\"s\":\"</think>\"}", "</think>") == "{\"s\":\"</think>\"}"
+    assert schema_part("{}", "") == "{}" && schema_part("never closed", "</think>") == "never closed"
 }

@@ -6144,11 +6144,21 @@ priv fn live_turn_stops(state: HttpServerState, parsed: ParsedInferenceRequest, 
     cfg
 }
 
-/// Whether a JSON schema for plain text waits for the end of the thinking that `prompt` has opened.
-priv fn plain_schema_waits(parsed: ParsedInferenceRequest, syntax: ReasoningSyntax, max_tokens: u32, prompt: str) -> bool {
-    if syntax == .Disabled || !parsed.enable_thinking || parsed.reasoning_effort == .None { return false }
+/// The sign a JSON schema for plain text waits for, when `prompt` has opened the thinking. Empty: it doesn't wait.
+priv fn plain_schema_think_close(parsed: ParsedInferenceRequest, syntax: ReasoningSyntax, max_tokens: u32, prompt: str) -> str {
+    if !parsed.plain_text || syntax == .Disabled || !parsed.enable_thinking || parsed.reasoning_effort == .None { return "" }
     let mode: ThinkingMode = if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
-    StreamingReasoningParser.new(syntax, parsed.reasoning_effort, mode, max_tokens, prompt, []).state == .InReasoning
+    let probe = StreamingReasoningParser.new(syntax, parsed.reasoning_effort, mode, max_tokens, prompt, [])
+    if probe.state != .InReasoning { return "" }
+    let close = reasoning_delimiters(syntax).1
+    if close.is_empty() { "</think>" } else { close }
+}
+
+/// The part of a reply that a JSON schema covers: all of it, or what follows the thinking.
+priv fn schema_part(text: str, think_close: str) -> str {
+    if think_close.is_empty() { return text.clone() }
+    let at = text.find(think_close) catch { std.NotFound { .. } => { return text.clone() } }
+    text[(at + think_close.len())..text.len()].clone()
 }
 
 priv fn family_has_explicit_native_tool_envelope(family: ChatTemplateFamily) -> bool {
@@ -7476,11 +7486,13 @@ priv fn execute_live_turn_seeded_with(
     rep_det.set_visible_abort(state.config.abort_on_visible_repetition)
     let budget_closer_injected = false
 
+    let schema_think_close = ""
     let fsm_opt: Vec<CompiledJsonSchemaFsm> = []
     if parsed.compiled_schema is .Some(schema) {
         let think_syntax = if parsed.plain_text { resolve_server_reasoning_syntax_for_state(state, model) } else { syntax }
+        schema_think_close = plain_schema_think_close(parsed, think_syntax, eff_max_tokens, rendered_prompt)
         let wait_think = if parsed.plain_text {
-            plain_schema_waits(parsed, think_syntax, eff_max_tokens, rendered_prompt)
+            !schema_think_close.is_empty()
         } else {
             eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
         }
@@ -8200,7 +8212,7 @@ priv fn execute_live_turn_seeded_with(
 
     if !hit_max {
         if parsed.compiled_schema is .Some(schema) {
-            if !validate_json_against_compiled_schema(schema, std.bytes.of_str(vis_text)) {
+            if !validate_json_against_compiled_schema(schema, std.bytes.of_str(schema_part(vis_text, schema_think_close))) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
                 return .Err(.StructuredOutputFailed { message: "generation stopped before producing a complete schema-valid JSON value" })
             }
@@ -15024,13 +15036,8 @@ priv fn try_admit_streaming_request_into_batch(
     }
     let fsm_opt: Vec<CompiledJsonSchemaFsm> = []
     if parsed.compiled_schema is .Some(schema) {
-        let think_syntax = if parsed.plain_text { resolve_server_reasoning_syntax_for_state(state, model) } else { syntax }
-        let wait_think = if parsed.plain_text {
-            plain_schema_waits(parsed, think_syntax, eff_max_tokens, rendered_prompt)
-        } else {
-            eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
-        }
-        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, think_syntax))
+        let wait_think = eff_think && syntax != .Disabled && pipe.reasoning.state == .InReasoning
+        fsm_opt.push(CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, wait_think, syntax))
     }
 
     let slot_flags: u16 = (if parsed.validated_sampling.greedy { bloodengine.runtime.SLOT_FLAG_GREEDY_T0 } else { 0u16 })
