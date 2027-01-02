@@ -1,0 +1,432 @@
+// Vulkan device-memory backend in Blood.
+// Port of Vulkan-VM include/vulkan_vm/mem_backend.hpp +
+// include/vulkan_vm/vulkan_mem_backend.hpp + src/core/vulkan_mem_backend.cpp,
+// plus the CPU-only selection policy from include/vulkan_vm/utils.hpp
+// (findLargestHeapPureDeviceLocal, tests/memory_type_test.cpp).
+//
+// The seam split mirrors the C++ design:
+//   - pure Blood: error encoding, memory-type selection, the export
+//     capability table, the allocate pNext-chain order, budget snapshots,
+//     and linear-struct handle discipline (MemHandle / BufferHandle are
+//     consumed exactly once by free / destroy_buffer - the compiler refuses
+//     a double free of the same handle).
+//   - native bridge (`VulkanMemSys`, native/vvm_mem_bridge.c): runtime
+//     loaded Vulkan loader, one memory-only VkDevice per context, and the
+//     VkDeviceMemory/VkBuffer calls. No SDK headers, no link-time Vulkan.
+//
+// Port deviations (documented):
+//   - The C++ class takes an already-created VkDevice. The service opens a
+//     memory-only device itself (`open(device_index)`) so the Blood layer
+//     owns the full handle lifecycle; the runtime's engine device binding
+//     lands with the compute-engine PR.
+//   - `supports_export` speaks the platform's handle vocabulary explicitly
+//     (`HandlePlatform`) so both platform tables are testable on any host.
+//   - HARDENING over C++: the bridge queries VkPhysicalDeviceVulkan12Features
+//     only when the physical device is 1.2+ (the C++ chained the 1.2 struct
+//     unconditionally into vkGetPhysicalDeviceFeatures2).
+//   - Single-threaded v1: no mutex around the context (the C++ class is
+//     externally synchronized by UnifiedMemoryPool).
+
+namespace vulkanvm
+
+// --- Vulkan memory vocabulary (universal across vendors) ---------------------
+
+pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x00000001u32
+pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x00000002u32
+pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x00000004u32
+pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x00000008u32
+
+pub const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x00000001u32
+
+pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u64 = 0x00000001u64
+pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u64 = 0x00000002u64
+pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u64 = 0x00000020u64
+pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u64 = 0x00020000u64
+
+// --- Discovery records -------------------------------------------------------
+
+/// One Vulkan memory heap (`VkMemoryHeap`: size + VkMemoryHeapFlagBits).
+@derive(Copy, Eq, Show)
+pub struct BackendHeap {
+    pub size: u64,
+    pub flags: u32,
+}
+
+/// One Vulkan memory type (`VkMemoryType`: heap index + VkMemoryPropertyFlags).
+@derive(Copy, Eq, Show)
+pub struct BackendMemType {
+    pub heap_index: u32,
+    pub property_flags: u32,
+}
+
+/// Live budget snapshot (`BackendBudget`). valid == false when the driver
+/// reports no VK_EXT_memory_budget data; callers fall back to heuristics.
+@derive(Copy, Eq, Show)
+pub struct BackendBudget {
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub valid: bool,
+}
+
+/// Memory properties in the shape the pure policy functions consume.
+pub struct MemoryProperties {
+    pub types: Vec<BackendMemType>,
+    pub heaps: Vec<BackendHeap>,
+}
+
+/// One allocation request (`BackendAllocRequest`).
+@derive(Copy)
+pub struct BackendAllocRequest {
+    pub size: u64,
+    pub type_index: u32,
+    pub exportable: bool,
+    pub device_address: bool,
+    pub priority: f32,
+    pub dedicated_for: u64,
+}
+
+pub fn BackendAllocRequest.new(size: u64, type_index: u32) -> BackendAllocRequest {
+    BackendAllocRequest {
+        size: size,
+        type_index: type_index,
+        exportable: false,
+        device_address: false,
+        priority: 0.0f32,
+        dedicated_for: 0u64,
+    }
+}
+
+// --- Error convention (mem_backend.hpp) --------------------------------------
+
+/// Error-code convention: backends return their native error code packed so
+/// it can never collide with success (0). Encoded values are ALWAYS negative
+/// (any int N maps to -1000000-N), including negative native codes:
+/// VK_ERROR_OOM (-2) encodes to -999998. Decode accepts every negative int
+/// (found 2026-09: every driver error logged "unknown").
+pub fn encode_backend_error(native_code: i64) -> i64 { -1000000i64 - native_code }
+
+pub fn decode_backend_error(code: i64) -> Option<i64> {
+    if code < 0i64 { .Some(-1000000i64 - code) } else { .None }
+}
+
+/// Backend failure: `native` is the raw driver code (VkResult), `encoded` is
+/// the collision-free value handed to callers.
+@derive(Copy, Eq, Show)
+pub enum BackendError {
+    Refused { encoded: i64, native: i64 },
+}
+
+pub fn backend_error_native(native_code: i64) -> BackendError {
+    BackendError.Refused { encoded: encode_backend_error(native_code), native: native_code }
+}
+
+// --- Pure policy -------------------------------------------------------------
+
+/// Largest-heap pure DEVICE_LOCAL type. `findMemoryTypeIndex` returns the
+/// FIRST match, which is wrong on NVIDIA: early pure types can sit on small
+/// heaps (a 1080 Ti pool landed on a 256 MB heap and OOMed its first block).
+/// Skips ReBAR (DEVICE_LOCAL|HOST_VISIBLE) types even on bigger heaps,
+/// ignores out-of-range heap indices, and returns .None when no pure type
+/// exists. Ties keep the first candidate (strict >).
+pub fn find_largest_heap_pure_device_local(props: MemoryProperties) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_heap: u64 = 0u64
+    let i: u64 = 0u64
+    while i < props.types.len() {
+        let t = props.types[i]
+        let f = t.property_flags
+        if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u32
+            && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0u32 {
+            let h = t.heap_index.to_u64()
+            if h < props.heaps.len() {
+                let hs = props.heaps[h].size
+                let take = match best {
+                    .None => true,
+                    .Some(_) => hs > best_heap,
+                }
+                if take {
+                    best = .Some(i.to_u32())
+                    best_heap = hs
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Host-visible memory type for whole-allocation map/unmap, first match.
+pub fn find_host_visible_type(props: MemoryProperties) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < props.types.len() {
+        if (props.types[i].property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u32 {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Allocation pNext-chain bitmask (built tail -> head by the bridge in the
+/// order 1, 2, 4, 8; export is head-most because an exported dedicated
+/// allocation carries both requirements):
+///   1 = VkMemoryPriorityAllocateInfoEXT (priority > 0)
+///   2 = VkMemoryAllocateFlagsInfo (device_address)
+///   4 = VkMemoryDedicatedAllocateInfo (dedicated_for != 0)
+///   8 = VkExportMemoryAllocateInfo (exportable)
+/// The order matches the C++ (RADV gfx1151 crash: a dangling pNext chain;
+/// the bridge keeps every chained struct alive for the allocate call).
+pub fn allocate_chain_mask(req: BackendAllocRequest) -> u32 {
+    let mask: u32 = 0u32
+    if req.priority > 0.0f32 { mask = mask | 1u32 }
+    if req.device_address { mask = mask | 2u32 }
+    if req.dedicated_for != 0u64 { mask = mask | 4u32 }
+    if req.exportable { mask = mask | 8u32 }
+    mask
+}
+
+/// Cross-vendor export handle kinds (`ExternalHandleType`).
+@derive(Copy, Eq, Show)
+pub enum ExternalHandleType {
+    None,
+    OpaqueFd,
+    OpaqueWin32,
+    D3D12Heap,
+    D3D12Resource,
+    DmaBuf,
+    AndroidHardwareBuffer,
+}
+
+/// Platform whose handle vocabulary is being asked about.
+@derive(Copy, Eq, Show)
+pub enum HandlePlatform {
+    Windows,
+    Posix,
+}
+
+/// Which external handle kinds the Vulkan backend claims to support on a
+/// platform (the C++ `supports_export` table, parameterized so both
+/// platform answers are testable on any host).
+pub fn supports_export(platform: HandlePlatform, kind: ExternalHandleType) -> bool {
+    match platform {
+        .Windows => kind == ExternalHandleType.OpaqueWin32
+            || kind == ExternalHandleType.D3D12Heap
+            || kind == ExternalHandleType.D3D12Resource,
+        .Posix => kind == ExternalHandleType.OpaqueFd
+            || kind == ExternalHandleType.DmaBuf,
+    }
+}
+
+// --- Native bridge declarations (native/vvm_mem_bridge.c) --------------------
+
+/// C layout matching `be_vvm_budget_t` in native/vvm_mem_bridge.h.
+@derive(Copy)
+@repr(C)
+pub struct RawBudget {
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub valid: u32,
+    pub _pad: u32,
+}
+
+pub extern service VulkanMemSys {
+    fn mem_open(device_index: u32, mut out_ctx: u64) -> i32 = "be_vvm_mem_open"
+    fn mem_close(ctx: u64) = "be_vvm_mem_close"
+    fn mem_heap_count(ctx: u64) -> u32 = "be_vvm_mem_heap_count"
+    fn mem_heap_size(ctx: u64, index: u32) -> u64 = "be_vvm_mem_heap_size"
+    fn mem_heap_flags(ctx: u64, index: u32) -> u32 = "be_vvm_mem_heap_flags"
+    fn mem_type_count(ctx: u64) -> u32 = "be_vvm_mem_type_count"
+    fn mem_type_heap(ctx: u64, index: u32) -> u32 = "be_vvm_mem_type_heap"
+    fn mem_type_flags(ctx: u64, index: u32) -> u32 = "be_vvm_mem_type_flags"
+    fn mem_type_host_visible(ctx: u64, index: u32) -> i32 = "be_vvm_mem_type_host_visible"
+    fn mem_budget(ctx: u64, heap_index: u32, mut out: RawBudget) = "be_vvm_mem_budget"
+    fn mem_allocate(
+        ctx: u64,
+        size: u64,
+        type_index: u32,
+        chain_mask: u32,
+        priority: f32,
+        dedicated_for: u64,
+        mut out_error: i32,
+    ) -> u64 = "be_vvm_mem_allocate"
+    fn mem_free(ctx: u64, mem: u64) = "be_vvm_mem_free"
+    fn mem_map(ctx: u64, mem: u64, mut out_ok: i32) -> u64 = "be_vvm_mem_map"
+    fn mem_unmap(ctx: u64, mem: u64) = "be_vvm_mem_unmap"
+    fn mem_create_buffer(
+        ctx: u64,
+        mem: u64,
+        offset: u64,
+        size: u64,
+        usage_bits: u64,
+        exportable: u32,
+        mut out_error: i32,
+    ) -> u64 = "be_vvm_mem_create_buffer"
+    fn mem_bind_buffer(ctx: u64, buf: u64, mem: u64) -> i32 = "be_vvm_mem_bind_buffer"
+    fn mem_destroy_buffer(ctx: u64, buf: u64) = "be_vvm_mem_destroy_buffer"
+    fn mem_buffer_device_address(ctx: u64, buf: u64) -> u64 = "be_vvm_mem_buffer_device_address"
+    fn mem_has_device_address(ctx: u64) -> i32 = "be_vvm_mem_has_device_address"
+}
+
+// --- Linear-struct handles ---------------------------------------------------
+
+/// Opaque VkDeviceMemory token. Linear: consumed exactly once by `free`.
+pub linear struct MemHandle {
+    pub raw: u64,
+}
+
+/// Opaque VkBuffer token. Linear: consumed exactly once by `destroy_buffer`.
+pub linear struct BufferHandle {
+    pub raw: u64,
+}
+
+/// One open Vulkan device context (instance + physical device + memory-only
+/// VkDevice). Consumed by `close`.
+pub linear struct VulkanMemDevice {
+    pub ctx: u64,
+}
+
+// --- Lifecycle ---------------------------------------------------------------
+
+/// Open a memory-only Vulkan device on physical device `device_index`
+/// (the loader's vkEnumeratePhysicalDevices order). .None when there is no
+/// loader, no such device, or the device cannot create a 1.1 VkDevice.
+pub fn open(device_index: u32) -> Option<VulkanMemDevice> needs { VulkanMemSys } {
+    let ctx: u64 = 0u64
+    let rc = VulkanMemSys.mem_open(device_index, mut ctx)
+    if rc == 0i32 && ctx != 0u64 { .Some(VulkanMemDevice { ctx: ctx }) } else { .None }
+}
+
+pub fn close(move dev: VulkanMemDevice) needs { VulkanMemSys } {
+    let VulkanMemDevice { ctx } = move dev
+    VulkanMemSys.mem_close(ctx)
+}
+
+// --- Discovery ---------------------------------------------------------------
+
+pub fn heaps(dev: VulkanMemDevice) -> Vec<BackendHeap> needs { VulkanMemSys } {
+    let out: Vec<BackendHeap> = Vec.new()
+    let n = VulkanMemSys.mem_heap_count(dev.ctx)
+    let i: u32 = 0u32
+    while i < n && i < 16u32 {
+        out.push(BackendHeap { size: VulkanMemSys.mem_heap_size(dev.ctx, i), flags: VulkanMemSys.mem_heap_flags(dev.ctx, i) })
+        i += 1u32
+    }
+    out
+}
+
+pub fn memory_properties(dev: VulkanMemDevice) -> MemoryProperties needs { VulkanMemSys } {
+    let ts: Vec<BackendMemType> = Vec.new()
+    let nt = VulkanMemSys.mem_type_count(dev.ctx)
+    let i: u32 = 0u32
+    while i < nt && i < 32u32 {
+        ts.push(BackendMemType {
+            heap_index: VulkanMemSys.mem_type_heap(dev.ctx, i),
+            property_flags: VulkanMemSys.mem_type_flags(dev.ctx, i),
+        })
+        i += 1u32
+    }
+    let hs: Vec<BackendHeap> = heaps(dev)
+    MemoryProperties { types: ts, heaps: hs }
+}
+
+/// Live budget for `heap_index`; valid=false when the driver reports none.
+pub fn heap_budget(dev: VulkanMemDevice, heap_index: u32) -> BackendBudget needs { VulkanMemSys } {
+    let raw = RawBudget { budget_bytes: 0u64, used_bytes: 0u64, valid: 0u32, _pad: 0u32 }
+    VulkanMemSys.mem_budget(dev.ctx, heap_index, mut raw)
+    BackendBudget { budget_bytes: raw.budget_bytes, used_bytes: raw.used_bytes, valid: raw.valid == 1u32 }
+}
+
+pub fn type_is_host_visible(dev: VulkanMemDevice, type_index: u32) -> bool needs { VulkanMemSys } {
+    VulkanMemSys.mem_type_host_visible(dev.ctx, type_index) == 1i32
+}
+
+pub fn has_device_address(dev: VulkanMemDevice) -> bool needs { VulkanMemSys } {
+    VulkanMemSys.mem_has_device_address(dev.ctx) == 1i32
+}
+
+// --- Memory plane ------------------------------------------------------------
+
+/// Allocate one VkDeviceMemory. On a driver refusal fails with the encoded
+/// VkResult. The allocation is specialised by `allocate_chain_mask(req)`.
+pub fn allocate(dev: VulkanMemDevice, req: BackendAllocRequest) -> MemHandle needs { VulkanMemSys } fails { BackendError } {
+    let mask = allocate_chain_mask(req)
+    let err: i32 = 0i32
+    let h = VulkanMemSys.mem_allocate(dev.ctx, req.size, req.type_index, mask, req.priority, req.dedicated_for, mut err)
+    if h == 0u64 { fail .Refused { encoded: encode_backend_error(err.to_i64()), native: err.to_i64() } }
+    MemHandle { raw: h }
+}
+
+/// Free one VkDeviceMemory. Consumes the linear handle (no double free).
+pub fn free(dev: VulkanMemDevice, move h: MemHandle) needs { VulkanMemSys } {
+    let MemHandle { raw } = move h
+    VulkanMemSys.mem_free(dev.ctx, raw)
+}
+
+/// Whole-allocation map. .Some(host pointer address) on success; .None when
+/// the memory is not host-visible or the driver refuses.
+pub fn map(dev: VulkanMemDevice, h: MemHandle) -> Option<u64> needs { VulkanMemSys } {
+    let ok: i32 = 0i32
+    let ptr = VulkanMemSys.mem_map(dev.ctx, h.raw, mut ok)
+    if ok == 1i32 && ptr != 0u64 { .Some(ptr) } else { .None }
+}
+
+pub fn unmap(dev: VulkanMemDevice, h: MemHandle) needs { VulkanMemSys } {
+    VulkanMemSys.mem_unmap(dev.ctx, h.raw)
+}
+
+// --- Buffer plane ------------------------------------------------------------
+
+priv fn create_buffer_raw(
+    dev: VulkanMemDevice,
+    mem_raw: u64,
+    offset: u64,
+    size: u64,
+    usage_bits: u64,
+    exportable: bool,
+) -> BufferHandle needs { VulkanMemSys } fails { BackendError } {
+    let err: i32 = 0i32
+    let exp: u32 = if exportable { 1u32 } else { 0u32 }
+    let raw = VulkanMemSys.mem_create_buffer(dev.ctx, mem_raw, offset, size, usage_bits, exp, mut err)
+    if raw == 0u64 { fail .Refused { encoded: encode_backend_error(err.to_i64()), native: err.to_i64() } }
+    BufferHandle { raw: raw }
+}
+
+/// Create a VkBuffer and bind it to `h` at `offset` (the create-time bind
+/// path; the C++ binds via vkBindBufferMemory2 and destroys on failure).
+pub fn create_buffer(
+    dev: VulkanMemDevice,
+    h: MemHandle,
+    offset: u64,
+    size: u64,
+    usage_bits: u64,
+    exportable: bool,
+) -> BufferHandle needs { VulkanMemSys } fails { BackendError } {
+    create_buffer_raw(dev, h.raw, offset, size, usage_bits, exportable)?
+}
+
+/// Create an UNBOUND VkBuffer (dedicated-allocation flow): allocate with
+/// `dedicated_for = buf.raw`, then `bind_buffer`.
+pub fn create_buffer_unbound(
+    dev: VulkanMemDevice,
+    size: u64,
+    usage_bits: u64,
+    exportable: bool,
+) -> BufferHandle needs { VulkanMemSys } fails { BackendError } {
+    create_buffer_raw(dev, 0u64, 0u64, size, usage_bits, exportable)?
+}
+
+/// Bind an unbound buffer to memory at offset 0. True on VK_SUCCESS.
+pub fn bind_buffer(dev: VulkanMemDevice, b: BufferHandle, h: MemHandle) -> bool needs { VulkanMemSys } {
+    VulkanMemSys.mem_bind_buffer(dev.ctx, b.raw, h.raw) == 1i32
+}
+
+pub fn destroy_buffer(dev: VulkanMemDevice, move b: BufferHandle) needs { VulkanMemSys } {
+    let BufferHandle { raw } = move b
+    VulkanMemSys.mem_destroy_buffer(dev.ctx, raw)
+}
+
+/// Buffer device address; 0 when the buffer is null or the device does not
+/// expose bufferDeviceAddress.
+pub fn buffer_device_address(dev: VulkanMemDevice, b: BufferHandle) -> u64 needs { VulkanMemSys } {
+    VulkanMemSys.mem_buffer_device_address(dev.ctx, b.raw)
+}

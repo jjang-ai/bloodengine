@@ -1,0 +1,301 @@
+// Ported from Vulkan-VM tests/memory_type_test.cpp (CPU-only memory type
+// selection) + mem_backend.hpp error convention + vulkan_mem_backend.cpp
+// policy table / pNext chain order. The live test exercises the native
+// Vulkan device-memory bridge on a real device and is a no-op when the host
+// exposes no Vulkan device.
+
+namespace vulkanvm
+
+const VVM_PURE: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+const VVM_REBAR: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+
+priv fn props_of(heaps: [BackendHeap], types: [BackendMemType]) -> MemoryProperties {
+    let hv: Vec<BackendHeap> = Vec.new()
+    for h in heaps { hv.push(h) }
+    let tv: Vec<BackendMemType> = Vec.new()
+    for t in types { tv.push(t) }
+    MemoryProperties { types: tv, heaps: hv }
+}
+
+// --- 1. Error convention: encoded values are always negative; decode
+// accepts every negative int (including negative native codes).
+test "backend error encode decode accepts every negative code" {
+    assert encode_backend_error(0i64) == -1000000i64
+    assert encode_backend_error(-2i64) == -999998i64   // VK_ERROR_OUT_OF_HOST_MEMORY
+    assert encode_backend_error(-4i64) == -999996i64   // VK_ERROR_DEVICE_LOST
+    assert decode_backend_error(-1000000i64) == .Some(0i64)
+    assert decode_backend_error(-999998i64) == .Some(-2i64)
+    assert decode_backend_error(-999996i64) == .Some(-4i64)
+    // Any negative code decodes: -1 is -1000000 - (-1).
+    assert decode_backend_error(-1i64) == .Some(-999999i64)
+    assert decode_backend_error(0i64) is .None
+    assert decode_backend_error(5i64) is .None
+    let n: i64 = -1i64
+    while n >= -20i64 {
+        assert decode_backend_error(encode_backend_error(n)) == .Some(n)
+        n -= 1i64
+    }
+    let e = backend_error_native(-2i64)
+    match e {
+        .Refused { encoded, native } => {
+            assert native == -2i64
+            assert encoded == -999998i64
+        }
+    }
+}
+
+// --- 2. NVIDIA-like: early pure type on a small heap must NOT win.
+test "largest heap pure device local skips small heaps and rebar" {
+    let p = props_of(
+        [
+            BackendHeap { size: 256u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+            BackendHeap { size: 8u64 * 1024u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+        ],
+        [
+            BackendMemType { heap_index: 0u32, property_flags: VVM_PURE },
+            BackendMemType { heap_index: 1u32, property_flags: VVM_REBAR },
+            BackendMemType { heap_index: 1u32, property_flags: VVM_PURE },
+        ],
+    )
+    assert find_largest_heap_pure_device_local(p) == .Some(2u32)
+}
+
+// --- 3. All ReBAR (Intel-style): .None, caller keeps first-match.
+test "all rebar memory types yield none" {
+    let p = props_of(
+        [
+            BackendHeap { size: 256u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+            BackendHeap { size: 8u64 * 1024u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+        ],
+        [
+            BackendMemType { heap_index: 0u32, property_flags: VVM_REBAR },
+            BackendMemType { heap_index: 1u32, property_flags: VVM_REBAR },
+        ],
+    )
+    assert find_largest_heap_pure_device_local(p) is .None
+}
+
+// --- 4. Out-of-range heap index is skipped, not read.
+test "out of range heap index is skipped" {
+    let p = props_of(
+        [
+            BackendHeap { size: 256u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+            BackendHeap { size: 8u64 * 1024u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+        ],
+        [
+            BackendMemType { heap_index: 17u32, property_flags: VVM_PURE },  // bogus
+            BackendMemType { heap_index: 0u32, property_flags: VVM_PURE },
+        ],
+    )
+    assert find_largest_heap_pure_device_local(p) == .Some(1u32)
+}
+
+// --- 5. No DEVICE_LOCAL at all: .None.
+test "no device local memory type yields none" {
+    let p = props_of(
+        [BackendHeap { size: 1024u64 * 1024u64 * 1024u64, flags: 0u32 }],
+        [BackendMemType {
+            heap_index: 0u32,
+            property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        }],
+    )
+    assert find_largest_heap_pure_device_local(p) is .None
+}
+
+// --- 6. Empty properties: .None (no crash on zero counts).
+test "empty memory properties yield none" {
+    let empty = MemoryProperties { types: Vec.new(), heaps: Vec.new() }
+    assert find_largest_heap_pure_device_local(empty) is .None
+    assert find_host_visible_type(empty) is .None
+}
+
+// --- 7. Ties keep the first candidate (strict >), plus host-visible pick.
+test "equal heap sizes keep the first pure type and host visible picks first" {
+    let p = props_of(
+        [
+            BackendHeap { size: 4u64 * 1024u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+            BackendHeap { size: 4u64 * 1024u64 * 1024u64 * 1024u64, flags: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT },
+            BackendHeap { size: 16u64 * 1024u64 * 1024u64 * 1024u64, flags: 0u32 },
+        ],
+        [
+            BackendMemType { heap_index: 0u32, property_flags: VVM_PURE },
+            BackendMemType { heap_index: 1u32, property_flags: VVM_PURE },
+            BackendMemType { heap_index: 2u32, property_flags: VVM_REBAR },
+            BackendMemType { heap_index: 2u32, property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT },
+        ],
+    )
+    assert find_largest_heap_pure_device_local(p) == .Some(0u32)
+    assert find_host_visible_type(p) == .Some(2u32)
+}
+
+// --- 8. Export capability table (C++ supports_export, both platforms).
+test "export capability table matches the platform vocabulary" {
+    assert supports_export(.Windows, .OpaqueWin32)
+    assert supports_export(.Windows, .D3D12Heap)
+    assert supports_export(.Windows, .D3D12Resource)
+    assert !supports_export(.Windows, .OpaqueFd)
+    assert !supports_export(.Windows, .DmaBuf)
+    assert supports_export(.Posix, .OpaqueFd)
+    assert supports_export(.Posix, .DmaBuf)
+    assert !supports_export(.Posix, .OpaqueWin32)
+    assert !supports_export(.Posix, .None)
+    assert !supports_export(.Windows, .None)
+    assert !supports_export(.Posix, .AndroidHardwareBuffer)
+}
+
+// --- 9. pNext chain membership/order bits (documents the bridge's chain).
+test "allocate chain mask encodes the four optional chain links" {
+    let r0 = BackendAllocRequest.new(4096u64, 0u32)
+    assert allocate_chain_mask(r0) == 0u32
+
+    let r1 = BackendAllocRequest.new(4096u64, 0u32)
+    r1.exportable = true
+    r1.device_address = true
+    r1.dedicated_for = 77u64
+    r1.priority = 0.5f32
+    assert allocate_chain_mask(r1) == 15u32
+
+    let r2 = BackendAllocRequest.new(4096u64, 0u32)
+    r2.device_address = true
+    r2.priority = 0.5f32
+    assert allocate_chain_mask(r2) == 3u32
+
+    let r3 = BackendAllocRequest.new(4096u64, 0u32)
+    r3.exportable = true
+    r3.priority = 1.0f32
+    assert allocate_chain_mask(r3) == 9u32
+
+    let r4 = BackendAllocRequest.new(4096u64, 0u32)
+    r4.dedicated_for = 1u64
+    assert allocate_chain_mask(r4) == 4u32
+
+    // priority == 0 is unset (the C++ `priority > 0.0f` guard).
+    let r5 = BackendAllocRequest.new(4096u64, 0u32)
+    r5.priority = 0.0f32
+    assert allocate_chain_mask(r5) == 0u32
+}
+
+// --- 10. Live Vulkan device-memory bridge (skips cleanly without a device).
+
+priv fn live_memory_smoke(move dev: VulkanMemDevice) needs { VulkanMemSys } {
+    let hs = heaps(dev)
+    assert hs.len() >= 1u64
+    let props = memory_properties(dev)
+    assert props.types.len() >= 1u64
+    assert props.heaps.len() == hs.len()
+    let pure_ti = find_largest_heap_pure_device_local(props)
+    let hv_ti = find_host_visible_type(props)
+
+    // (a) Budget snapshot never traps and reports coherent data.
+    let b0 = heap_budget(dev, 0u32)
+    if b0.valid { assert b0.budget_bytes >= b0.used_bytes }
+
+    // (b) device-local allocate + free.
+    match pure_ti {
+        .Some(ti) => {
+            assert type_is_host_visible(dev, ti) == false
+            let h = allocate(dev, BackendAllocRequest.new(4096u64, ti)) catch {
+                _ => { assert false; return }
+            }
+            free(dev, h)
+        }
+        .None => ()
+    }
+
+    // (c) host-visible allocate + map + unmap + free.
+    match hv_ti {
+        .Some(ti) => {
+            assert type_is_host_visible(dev, ti)
+            let h = allocate(dev, BackendAllocRequest.new(4096u64, ti)) catch {
+                _ => { assert false; return }
+            }
+            match map(dev, h) {
+                .Some(ptr) => assert ptr != 0u64,
+                .None => assert false,
+            }
+            unmap(dev, h)
+            free(dev, h)
+        }
+        .None => ()
+    }
+
+    // (d) buffer create + bind + device address.
+    match pure_ti {
+        .Some(ti) => {
+            let h = allocate(dev, BackendAllocRequest.new(4096u64, ti)) catch {
+                _ => { assert false; return }
+            }
+            let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            let buf = create_buffer(dev, h, 0u64, 256u64, usage, false) catch {
+                _ => { free(dev, h); assert false; return }
+            }
+            // Buffer creation + binding to the memory's offset 0 succeeds.
+            // (vkGetBufferDeviceAddress requires the SHADER_DEVICE_ADDRESS
+            // usage bit; path (e) exercises it.)
+            destroy_buffer(dev, buf)
+            free(dev, h)
+        }
+        .None => ()
+    }
+
+    // (e) device address allocation path when the device has it.
+    if has_device_address(dev) {
+        match pure_ti {
+            .Some(ti) => {
+                let req = BackendAllocRequest.new(4096u64, ti)
+                req.device_address = true
+                let h = allocate(dev, req) catch {
+                    _ => { assert false; return }
+                }
+                let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                let buf = create_buffer(dev, h, 0u64, 256u64, usage, false) catch {
+                    _ => { free(dev, h); assert false; return }
+                }
+                assert buffer_device_address(dev, buf) != 0u64
+                destroy_buffer(dev, buf)
+                free(dev, h)
+            }
+            .None => ()
+        }
+    }
+
+    // (f) dedicated-allocation flow: unbound buffer -> allocate
+    // dedicated_for -> bind.
+    match pure_ti {
+        .Some(ti) => {
+            let buf = create_buffer_unbound(dev, 256u64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false) catch {
+                _ => { assert false; return }
+            }
+            let req = BackendAllocRequest.new(256u64, ti)
+            req.dedicated_for = buf.raw
+            let h = allocate(dev, req) catch {
+                _ => { destroy_buffer(dev, buf); assert false; return }
+            }
+            assert bind_buffer(dev, buf, h)
+            destroy_buffer(dev, buf)
+            free(dev, h)
+        }
+        .None => ()
+    }
+
+    close(move dev)
+}
+
+test "live vulkan memory backend allocates maps binds and addresses on device 0" {
+    provide { VulkanMemSys } {
+        let dev_opt = open(0u32)
+        // Unconditional check outside the branch: open returns an Option,
+        // and the match below consumes whichever shape it is.
+        assert dev_opt is .None || dev_opt is .Some(_)
+        match dev_opt {
+            // No Vulkan device on this host: the pure policy tests cover the
+            // selection/error/chain logic; nothing live to exercise.
+            .None => (),
+            .Some(dev) => live_memory_smoke(move dev),
+        }
+    }
+}

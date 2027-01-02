@@ -1,0 +1,20 @@
+/// VulkanVM memory control plane - PR 8: Vulkan device-memory backend.
+/// Ported from XxChonkExX/Vulkan-VM libvulkanvm. The bridge in
+/// native/vvm_mem_bridge.c opens the system Vulkan loader at runtime (no
+/// Vulkan SDK headers, no link-time Vulkan dependency).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["be_vvm_mem_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/vvm_mem_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+    }
+}
