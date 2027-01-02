@@ -238,20 +238,20 @@ Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K
             for (uint64_t r = 0; r < N; ++r) std::memcpy(src.one_scale.data() + r * src.sb_row, fs->data, src.sb_row);
             src.s = src.one_scale.data();
         }
-    } else if (w->dtype == "Q8_0" || w->dtype == "Q4_K" || w->dtype == "Q6_K") {
-        const bool q8 = w->dtype == "Q8_0", q4 = w->dtype == "Q4_K";
+    } else if (w->dtype == "Q8_0" || w->dtype == "Q4_K" || w->dtype == "Q5_K" || w->dtype == "Q6_K") {
+        const bool q8 = w->dtype == "Q8_0", q4 = w->dtype == "Q4_K", q5 = w->dtype == "Q5_K";
         const uint64_t block = q8 ? 32 : 256;
         if (ws[1] != K || K % block != 0u) refuse(base + ": GGUF quantization needs complete blocks");
         m.fmt = FMT_AFFINE;
-        m.bits = q8 ? 8 : q4 ? 4 : 6;
+        m.bits = q8 ? 8 : q4 ? 4 : q5 ? 5 : 6;
         src.gguf_bits = m.bits;
-        m.gs = q8 || q4 ? 32 : 16;
+        m.gs = q8 || q4 || q5 ? 32 : 16;
         m.wpr = static_cast<uint32_t>(K * m.bits / 32);
         m.gpr = static_cast<uint32_t>(K / m.gs);
         m.sb_fmt = FMT_F32;
         src.w_row = K * m.bits / 8;
         src.sb_row = (K / m.gs) * sizeof(float);
-        src.gguf_row = K / block * (q8 ? 34 : q4 ? 144 : 210);
+        src.gguf_row = K / block * (q8 ? 34 : q4 ? 144 : q5 ? 176 : 210);
     } else {
         if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
         if (w->dtype == "BF16") m.fmt = FMT_BF16;
@@ -314,6 +314,7 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
                             float* bias = biases_fp.data() + k * m.gpr;
                             if (f.gguf_bits == 8) repack_q8_row(in, m.K, out, scale, bias);
                             else if (f.gguf_bits == 4) repack_q4k_row(in, m.K, out, scale, bias);
+                            else if (f.gguf_bits == 5) repack_q5k_row(in, m.K, out, scale, bias);
                             else repack_q6k_row(in, m.K, out, scale, bias);
                         }
                         ctx.upload(p.w, (to + j) * w_row, codes.data(), count * w_row);
