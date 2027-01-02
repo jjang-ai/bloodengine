@@ -8361,15 +8361,18 @@ priv fn collect_rich_response_history(
 ) -> Option<Vec<ChatMessage>> {
     let chain: Vec<StoredResponseRecord> = []
     let cur_id = target_id.clone()
-    let depth: u32 = 0u32
-    while !cur_id.is_empty() && depth < 64u32 {
+    // As many steps as answers are kept: a fixed 64 dropped the start of a longer chat, its instructions first.
+    let depth: u64 = 0u64
+    while !cur_id.is_empty() && depth <= state.response_store.entries.len() {
         let .Some(rec) = state.response_store.get(cur_id) else {
+            // All chats share the store. A long chat whose oldest answers made room for others goes on without them.
+            if depth >= 64u64 { break }
             return .None
         }
         let prev = rec.previous_response_id.clone()
         chain.push(rec)
         cur_id = prev
-        depth += 1u32
+        depth += 1u64
     }
     let out: Vec<ChatMessage> = []
     let idx = chain.len()

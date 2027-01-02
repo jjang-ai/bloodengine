@@ -3208,17 +3208,26 @@ pub fn handle_models_list(state: HttpServerState) -> HttpResponse {
 
 /// Handle `GET /v1/models/{id}` returning a single model descriptor or HTTP 404.
 pub fn handle_models_get(state: HttpServerState, model_id: str) -> HttpResponse {
+    if loaded_model_json(state, model_id) is .Some(body) { return media_json_resp(200u16, body) }
+    // Client libraries write a blank, a backslash or a letter outside ASCII as %XX in the path.
+    if model_id.contains("%") {
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, model_id)
+        if loaded_model_json(state, plain) is .Some(body) { return media_json_resp(200u16, body) }
+    }
+    media_not_found(.OpenAi, "model '${model_id}' not found")
+}
+
+priv fn loaded_model_json(state: HttpServerState, model_id: str) -> Option<str> {
     for m in state.loaded_models {
         if m.id == model_id {
-            let body = "{\"id\":${std.json.encode(m.id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(m.arch)},\"loaded\":${m.loaded},\"max_context\":${m.max_context}}"
-            return media_json_resp(200u16, body)
+            return .Some("{\"id\":${std.json.encode(m.id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(m.arch)},\"loaded\":${m.loaded},\"max_context\":${m.max_context}}")
         }
     }
     if model_id == state.config.model_id {
-        let body = "{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(state.config.model_arch)},\"loaded\":${state.server_state == "ok"},\"max_context\":${state.config.max_context}}"
-        return media_json_resp(200u16, body)
+        return .Some("{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(state.config.model_arch)},\"loaded\":${state.server_state == "ok"},\"max_context\":${state.config.max_context}}")
     }
-    media_not_found(.OpenAi, "model '${model_id}' not found")
+    .None
 }
 
 /// Handle `POST /v1/chat/apply-template` rendering chat messages via `RenderMemoCache` and
