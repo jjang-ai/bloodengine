@@ -1141,6 +1141,12 @@ struct be_roce_comm {
     uint32_t*      d_bar = nullptr;
     uint32_t       pipe_next_slot = 0;
     cudaEvent_t    ev{};
+    void*          d_agv_in = nullptr;
+    size_t         d_agv_in_cap = 0;
+    void*          d_agv_out = nullptr;
+    size_t         d_agv_out_cap = 0;
+    float*         d_rs4_pack = nullptr;
+    size_t         d_rs4_pack_cap = 0;
 
     Rail           cw_rails[kMaxRails];
     Rail           ccw_rails[kMaxRails];
@@ -2663,6 +2669,9 @@ extern "C" void be_roce_close(be_roce_comm_t *c) {
     if (c->watcher_thread.joinable()) c->watcher_thread.join();
     if (c->proxy_thread.joinable())   c->proxy_thread.join();
     cudaDeviceSynchronize();
+    if (c->d_agv_in)   { cudaFree(c->d_agv_in);   c->d_agv_in = nullptr;   c->d_agv_in_cap = 0; }
+    if (c->d_agv_out)  { cudaFree(c->d_agv_out);  c->d_agv_out = nullptr;  c->d_agv_out_cap = 0; }
+    if (c->d_rs4_pack) { cudaFree(c->d_rs4_pack); c->d_rs4_pack = nullptr; c->d_rs4_pack_cap = 0; }
 
     uint64_t tot_pse = 0ULL, tot_ret = 0ULL;
     for (uint32_t r = 0; r < c->num_cw_rails; ++r) {
@@ -3320,7 +3329,9 @@ extern "C" int32_t be_roce_allgather_bf16_relayfree_4(
         return BE_ERR_COMM_FAILED;
     }
     const size_t shard_bytes = shard_elems * sizeof(uint16_t);
-    if (shard_bytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    if (shard_bytes > c->buf_bytes) {
+        return be_roce_allgather_bytes_relayfree_4(c, d_in_local_bf16, d_out_full_bf16, shard_bytes, cuda_stream);
+    }
     be_roce_launch_allgather_bf16_relayfree_4(
         c->d_ctx, d_in_local_bf16, d_out_full_bf16, shard_elems, static_cast<cudaStream_t>(cuda_stream));
     return BE_OK;
@@ -3338,9 +3349,34 @@ extern "C" int32_t be_roce_reducescatter_fp32_paired_4(
     if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
         return BE_ERR_COMM_FAILED;
     }
-    if (2ULL * shard_elems * sizeof(float) > c->buf_bytes) return BE_ERR_INVALID_ARG;
-    be_roce_launch_reducescatter_fp32_paired_4(
-        c->d_ctx, d_in_full_f32, d_out_shard_f32, shard_elems, static_cast<cudaStream_t>(cuda_stream));
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (2ULL * shard_elems * sizeof(float) <= c->buf_bytes) {
+        be_roce_launch_reducescatter_fp32_paired_4(
+            c->d_ctx, d_in_full_f32, d_out_shard_f32, shard_elems, st);
+        return BE_OK;
+    }
+    const size_t max_chunk = (c->buf_bytes / (2ULL * sizeof(float))) & ~3ULL;
+    if (max_chunk == 0ULL) return BE_ERR_INVALID_ARG;
+    const size_t need_pack = 4ULL * max_chunk;
+    if (c->d_rs4_pack_cap < need_pack) {
+        if (c->d_rs4_pack) { cudaFree(c->d_rs4_pack); c->d_rs4_pack = nullptr; c->d_rs4_pack_cap = 0; }
+        if (cudaMalloc(&c->d_rs4_pack, need_pack * sizeof(float)) != cudaSuccess || !c->d_rs4_pack) {
+            return BE_ERR_ALLOC_FAILED;
+        }
+        c->d_rs4_pack_cap = need_pack;
+    }
+    size_t off = 0ULL;
+    while (off < shard_elems) {
+        const size_t cur = std::min(max_chunk, shard_elems - off);
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            cudaMemcpyAsync(c->d_rs4_pack + static_cast<size_t>(r) * cur,
+                            d_in_full_f32 + static_cast<size_t>(r) * shard_elems + off,
+                            cur * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
+        be_roce_launch_reducescatter_fp32_paired_4(
+            c->d_ctx, c->d_rs4_pack, d_out_shard_f32 + off, cur, st);
+        off += cur;
+    }
     return BE_OK;
 }
 
@@ -3599,12 +3635,89 @@ extern "C" int32_t be_roce_allgather_bf16_triangle_3(
     if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
         return BE_ERR_COMM_FAILED;
     }
-    if (c->tp3_topo != Tp3Topology::Ring) {
-        return be_roce_allgather_fp8(c, d_in_local_bf16, d_out_full_bf16, shard_elems * sizeof(uint16_t), cuda_stream);
+    const size_t shard_bytes = shard_elems * sizeof(uint16_t);
+    if (c->tp3_topo != Tp3Topology::Ring || shard_bytes > c->buf_bytes) {
+        return be_roce_allgather_fp8(c, d_in_local_bf16, d_out_full_bf16, shard_bytes, cuda_stream);
     }
-    if (shard_elems * sizeof(uint16_t) > c->buf_bytes) return BE_ERR_INVALID_ARG;
     be_roce_launch_allgather_bf16_triangle_3(
         c->d_ctx, d_in_local_bf16, d_out_full_bf16, shard_elems, static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_allgatherv_bytes(
+    be_roce_comm_t *c,
+    const void     *d_in_local,
+    void           *d_out_full,
+    const size_t   *rank_bytes,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_local || !d_out_full || !rank_bytes) return BE_ERR_INVALID_ARG;
+    const uint32_t ws = c->world_size;
+    if (ws == 0u || ws > kMaxWorld || c->rank >= ws) return BE_ERR_INVALID_ARG;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (ws == 1u) {
+        if (rank_bytes[0] > 0ULL && d_out_full != d_in_local) {
+            cudaMemcpyAsync(d_out_full, d_in_local, rank_bytes[0], cudaMemcpyDeviceToDevice, st);
+        }
+        return BE_OK;
+    }
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    size_t max_b = 0ULL;
+    size_t total_b = 0ULL;
+    bool all_equal = true;
+    for (uint32_t r = 0u; r < ws; ++r) {
+        if (rank_bytes[r] > max_b) max_b = rank_bytes[r];
+        if (rank_bytes[r] != rank_bytes[0]) all_equal = false;
+        total_b += rank_bytes[r];
+    }
+    if (total_b == 0ULL) return BE_OK;
+    if (all_equal) {
+        if (ws == 4u && (max_b & 31ULL) == 0ULL &&
+            (reinterpret_cast<uintptr_t>(d_in_local) & 15ULL) == 0ULL &&
+            (reinterpret_cast<uintptr_t>(d_out_full) & 15ULL) == 0ULL) {
+            return be_roce_allgather_bytes_relayfree_4(c, d_in_local, d_out_full, max_b, cuda_stream);
+        }
+        return be_roce_allgather_fp8(c, d_in_local, d_out_full, max_b, cuda_stream);
+    }
+
+    const size_t padded_b = (max_b + 31ULL) & ~31ULL;
+    const size_t full_pad = padded_b * static_cast<size_t>(ws);
+    if (c->d_agv_in_cap < padded_b) {
+        if (c->d_agv_in) { cudaFree(c->d_agv_in); c->d_agv_in = nullptr; c->d_agv_in_cap = 0; }
+        if (cudaMalloc(&c->d_agv_in, padded_b) != cudaSuccess || !c->d_agv_in) return BE_ERR_ALLOC_FAILED;
+        c->d_agv_in_cap = padded_b;
+    }
+    if (c->d_agv_out_cap < full_pad) {
+        if (c->d_agv_out) { cudaFree(c->d_agv_out); c->d_agv_out = nullptr; c->d_agv_out_cap = 0; }
+        if (cudaMalloc(&c->d_agv_out, full_pad) != cudaSuccess || !c->d_agv_out) return BE_ERR_ALLOC_FAILED;
+        c->d_agv_out_cap = full_pad;
+    }
+
+    const size_t my_b = rank_bytes[c->rank];
+    if (my_b > 0ULL) {
+        cudaMemcpyAsync(c->d_agv_in, d_in_local, my_b, cudaMemcpyDeviceToDevice, st);
+    }
+    if (padded_b > my_b) {
+        cudaMemsetAsync(static_cast<uint8_t*>(c->d_agv_in) + my_b, 0, padded_b - my_b, st);
+    }
+
+    const int32_t rc = (ws == 4u)
+        ? be_roce_allgather_bytes_relayfree_4(c, c->d_agv_in, c->d_agv_out, padded_b, cuda_stream)
+        : be_roce_allgather_fp8(c, c->d_agv_in, c->d_agv_out, padded_b, cuda_stream);
+    if (rc != BE_OK) return rc;
+
+    uint8_t* dst = static_cast<uint8_t*>(d_out_full);
+    const uint8_t* src = static_cast<const uint8_t*>(c->d_agv_out);
+    size_t out_off = 0ULL;
+    for (uint32_t r = 0u; r < ws; ++r) {
+        if (rank_bytes[r] > 0ULL) {
+            cudaMemcpyAsync(dst + out_off, src + static_cast<size_t>(r) * padded_b,
+                            rank_bytes[r], cudaMemcpyDeviceToDevice, st);
+            out_off += rank_bytes[r];
+        }
+    }
     return BE_OK;
 }
 
@@ -4392,6 +4505,9 @@ extern "C" int32_t be_roce_allreduce_bf16_triangle_3(be_roce_comm_t *c, void *bu
 }
 extern "C" int32_t be_roce_allgather_bf16_triangle_3(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allgatherv_bytes(be_roce_comm_t *c, const void *in, void *out, const size_t *rb, void *st) {
+    (void)c; (void)in; (void)out; (void)rb; (void)st; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_broadcast_bytes(be_roce_comm_t *c, void *d_buf, size_t nbytes, uint32_t root_rank, void *st) {
     (void)c; (void)d_buf; (void)nbytes; (void)root_rank; (void)st; return BE_ERR_UNAVAILABLE;

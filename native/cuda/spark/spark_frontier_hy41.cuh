@@ -885,7 +885,20 @@ struct Hy41Runtime {
         uint32_t full_acc_streak = 0u;
         uint32_t prev_prop_k     = 0u;
         bloodengine::spark::hy41::Hy41FastSuffixDrafter sam;
+        std::vector<int32_t> sam_clean_hist;
+        int32_t  image_token_id  = -1;
+        int32_t  video_token_id  = -1;
         uint32_t target_layers[5] = {25u, 29u, 33u, 37u, 41u};
+
+        bool is_media_placeholder(int32_t t) const noexcept {
+            return (image_token_id >= 0 && t == image_token_id) ||
+                   (video_token_id >= 0 && t == video_token_id);
+        }
+
+        void clear_topk_state() noexcept {
+            std::memset(last_topk_rows, 0, sizeof(last_topk_rows));
+            std::memset(last_topk_start_pos, 0, sizeof(last_topk_start_pos));
+        }
 
         /* `mtp_fusion` */
         float*   d_enorm  = nullptr;
@@ -3634,6 +3647,8 @@ struct Hy41Runtime {
         rms_eps      = static_cast<float>(c->get_f64("rms_norm_eps", hy::kRmsEps));
         routed_scale = static_cast<float>(c->get_f64("routed_scaling_factor", hy::kRoutedScale));
         clamp_limit  = static_cast<float>(c->get_f64("swiglu_limit", hy::kSwigluLimit));
+        dfly.image_token_id = static_cast<int32_t>(root_cfg.get_i64("image_token_id", c->get_i64("image_token_id", -1)));
+        dfly.video_token_id = static_cast<int32_t>(root_cfg.get_i64("video_token_id", c->get_i64("video_token_id", -1)));
 
         /* Validate TP=1/2/3/4 balanced sharding (DSA=32H {11,11,10} on 3x, SWA=64H {22,22,20} on 3x,
          * dense_inter=13824, moe_inter=1536, shared_inter=1536 all 128-aligned across 1x/2x/3x/4x!) */
@@ -10004,14 +10019,34 @@ struct Hy41Runtime {
                 }
             }
         }
-        if (dfly.enable_sam && eng_tok_history.size() >= pos) {
-            dfly.sam.sync(eng_tok_history, pos);
+        if (dfly.enable_sam && eng_tok_history.size() >= pos && !dfly.is_media_placeholder(anchor_tok)) {
+            if (dfly.sam_clean_hist.size() > pos) {
+                dfly.sam_clean_hist.clear();
+                dfly.sam.reset();
+            }
+            const size_t prev_n = dfly.sam_clean_hist.size();
+            if (prev_n < pos) {
+                dfly.sam_clean_hist.resize(pos);
+                for (size_t i = prev_n; i < pos; ++i) {
+                    const int32_t t = eng_tok_history[i];
+                    dfly.sam_clean_hist[i] = dfly.is_media_placeholder(t) ? -static_cast<int32_t>(i + 1u) : t;
+                }
+            }
+            dfly.sam.sync(dfly.sam_clean_hist, pos);
             if (pos >= dfly.sam_min_match + 4u) {
                 std::vector<int32_t> sam_cand;
                 uint32_t mlen = 0u;
                 const uint32_t want_sam = std::min<uint32_t>(sam_cap_k, dfly.sam_burst_k);
-                const uint32_t take = dfly.sam.propose(eng_tok_history, pos, anchor_tok, dfly.sam_min_match, want_sam, sam_cand, &mlen);
-                if (take >= 3u && (mlen >= dfly.sam_min_match)) {
+                const uint32_t take = dfly.sam.propose(dfly.sam_clean_hist, pos, anchor_tok, dfly.sam_min_match, want_sam, sam_cand, &mlen);
+                uint32_t clean_take = take;
+                for (uint32_t j = 0u; j < take; ++j) {
+                    if (sam_cand[j] < 0 || dfly.is_media_placeholder(sam_cand[j])) {
+                        clean_take = j;
+                        break;
+                    }
+                }
+                if (clean_take < take) sam_cand.resize(clean_take);
+                if (clean_take >= 3u && (mlen >= dfly.sam_min_match)) {
                     out_draft = std::move(sam_cand);
                     dfly.prev_prop_pos = pos;
                     dfly.prev_prop_sam = true;

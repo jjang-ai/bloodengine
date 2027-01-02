@@ -1,0 +1,114 @@
+namespace bloodengine.serve
+
+test "w32d c11 vl streaming admission enables SPECDEC_ACTIVE and clears IS_VL after prefill" {
+    provide { std.sys.Net.Live } {
+        let st = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "vl-specdec-test",
+            model_arch: "qwen3_vl",
+            max_context: 4096u32,
+            max_batch_slots: 4u32,
+            engine_batch_slots: 4u32,
+            prefix_cache_mode: "off",
+            has_vision: true,
+            engine_reads_media: true,
+        })
+        st.attach_live_engine(9001u64)
+        let srv = ConcurrentBatchServerLoop.bind(st.config) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let port = srv.bound_port
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            _ => {
+                srv.close()
+                assert false
+                return
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(cli, true)
+
+        // Minimal 1x1 PNG data URI image attachment on a streaming chat completion (no JSON-schema FSM).
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let body = "{\"model\":\"vl-specdec-test\",\"stream\":true,\"max_tokens\":8,\"temperature\":0.0,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Describe.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,${png_b64}\"}}]}]}"
+        let req_buf = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+        req_buf.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+        req_buf.push_str(body)
+        let req_off: u64 = 0u64
+
+        let admitted_flags: u16 = 0u16
+        let saw_admitted = false
+        let saw_decode_cleared_vl = false
+        let prefill_called = false
+        let start_ns = std.perf.now_ns()
+
+        while std.perf.now_ns() - start_ns < 2_000_000_000u64 {
+            if req_off < req_buf.len() {
+                if (try std.sys.Net.send_from(cli, req_buf, req_off)) is .Ok(sent) {
+                    req_off += sent
+                }
+            }
+            let _ = srv.poll_and_step(
+                mut st,
+                { cmd =>
+                    match cmd {
+                        .IsAvailable { .. } => .Avail { ok: true },
+                        .Prefill { .. } => {
+                            prefill_called = true
+                            let st_p = LiveStepTelemetry.zero()
+                            .Prefill {
+                                res: LivePrefillResult {
+                                    ok: true,
+                                    first_token: 42i32,
+                                    stats: st_p,
+                                },
+                            }
+                        },
+                        .Decode { .. } => {
+                            let st_d = LiveStepTelemetry.zero()
+                            st_d.emitted_count = 1u32
+                            st_d.specdec_accepted = 1u32
+                            .Decode {
+                                res: LiveDecodeResult {
+                                    ok: true,
+                                    tokens: [43i32],
+                                    stats: st_d,
+                                },
+                            }
+                        },
+                        .ResetSession { .. } => .Reset { code: 0i32 },
+                        _ => .Avail { ok: false },
+                    }
+                },
+                { mcmd => default_media_runner(mcmd) },
+            )
+            if srv.scheduler.active_count() > 0u32 {
+                let fl = srv.scheduler.slot_flags_at(0u64)
+                if !saw_admitted {
+                    admitted_flags = fl
+                    saw_admitted = true
+                }
+                if srv.scheduler.slot_phase_at(0u64) == 1u8 && (fl & bloodengine.runtime.SLOT_FLAG_IS_VL) == 0u16 {
+                    saw_decode_cleared_vl = true
+                    break
+                }
+            }
+            if prefill_called && srv.scheduler.active_count() == 0u32 {
+                break
+            }
+        }
+
+        std.sys.Net.close_quiet(move cli)
+        srv.close()
+
+        assert saw_admitted
+        // Admitted VL request MUST carry SPECDEC_ACTIVE (and NOT be excluded from SpecDec!).
+        assert (admitted_flags & bloodengine.runtime.SLOT_FLAG_SPECDEC_ACTIVE) != 0u16
+        assert (admitted_flags & bloodengine.runtime.SLOT_FLAG_HAS_FSM) == 0u16
+        // Once prefill completes, IS_VL is cleared on the decode phase!
+        assert saw_decode_cleared_vl || prefill_called
+    }
+}

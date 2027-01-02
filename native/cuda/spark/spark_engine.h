@@ -34,6 +34,7 @@ typedef enum be_kv_mode_t {
     BE_KV_FP8_DEFAULT = 0, /* Default CUDA FP8 E4M3 per-32 block KV */
     BE_KV_BF16        = 1, /* Lossless BF16 KV */
     BE_KV_TQ4         = 2, /* Compact 4-bit FWHT32 word-packed KV */
+    BE_KV_TQ2         = 3, /* Ultra-compact 2-bit FWHT32 KV */
 } be_kv_mode_t;
 
 typedef enum be_weight_mode_t {
@@ -64,6 +65,7 @@ typedef struct be_engine_opts_t {
     const char *draft_path;       /* Optional explicit DFlash2 drafter directory (auto-detects <model>/dflash2) */
     uint32_t    draft_k;          /* Optional max draft tokens K (0 = auto 8..15) */
     const char *engram_dir;       /* Optional SSD Engram shard directory for conditional memory layers */
+    uint32_t    dcp_size;         /* Distributed Context Parallelism degree (0 or 1 = off, 2..4 = MLA KV sharding) */
 } be_engine_opts_t;
 
 typedef struct be_engine_info_t {
@@ -381,10 +383,15 @@ int32_t be_engine_get_strata_telemetry(
     be_strata_telemetry_v2_t *out_tel);
 
 /* Pure-C helpers for `spark_engine_abi_v2.cpp` verified prefix pool & async ring pinned DMA events. */
+#define BE_PREFIX_FLAG_HAS_MEDIA (1u << 0)
+
 uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *eng);
 /* Length of the longest saved start of this prompt (< prompt_len), 0 if none. Looks only, loads nothing. */
 uint32_t be_engine_longest_saved_prefix(be_engine_t *eng, const int32_t *prompt_ids, uint32_t prompt_len);
 int32_t  be_engine_peek_prefix_key_tokens(be_engine_t *eng, const char *explicit_key_hex, uint32_t *out_saved_tokens);
+int32_t  be_engine_set_slot_media_digest(be_engine_t *eng, uint32_t slot_idx, uint64_t media_digest, uint32_t prefix_flags);
+int32_t  be_engine_roce_bcast_ctrl(be_engine_t *eng, void *msg_64b);
+int32_t  be_engine_roce_bcast_host_bytes(be_engine_t *eng, void *host_buf, size_t nbytes, uint32_t root_rank);
 int32_t  be_spark_ring_io_alloc(uint32_t max_slots, void **out_start_ev, void **out_done_ev,
                                 int32_t **out_toks_pin, float **out_lps_pin);
 void     be_spark_ring_io_free(void *start_ev, void *done_ev, int32_t *toks_pin, float *lps_pin);

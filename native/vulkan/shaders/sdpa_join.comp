@@ -1,0 +1,43 @@
+#version 450
+// Joins the pieces that sdpa_causal.comp leaves with SPLIT = 1: one workgroup per (query head, row).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint PARTS = 1u;
+
+layout(set = 0, binding = 0) readonly buffer InS { float s[]; }; // Hd weighted values, maximum, sum
+layout(set = 0, binding = 1) writeonly buffer OutY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint Hq;
+    uint Hd;
+} p;
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || hq >= p.Hq) return;
+    uint stride = p.Hd + 2u;
+    uint sb = (m * p.Hq + hq) * PARTS * stride;
+    uint yb = (m * p.Hq + hq) * p.Hd;
+
+    for (uint d = gl_LocalInvocationID.x; d < p.Hd; d += 64u) {
+        precise float all_acc = s[sb + d];
+        precise float all_max = s[sb + p.Hd];
+        precise float all_sum = s[sb + p.Hd + 1u];
+        for (uint i = 1u; i < PARTS; ++i) {
+            uint b = sb + i * stride;
+            precise float run_sum = s[b + p.Hd + 1u];
+            if (run_sum == 0.0) break; // pieces fill up from the first one
+            precise float run_max = s[b + p.Hd];
+            precise float top = max(all_max, run_max);
+            precise float w_all = exp(all_max - top);
+            precise float w_one = exp(run_max - top);
+            all_acc = fma(s[b + d], w_one, all_acc * w_all);
+            all_sum = fma(run_sum, w_one, all_sum * w_all);
+            all_max = top;
+        }
+        precise float inv = 1.0 / all_sum;
+        y[yb + d] = all_acc * inv;
+    }
+}
