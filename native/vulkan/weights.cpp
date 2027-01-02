@@ -49,6 +49,7 @@ static bool expert_splitk_ok(const Context& ctx, const Matrix& m, uint32_t rows)
     if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
     if (m.fmt == FMT_AFFINE && m.K % m.gs == 0) {
         if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 6 && m.gs >= 16 && m.gs % 16 == 0 && m.K % 64 == 0) return true;
         if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
     }
     return false;
