@@ -5073,7 +5073,114 @@ kernel void be_m_moe_fp4_micro_dn(
     }
 }
 
-/* 3b2. MXFP8 (E4M3 + UE8M0 gs=32) 3D MoE Gate+Up+Act & Down+Combine (M>=1, 0 B alloca, 16B coalesced uint4 loads!) */
+/* 3b1b. Strided-Slot Offload FP4 (MXFP4/NVFP4) 1-row/SG Micro Kernels (0-ULP bit-exact with be_m_moe_fp4_micro_{gu,dn}!) */
+struct GfMoeOffFp4P {
+    ulong slot_stride; ulong off_w0; ulong off_s0; ulong off_w1; ulong off_s1;
+    uint top_k; uint N; uint K; uint bits; uint ak;
+    float rsc; uint has_sh; uint has_sg; uint pad;
+};
+kernel void be_m_moe_offload_fp4_micro_gu(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *g_gm [[buffer(1)]],
+    device const float *u_gm [[buffer(2)]],
+    device const int *moe_slots [[buffer(3)]],
+    device const int *top_ids [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device float *act [[buffer(6)]],
+    constant GfMoeOffFp4P &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, gslot = tgid.y;
+    if (row >= p.N) return;
+    uint m_tok = gslot / p.top_k;
+    uint sid = uint(max(moe_slots[gslot], 0));
+    uint ex = uint(max(top_ids[gslot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    bool is_nv = (p.bits != 0u);
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    device const uint4 *gw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w0)) + ulong(row) * (p.K >> 3u));
+    device const uint4 *uw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w1)) + ulong(row) * (p.K >> 3u));
+    device const uint8_t *gs = pool + sb + p.off_s0 + ulong(row) * gpr;
+    device const uint8_t *us = pool + sb + p.off_s1 + ulong(row) * gpr;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m_tok) * p.K);
+    float ag = 0.0f, au = 0.0f;
+    for (uint i = lane; i < n32; i += 32u) {
+        float4 xv0 = x4[i * 8u + 0u], xv1 = x4[i * 8u + 1u], xv2 = x4[i * 8u + 2u], xv3 = x4[i * 8u + 3u];
+        float4 xv4 = x4[i * 8u + 4u], xv5 = x4[i * 8u + 5u], xv6 = x4[i * 8u + 6u], xv7 = x4[i * 8u + 7u];
+        #define GF_OFF_MFP4_D(W_P, S_P, A) do { \
+            uint4 q = (W_P)[i]; \
+            float sca = is_nv ? gf_fp8_e4m3((S_P)[i * 2u]) : gf_ue8m0((S_P)[i]); \
+            float scb = is_nv ? gf_fp8_e4m3((S_P)[i * 2u + 1u]) : sca; \
+            float d0 = dot(gf_e2m1x4_to_f4(q.x), xv0) + dot(gf_e2m1x4_to_f4(q.x >> 16u), xv1) \
+                     + dot(gf_e2m1x4_to_f4(q.y), xv2) + dot(gf_e2m1x4_to_f4(q.y >> 16u), xv3); \
+            float d1 = dot(gf_e2m1x4_to_f4(q.z), xv4) + dot(gf_e2m1x4_to_f4(q.z >> 16u), xv5) \
+                     + dot(gf_e2m1x4_to_f4(q.w), xv6) + dot(gf_e2m1x4_to_f4(q.w >> 16u), xv7); \
+            (A) = fma(d0, sca, fma(d1, scb, (A))); \
+        } while (0)
+        GF_OFF_MFP4_D(gw, gs, ag);
+        GF_OFF_MFP4_D(uw, us, au);
+        #undef GF_OFF_MFP4_D
+    }
+    ag = simd_sum(ag) * g_gm[ex];
+    au = simd_sum(au) * u_gm[ex];
+    if (lane == 0u) act[ulong(gslot) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_moe_offload_fp4_micro_dn(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *d_gm [[buffer(1)]],
+    device const int *moe_slots [[buffer(2)]],
+    device const int *top_ids [[buffer(3)]],
+    device const float *top_w [[buffer(4)]],
+    device const float *act [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    device const float *sh_out [[buffer(7)]],
+    device const float *sh_gate [[buffer(8)]],
+    constant GfMoeOffFp4P &p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m_tok = tgid.y;
+    if (row >= p.N) return;
+    bool is_nv = (p.bits != 0u);
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    float tot = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+        uint gslot = m_tok * p.top_k + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot] * d_gm[ex];
+        ulong sb = ulong(sid) * p.slot_stride;
+        device const uint4 *dw = (device const uint4 *)(((device const uint *)(pool + sb + p.off_w0)) + ulong(row) * (p.K >> 3u));
+        device const uint8_t *ds = pool + sb + p.off_s0 + ulong(row) * gpr;
+        device const float4 *x4 = (device const float4 *)(act + ulong(gslot) * p.K);
+        float acc = 0.0f;
+        for (uint i = lane; i < n32; i += 32u) {
+            uint4 q = dw[i];
+            float sca = is_nv ? gf_fp8_e4m3(ds[i * 2u]) : gf_ue8m0(ds[i]);
+            float scb = is_nv ? gf_fp8_e4m3(ds[i * 2u + 1u]) : sca;
+            float d0 = dot(gf_e2m1x4_to_f4(q.x), x4[i*8u+0u]) + dot(gf_e2m1x4_to_f4(q.x >> 16u), x4[i*8u+1u])
+                     + dot(gf_e2m1x4_to_f4(q.y), x4[i*8u+2u]) + dot(gf_e2m1x4_to_f4(q.y >> 16u), x4[i*8u+3u]);
+            float d1 = dot(gf_e2m1x4_to_f4(q.z), x4[i*8u+4u]) + dot(gf_e2m1x4_to_f4(q.z >> 16u), x4[i*8u+5u])
+                     + dot(gf_e2m1x4_to_f4(q.w), x4[i*8u+6u]) + dot(gf_e2m1x4_to_f4(q.w >> 16u), x4[i*8u+7u]);
+            acc = fma(d0, sca, fma(d1, scb, acc));
+        }
+        tot = fma(simd_sum(acc), ew, tot);
+    }
+    if (lane == 0u) {
+        float val = tot * p.rsc;
+        if (p.has_sh != 0u) {
+            float sh = sh_out[ulong(m_tok) * p.N + row];
+            val += (p.has_sg != 0u) ? (gf_sigmoid(sh_gate[m_tok]) * sh) : sh;
+        }
+        out[ulong(m_tok) * p.N + row] = val;
+    }
+}
 kernel void be_m_moe_mxfp8_gu(
     device const uint *gq [[buffer(0)]], device const uint8_t *gs_b [[buffer(1)]],
     device const uint *uq [[buffer(2)]], device const uint8_t *us_b [[buffer(3)]],
@@ -13051,6 +13158,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_ple_gguf_vram_hash_gather = nil;
     id<MTLComputePipelineState> p_moe_fp4_gu = nil;
     id<MTLComputePipelineState> p_moe_fp4_dn = nil;
+    id<MTLComputePipelineState> p_moe_off_fp4_micro_gu = nil;
+    id<MTLComputePipelineState> p_moe_off_fp4_micro_dn = nil;
     id<MTLComputePipelineState> p_moe_mxfp8_gu = nil;
     id<MTLComputePipelineState> p_moe_mxfp8_dn = nil;
     id<MTLComputePipelineState> p_moe_gguf_gu = nil;
@@ -13526,6 +13635,8 @@ struct MetalGgufFp4Engine {
         p_ple_gguf_vram_hash_gather = mk("be_m_ple_gguf_vram_hash_gather");
         p_moe_fp4_gu       = mk("be_m_moe_fp4_micro_gu");
         p_moe_fp4_dn       = mk("be_m_moe_fp4_micro_dn");
+        p_moe_off_fp4_micro_gu = mk("be_m_moe_offload_fp4_micro_gu");
+        p_moe_off_fp4_micro_dn = mk("be_m_moe_offload_fp4_micro_dn");
         p_moe_mxfp8_gu     = mk("be_m_moe_mxfp8_gu");
         p_moe_mxfp8_dn     = mk("be_m_moe_mxfp8_dn");
         p_moe_gguf_gu      = mk_fc("be_m_moe_gguf_gu", 0u);
