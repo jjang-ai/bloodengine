@@ -3559,7 +3559,9 @@ pub struct TokenizerStreamDecoder {
 }
 
 pub fn TokenizerStreamDecoder.for_tokenizer(tok: LoadedTokenizer) -> TokenizerStreamDecoder {
-    let use_bl = tok.decoder == .ByteLevel && !tok.clean_up_tokenization_spaces
+    // A ByteLevel vocabulary is always turned back into bytes. Llama 3's folders also say
+    // `clean_up_tokenization_spaces: true`; that sent "Ġ" and "Ċ" to the client in place of blanks and line ends.
+    let use_bl = tok.decoder == .ByteLevel
     let is_monotonic = !tok.clean_up_tokenization_spaces && match tok.decoder {
         .Metaspace { .. } | .Plain => true,
         _ => false,
