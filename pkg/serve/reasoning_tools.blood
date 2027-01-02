@@ -203,8 +203,92 @@ pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
     false
 }
 
-/// Return `true` iff `chat_template` declares a reasoning / thinking tag or knob.
+/// Return `true` iff `chat_template` declares a reasoning / thinking tag or knob anywhere.
 pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
+    tpl.contains("<think>")
+        || tpl.contains("</think>")
+        || tpl.contains("<thinking>")
+        || tpl.contains("</thinking>")
+        || tpl.contains("enable_thinking")
+        || tpl.contains("reasoning_effort")
+        || tpl.contains("reasoning_strength")
+        || tpl.contains("<|channel>thought")
+        || tpl.contains("[THINK]")
+        || tpl.contains("◁think▷")
+        || tpl.contains("<|inner_prefix|>")
+        || tpl.contains("<seed:think>")
+        || tpl.contains("<ernie:think>")
+        || tpl.contains("<mm:think>")
+        || tpl.contains("<think:opensource>")
+}
+
+priv fn has_r1_marker(s: str) -> bool {
+    s == "r1"
+        || s.starts_with("r1-")
+        || s.starts_with("r1_")
+        || s.starts_with("r1.")
+        || s.ends_with("-r1")
+        || s.ends_with("_r1")
+        || s.contains("-r1-")
+        || s.contains("_r1_")
+        || s.contains("-r1_")
+        || s.contains("_r1-")
+        || s.contains("-r1.")
+        || s.contains("_r1.")
+        || s.contains("/r1")
+        || s.contains(" r1")
+}
+
+priv fn is_qwen3_identity(arch: str, model_id: str) -> bool {
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+    a.contains("qwen3") || m.contains("qwen3") || m.contains("qwen-3")
+}
+
+priv fn is_deepseek_or_r1_identity(arch: str, model_id: str) -> bool {
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+    a.contains("deepseek")
+        || m.contains("deepseek")
+        || m.contains("distill")
+        || has_r1_marker(a)
+        || has_r1_marker(m)
+}
+
+priv fn is_chatml_assistant_template(tpl: str) -> bool {
+    tpl.contains("<|im_start|>assistant")
+        && !tpl.contains("<｜Assistant｜>")
+        && !tpl.contains("<|Assistant|>")
+        && !tpl.contains("<|im_assistant|>")
+}
+
+/// Return `true` iff `tpl` declares reasoning for `(arch, model_ids)`.
+/// Keeps the default "tag anywhere" rule for all non-Qwen3 and non-ChatML templates
+/// (preserving thinking models like Kimi-K2-Thinking and older DeepSeek-R1 / R1-distill
+/// templates whose `<think>` tags only appear in history branches).
+/// Applies the post-`add_generation_prompt` check only to Qwen3 models using a ChatML
+/// (`<|im_start|>assistant`) template, explicitly excluding DeepSeek / R1 distills.
+pub fn chat_template_has_reasoning_tags_for_models(
+    arch: str,
+    model_ids: Vec<str>,
+    tpl: str,
+) -> bool {
+    if !chat_template_has_reasoning_tags(tpl) {
+        return false
+    }
+    let is_qwen3 = is_qwen3_identity(arch, "")
+    let is_ds_r1 = is_deepseek_or_r1_identity(arch, "")
+    for mid in model_ids {
+        if is_qwen3_identity("", mid) {
+            is_qwen3 = true
+        }
+        if is_deepseek_or_r1_identity("", mid) {
+            is_ds_r1 = true
+        }
+    }
+    if !is_qwen3 || is_ds_r1 || !is_chatml_assistant_template(tpl) {
+        return true
+    }
     if tpl.contains("enable_thinking")
         || tpl.contains("reasoning_effort")
         || tpl.contains("reasoning_strength")
@@ -219,11 +303,9 @@ pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
     {
         return true
     }
-    // Non-thinking Qwen3 templates (e.g. Qwen3-4B-Instruct-2507) still strip `<think>`/`</think>`
+    // Non-thinking Qwen3 ChatML templates (e.g. Qwen3-4B-Instruct-2507) strip `<think>`/`</think>`
     // from prior assistant turns while emitting only `<|im_start|>assistant\n` under
-    // `add_generation_prompt`. When `add_generation_prompt` is present without an explicit
-    // thinking toggle, only treat generic `<think>`/`<thinking>` tags as reasoning markers
-    // when they appear in the generation-prompt section.
+    // `add_generation_prompt`. Inspect only the generation-prompt section for generic `<think>` tags.
     let scope = match try tpl.rfind("add_generation_prompt") {
         .Ok(at) => tpl[at..tpl.len()],
         .Err(_) => tpl,
@@ -232,6 +314,15 @@ pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
         || scope.contains("</think>")
         || scope.contains("<thinking>")
         || scope.contains("</thinking>")
+}
+
+/// Convenience wrapper for single-ID callers checking whether `tpl` declares reasoning for `(arch, model_id)`.
+pub fn chat_template_has_reasoning_tags_for_model(
+    arch: str,
+    model_id: str,
+    tpl: str,
+) -> bool {
+    chat_template_has_reasoning_tags_for_models(arch, [model_id.clone()], tpl)
 }
 
 /// Auto-detect reasoning syntax inspecting an optional model `chat_template` string
@@ -245,10 +336,21 @@ pub fn auto_detect_reasoning_syntax_opt_with_template(
     if is_explicitly_non_reasoning_model(arch, model_id) {
         return .None
     }
-    if !chat_template.is_empty() && !chat_template_has_reasoning_tags(chat_template) {
+    if !chat_template.is_empty()
+        && !chat_template_has_reasoning_tags_for_model(arch, model_id, chat_template)
+    {
         return .None
     }
-    auto_detect_reasoning_syntax_opt(arch, model_id)
+    match auto_detect_reasoning_syntax_opt(arch, model_id) {
+        .Some(syn) => {
+            if syn == .Qwen3Think && chat_template.contains("<｜Assistant｜>") {
+                .Some(.DeepSeekThink)
+            } else {
+                .Some(syn)
+            }
+        },
+        .None => .None,
+    }
 }
 
 /// Explicit allowlist auto-detection returning `Option<ReasoningSyntax>`.
@@ -343,14 +445,14 @@ pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<Reas
     if a.contains("step3") || a.contains("step_3") || m.contains("step-3") || m.contains("step3") {
         return .Some(.Step3Think)
     }
+    if a.contains("deepseek") || m.contains("deepseek") {
+        return .Some(.DeepSeekThink)
+    }
     if a.contains("qwen3") || a.contains("qwen4") || a.contains("stego") || a.contains("nemotron")
         || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq")
         || m.contains("stego") || m.contains("nemotron")
     {
         return .Some(.Qwen3Think)
-    }
-    if a.contains("deepseek") || m.contains("deepseek") {
-        return .Some(.DeepSeekThink)
     }
     .None
 }

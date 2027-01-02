@@ -6307,26 +6307,39 @@ priv fn resolve_server_reasoning_syntax_for_state(
             return syn
         }
     }
-    if is_explicitly_non_reasoning_model(arch, model_id)
-        || is_explicitly_non_reasoning_model(arch, state.config.model_id)
-    {
+    let explicit_non_reasoning = if state.config.model_id.is_empty() {
+        is_explicitly_non_reasoning_model(arch, model_id)
+    } else {
+        is_explicitly_non_reasoning_model(arch, state.config.model_id)
+            || is_explicitly_non_reasoning_model("", model_id)
+    }
+    if explicit_non_reasoning {
         return .Disabled
     }
     let chat_tpl = state_tokenizer_chat_template(state)
-    if !chat_tpl.is_empty() && !chat_template_has_reasoning_tags(chat_tpl) {
+    if !chat_tpl.is_empty()
+        && !chat_template_has_reasoning_tags_for_models(arch, [model_id.clone(), state.config.model_id.clone()], chat_tpl)
+    {
         return .Disabled
     }
-    if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
-        return syn
+    let detected = if auto_detect_reasoning_syntax_opt("", model_id) is .Some(syn) {
+        syn
+    } else if auto_detect_reasoning_syntax_opt("", state.config.model_id) is .Some(syn) {
+        syn
+    } else if auto_detect_reasoning_syntax_opt(arch, state.config.model_id) is .Some(syn) {
+        syn
+    } else if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
+        syn
+    } else if chat_tpl.contains("[THINK]") && !chat_tpl.contains("<think>") {
+        // Ministral 3 Reasoning and others with a name we don't know: the template shows the marks.
+        .Mistral4
+    } else {
+        auto_detect_reasoning_syntax(arch, model_id)
     }
-    if auto_detect_reasoning_syntax_opt(arch, state.config.model_id) is .Some(syn) {
-        return syn
+    if detected == .Qwen3Think && chat_tpl.contains("<｜Assistant｜>") {
+        return .DeepSeekThink
     }
-    // Ministral 3 Reasoning and others with a name we don't know: the template shows the marks.
-    if chat_tpl.contains("[THINK]") && !chat_tpl.contains("<think>") {
-        return .Mistral4
-    }
-    auto_detect_reasoning_syntax(arch, model_id)
+    detected
 }
 
 priv fn current_repetition_context(pipe: StreamingTurnPipeline) -> RepetitionStreamContext {
