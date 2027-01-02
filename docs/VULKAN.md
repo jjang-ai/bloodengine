@@ -2,7 +2,7 @@
 
 The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in through the same C ABI v2 (`be_engine_v2_*`) as the CUDA engines.
 
-**Status:** every shader and model check passes on real hardware across all three GPU vendors: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 on Linux, an Intel Arc 140T and an Arc Pro B70 on Linux, and an RX 7900 XTX and a Quadro RTX 4000 on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201), [351](https://github.com/jjang-ai/bloodengine/issues/351)). Qwen2-0.5B gives the reference's words on the four Linux machines (plus Qwen3-1.7B server checks on the Arc 140T), and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Early speed work has started (16-byte weight reads in #227; `V5` plan in #206).
+**Status:** every shader and model check passes on real hardware across all three GPU vendors: NVIDIA's GB10 and an RTX A4500 on Linux, an AMD BC-250 and an AMD Strix Halo (Radeon 8060S) on Linux, an Intel Arc 140T and an Arc Pro B70 on Linux, and an RX 7900 XTX and a Quadro RTX 4000 on Windows 11. All but the GB10 were run by testers ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201), [271](https://github.com/jjang-ai/bloodengine/issues/271), [273](https://github.com/jjang-ai/bloodengine/issues/273), [351](https://github.com/jjang-ai/bloodengine/issues/351)). Qwen2-0.5B gives the reference's words on the Linux machines (plus Qwen3-1.7B server checks on the Arc 140T, and Qwen3-0.6B/4B/14B server checks and OpenAI/Anthropic/Ollama client checks on the Strix Halo), and Qwen2.5-0.5B and Qwen3-0.6B do on the RX 7900 XTX. Early speed work has started (16-byte weight reads in #227; `V5` plan in #206).
 
 ## What runs
 
@@ -93,7 +93,7 @@ python3 -m venv /tmp/vk && /tmp/vk/bin/pip install torch transformers safetensor
 /tmp/vk/bin/python vulkan_models_test.py ../build/libbloodengine_vulkan.so
 ```
 
-The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
+The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. On headless Linux systems, make sure your user is in the `render` group so RADV/ANV can open `/dev/dri/renderD128` (otherwise Vulkan falls back to `llvmpipe`). A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
 
 ### On an Android phone
 
