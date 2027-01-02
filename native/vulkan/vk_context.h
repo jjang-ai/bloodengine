@@ -105,6 +105,7 @@ public:
         bool vulkan_memory_model = false;
         bool storage_16bit = false, storage_8bit = false;
         bool shader_fp16 = false, shader_int8 = false;
+        bool fp16_nearest = false; /* a shader can ask for FP16 results rounded to the nearest value */
         bool int_dot_product = false;
         bool shader_bf16 = false, bf16_dot = false, bf16_coopmat = false;
         bool coop_matrix = false;
@@ -115,11 +116,11 @@ public:
             std::snprintf(
                 buf, sizeof(buf),
                 "api=%u.%u vendor=0x%04x device=0x%04x subgroup=%u(ctrl=%d,%u..%u) "
-                "fp16=%d int8=%d s16=%d s8=%d dot=%d bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
+                "fp16=%d(nearest=%d) int8=%d s16=%d s8=%d dot=%d bf16=%d(dot=%d,cm=%d) coopmat=%d(shapes=%zu)",
                 VK_API_VERSION_MAJOR(api_version), VK_API_VERSION_MINOR(api_version),
                 vendor_id & 0xFFFFFFu, device_id & 0xFFFFu,
                 subgroup_size, int(subgroup_size_control), min_subgroup_size, max_subgroup_size,
-                int(shader_fp16), int(shader_int8), int(storage_16bit), int(storage_8bit),
+                int(shader_fp16), int(fp16_nearest), int(shader_int8), int(storage_16bit), int(storage_8bit),
                 int(int_dot_product), int(shader_bf16), int(bf16_dot), int(bf16_coopmat),
                 int(coop_matrix), coop_shapes.size());
             return buf;
@@ -628,7 +629,9 @@ private:
             rsg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
             rsg.requiredSubgroupSize = cm_sg;
             try {
-                make_pipe(PIPE_LINEAR_COOPMAT, spv::k_linear_coopmat, sizeof(spv::k_linear_coopmat), 5, 52,
+                const bool rte = caps.fp16_nearest;
+                make_pipe(PIPE_LINEAR_COOPMAT, rte ? spv::k_linear_coopmat_rte : spv::k_linear_coopmat,
+                          rte ? sizeof(spv::k_linear_coopmat_rte) : sizeof(spv::k_linear_coopmat), 5, 52,
                           &spec,
                           use_sg_ctrl ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
                           use_sg_ctrl ? &rsg : nullptr);
@@ -798,16 +801,22 @@ private:
             VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{};
             cmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
 
+            VkPhysicalDeviceFloatControlsProperties fcp{};
+            fcp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            const bool has_fc = props.apiVersion >= VK_API_VERSION_1_2;
+
             void** tail = &p2.pNext;
             *tail = &sg; tail = &sg.pNext;
             if (has_ssc) { *tail = &sscp; tail = &sscp.pNext; }
             if (has_cm) { *tail = &cmp; tail = &cmp.pNext; }
+            if (has_fc) { *tail = &fcp; tail = &fcp.pNext; }
             get_props2(phys_, &p2);
 
             if (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) {
                 caps.subgroup_size = sg.subgroupSize;
                 caps.subgroup_ops = sg.supportedOperations;
             }
+            caps.fp16_nearest = has_fc && fcp.shaderRoundingModeRTEFloat16 != 0 && fcp.roundingModeIndependence != 2;
             if (has_ssc) {
                 caps.min_subgroup_size = sscp.minSubgroupSize;
                 caps.max_subgroup_size = sscp.maxSubgroupSize;

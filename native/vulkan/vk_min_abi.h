@@ -98,6 +98,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES                = 1000094000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR       = 1000141000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES              = 1000177000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES          = 1000197000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES   = 1000225000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES     = 1000225002,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES = 1000280000,
@@ -273,6 +274,28 @@ typedef struct VkPhysicalDeviceSubgroupSizeControlFeatures {
     VkBool32        subgroupSizeControl;
     VkBool32        computeFullSubgroups;
 } VkPhysicalDeviceSubgroupSizeControlFeatures;
+
+typedef struct VkPhysicalDeviceFloatControlsProperties {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        denormBehaviorIndependence;
+    uint32_t        roundingModeIndependence; /* 0: 32 bits only, 1: all, 2: none */
+    VkBool32        shaderSignedZeroInfNanPreserveFloat16;
+    VkBool32        shaderSignedZeroInfNanPreserveFloat32;
+    VkBool32        shaderSignedZeroInfNanPreserveFloat64;
+    VkBool32        shaderDenormPreserveFloat16;
+    VkBool32        shaderDenormPreserveFloat32;
+    VkBool32        shaderDenormPreserveFloat64;
+    VkBool32        shaderDenormFlushToZeroFloat16;
+    VkBool32        shaderDenormFlushToZeroFloat32;
+    VkBool32        shaderDenormFlushToZeroFloat64;
+    VkBool32        shaderRoundingModeRTEFloat16;
+    VkBool32        shaderRoundingModeRTEFloat32;
+    VkBool32        shaderRoundingModeRTEFloat64;
+    VkBool32        shaderRoundingModeRTZFloat16;
+    VkBool32        shaderRoundingModeRTZFloat32;
+    VkBool32        shaderRoundingModeRTZFloat64;
+} VkPhysicalDeviceFloatControlsProperties;
 
 typedef struct VkPhysicalDeviceSubgroupSizeControlProperties {
     VkStructureType sType;
