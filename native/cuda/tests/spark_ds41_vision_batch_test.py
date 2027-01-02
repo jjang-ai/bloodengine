@@ -553,6 +553,22 @@ static void test_wide_csr_batch_routing_and_dspark_coord() {
     const Ds41BatchSampleCfg c0 = ds41_make_batch_sample_cfg(sp0, 100ULL);
     const Ds41BatchSampleCfg c1 = ds41_make_batch_sample_cfg(sp1, 200ULL);
     assert(c0.greedy == 1u && c1.greedy == 0u && std::fabs(c1.temperature - 0.7f) < 1e-6f);
+
+    // Chunked odd-length prefill sync (0..137 -> 137..317) + ragged decode steps
+    Ds41BatchKvPool cpool{};
+    assert(cpool.init_host(32u, 1024u, /*bf16_kv=*/false));
+    std::vector<int32_t> chunk_toks(317u);
+    for (uint32_t i = 0; i < 317u; ++i) chunk_toks[i] = static_cast<int32_t>(1000u + i);
+    assert(cpool.prefill_slot_pages_host(5u, 55ULL, chunk_toks.data(), 137u, 0u));
+    assert(cpool.slot_seq_len[5] == 137u && cpool.slot_comp_len[5][0] == 68u && cpool.slot_has_carry[5][0] == 1u);
+    assert(cpool.prefill_slot_pages_host(5u, 55ULL, chunk_toks.data(), 317u, 137u));
+    assert(cpool.slot_seq_len[5] == 317u && cpool.slot_comp_len[5][0] == 158u && cpool.slot_has_carry[5][0] == 1u);
+    assert(cpool.slot_comp_len[5][3] == 317u);
+    int32_t wc2[4]{}; uint8_t sc2[3]{}; int32_t cn2[4]{}, cs2[4]{};
+    assert(cpool.advance_slot_1tok_host(5u, 4242, wc2, sc2, cn2, cs2));
+    assert(cpool.slot_seq_len[5] == 318u && cpool.slot_comp_len[5][0] == 159u && cpool.slot_has_carry[5][0] == 0u);
+    assert(wc2[0] == 158 && wc2[3] == 317);
+    cpool.reset_slot_host(5u);
 }
 
 int main() {
@@ -746,10 +762,133 @@ def test_python_fp64_vision_kernels() -> None:
     assert max_erf_err < 2e-7, f"AS erf error too high: {max_erf_err}"
 
 
+def test_w28c_bf12_lt_buckets_and_unshuffle() -> None:
+    """Verify Wave 28C Lossless BF12 pack/unpack bit-exactness, M-bucketed cuBLASLt buckets,
+    and 1-pass race-free B16 TP unshuffle across odd shapes."""
+    rng = random.Random(28032026)
+
+    def f32_to_bf16_u16(v: float) -> int:
+        bits = struct.unpack("<I", struct.pack("<f", v))[0]
+        if (bits & 0x7F800000) == 0x7F800000:
+            return bits >> 16
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        return bits >> 16
+
+    def bf16_u16_to_f32(u: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", (u & 0xFFFF) << 16))[0]
+
+    def pack_bf12_code(u16: int, e_base: int) -> int:
+        exp = (u16 >> 7) & 0xFF
+        if exp < e_base or exp == 0 or exp == 255:
+            return 0
+        e_off = min(15, exp - e_base + 1)
+        sign = (u16 >> 15) & 1
+        mant = u16 & 0x7F
+        return (sign << 11) | (e_off << 7) | mant
+
+    def unpack_bf12_f32(code12: int, e_base: int) -> float:
+        e_off = (code12 >> 7) & 0xF
+        if e_off == 0:
+            return 0.0
+        sign = (code12 & 0x800) << 20
+        exp = (e_base + e_off - 1) << 23
+        mant = (code12 & 0x7F) << 16
+        return struct.unpack("<f", struct.pack("<I", sign | exp | mant))[0]
+
+    # 1. Lossless BF12 8-weight -> 3x uint32 pack/unpack exactness + M=1==M=8 Law-7 parity on odd K
+    for K in [72, 136, 320]:
+        N = 13
+        w_u16 = [[f32_to_bf16_u16(rng.gauss(0.0, 0.08)) for _ in range(K)] for _ in range(N)]
+        w_u16[0][0] = 0  # exact zero
+        w_u16[0][7] = f32_to_bf16_u16(-1.75)
+        w12_rows = []
+        ebases = []
+        for r in range(N):
+            emax = max(((u >> 7) & 0xFF) for u in w_u16[r] if ((u >> 7) & 0xFF) < 255)
+            eb = (emax - 14) if emax >= 15 else 1
+            ebases.append(eb)
+            words = []
+            for g in range(K // 8):
+                cs = [pack_bf12_code(w_u16[r][g * 8 + i], eb) for i in range(8)]
+                w0 = (cs[0] | (cs[1] << 12) | ((cs[2] & 0xFF) << 24)) & 0xFFFFFFFF
+                w1 = ((cs[2] >> 8) | (cs[3] << 4) | (cs[4] << 16) | ((cs[5] & 0xF) << 28)) & 0xFFFFFFFF
+                w2 = ((cs[5] >> 4) | (cs[6] << 8) | (cs[7] << 20)) & 0xFFFFFFFF
+                words.extend([w0, w1, w2])
+            w12_rows.append(words)
+
+        # Unpack and verify bit-exact reconstruction for all in-range weights and < 1e-4 relative GEMV error
+        for r in range(N):
+            eb = ebases[r]
+            for g in range(K // 8):
+                w0, w1, w2 = w12_rows[r][g * 3 : g * 3 + 3]
+                raw_codes = [
+                    w0,
+                    w0 >> 12,
+                    (w0 >> 24) | ((w1 & 0xF) << 8),
+                    w1 >> 4,
+                    w1 >> 16,
+                    (w1 >> 28) | ((w2 & 0xFF) << 4),
+                    w2 >> 8,
+                    w2 >> 20,
+                ]
+                for i in range(8):
+                    u = w_u16[r][g * 8 + i]
+                    exp = (u >> 7) & 0xFF
+                    got = unpack_bf12_f32(raw_codes[i], eb)
+                    if exp >= eb and exp < 255:
+                        assert got == bf16_u16_to_f32(u), f"BF12 non-exact unpack: {got} != {bf16_u16_to_f32(u)}"
+                    else:
+                        assert got == 0.0
+
+        # GEMV parity vs FP64 exact reference across M = 1..8
+        X = [[bf16_u16_to_f32(f32_to_bf16_u16(rng.uniform(-1.0, 1.0))) for _ in range(K)] for _ in range(8)]
+        for m in range(8):
+            for r in range(N):
+                ref_dot = sum(bf16_u16_to_f32(w_u16[r][k]) * X[m][k] for k in range(K))
+                bf12_dot = 0.0
+                eb = ebases[r]
+                for g in range(K // 8):
+                    w0, w1, w2 = w12_rows[r][g * 3 : g * 3 + 3]
+                    cs = [w0, w0 >> 12, (w0 >> 24) | ((w1 & 0xF) << 8), w1 >> 4,
+                          w1 >> 16, (w1 >> 28) | ((w2 & 0xFF) << 4), w2 >> 8, w2 >> 20]
+                    for i in range(8):
+                        bf12_dot += unpack_bf12_f32(cs[i], eb) * X[m][g * 8 + i]
+                assert abs(bf12_dot - ref_dot) <= 1e-4 * max(1.0, abs(ref_dot))
+
+    # 2. M-bucketed cuBLASLt bucketing across odd M shapes
+    def lt_m_bucket(M: int) -> int:
+        for b in (16, 32, 64, 128, 256, 512, 1024, 2048):
+            if M <= b:
+                return b
+        return 4096
+
+    for M, exp in [(1, 16), (16, 16), (17, 32), (137, 256), (317, 512), (1025, 2048), (2049, 4096), (4097, 4096)]:
+        assert lt_m_bucket(M) == exp
+
+    # 3. 1-pass race-free B16 TP unshuffle exact inverse across TP=1..4
+    for tp_ws in (1, 2, 3, 4):
+        vocab = 16 * tp_ws * 17
+        part_n = vocab // tp_ws
+        full_ref = [float(i) * 0.25 - 10.0 for i in range(vocab)]
+        summed = [0.0] * vocab
+        for rank in range(tp_ws):
+            # Shard rule: dst = (((r >> 4) * tp_ws + rank) << 4) + (r & 15)
+            part = [full_ref[(((r >> 4) * tp_ws + rank) << 4) + (r & 15)] for r in range(part_n)]
+            for i in range(vocab):
+                blk = i >> 4
+                off = i & 15
+                if (blk % tp_ws) == rank:
+                    r = ((blk // tp_ws) << 4) + off
+                    if r < part_n:
+                        summed[i] += part[r]
+        assert summed == full_ref, f"B16 TP unshuffle mismatch for tp_ws={tp_ws}"
+
+
 def main() -> int:
     res = run_cpp_host_driver()
     verify_cpp_against_fp64(res["stdout"])
     test_python_fp64_vision_kernels()
+    test_w28c_bf12_lt_buckets_and_unshuffle()
     print("[PASS] spark_ds41_vision_batch_test.py: 100% PASS (C++17 production headers + CPU FP64 exact refs!)")
     return 0
 

@@ -1,0 +1,35 @@
+name: Claim a Roadmap Job
+description: Claim an open job from docs/ROADMAP.md before starting implementation so work isn't duplicated
+title: "[Job ID]: <Short summary>"
+labels: ["roadmap-job"]
+body:
+  - type: input
+    id: job_id
+    attributes:
+      label: Roadmap Job ID
+      placeholder: "V4, V5, T1, M3, X1..."
+    validations:
+      required: true
+  - type: dropdown
+    id: target_area
+    attributes:
+      label: Primary Area / Backend
+      options:
+        - Vulkan (AMD / Intel / Older NVIDIA / Android)
+        - Apple Silicon Metal (M1-M5)
+        - NVIDIA DGX Spark (GB10)
+        - NVIDIA Blackwell (RTX 50 / PRO 6000 / GB300 / B300)
+        - Serving, API & Tokenizer (pkg/serve)
+        - Formats & Quantization (pkg/formats)
+        - Runtime, SpecDec & Cache (pkg/runtime)
+        - Benchmarks, Tests & CI
+        - Packaging, Installers & Docs
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: Short Plan & Verification Hardware
+      description: Outline the approach and what machine/tests you will verify on.
+    validations:
+      required: true

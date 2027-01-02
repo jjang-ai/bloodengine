@@ -9,6 +9,59 @@ from struct import pack
 import subprocess
 
 
+def rmsnorm_block(names, kernels):
+    """Cut out RMSNorm kernels and run all 256 lanes of a block, each to its next barrier, on one CPU thread."""
+    def cut(mark):
+        start = kernels.index(mark)
+        return kernels[start:kernels.index("\n}", start) + 2] + "\n"
+
+    out = r"""
+#include <functional>
+#include <ucontext.h>
+static ucontext_t lanes_main, lanes[256];
+static char lane_stacks[256][16384];
+static std::function<void()> lane_work;
+static int lanes_done;
+static void lane_entry() { lane_work(); ++lanes_done; }
+static void lane_sync() { swapcontext(&lanes[threadIdx.x], &lanes_main); }
+static float lane_sum(float v) {
+    static float all[256];
+    const unsigned warp = threadIdx.x / 32 * 32;
+    all[threadIdx.x] = v;
+    lane_sync();
+    v = 0;
+    for (unsigned i = 0; i < 32; ++i) v += all[warp + i];
+    return v;
+}
+static void run_block(std::function<void()> f) {
+    lane_work = f;
+    for (unsigned i = 0; i < 256; ++i) {
+        getcontext(&lanes[i]);
+        lanes[i].uc_stack.ss_sp = lane_stacks[i];
+        lanes[i].uc_stack.ss_size = sizeof lane_stacks[i];
+        lanes[i].uc_link = &lanes_main;
+        makecontext(&lanes[i], lane_entry, 0);
+    }
+    lanes_done = 0;
+    do {
+        for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x) swapcontext(&lanes_main, &lanes[threadIdx.x]);
+        assert(lanes_done == 0 || lanes_done == 256);
+    } while (!lanes_done);
+    threadIdx.x = 0;
+}
+"""
+    # The CPU adds floats in the order written, as __fadd_rn does.
+    body = "static float " + cut("eng_sum8_exact(const float")
+    for name in names:
+        body += "static void lane_" + cut(name + "(")
+    for old, new in (("__fadd_rn(", "std::plus<float>()("), ("__shared__", "static"), ("__syncthreads()", "lane_sync()"),
+                     ("warp_reduce_sum(", "lane_sum("), ("__ldg(", "*("), ("eng_prefetch_l2(", "(void)(")):
+        body = body.replace(old, new)
+    for name in names:
+        body += ("template <class... A> static void " + name + "(A... a) { run_block([=] { lane_" + name + "(a...); }); }\n")
+    return out + body
+
+
 def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=None):
     cuda = Path(__file__).resolve().parents[1]
     spark = cuda / "spark"
@@ -139,6 +192,7 @@ struct Hy41Runtime {
     template <class... A> bool dfly_propose(A&&...) { return false; }
 };
 struct Ling33Runtime {
+    bool loaded = false;
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
@@ -155,9 +209,20 @@ struct Ling33Runtime {
     template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 struct Ds41Runtime {
+    bool loaded = false;
+    void* d_ctrl_i8_slab = nullptr;
+    void* d_dense_w4 = nullptr;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return 1u; }
+    bool has_native_vision() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    template <class... A> bool run_lm_head_argmax(A&&...) { return false; }
+    template <class... A> bool encode_vision_forward_compat(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dspark_step(A&&...) { return false; }

@@ -1,5 +1,5 @@
-/* CPU-only bounds and exact Q8_0 repacking regression. MIT License. */
-#include "gguf_q8_model.h"
+/* CPU-only bounds and exact GGUF repacking regression. MIT License. */
+#include "gguf_dense_model.h"
 #include <iostream>
 
 using namespace bloodengine::vulkan;
@@ -18,7 +18,7 @@ static void kv_int(Bytes& out, const std::string& k, uint32_t v) {
 static void kv_real(Bytes& out, const std::string& k, float v) {
     str(out, k); put(out, 6, 4); uint32_t raw; std::memcpy(&raw, &v, 4); put(out, raw, 4);
 }
-static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false) {
+static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t width = 32, bool overlap = false, uint32_t ty = 8) {
     Bytes out;
     put(out, 0x46554747u, 4); put(out, 3, 4); put(out, overlap ? 2 : 1, 8); put(out, 12, 8);
     str(out, "general.architecture"); put(out, 8, 4); str(out, "qwen3");
@@ -30,14 +30,18 @@ static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t w
     // Skip a real-shaped tokenizer string array without allocating its values.
     str(out, "tokenizer.ggml.tokens"); put(out, 9, 4); put(out, 8, 4); put(out, 2, 8); str(out, "a"); str(out, "b");
     str(out, "token_embd.weight"); put(out, 2, 4); put(out, width, 8); put(out, 1, 8);
-    put(out, 8, 4); put(out, 0, 8);
+    put(out, ty, 4); put(out, 0, 8);
     if (overlap) {
         str(out, "output.weight"); put(out, 2, 4); put(out, width, 8); put(out, 1, 8);
-        put(out, 8, 4); put(out, 0, 8);
+        put(out, ty, 4); put(out, 0, 8);
     }
     while (out.size() % 32) out.push_back(0);
-    put(out, 0x3800, 2);
-    for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
+    if (ty == 8) {
+        put(out, 0x3800, 2);
+        for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
+    } else {
+        out.resize(out.size() + (ty == 12 ? 144 : 210), 0);
+    }
     return out;
 }
 
@@ -57,7 +61,7 @@ int main(int argc, char** argv) {
     const Bytes good = fixture();
     write(good);
     {
-        GgufQ8Model file(path);
+        GgufDenseModel file(path);
         const Tensor* t = file.find("model.embed_tokens.weight");
         require(t && t->shape == std::vector<uint64_t>{1,32} && t->bytes == 34 && t->dtype == "Q8_0", "tensor shape/type");
         require(file.config().get("vocab_size")->as_u64("vocab") == 1 && file.config().get("head_dim")->as_u64("head") == 32, "metadata mapping");
@@ -68,7 +72,7 @@ int main(int argc, char** argv) {
     }
     auto rejects = [&](const Bytes& data) {
         write(data);
-        try { GgufQ8Model file(path); return false; }
+        try { GgufDenseModel file(path); return false; }
         catch (const std::invalid_argument&) { return true; }
     };
     require(rejects(fixture(3)), "bad alignment accepted");
@@ -95,5 +99,34 @@ int main(int argc, char** argv) {
     try { repack_q8_row(blocks.data(),256,codes,scales,biases); }
     catch (const std::invalid_argument&) { bad_scale = true; }
     require(bad_scale, "nonfinite scale accepted");
-    std::cout << passed << " Q8_0 parser and repacking checks passed\n";
+    for (const uint32_t ty : {12u,14u}) {
+        const Bytes k = fixture(32, 15, 256, false, ty);
+        write(k);
+        {
+            GgufDenseModel file(path);
+            const Tensor* t = file.find("model.embed_tokens.weight");
+            require(t && t->bytes == (ty == 12 ? 144u : 210u) &&
+                    t->dtype == (ty == 12 ? "Q4_K" : "Q6_K"), "K tensor type and block length");
+        }
+        require(rejects(fixture(32, 15, 255, false, ty)), "partial superblock accepted");
+        require(rejects(fixture(32, 7, 256, false, ty)), "K tensor accepted in Q8-only file");
+        require(rejects(fixture(32, 15, 256, true, ty)), "overlapping K tensors accepted");
+        Bytes truncated = k; truncated.pop_back();
+        require(rejects(truncated), "truncated K block accepted");
+    }
+    uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
+    float ks[16], kb[16];
+    q4[1] = 0x7c; q6[209] = 0x7c;
+    bool bad4 = false, bad6 = false;
+    try { repack_q4k_row(q4,256,packed4,ks,kb); } catch (const std::invalid_argument&) { bad4 = true; }
+    try { repack_q6k_row(q6,256,packed6,ks,kb); } catch (const std::invalid_argument&) { bad6 = true; }
+    require(bad4 && bad6, "nonfinite K coefficient accepted");
+    q4[1] = 0x38; q4[3] = 0x34;
+    q4[4] = 1; q4[8] = 2; q4[16] = 0x1f;
+    repack_q4k_row(q4,256,packed4,ks,kb);
+    require(ks[0] == 0.5f && kb[0] == -0.5f && (packed4[0]&15) == 15 && (packed4[16]&15) == 1, "Q4 nibble or minimum layout");
+    q6[209] = 0x38; q6[192] = 0x80; q6[0] = 0x0f; q6[128] = 3;
+    repack_q6k_row(q6,256,packed6,ks,kb);
+    require(ks[0] == -64 && kb[0] == 2048 && (packed6[0]&63) == 63, "Q6 signed scale or high bits");
+    std::cout << passed << " GGUF parser and repacking checks passed\n";
 }

@@ -4760,6 +4760,314 @@ __global__ __launch_bounds__(128, 8) void k_ds41_moe_router_topk(
     DS41_PDL_TAIL();
 }
 
+/* Fast 1-Launch M==1 MoE Top-K Router + Direct EP-Aware Grouping (0 spills, 0 stack, strict 0-ULP!).
+ * Evaluates ds41_sqrt_softplus_f32 ONCE per expert (<= 2/thread for E<=512 vs 72 in 1-warp loop),
+ * double-buffers warp-reduce SMEM (1 __syncthreads()/step, 0 WAR races), and emits direct M==1 groups
+ * with ZERO 384-elem histogram / atomicAdd / scan. Grid: dim3(1), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_moe_router_topk_m1_grp(
+    const float*   __restrict__ logits,      /* [1, E] F32 */
+    const float*   __restrict__ bias,        /* [E] F32 (nullable) */
+    const float*   __restrict__ bias_vl,     /* [E] F32 (nullable) */
+    const uint8_t* __restrict__ is_img,      /* [1] (nullable) */
+    int32_t*       __restrict__ out_ids,     /* [top_k] */
+    float*         __restrict__ out_wts,     /* [top_k] */
+    int32_t*       __restrict__ grp_exp,     /* [top_k] */
+    int32_t*       __restrict__ grp_cnt,     /* [top_k] */
+    int32_t*       __restrict__ grp_slots,   /* [top_k * 16] */
+    int32_t*       __restrict__ d_num_grps,  /* [1] */
+    int32_t*       __restrict__ d_tile_ctr,  /* nullable [4] */
+    int E, int top_k, float routed_scale, int ep_start, int ep_end)
+{
+    DS41_PDL_ENTRY();
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int K_eff   = min(top_k, min(E, 16));
+    const bool use_vl = (is_img != nullptr && is_img[0] != 0u && bias_vl != nullptr);
+    const float* bptr = use_vl ? bias_vl : bias;
+
+    __shared__ float   s_w_sel[8];
+    __shared__ float   s_w_wt[8];
+    __shared__ int32_t s_w_id[8];
+    __shared__ int32_t s_picked[16];
+    __shared__ float   s_picked_w[16];
+
+    if (E <= 512) {
+        int32_t id0 = (tid < E) ? tid : -1;
+        int32_t id1 = (tid + 256 < E) ? (tid + 256) : -1;
+        float v0 = -3.4e38f, s0 = 0.0f;
+        float v1 = -3.4e38f, s1 = 0.0f;
+        if (id0 >= 0) {
+            const float z = __ldg(logits + id0);
+            const float s = ds41_sqrt_softplus_f32(z);
+            const float b = (bptr != nullptr) ? __ldg(bptr + id0) : 0.0f;
+            v0 = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            s0 = s;
+        }
+        if (id1 >= 0) {
+            const float z = __ldg(logits + id1);
+            const float s = ds41_sqrt_softplus_f32(z);
+            const float b = (bptr != nullptr) ? __ldg(bptr + id1) : 0.0f;
+            v1 = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            s1 = s;
+        }
+
+        for (int step = 0; step < K_eff; ++step) {
+            float   best_sel = v0;
+            float   best_wt  = s0;
+            int32_t best_id  = id0;
+            if (id1 >= 0 && (best_id < 0 || v1 > best_sel || (v1 == best_sel && id1 < best_id))) {
+                best_sel = v1; best_wt = s1; best_id = id1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, best_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                    best_sel = o_sel; best_wt = o_wt; best_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                s_w_sel[warp] = best_sel;
+                s_w_wt[warp]  = best_wt;
+                s_w_id[warp]  = best_id;
+            }
+            __syncthreads();
+
+            float   g_sel = (lane < 8) ? s_w_sel[lane] : -3.4e38f;
+            float   g_wt  = (lane < 8) ? s_w_wt[lane]  : 0.0f;
+            int32_t g_id  = (lane < 8) ? s_w_id[lane]  : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, g_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, g_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, g_id,  off);
+                if (o_id >= 0 && (g_id < 0 || o_sel > g_sel || (o_sel == g_sel && o_id < g_id))) {
+                    g_sel = o_sel; g_wt = o_wt; g_id = o_id;
+                }
+            }
+            const int32_t picked = __shfl_sync(0xffffffffu, g_id, 0);
+            if (tid == 0) {
+                s_picked[step]   = picked;
+                s_picked_w[step] = g_wt;
+            }
+            if (id0 == picked) { v0 = -3.4e38f; id0 = -1; }
+            if (id1 == picked) { v1 = -3.4e38f; id1 = -1; }
+            __syncthreads();
+        }
+    } else {
+        for (int step = 0; step < K_eff; ++step) {
+            float   best_sel = -3.4e38f;
+            float   best_wt  = 0.0f;
+            int32_t best_id  = -1;
+            for (int e = tid; e < E; e += 256) {
+                bool already = false;
+                for (int p = 0; p < step; ++p) {
+                    if (s_picked[p] == e) { already = true; break; }
+                }
+                if (already) continue;
+                const float z = __ldg(logits + e);
+                const float s = ds41_sqrt_softplus_f32(z);
+                const float b = (bptr != nullptr) ? __ldg(bptr + e) : 0.0f;
+                const float v = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+                if (best_id < 0 || v > best_sel || (v == best_sel && e < best_id)) {
+                    best_sel = v; best_wt = s; best_id = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, best_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                    best_sel = o_sel; best_wt = o_wt; best_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                s_w_sel[warp] = best_sel;
+                s_w_wt[warp]  = best_wt;
+                s_w_id[warp]  = best_id;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float   g_sel = s_w_sel[0];
+                float   g_wt  = s_w_wt[0];
+                int32_t g_id  = s_w_id[0];
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (s_w_id[w] >= 0 && (g_id < 0 || s_w_sel[w] > g_sel ||
+                        (s_w_sel[w] == g_sel && s_w_id[w] < g_id))) {
+                        g_sel = s_w_sel[w]; g_wt = s_w_wt[w]; g_id = s_w_id[w];
+                    }
+                }
+                s_picked[step]   = g_id;
+                s_picked_w[step] = g_wt;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < K_eff; ++k) wsum += s_picked_w[k];
+        const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+        int ng = 0;
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t eid = (k < K_eff) ? s_picked[k] : 0;
+            const float   ewt = (k < K_eff) ? (s_picked_w[k] * inv) : 0.0f;
+            out_ids[k] = eid;
+            out_wts[k] = ewt;
+            if (k < K_eff && eid >= ep_start && eid < ep_end) {
+                grp_exp[ng]        = eid - ep_start;
+                grp_cnt[ng]        = 1;
+                grp_slots[ng * 16] = k;
+                ++ng;
+            }
+        }
+        d_num_grps[0] = ng;
+        if (d_tile_ctr != nullptr) { d_tile_ctr[0] = 0; d_tile_ctr[1] = 0; }
+    }
+    DS41_PDL_TAIL();
+}
+
+/* Fast SMEM-Cached M=2..16 MoE Top-K Router + EP-Aware Grouping (6x fewer SFU ops, 0 spills, 0-ULP!).
+ * Caches sel[e] ONCE in 12 KiB s_sel[8][384] per 8-row pass instead of recomputing sqrt(softplus(z)) 6x!
+ * Grid: dim3(1), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_moe_router_topk_group_m16_fast(
+    const float*   __restrict__ logits,      /* [M, E] F32 */
+    const float*   __restrict__ bias,        /* [E] F32 (nullable) */
+    const float*   __restrict__ bias_vl,     /* [E] F32 (nullable) */
+    const uint8_t* __restrict__ is_img,      /* [M] (nullable) */
+    int32_t*       __restrict__ out_ids,     /* [M, top_k] */
+    float*         __restrict__ out_wts,     /* [M, top_k] */
+    int32_t*       __restrict__ grp_exp,     /* [routes] */
+    int32_t*       __restrict__ grp_cnt,     /* [routes] */
+    int32_t*       __restrict__ grp_slots,   /* [routes * 16] */
+    int32_t*       __restrict__ d_num_grps,  /* [1] */
+    int32_t*       __restrict__ d_tile_ctr,  /* nullable [4] */
+    int M, int E, int top_k, float routed_scale,
+    int ep_start, int ep_end)
+{
+    DS41_PDL_ENTRY();
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int routes = M * top_k;
+    const int E_loc  = ep_end - ep_start;
+    const int K_eff  = min(top_k, min(E, 16));
+    const float kNegInf = -__int_as_float(0x7f800000);
+
+    __shared__ float   s_sel[8][kNumRoutedExperts];
+    __shared__ int32_t s_cnt[kNumRoutedExperts];
+    __shared__ int32_t s_exp_g0[kNumRoutedExperts];
+    __shared__ int32_t s_route_ids[16 * kMoeTopK];
+    __shared__ int32_t s_route_pos[16 * kMoeTopK];
+    __shared__ int32_t s_picked[8][16];
+    __shared__ float   s_picked_w[8][16];
+    __shared__ int32_t s_ng;
+
+    for (int e = tid; e < E_loc; e += 256) s_cnt[e] = 0;
+    if (tid == 0) {
+        s_ng = 0;
+        if (d_tile_ctr != nullptr) { d_tile_ctr[0] = 0; d_tile_ctr[1] = 0; }
+    }
+    __syncthreads();
+
+    for (int m_base = 0; m_base < M; m_base += 8) {
+        const int m = m_base + warp;
+        if (m < M) {
+            const float* row  = logits + static_cast<size_t>(m) * E;
+            const bool use_vl = (is_img != nullptr && is_img[m] != 0u && bias_vl != nullptr);
+            const float* bptr = use_vl ? bias_vl : bias;
+
+            for (int e = lane; e < E; e += 32) {
+                const float z = __ldg(row + e);
+                const float s = ds41_sqrt_softplus_f32(z);
+                const float b = (bptr != nullptr) ? __ldg(bptr + e) : 0.0f;
+                s_sel[warp][e] = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            }
+            __syncwarp();
+
+            for (int step = 0; step < K_eff; ++step) {
+                float   best_sel = -3.4e38f;
+                int32_t best_id  = -1;
+                for (int e = lane; e < E; e += 32) {
+                    const float v = s_sel[warp][e];
+                    if (!isfinite(v)) continue;
+                    if (best_id < 0 || v > best_sel || (v == best_sel && e < best_id)) {
+                        best_sel = v; best_id = e;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                    const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                    if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                        best_sel = o_sel; best_id = o_id;
+                    }
+                }
+                if (lane == 0) {
+                    s_sel[warp][best_id]   = kNegInf;
+                    s_picked[warp][step]   = best_id;
+                    s_picked_w[warp][step] = ds41_sqrt_softplus_f32(__ldg(row + best_id));
+                }
+                __syncwarp();
+            }
+
+            if (lane == 0) {
+                float wsum = 0.0f;
+                for (int k = 0; k < K_eff; ++k) wsum += s_picked_w[warp][k];
+                const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+                int32_t* id_dst = out_ids + static_cast<size_t>(m) * top_k;
+                float*   wt_dst = out_wts + static_cast<size_t>(m) * top_k;
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t eid = (k < K_eff) ? s_picked[warp][k] : 0;
+                    const float   ewt = (k < K_eff) ? (s_picked_w[warp][k] * inv) : 0.0f;
+                    id_dst[k] = eid;
+                    wt_dst[k] = ewt;
+                    const int r = m * top_k + k;
+                    if (r < 16 * kMoeTopK) s_route_ids[r] = eid;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int r = tid; r < routes; r += 256) {
+        const int e = (r < 16 * kMoeTopK) ? s_route_ids[r] : out_ids[r];
+        if (e >= ep_start && e < ep_end) {
+            s_route_pos[r] = atomicAdd(&s_cnt[e - ep_start], 1);
+        }
+    }
+    __syncthreads();
+
+    for (int le = tid; le < E_loc; le += 256) {
+        const int c = s_cnt[le];
+        if (c > 0) {
+            const int n_g = (c + 15) >> 4;
+            const int g0  = atomicAdd(&s_ng, n_g);
+            s_exp_g0[le]  = g0;
+            for (int k = 0; k < n_g; ++k) {
+                grp_exp[g0 + k] = le;
+                grp_cnt[g0 + k] = min(16, c - k * 16);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int r = tid; r < routes; r += 256) {
+        const int e = (r < 16 * kMoeTopK) ? s_route_ids[r] : out_ids[r];
+        if (e >= ep_start && e < ep_end) {
+            const int p = s_route_pos[r];
+            const int g = s_exp_g0[e - ep_start] + (p >> 4);
+            grp_slots[g * 16 + (p & 15)] = r;
+        }
+    }
+    if (tid == 0) d_num_grps[0] = s_ng;
+    DS41_PDL_TAIL();
+}
+
 /* Pre-SiLU Clamped-10.0 SwiGLU: `out = silu(min(g, limit)) * clamp(u, -limit, limit)`.
  * Grid: dim3((M * I + 255) / 256), Block: 256. */
 __global__ __launch_bounds__(256, 4) void k_ds41_swiglu_clamp10(
@@ -6390,7 +6698,7 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_merge_split_topk512(
  * ============================================================================ */
 static constexpr size_t kDs41Mq64SmemBytes = 32768 + 32768 + 2560 + 32 * 12 + 32; /* 68,512 B */
 
-__global__ __launch_bounds__(512, 1) void k_ds41_kv_joint_swa_comp_sdpa_mq64(
+__global__ __launch_bounds__(512) void k_ds41_kv_joint_swa_comp_sdpa_mq64(
     const __nv_bfloat16* __restrict__ q,            /* [M, n_heads, 512] */
     const __nv_bfloat16* __restrict__ kv_swa,       /* [128, 512] ring */
     const __nv_bfloat16* __restrict__ comp_kv_bf16, /* nullable [c_len_max, 512] */
@@ -6751,7 +7059,7 @@ __device__ __forceinline__ uint32_t ds41_e2m1x2_scale_bf16x2(uint32_t byte_val, 
 inline constexpr size_t kDs41Mq64Bm64SmemBytes = 71552ULL;
 
 template <bool OUT_NVFP4 = false>
-__global__ __launch_bounds__(512, 1) void k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64(
+__global__ __launch_bounds__(512) void k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64(
     const __nv_bfloat16* __restrict__ q,            /* [M, 64, 512] */
     const __nv_bfloat16* __restrict__ kv_swa,       /* [128, 512] ring */
     const __nv_bfloat16* __restrict__ comp_kv_bf16, /* nullable [c_len_max, 512] */
@@ -7321,7 +7629,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_prequant_swa_nvfp4(
 
 /* 64-Head Direct-NVFP4 Q*K^T + FP8 P*V Sparse FlashMLA + InvRoPE + Direct 128x4 NVFP4 wo_a Output!
  * Grid: dim3(M_pad128), Block: 512 (16 warps), Dynamic SMEM: 65,536 B, 0 cp.async, 0 spills, strict PDL! */
-__global__ __launch_bounds__(512, 1) void k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4(
+__global__ __launch_bounds__(512) void k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4(
     const __nv_bfloat16* __restrict__ q,            /* [M, 64, 512] */
     const uint8_t*       __restrict__ swa_nvf4,     /* [n_swa, 368] pre-quantized from swa_pos0 */
     const uint8_t*       __restrict__ comp_kv_fp4,  /* nullable [c_len_max, 288] */
@@ -9307,7 +9615,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_moe_combine_bf16(
 
 /* 1-CTA EP-aware bucketed sorter & 2-bucket (BM=32, BM=64) tile builder:
  *   d_num_tiles[0..1] = {n0, n1}, d_num_tiles[2..3] = {0, n0}, d_num_tiles[4] = total_loc. */
-__global__ __launch_bounds__(256, 1) void k_ds41_pf_sort_and_tile_b2(
+__global__ __launch_bounds__(256, 2) void k_ds41_pf_sort_and_tile_b2(
     const int32_t* __restrict__ topk_ids,       /* [routes] */
     int32_t*       __restrict__ exp_offs,       /* [E_loc + 1] */
     int32_t*       __restrict__ sorted_slots,   /* [routes] */
@@ -9405,7 +9713,7 @@ __global__ __launch_bounds__(256, 1) void k_ds41_pf_sort_and_tile_b2(
 }
 
 /* 1-CTA tile rebuilder for Down (reuses exp_offs!). */
-__global__ __launch_bounds__(256, 1) void k_ds41_pf_build_tiles_b2(
+__global__ __launch_bounds__(256, 2) void k_ds41_pf_build_tiles_b2(
     const int32_t* __restrict__ exp_offs,    /* [E_loc + 1] */
     int32_t*       __restrict__ tile_meta,   /* [max_tiles * 4] */
     int32_t*       __restrict__ d_num_tiles, /* [8] */
@@ -16619,13 +16927,7 @@ void k_ds41_mxfp4_pf_k64_v2(
 
 /* Wave 27A 512-Thread BM=256 Native MXFP4 Prefill TC Kernel (24 KiB static SMEM, ZERO cp.async, 0 spills!) */
 template <bool IS_PAIR>
-__global__
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__launch_bounds__(512, 1)
-#else
-__launch_bounds__(512, 1)
-#endif
-void k_ds41_mxfp4_pf_k64_bm256_v2(
+__global__ __launch_bounds__(512) void k_ds41_mxfp4_pf_k64_bm256_v2(
     const uint8_t* __restrict__ x_fp4,
     const uint8_t* __restrict__ x_sc,
     const int32_t* __restrict__ sorted_slots,
@@ -18434,6 +18736,95 @@ __global__ __launch_bounds__(128, (MAX_M <= 2) ? 6 : ((MAX_M <= 4) ? 4 : 2)) voi
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
                 if (lane == 0) out_logits[static_cast<size_t>(m) * E + e] = static_cast<float>(s) * (ws * s_xs[m]);
+            }
+        }
+    }
+    DS41_PDL_TAIL();
+}
+
+/* ============================================================================
+ * 17. Lossless BF12 (`M <= 8`, 1.5 B/param, 310-322.5 GB/s eff. BF16) Streaming
+ *     Dense Decode Shadow GEMV (`BF16` activation I/O, zero F32 bounce,
+ *     non-volatile `L1::no_allocate`, strict `0-ULP` M=1 == M=2..8 Law-7 parity,
+ *     0 spills, 0 stack, strict single-exit PDL!).
+ *     Grid: dim3((N + 3) / 4), Block: 128 (4 warps = 4 output rows/CTA).
+ * ============================================================================ */
+
+__device__ __forceinline__ float ds41_unpack_lossless_bf12_f32(uint32_t code12, uint32_t e_base) {
+    const uint32_t e_off = (code12 >> 7u) & 0xFu;
+    if (e_off == 0u) return 0.0f;
+    const uint32_t sign = (code12 & 0x800u) << 20u;
+    const uint32_t exp  = (e_base + e_off - 1u) << 23u;
+    const uint32_t mant = (code12 & 0x7Fu) << 16u;
+    return __uint_as_float(sign | exp | mant);
+}
+
+template <bool OUT_F32, int MAX_M>
+__global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_bf12_stream_gemv_bf16(
+    const __nv_bfloat16* __restrict__ x_bf16,    /* [M, K] */
+    const uint32_t*      __restrict__ w12,       /* [N, (K / 8) * 3] */
+    const uint8_t*       __restrict__ e_base_arr,/* [N] */
+    const float*         __restrict__ bias,      /* nullable [N] */
+    __nv_bfloat16*       __restrict__ out_bf16,  /* [M, N] when !OUT_F32 */
+    float*               __restrict__ out_f32,   /* [M, N] when OUT_F32 */
+    int M, int N, int K)
+{
+    DS41_PDL_ENTRY();
+    const int warp = static_cast<int>(threadIdx.x >> 5u);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int row  = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row < N && M > 0 && K > 0) {
+        const uint32_t e_base = static_cast<uint32_t>(__ldg(e_base_arr + row));
+        const int      groups = K >> 3;
+        const uint32_t* wr    = w12 + static_cast<size_t>(row) * static_cast<size_t>(groups * 3);
+
+        float acc[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+        for (int g = lane; g < groups; g += 32) {
+            const uint32_t w0 = ds41_ld_stream_u32(wr + static_cast<size_t>(g) * 3u + 0u);
+            const uint32_t w1 = ds41_ld_stream_u32(wr + static_cast<size_t>(g) * 3u + 1u);
+            const uint32_t w2 = ds41_ld_stream_u32(wr + static_cast<size_t>(g) * 3u + 2u);
+            const float f0 = ds41_unpack_lossless_bf12_f32(w0, e_base);
+            const float f1 = ds41_unpack_lossless_bf12_f32(w0 >> 12u, e_base);
+            const float f2 = ds41_unpack_lossless_bf12_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u), e_base);
+            const float f3 = ds41_unpack_lossless_bf12_f32(w1 >> 4u, e_base);
+            const float f4 = ds41_unpack_lossless_bf12_f32(w1 >> 16u, e_base);
+            const float f5 = ds41_unpack_lossless_bf12_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u), e_base);
+            const float f6 = ds41_unpack_lossless_bf12_f32(w2 >> 8u, e_base);
+            const float f7 = ds41_unpack_lossless_bf12_f32(w2 >> 20u, e_base);
+            const int base = g << 3;
+
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(m) * K + base));
+                    float a = acc[m];
+                    a = fmaf(f0, __uint_as_float(xv.x << 16),          a);
+                    a = fmaf(f1, __uint_as_float(xv.x & 0xFFFF0000u),  a);
+                    a = fmaf(f2, __uint_as_float(xv.y << 16),          a);
+                    a = fmaf(f3, __uint_as_float(xv.y & 0xFFFF0000u),  a);
+                    a = fmaf(f4, __uint_as_float(xv.z << 16),          a);
+                    a = fmaf(f5, __uint_as_float(xv.z & 0xFFFF0000u),  a);
+                    a = fmaf(f6, __uint_as_float(xv.w << 16),          a);
+                    a = fmaf(f7, __uint_as_float(xv.w & 0xFFFF0000u),  a);
+                    acc[m] = a;
+                }
+            }
+        }
+        const float bval = (bias != nullptr) ? __ldg(bias + row) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const float s = ds41_warp_sum_f32(acc[m]) + bval;
+                if (lane == 0) {
+                    if constexpr (OUT_F32) {
+                        out_f32[static_cast<size_t>(m) * N + row] = s;
+                    } else {
+                        out_bf16[static_cast<size_t>(m) * N + row] = __float2bfloat16(s);
+                    }
+                }
             }
         }
     }

@@ -661,8 +661,39 @@ static int32_t sample_logits_f32(
  * Dynamic Library Discovery & Dual-Mode (V2 / V1->V2 Adapter) Binding
  * ============================================================================ */
 
-static int32_t bind_one_lib_locked(const char *path) {
-    if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
+/* Expand leading $ORIGIN or ~/ so dlopen works reliably across Linux loaders and ~/.bloodengine/lib. */
+static const char *be_stub_expand_path(const char *path, char *buf, size_t buf_cap) {
+    if (!path || !buf || buf_cap < 4u) return path;
+#if defined(__linux__)
+    if (strncmp(path, "$ORIGIN", 7u) == 0 && (path[7] == '/' || path[7] == '\0')) {
+        char exe_buf[PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (n > 0) {
+            exe_buf[n] = '\0';
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                if (slash == exe_buf) exe_buf[1] = '\0';
+                else *slash = '\0';
+                int w = snprintf(buf, buf_cap, "%s%s", exe_buf, path + 7);
+                if (w > 0 && (size_t)w < buf_cap) return buf;
+            }
+        }
+    }
+#endif
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && home[0] != '\0') {
+            int w = snprintf(buf, buf_cap, "%s%s", home, path + 1);
+            if (w > 0 && (size_t)w < buf_cap) return buf;
+        }
+    }
+    return path;
+}
+
+static int32_t bind_one_lib_locked(const char *raw_path) {
+    if (!raw_path || raw_path[0] == '\0') return BE_ERR_INVALID_ARG;
+    char expanded_buf[PATH_MAX];
+    const char *path = be_stub_expand_path(raw_path, expanded_buf, sizeof(expanded_buf));
     void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (!h) return BE_ERR_UNAVAILABLE;
 
@@ -853,9 +884,13 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
                 }
                 static const char *kExeSuffixes[] = {
                     "libbloodengine_cuda_spark.so",
+                    "../lib/libbloodengine_cuda_spark.so",
+                    "../lib/bloodengine/libbloodengine_cuda_spark.so",
                     "../native/cuda/build/libbloodengine_cuda_spark.so",
                     "../build/libbloodengine_cuda_spark.so",
                     "libbloodengine_cuda_blackwell.so",
+                    "../lib/libbloodengine_cuda_blackwell.so",
+                    "../lib/bloodengine/libbloodengine_cuda_blackwell.so",
                     "../native/cuda/build/libbloodengine_cuda_blackwell.so",
                 };
                 for (size_t i = 0u; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
@@ -872,6 +907,33 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         }
     }
 #endif
+
+    /* 3b. User install root ($BLOODENGINE_HOME/lib and ~/.bloodengine/lib) */
+    {
+        const char *be_home = getenv("BLOODENGINE_HOME");
+        const char *home = getenv("HOME");
+        static const char *kUserLibs[] = {
+            "libbloodengine_cuda_spark.so",
+            "libbloodengine_cuda_blackwell.so",
+        };
+        for (size_t i = 0u; i < sizeof(kUserLibs) / sizeof(kUserLibs[0]); i++) {
+            char cand[PATH_MAX];
+            if (be_home && be_home[0] != '\0') {
+                int w = snprintf(cand, sizeof(cand), "%s/lib/%s", be_home, kUserLibs[i]);
+                if (w > 0 && (size_t)w < sizeof(cand) && try_bind_stub_lib_locked(cand) == BE_OK) {
+                    pthread_mutex_unlock(&g_stub_lock);
+                    return BE_OK;
+                }
+            }
+            if (home && home[0] != '\0') {
+                int w = snprintf(cand, sizeof(cand), "%s/.bloodengine/lib/%s", home, kUserLibs[i]);
+                if (w > 0 && (size_t)w < sizeof(cand) && try_bind_stub_lib_locked(cand) == BE_OK) {
+                    pthread_mutex_unlock(&g_stub_lock);
+                    return BE_OK;
+                }
+            }
+        }
+    }
 
     /* 4. Standard CWD & system fallback paths */
     static const char *kFallbackPaths[] = {

@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a crash, wrong output, build error, or API bug
+title: "bug: <short description>"
+labels: ["bug"]
+body:
+  - type: input
+    id: machine
+    attributes:
+      label: Hardware & OS
+      placeholder: "Apple M4 Max 64 GB, macOS 15.3"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit or Release Version
+      placeholder: "git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Exact Command
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Output vs Expected Output
+    validations:
+      required: true

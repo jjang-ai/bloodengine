@@ -1,0 +1,71 @@
+{
+  "_note": "Overrides for scripts/generate_contributors.py. Co-owners (jjang-ai, Blackwellboy) and bots are excluded automatically.",
+  "exclude_logins": [
+    "jjang-ai",
+    "blackwellboy",
+    "dependabot[bot]",
+    "github-actions[bot]",
+    "renovate[bot]"
+  ],
+  "aliases": {},
+  "contributors": {
+    "afterhours84": {
+      "display_name": "screenrot",
+      "summary": "Vulkan GGUF Q4_K_M & Q8_0 weight loading, Responses API stability, GGUF tokenizer metadata, and strict JSON Schema validation."
+    },
+    "stamsam": {
+      "display_name": "stamsam",
+      "summary": "Discrete Blackwell CUDA optimizations, toolkit discovery, AMD BC-250 & RTX A4500 Vulkan verification, pinned Qwen2 accuracy runner, and SSE benchmark timing fixes."
+    },
+    "mdobro": {
+      "display_name": "Michael Dobrowolski",
+      "summary": "First Android Vulkan verification (Galaxy S23 Ultra), native Windows NVIDIA build work, Apple M2 Pro & RTX 5070 Ti benchmarks, server smoke test, and Spark GGUF fixes."
+    },
+    "gavinbombay": {
+      "display_name": "Gavinbombay",
+      "summary": "Intel Arc 140T Linux Vulkan verification, Vulkan V5 shader optimization roadmap, and Mesa lavapipe CI planning."
+    },
+    "ywageeh": {
+      "display_name": "ywageeh",
+      "summary": "AMD RX 7900 XTX Windows Vulkan verification and Qwen4 GDN linear-attention Vulkan shaders with FP64 parity tests."
+    },
+    "kostastakis": {
+      "display_name": "Konstantinos Arvanitakis",
+      "summary": "Quadro RTX 4000 Windows Vulkan verification, llama.cpp baseline benchmarks, and empty safetensors tensor support (ComfyUI scaled_fp8)."
+    },
+    "chris-wozniczek": {
+      "display_name": "chris-wozniczek",
+      "summary": "Shared cross-machine benchmark runner (T6) and Apple Metal GGUF multimodal architecture preservation."
+    },
+    "gottz": {
+      "display_name": "Jan-Stefan Janetzky",
+      "extra_categories": ["security-audit", "serving-api"],
+      "summary": "Fail-closed HTTP protocol & security audit (#65) and C ABI v2 logprobs contract verification."
+    },
+    "exileai": {
+      "display_name": "ExileAI",
+      "extra_categories": ["dgx-spark", "benchmarks-qa"],
+      "summary": "First independent live DGX Spark (GB10) build, selftest, and serving verification report driving Spark build & CORS docs."
+    },
+    "qybyt": {
+      "display_name": "qybyt",
+      "summary": "AMD Radeon RX 9060 XT (16 GB) Windows 11 native Vulkan verification and llama.cpp baseline benchmarks."
+    },
+    "decentralizeddaddy": {
+      "display_name": "DecentralizedDaddy",
+      "summary": "RTX 5080 & RTX 5060 Ti multi-GPU Blackwell testing and Qwen4-35B EXL3 decode verification on 16 GB VRAM."
+    },
+    "visorcraft": {
+      "display_name": "visorcraft",
+      "summary": "RTX PRO 6000 Blackwell Server Edition (96 GB) & RTX 5080 Laptop live testing plus MongrelKV saved-prompt RFC & benchmarks."
+    },
+    "scottleimroth": {
+      "display_name": "scottleimroth",
+      "summary": "DGX Spark GB10 24-hour soak testing and third-party client application compatibility reports."
+    },
+    "trickriggin": {
+      "display_name": "Austin",
+      "summary": "DGX Spark exact-retry prompt & first-prediction reuse investigation and PR."
+    }
+  }
+}

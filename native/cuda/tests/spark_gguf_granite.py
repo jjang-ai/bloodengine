@@ -5,7 +5,7 @@ from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
 
-from host_loader import build_loader, dense, forward_source, gguf, load, shard
+from host_loader import build_loader, dense, forward_source, gguf, load, rmsnorm_block, shard
 
 kernels = (Path(__file__).resolve().parents[1] / "spark/spark_engine_kernels.cuh").read_text()
 ops = ("k_eng_embed_dense", "k_eng_add_rmsnorm_rows", "k_eng_add_f32",
@@ -21,7 +21,7 @@ def launch(match):
     return "(void)0;"
 
 
-# Visit the first channel of row zero. The fused RMS reduction runs serially.
+# Visit the first channel of row zero. The fused RMSNorm runs all lanes of its block.
 cpu = r"""
 static dim3 blockIdx(0,0), threadIdx(0,0), blockDim(1);
 static float scale;
@@ -33,7 +33,10 @@ static float sigmoid_f32(float x) { return 1.f / (1.f + expf(-x)); }
 #define warp_reduce_sum(x) (x)
 #define rsqrtf(x) (1.f / sqrtf(x))
 """
+cpu += rmsnorm_block(("k_eng_add_rmsnorm_rows",), kernels)
 for op in ops:
+    if op == "k_eng_add_rmsnorm_rows":
+        continue
     start = kernels.index("void " + op + "(")
     cpu += kernels[start:kernels.index("\n}", start) + 2] + "\n"
 

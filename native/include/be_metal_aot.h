@@ -371,6 +371,12 @@ static inline std::vector<std::string> be_metal_resolve_aot_dirs(const char *ove
         push_unique(exe_dir + "/../metallib");
         push_unique(exe_dir + "/../share/bloodengine/metallib");
     }
+    if (const char *be_home = std::getenv("BLOODENGINE_HOME"); be_home && be_home[0]) {
+        push_unique(std::string(be_home) + "/metallib");
+    }
+    if (const char *home = std::getenv("HOME"); home && home[0]) {
+        push_unique(std::string(home) + "/.bloodengine/metallib");
+    }
     return dirs;
 }
 

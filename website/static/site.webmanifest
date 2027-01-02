@@ -1,0 +1,29 @@
+{
+  "name": "BloodEngine — Native Hardware-First LLM & Omnimodal Inference",
+  "short_name": "BloodEngine",
+  "description": "Native zero-GC LLM and omnimodal inference engine written in Blood across Apple Silicon Metal 3/4 NAX, 1x-4x NVIDIA DGX Spark GB10 RoCEv2, and NVIDIA Blackwell GB300 / B300 / RTX PRO 6000.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#050508",
+  "theme_color": "#050508",
+  "icons": [
+    {
+      "src": "/assets/favicon-192.png?v=10",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icon-512.png?v=10",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icon-512-maskable.png?v=10",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -376,6 +376,24 @@ priv fn detect_native_kv_hint(root: std.json.Cursor, family: bloodengine.core.Ar
     .None
 }
 
+/// The object under `key`; `.None` when the key is missing or null, an error when it is anything else.
+priv fn nested_object(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { FormatError } {
+    let opt = root.get_field(key) catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    let .Some(cur) = opt else { return .None }
+    let kind = cur.kind() catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if kind == .Null {
+        return .None
+    }
+    if kind != .Object {
+        fail .InvalidJson { msg: "${key} must be a JSON object" }
+    }
+    .Some(cur)
+}
+
 /// Parse HuggingFace `config.json` bytes into `DetailedModelConfig`, covering all 33+ frontier
 /// model families (`cohere`/`cohere2`, `step3`/`step3_5`/`jamba`, `granite_moe_hybrid` vs `falcon_h1`
 /// vs `nemotron_h`, `gpt_oss`, `minicpmo`, `ergo`, `inkling2`, `raptor`, `glm5`, `mimo_v2_flash`,
@@ -402,24 +420,21 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
     let first_arch = parse_first_architecture(root)?
     let name_or_path = j_checked_str(root, "_name_or_path", first_arch)?
 
-    // VLMs & omnimodal checkpoints (Gemma3/4, Qwen2.5/3/4-VL, MiniCPM-o, Mistral3) nest LLM fields under `text_config`
-    let text_opt = root.get_field("text_config") catch {
-        e => { fail .InvalidJson { msg: e.format() } }
-    }
-    let cfg = match text_opt {
-        .Some(tc) => {
-            let tk = tc.kind() catch {
-                e => { fail .InvalidJson { msg: e.format() } }
-            }
-            if tk == .Object {
-                tc
-            } else if tk == .Null {
+    // VLMs & omnimodal checkpoints (Gemma3/4, Qwen2.5/3/4-VL, MiniCPM-o, Mistral3) nest LLM fields under `text_config`.
+    // Qwen3-TTS has no `text_config`: its transformer is the `talker_config`. In Qwen-Omni, `thinker_config` marks the
+    // talker as a second model next to the LLM, so the talker isn't taken there.
+    let cfg = match nested_object(root, "text_config")? {
+        .Some(tc) => tc,
+        .None => {
+            if nested_object(root, "thinker_config")?.is_some() {
                 root
             } else {
-                fail .InvalidJson { msg: "text_config must be a JSON object" }
+                match nested_object(root, "talker_config")? {
+                    .Some(tk) => tk,
+                    .None => root,
+                }
             }
         },
-        .None => root,
     }
 
     let sub_model_type = j_checked_str(cfg, "model_type", "")?
