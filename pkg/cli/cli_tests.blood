@@ -1082,7 +1082,8 @@ test "serve: a missing engine library gives the build command for this machine" 
     let mac = missing_engine_problem("", .Metal)
     assert mac.contains("libbloodengine_metal.dylib") && mac.contains("clang++") && !mac.contains("cuda")
     let spark = missing_engine_problem("", .Spark)
-    assert spark.contains("libbloodengine_cuda_spark.so") && spark.contains("-DBE_SPARK_ARCHS=121a")
+    let cuda_name = if std.os.target() is .Windows { "bloodengine_cuda_spark.dll" } else { "libbloodengine_cuda_spark.so" }
+    assert spark.contains(cuda_name) && spark.contains("-DBE_SPARK_ARCHS=121a")
     let desktop = missing_engine_problem("", .DesktopCard)
     assert desktop.contains("-DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a")
     assert missing_engine_problem("", .OtherCuda).contains("docs/CUDA-BLACKWELL.md")
