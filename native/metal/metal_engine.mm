@@ -10004,6 +10004,10 @@ struct BeV2ServiceBridge {
     bool has_logprobs_params = false;
     uint32_t top_logprobs_k = 0u;
     BeTopLogprob* out_top_logprobs = nullptr;
+    bool has_prefill_sampling = false;
+    float prefill_min_p = 0.0f;
+    bool eval_force_consume = false;
+    std::vector<float> draw_logits; /* scores of the last word when it is drawn on the CPU */
 
     /* Response outputs */
     int32_t out_first_token = -1;
@@ -10012,6 +10016,7 @@ struct BeV2ServiceBridge {
     uint32_t out_top_count = 0u;
     uint32_t out_restored_tokens = 0u;
     uint32_t out_vocab_len = 0u;
+    uint32_t out_eff_vocab_len = 0u;
     be_session_step_out_v2_t out_stats{};
     be_flight_ticket_v2_t out_ticket = 0ULL;
     be_step_plan_v2_t out_plan{};
@@ -14778,7 +14783,9 @@ static int be_metal_run_deepseek_v41(
                 }
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
-                if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
+                const bool force_consume = v2_bridge->eval_force_consume;
+                v2_bridge->eval_force_consume = false;
+                if ((force_consume || !(just_pf && tin == last_pf_tok)) && tin >= 0) {
                     was_loaded = false;
                     (void)ds41_forward(&tin, 1u, cur_pos, true, false, true);
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
@@ -14788,6 +14795,7 @@ static int be_metal_run_deepseek_v41(
                 uint32_t cn = std::min(V, v2_bridge->vocab_cap);
                 if (rc == BE_OK && cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
                 v2_bridge->out_vocab_len = (rc == BE_OK) ? V : 0u;
+                v2_bridge->out_eff_vocab_len = v2_bridge->out_vocab_len;
             } else if (op == BE_V2_OP_SAVE_PFX) {
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                     rc = BE_ERR_DISPATCH_FAILED;
@@ -17597,8 +17605,10 @@ static int be_metal_run_nemochonk(
                 }
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
+                const bool force_consume = v2_bridge->eval_force_consume;
+                v2_bridge->eval_force_consume = false;
                 if (tin >= 0) {
-                    if (!(just_pf && tin == last_pf_tok)) {
+                    if (force_consume || !(just_pf && tin == last_pf_tok)) {
                         was_loaded = false;
                         (void)nc_forward(&tin, 1u, cur_pos, true, true);
                         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
@@ -17616,6 +17626,7 @@ static int be_metal_run_nemochonk(
                 uint32_t cn = std::min(V, v2_bridge->vocab_cap);
                 if (rc == BE_OK && cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
                 v2_bridge->out_vocab_len = (rc == BE_OK) ? V : 0u;
+                v2_bridge->out_eff_vocab_len = v2_bridge->out_vocab_len;
             } else if (op == BE_V2_OP_SAVE_PFX) {
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                     rc = BE_ERR_DISPATCH_FAILED;
@@ -40598,7 +40609,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                               uint32_t single_slot = 0u,
                               float* out_embed = nullptr,
                               bool skip_lm_head = false,
-                              bool allow_fused_lm8r = false) -> int32_t {
+                              bool allow_fused_lm8r = false,
+                              const BeMetalCertifiedSampler* cert_sampler = nullptr,
+                              const BeMetalCertSampleConfig* cert_cfgs = nullptr,
+                              uint32_t cert_n_rows = 0u,
+                              int32_t* cert_out_toks = nullptr,
+                              bool cert_skip_argmax = false) -> int32_t {
             auto t_step0 = std::chrono::steady_clock::now();
             if (M == 0u || M > max_m) {
                 fprintf(stderr, "METAL_GUARD: invalid M=%u (max_m=%u)\n", M, max_m);
@@ -40732,6 +40748,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             bool pending_down_h16 = false;
             id<MTLBuffer> pending_post_ff = nil;
             bool used_lm_8r_argmax = false;
+            bool used_cert_inline = false;
             set_pc(PC_EMBED);
             if (emb.kind == 4) {
                 struct { uint32_t M, H, bits, gs, wpr; float scale; } ep = { M, H, emb.bits, emb.gs, emb.wpr, emb_scale };
@@ -41590,7 +41607,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             BE_ENC_THR(&hot_imp, MTLSizeMake(m_eval * V, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                             conc_barrier(enc);
                         }
-                        if (sample_temp > 1e-6f && df2.sampler_ready && (eff_V == V || m_eval == 1u)) {
+                        used_cert_inline = (cert_sampler != nullptr && cert_sampler->ready &&
+                                            cert_cfgs != nullptr && cert_n_rows > 0u &&
+                                            cert_n_rows <= m_eval &&
+                                            cert_n_rows <= BeMetalCertifiedSampler::kCertMaxBatchSlots);
+                        if (used_cert_inline && cert_skip_argmax) {
+                            /* Certified sampler runs inline on the SAME compute encoder & command buffer! */
+                        } else if (sample_temp > 1e-6f && df2.sampler_ready && (eff_V == V || m_eval == 1u)) {
                             /* Wave 12C: 2-Stage Top-128 Certified GPU Gumbel-Max / CRN Sampler (lossless T > 0!) */
                             uint32_t* dmp = (uint32_t*)[df2.b_samp_depth contents];
                             const bool is_tr = (tree_meta != nullptr && tree_meta->is_tree != 0u);
@@ -41650,6 +41673,15 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
             }
 
+            if (used_cert_inline) {
+                for (uint32_t cr = 0u; cr < cert_n_rows; ++cr) {
+                    if (cr > 0u) conc_barrier(enc);
+                    cert_sampler->encode_sample(
+                        enc, b_log, (NSUInteger)cr * V * 4u, nil, 0u,
+                        cert_cfgs[cr], (NSUInteger)cr * BeMetalCertifiedSampler::kCertResultStride,
+                        g_use_conc);
+                }
+            }
             [enc endEncoding];
             [cb commit];
             if (out_async_cb) {
@@ -41685,6 +41717,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             if (skip_lm_head) return 0;
             uint32_t m_eval = (all_logits && M <= log_rows) ? M : 1u;
+            if (used_cert_inline && cert_out_toks) {
+                const uint8_t* rb = (const uint8_t*)[cert_sampler->b_result contents];
+                for (uint32_t cr = 0u; cr < cert_n_rows; ++cr) {
+                    cert_out_toks[cr] = reinterpret_cast<const BeMetalCertSampleResult*>(
+                        rb + (size_t)cr * BeMetalCertifiedSampler::kCertResultStride)->sampled_token_id;
+                }
+            }
+            if (used_cert_inline && cert_skip_argmax) {
+                if (out_argm && cert_out_toks) for (uint32_t r = 0u; r < cert_n_rows; ++r) out_argm[r] = cert_out_toks[r];
+                return cert_out_toks ? cert_out_toks[cert_n_rows - 1u] : 0;
+            }
             const int32_t* res = (const int32_t*)[b_argm contents];
             if (!used_lm_8r_argmax && res[m_eval - 1u] == 0) {
                 static bool warned_nf = false;
@@ -45672,6 +45715,64 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (v2_cert_sampler.ready) return true;
                 return v2_cert_sampler.init(dev, &aot_cache);
             };
+            const uint32_t v2_eff_V = (is_inkling2_model && ink_unpadded_vocab > 0u && ink_unpadded_vocab <= V) ? ink_unpadded_vocab : V;
+            auto v2_make_cert_cfg = [&](uint64_t pos, float min_p = 0.0f) -> BeMetalCertSampleConfig {
+                const float tp = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
+                BeMetalCertSampleConfig c = be_m_cert_make_config(
+                    v2_eff_V, 0u, false, v2_bridge->temperature, tp,
+                    v2_bridge->top_k, min_p, 0u, v2_bridge->rng_seed, 1ULL, pos);
+                c.pad0 = 1u; /* skip unused raw-Z exp pass when logprobs are not requested */
+                return c;
+            };
+            /* DECODE's word, drawn from the scores of the step that has just run. The step's own sampler sees only
+             * the 128 best of a few words per part of the vocabulary, and no top_k. */
+            auto v2_draw_next = [&](uint32_t pos, int32_t& tok, uint32_t row = 0u, float min_p = 0.0f) -> bool {
+                if (!v2_ensure_cert_sampler()) return false;
+                BeSampleParams sp{};
+                sp.session_id  = 1ULL;
+                sp.rng_seed    = v2_bridge->rng_seed;
+                sp.temperature = v2_bridge->temperature;
+                sp.top_p       = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
+                sp.top_k       = v2_bridge->top_k;
+                sp.min_p       = min_p;
+                return v2_cert_sampler.sample_with_logprobs(queue, b_log, (NSUInteger)row * V * 4u, &sp, v2_eff_V, 0u, pos, &tok, nullptr, nullptr, nullptr);
+            };
+            /* Checks k guesses. With a temperature every place draws its own word, with the numbers a plain step uses there,
+             * and a guess is kept when it is that word: the same seed gives the same reply, whatever was guessed.
+             * All 1+k certified draws fuse onto step_multi's command buffer (single CB, zero extra GPU sync). */
+            auto v2_verify = [&](const int32_t* btoks, uint32_t k, uint32_t pos, int32_t* picks, uint32_t& acc, int32_t& bonus,
+                                 bool cap_df2, bool save_rep, bool cap_mtp) -> bool {
+                const float temp = sample_temp;
+                sample_temp = 0.0f;
+                if (temp <= 1e-6f) {
+                    verify_spec_batch_exact(btoks, k, pos, picks, acc, bonus, cap_df2, save_rep, cap_mtp, v2_has_rec ? &v2_save_blits : nullptr);
+                    sample_temp = temp;
+                    return true;
+                }
+                if (!v2_ensure_cert_sampler()) { sample_temp = temp; return false; }
+                const uint32_t n_rows = 1u + k;
+                if (n_rows <= BeMetalCertifiedSampler::kCertMaxBatchSlots) {
+                    BeMetalCertSampleConfig cfgs[BeMetalCertifiedSampler::kCertMaxBatchSlots];
+                    for (uint32_t r = 0u; r < n_rows; ++r) cfgs[r] = v2_make_cert_cfg((uint64_t)pos + r);
+                    step_multi(btoks, n_rows, pos, true, nullptr, true, nullptr, nil, 0, nil, 0, false,
+                               cap_df2, save_rep, cap_mtp, v2_has_rec ? &v2_save_blits : nullptr,
+                               nullptr, nullptr, 0u, nullptr, false, false,
+                               &v2_cert_sampler, cfgs, n_rows, picks, true);
+                    sample_temp = temp;
+                    if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) return false;
+                    for (acc = 0u; acc < k && picks[acc] == btoks[1u + acc]; ++acc) {}
+                    bonus = picks[acc];
+                    return true;
+                }
+                verify_spec_batch_exact(btoks, k, pos, picks, acc, bonus, cap_df2, save_rep, cap_mtp, v2_has_rec ? &v2_save_blits : nullptr);
+                sample_temp = temp;
+                for (acc = 0u; ; ++acc) {
+                    if (!v2_draw_next(pos + acc, picks[acc], acc)) return false;
+                    if (acc == k || picks[acc] != btoks[1u + acc]) break;
+                }
+                bonus = picks[acc];
+                return true;
+            };
             v2_bridge->reported_batch_slots.store(v2_eff_batch_slots, std::memory_order_release);
             v2_bridge->supports_cert_sampler_ops.store(true, std::memory_order_release);
             v2_bridge->spsc_enabled.store(true, std::memory_order_release);
@@ -46001,6 +46102,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             const uint64_t cur_eff_tag = v2_eff_model_tag();
                             g_mtl_gpu_faulted.store(false, std::memory_order_release);
                             const uint32_t part_end = v2_bridge->part_end < plen ? v2_bridge->part_end : 0u;
+                            const bool pf_samp = (part_end == 0u) && v2_bridge->has_prefill_sampling &&
+                                                 (v2_bridge->temperature > 1e-6f) && (v2_bridge->top_k != 1u);
+                            const float pf_min_p = v2_bridge->prefill_min_p;
+                            v2_bridge->has_prefill_sampling = false;
+                            v2_bridge->prefill_min_p = 0.0f;
                             bool is_new_slot = false;
                             uint32_t sl = (max_batch > 1u && sid != 0ULL) ? v2_get_or_alloc_slot(sid, is_new_slot) : 0u;
                             if (sl > 0u) {
@@ -46025,13 +46131,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     const uint32_t stop = part_end > 0u ? std::max(part_end, hit_before) : plen;
                                     uint32_t rem = stop - hit_before;
                                     int32_t first_tok = part_end > 0u ? -1 : 0;
-                                    while (rem > 0u) {
+                                    if (pf_samp && !v2_ensure_cert_sampler()) rc = BE_ERR_DISPATCH_FAILED;
+                                    while (rem > 0u && rc == BE_OK) {
                                         uint32_t ch = v2_pf_chunker.next(rem);
                                         bool is_last = (ch == rem) && part_end == 0u;
+                                        BeMetalCertSampleConfig pf_cfg{};
+                                        if (is_last && pf_samp) pf_cfg = v2_make_cert_cfg((uint64_t)stop - 1u, pf_min_p);
+                                        int32_t drawn_tok = 0;
                                         auto tc0 = std::chrono::steady_clock::now();
                                         first_tok = step_multi(pids + cur, ch, cur, false, nullptr, is_last,
                                                                nullptr, nil, 0, nil, 0, false, false, false, false,
-                                                               nullptr, nullptr, nullptr, sl);
+                                                               nullptr, nullptr, nullptr, sl, nullptr, false, false,
+                                                               (is_last && pf_samp) ? &v2_cert_sampler : nullptr,
+                                                               (is_last && pf_samp) ? &pf_cfg : nullptr,
+                                                               (is_last && pf_samp) ? 1u : 0u,
+                                                               (is_last && pf_samp) ? &drawn_tok : nullptr,
+                                                               (is_last && pf_samp));
+                                        if (is_last && pf_samp) first_tok = drawn_tok;
                                         v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
                                         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
                                         cur += ch; rem -= ch;
@@ -46209,25 +46325,83 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, exact_full_seq.back(), true, cur_eff_tag };
                                     v2_logits_row_map.clear();
                                     if (exact_logits_ok) v2_logits_row_map[sid] = 0u;
-                                    if (df2.loaded) { df2.note_tokens(exact_full_seq.data(), v2_sess_pos); df2.note_token(exact_first_tok); }
-                                    if (dspark.loaded) { dspark.note_tokens(exact_full_seq.data(), v2_sess_pos); dspark.note_token(exact_first_tok); }
-                                    if (mtp.loaded) { mtp.note_tokens(exact_full_seq.data(), v2_sess_pos); mtp.note_token(exact_first_tok); mtp_depth_ctrl.restored_prefix = true; }
-                                    if (spec_on) {
-                                        suffix_copy.reset();
-                                        suffix_copy.push_tokens(exact_full_seq.data(), v2_sess_pos, false);
-                                        if (exact_first_tok >= 0) suffix_copy.push((uint32_t)exact_first_tok, false);
+                                    if (pf_samp) {
+                                        if (exact_logits_ok) {
+                                            /* Zero-recompute GPU draw directly from SSD/RAM-restored b_log!
+                                             * Reuse cached greedy argmax as external_max to skip Stage 0 global_max pass! */
+                                            if (!v2_ensure_cert_sampler()) {
+                                                rc = BE_ERR_DISPATCH_FAILED;
+                                            } else {
+                                                BeMetalCertSampleConfig pf_cfg = v2_make_cert_cfg((uint64_t)v2_sess_pos - 1u, pf_min_p);
+                                                if (exact_first_tok >= 0 && (uint32_t)exact_first_tok < v2_eff_V && b_log != nil) {
+                                                    const float mv = ((const float*)[b_log contents])[exact_first_tok];
+                                                    if (std::isfinite(mv)) {
+                                                        pf_cfg.has_external_max = 1u;
+                                                        pf_cfg.external_max_canon = be_m_cert_pack_canon(mv, (uint32_t)exact_first_tok);
+                                                    }
+                                                }
+                                                BeMetalCertSampleResult cres{};
+                                                if (!v2_cert_sampler.sample_with_logprobs(queue, b_log, 0u, nil, 0u, pf_cfg, &cres)) {
+                                                    rc = BE_ERR_DISPATCH_FAILED;
+                                                } else {
+                                                    exact_first_tok = cres.sampled_token_id;
+                                                }
+                                            }
+                                        } else if (!v2_has_rec && v2_sess_pos > 0u && v2_ensure_cert_sampler()) {
+                                            int32_t tok_v = exact_full_seq.back();
+                                            BeMetalCertSampleConfig pf_cfg = v2_make_cert_cfg((uint64_t)v2_sess_pos - 1u, pf_min_p);
+                                            int32_t drawn_tok = 0;
+                                            (void)step_multi(&tok_v, 1u, v2_sess_pos - 1u, false, nullptr, true,
+                                                             nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                             nullptr, nullptr, nullptr, 0u, nullptr, false, false,
+                                                             &v2_cert_sampler, &pf_cfg, 1u, &drawn_tok, true);
+                                            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                                            else { exact_first_tok = drawn_tok; v2_logits_row_map[sid] = 0u; }
+                                        } else if (!exact_full_seq.empty() && v2_ensure_cert_sampler()) {
+                                            reset_model_state(true);
+                                            const int32_t* rp = exact_full_seq.data();
+                                            const uint32_t rn = (uint32_t)exact_full_seq.size();
+                                            uint32_t rcur = 0u, rrem = rn;
+                                            int32_t drawn_tok = 0;
+                                            while (rrem > 0u && rc == BE_OK) {
+                                                uint32_t rch = std::min(rrem, max_m);
+                                                bool rlast = (rch == rrem);
+                                                BeMetalCertSampleConfig pf_cfg{};
+                                                if (rlast) pf_cfg = v2_make_cert_cfg((uint64_t)rn - 1u, pf_min_p);
+                                                (void)step_multi(rp + rcur, rch, rcur, false, nullptr, rlast,
+                                                                 nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                                 nullptr, nullptr, nullptr, 0u, nullptr, false, false,
+                                                                 rlast ? &v2_cert_sampler : nullptr, rlast ? &pf_cfg : nullptr,
+                                                                 rlast ? 1u : 0u, rlast ? &drawn_tok : nullptr, rlast);
+                                                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                                                rcur += rch; rrem -= rch;
+                                            }
+                                            if (rc == BE_OK) { exact_first_tok = drawn_tok; v2_logits_row_map[sid] = 0u; }
+                                        } else {
+                                            rc = BE_ERR_UNAVAILABLE;
+                                        }
                                     }
-                                    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                                    v2_bridge->out_first_token = exact_first_tok;
-                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
-                                    v2_bridge->out_stats.emitted_count = 1u;
-                                    v2_bridge->out_stats.prefix_hit_tokens = v2_sess_pos;
-                                    v2_bridge->out_stats.ssd_read_bytes = (uint64_t)lcp_ssd_rd_bytes;
-                                    v2_bridge->out_stats.status_code = BE_OK;
-                                    v2_bridge->out_stats.ttft_or_step_us = us;
-                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
-                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
-                                    v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
+                                    if (rc == BE_OK) {
+                                        if (df2.loaded) { df2.note_tokens(exact_full_seq.data(), v2_sess_pos); df2.note_token(exact_first_tok); }
+                                        if (dspark.loaded) { dspark.note_tokens(exact_full_seq.data(), v2_sess_pos); dspark.note_token(exact_first_tok); }
+                                        if (mtp.loaded) { mtp.note_tokens(exact_full_seq.data(), v2_sess_pos); mtp.note_token(exact_first_tok); mtp_depth_ctrl.restored_prefix = true; }
+                                        if (spec_on) {
+                                            suffix_copy.reset();
+                                            suffix_copy.push_tokens(exact_full_seq.data(), v2_sess_pos, false);
+                                            if (exact_first_tok >= 0) suffix_copy.push((uint32_t)exact_first_tok, false);
+                                        }
+                                        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                        v2_bridge->out_first_token = exact_first_tok;
+                                        memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                        v2_bridge->out_stats.emitted_count = 1u;
+                                        v2_bridge->out_stats.prefix_hit_tokens = v2_sess_pos;
+                                        v2_bridge->out_stats.ssd_read_bytes = (uint64_t)lcp_ssd_rd_bytes;
+                                        v2_bridge->out_stats.status_code = BE_OK;
+                                        v2_bridge->out_stats.ttft_or_step_us = us;
+                                        v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                        v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                        v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
+                                    }
                                 } else if (rc == BE_OK && part_end > 0u) {
                                     const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
                                     const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
@@ -46297,7 +46471,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                                 (delta_len > 1u) &&
                                                                 (req_save_cut > hit_before && req_save_cut < total_end);
                                     int32_t first_tok = 0;
-                                    if (need_mid_split) {
+                                    int32_t sampled_first_tok = 0;
+                                    if (pf_samp && !v2_ensure_cert_sampler()) rc = BE_ERR_DISPATCH_FAILED;
+                                    if (rc == BE_OK && need_mid_split) {
                                         const uint32_t save_stop = req_save_cut;
                                         const uint32_t first_leg_len = save_stop - hit_before;
                                         const uint32_t tail_leg_len  = delta_len - first_leg_len;
@@ -46338,8 +46514,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 bool is_last = (ch == trem);
                                                 bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
                                                                (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > total_end)));
+                                                BeMetalCertSampleConfig pf_cfg{};
+                                                if (is_last && pf_samp) pf_cfg = v2_make_cert_cfg((uint64_t)total_end - 1u, pf_min_p);
                                                 auto tc0 = std::chrono::steady_clock::now();
-                                                first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                                first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf,
+                                                                       nullptr, nullptr, nullptr, 0u, nullptr, false, false,
+                                                                       (is_last && pf_samp) ? &v2_cert_sampler : nullptr,
+                                                                       (is_last && pf_samp) ? &pf_cfg : nullptr,
+                                                                       (is_last && pf_samp) ? 1u : 0u,
+                                                                       (is_last && pf_samp) ? &sampled_first_tok : nullptr,
+                                                                       false);
                                                 v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
                                                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                                                     rc = BE_ERR_DISPATCH_FAILED;
@@ -46354,15 +46538,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 }
                                             }
                                         }
-                                    } else {
+                                    } else if (rc == BE_OK) {
                                         uint32_t rem = delta_len, cur = delta_off;
                                         while (rem > 0u) {
                                             uint32_t ch = v2_pf_chunker.next(rem);
                                             bool is_last = (ch == rem);
                                             bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
                                                            (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > total_end)));
+                                            BeMetalCertSampleConfig pf_cfg{};
+                                            if (is_last && pf_samp) pf_cfg = v2_make_cert_cfg((uint64_t)total_end - 1u, pf_min_p);
                                             auto tc0 = std::chrono::steady_clock::now();
-                                            first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                            first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf,
+                                                                   nullptr, nullptr, nullptr, 0u, nullptr, false, false,
+                                                                   (is_last && pf_samp) ? &v2_cert_sampler : nullptr,
+                                                                   (is_last && pf_samp) ? &pf_cfg : nullptr,
+                                                                   (is_last && pf_samp) ? 1u : 0u,
+                                                                   (is_last && pf_samp) ? &sampled_first_tok : nullptr,
+                                                                   false);
                                             v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
                                             if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
                                             if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
@@ -46375,6 +46567,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         }
                                     }
                                     if (rc == BE_OK) {
+                                        const int32_t greedy_first_tok = first_tok;
+                                        if (pf_samp) first_tok = sampled_first_tok;
                                         v2_sess_eff_tag = cur_eff_tag;
                                         if (dfly2.loaded) v2_dfly_ready = true;
                                         if (!explicit_delta) {
@@ -46389,7 +46583,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 const float* log_ptr = (b_log != nil) ? (const float*)[b_log contents] : nullptr;
                                                 (void)save_prefix_checkpoint(v2_sess_tokens.data(), v2_sess_pos, 0ULL, sms,
                                                                              use_df2_s || use_dsp_s, false,
-                                                                             first_tok, log_ptr, log_ptr ? V : 0u, true);
+                                                                             greedy_first_tok, log_ptr, log_ptr ? V : 0u, true);
                                                 v2_last_lcp_saved_pos = v2_sess_pos;
                                             }
                                             if (!need_mid_split) {
@@ -46441,14 +46635,26 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
-                                sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
-                                sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
-                                sample_seed = v2_bridge->rng_seed;
                                 int32_t cur_tok = v2_bridge->last_token;
-                                const bool v2_fuse_lm = (sample_temp <= 1e-6f);
-                                int32_t nt = step_multi(&cur_tok, 1u, st.pos, false, nullptr, true,
-                                                        nullptr, nil, 0, nil, 0, false, false, false, false,
-                                                        nullptr, nullptr, nullptr, st.slot_id, nullptr, false, v2_fuse_lm);
+                                sample_temp = 0.0f; /* the step takes the best word, or fuses certified draw on same CB */
+                                const bool v2_fuse_lm = (v2_bridge->temperature <= 1e-6f || v2_bridge->top_k == 1u); /* a draw needs all scores */
+                                int32_t nt = 0;
+                                if (!v2_fuse_lm) {
+                                    if (!v2_ensure_cert_sampler()) {
+                                        rc = BE_ERR_DISPATCH_FAILED;
+                                    } else {
+                                        BeMetalCertSampleConfig dec_cfg = v2_make_cert_cfg((uint64_t)st.pos);
+                                        (void)step_multi(&cur_tok, 1u, st.pos, false, nullptr, true,
+                                                         nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                         nullptr, nullptr, nullptr, st.slot_id, nullptr, false, false,
+                                                         &v2_cert_sampler, &dec_cfg, 1u, &nt, true);
+                                        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                                    }
+                                } else {
+                                    nt = step_multi(&cur_tok, 1u, st.pos, false, nullptr, true,
+                                                    nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                    nullptr, nullptr, nullptr, st.slot_id, nullptr, false, true);
+                                }
                                 st.tokens.push_back(cur_tok);
                                 st.pos += 1u;
                                 st.just_prefilled = false;
@@ -46470,13 +46676,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
                             sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
                             sample_seed = v2_bridge->rng_seed;
-                            const uint32_t v2_top_k = v2_bridge->top_k;
                             /* Wave 22C: Enable exact KL=0 GPU SpecDec even when temperature > 0! */
-                            const bool spec_temp_ok = (sample_temp <= 1e-6f) || exact_spec_sampler.ready;
-                            const bool use_df2_s = spec_on && df2.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s && spec_temp_ok;
-                            const bool use_dfly2_s = spec_on && dfly2.loaded && v2_dfly_ready && !use_df2_s && !use_dsp_s && !use_mtp_s && spec_temp_ok;
+                            const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
+                            const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
+                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s;
+                            const bool use_dfly2_s = spec_on && dfly2.loaded && v2_dfly_ready && !use_df2_s && !use_dsp_s && !use_mtp_s;
                             uint32_t emitted = 0u, acc_cnt = 0u;
                             const uint32_t cap_out = std::min<uint32_t>(v2_bridge->max_out_tokens, (max_seq > v2_sess_pos + 2u) ? (max_seq - v2_sess_pos - 2u) : 1u);
                             int32_t cur_tok = v2_bridge->last_token;
@@ -46510,8 +46714,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     uint32_t acc = 0u; int32_t bonus_tok = 0;
                                     auto tv0 = std::chrono::steady_clock::now();
                                     if (v2_has_rec) v2_save_rec_host_meta();
-                                    verify_spec_batch_exact(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
-                                                            v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                    if (!v2_verify(btoks, k_prop, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                     if (acc < k_prop && v2_has_rec) {
                                         if (v2_can_fast_rec_replay) {
                                             replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46555,8 +46758,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, true, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                         if (acc < kd && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
                                                 replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46607,8 +46809,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, true,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, kd, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, true)) rc = BE_ERR_DISPATCH_FAILED;
                                         if (acc < kd && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
                                                 replay_rec_fast_snap(v2_snap, 1u + acc, btoks);
@@ -46664,8 +46865,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         uint32_t acc = 0u; int32_t bonus_tok = 0;
                                         auto tv0 = std::chrono::steady_clock::now();
                                         if (v2_has_rec) v2_save_rec_host_meta();
-                                        verify_spec_batch_exact(btoks, eff_k, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, false,
-                                                                v2_has_rec ? &v2_save_blits : nullptr, nil, v2_top_k);
+                                        if (!v2_verify(btoks, eff_k, v2_sess_pos, picks, acc, bonus_tok, false, v2_can_fast_rec_replay, false)) rc = BE_ERR_DISPATCH_FAILED;
                                         dfly2.last_h_row = std::min<uint32_t>(acc, 15u);
                                         if (acc < eff_k && v2_has_rec) {
                                             if (v2_can_fast_rec_replay) {
@@ -46697,10 +46897,24 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 const bool skip_mtp_commit = mtp.loaded && use_mtp_s && draft_k_arg == 0u && mtp_depth_ctrl.is_parked_skip_commit();
                                 const bool capture_mtp_ar = mtp.loaded && !skip_mtp_commit;
                                 auto ta0 = std::chrono::steady_clock::now();
-                                const bool v2_fuse_lm = (sample_temp <= 1e-6f);
+                                const bool v2_fuse_lm = (sample_temp <= 1e-6f); /* a draw needs all scores */
+                                sample_temp = 0.0f; /* the step takes the best word, or fuses certified draw on same CB */
                                 v2_used_fused_dec = v2_fuse_lm;
-                                int32_t nt = step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, capture_mtp_ar,
-                                                        nullptr, nullptr, nullptr, 0u, nullptr, false, v2_fuse_lm);
+                                int32_t nt = 0;
+                                if (!v2_fuse_lm) {
+                                    if (!v2_ensure_cert_sampler()) {
+                                        rc = BE_ERR_DISPATCH_FAILED;
+                                    } else {
+                                        BeMetalCertSampleConfig dec_cfg = v2_make_cert_cfg((uint64_t)v2_sess_pos);
+                                        (void)step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, capture_mtp_ar,
+                                                         nullptr, nullptr, nullptr, 0u, nullptr, false, false,
+                                                         &v2_cert_sampler, &dec_cfg, 1u, &nt, true);
+                                        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                                    }
+                                } else {
+                                    nt = step_multi(&cur_tok, 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, capture_mtp_ar,
+                                                    nullptr, nullptr, nullptr, 0u, nullptr, false, true);
+                                }
                                 const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                                 if (use_df2_s) { df2_commit_taps(1u); df2.note_token(nt); }
                                 if (use_dsp_s) { dspark_commit_taps(1u); dspark.note_token(nt); }
@@ -46763,8 +46977,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 last_pf_tok = sit->second.last_prefill_token;
                                 sit->second.just_prefilled = false;
                             }
+                            const bool force_consume = v2_bridge->eval_force_consume;
+                            v2_bridge->eval_force_consume = false;
                             const bool reuse_prefill_logits =
-                                was_just_prefilled && (tok_in >= 0) && (last_pf_tok == tok_in);
+                                !force_consume && was_just_prefilled && (tok_in >= 0) && (last_pf_tok == tok_in);
                             uint32_t logits_row = 0u;
                             if (tok_in < 0 || reuse_prefill_logits) {
                                 /* Return already-computed post-prefill logits without duplicating `tok_in` or advancing KV pos! */
@@ -46832,6 +47048,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     memcpy(v2_bridge->out_logits_f32, lf, (size_t)copy_n * sizeof(float));
                                 }
                                 v2_bridge->out_vocab_len = V;
+                                v2_bridge->out_eff_vocab_len = v2_eff_V;
                                 double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                                 memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
                                 v2_bridge->out_stats.emitted_count = (tok_in >= 0) ? 1u : 0u;
@@ -47012,7 +47229,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 uint32_t top_cnt = 0u;
                                 const BeSampleParams* p_ptr = v2_bridge->has_logprobs_params ? &v2_bridge->logprobs_params : nullptr;
                                 if (!v2_cert_sampler.sample_with_logprobs(
-                                        queue, b_log, 0u, p_ptr, V, want_k, tok_pos,
+                                        queue, b_log, 0u, p_ptr, v2_eff_V, want_k, tok_pos,
                                         &next_tok, &chosen_lp, v2_bridge->out_top_logprobs, &top_cnt)) {
                                     rc = BE_ERR_DISPATCH_FAILED;
                                 } else {
@@ -47110,7 +47327,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         int32_t sampled_tok = -1;
                                         const NSUInteger row_off = (NSUInteger)((size_t)i * (size_t)V * sizeof(float));
                                         if (!v2_cert_sampler.sample_with_logprobs(
-                                                queue, b_log, row_off, &sp_eff, V, 0u, (uint64_t)bm.pos[i],
+                                                queue, b_log, row_off, &sp_eff, v2_eff_V, 0u, (uint64_t)bm.pos[i],
                                                 &sampled_tok, nullptr, nullptr, nullptr)) {
                                             rc = BE_ERR_DISPATCH_FAILED;
                                             break;
@@ -47158,7 +47375,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         }
                                         int32_t sampled_tok = -1;
                                         if (!v2_cert_sampler.sample_with_logprobs(
-                                                queue, b_log, 0u, &sp_eff, V, 0u, tok_pos,
+                                                queue, b_log, 0u, &sp_eff, v2_eff_V, 0u, tok_pos,
                                                 &sampled_tok, nullptr, nullptr, nullptr)) {
                                             rc = BE_ERR_DISPATCH_FAILED;
                                             break;
@@ -49697,6 +49914,38 @@ BE_V2_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
     return engine ? engine->bridge.context_tokens : 0u;
 }
 
+/* Reads `token_id` (or, right after a prompt, only its scores) and draws the next word from the scores.
+ * For the prompt pass, which takes the best word, and for the loops without a sampler of their own.
+ * The caller holds `call_mu`. */
+static int32_t be_v2_eval_and_draw(
+    be_engine_v2_t *engine, uint64_t session_id, int32_t token_id,
+    float temperature, float top_p, uint32_t top_k, float min_p, uint64_t seed, int32_t *out_token,
+    bool force_consume = false)
+{
+    auto& b = engine->bridge;
+    if (b.draw_logits.empty()) b.draw_logits.resize(size_t(1) << 20u);
+    b.session_id = session_id;
+    b.last_token = token_id;
+    b.eval_force_consume = force_consume;
+    b.out_logits_f32 = b.draw_logits.data();
+    b.vocab_cap = (uint32_t)b.draw_logits.size();
+    const int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_EVAL_LOGITS);
+    b.out_logits_f32 = nullptr;
+    b.vocab_cap = 0u;
+    b.eval_force_consume = false;
+    if (rc != BE_OK) return rc;
+    const uint32_t sample_v = (b.out_eff_vocab_len > 0u && b.out_eff_vocab_len <= b.out_vocab_len) ? b.out_eff_vocab_len : b.out_vocab_len;
+    if (sample_v == 0u || sample_v > b.draw_logits.size()) return BE_ERR_UNAVAILABLE;
+    BeMetalCertSampleResult res{};
+    be_m_cert_sample_host_ref(
+        b.draw_logits.data(), nullptr,
+        be_m_cert_make_config(sample_v, 0u, false, temperature, top_p, top_k, min_p, 0u,
+                              seed, 1ULL, b.out_stats.total_tokens_in_ctx - 1u), /* the place of the word just read, as in the other steps */
+        &res);
+    *out_token = res.sampled_token_id;
+    return BE_OK;
+}
+
 BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -49711,6 +49960,7 @@ BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(
     engine->bridge.prompt_ids = prompt_ids;
     engine->bridge.prompt_len = prompt_len;
     engine->bridge.part_end = 0u;
+    engine->bridge.has_prefill_sampling = false;
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
     if (rc == BE_OK) {
         *out_first_token = engine->bridge.out_first_token;
@@ -49733,9 +49983,64 @@ BE_V2_EXPORT int32_t be_engine_v2_prefill_part(
     engine->bridge.prompt_ids = prompt_ids;
     engine->bridge.prompt_len = prompt_len;
     engine->bridge.part_end = end_pos;
+    engine->bridge.has_prefill_sampling = false;
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
     engine->bridge.part_end = 0u;
     if (rc == BE_OK && out_stats) *out_stats = engine->bridge.out_stats;
+    return rc;
+}
+
+/* A prompt whose first word is drawn with these settings. Masks, biases and logprobs are not done here:
+ * BE_ERR_UNSUPPORTED then, before the prompt is read. Penalties look at generated words; there are none yet. */
+BE_V2_EXPORT int32_t be_engine_v2_prefill_sampled(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const be_sampling_desc_v2_t *sampling,
+    int32_t *out_first_token,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (!engine || !prompt_ids || prompt_len == 0u || !out_first_token) return BE_ERR_INVALID_ARG;
+    if (sampling) {
+        if (sampling->abi_version != BLOODENGINE_ABI_V2) return BE_ERR_ABI_MISMATCH;
+        if (sampling->logit_bias_len || sampling->fsm_bitmask_words || sampling->want_logprobs ||
+            sampling->top_logprobs || sampling->top_a > 0.0f || sampling->cancel_cb_ptr) return BE_ERR_UNSUPPORTED;
+    }
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    const bool want_sample = (sampling != nullptr && sampling->temperature > 1e-6f && sampling->top_k != 1u);
+    const bool gpu_cert = engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire);
+    engine->bridge.session_id = session_id;
+    engine->bridge.prompt_ids = prompt_ids;
+    engine->bridge.prompt_len = prompt_len;
+    engine->bridge.part_end = 0u;
+    if (want_sample && gpu_cert) {
+        engine->bridge.has_prefill_sampling = true;
+        engine->bridge.temperature = sampling->temperature;
+        engine->bridge.top_p = (sampling->top_p > 0.0f && sampling->top_p <= 1.0f) ? sampling->top_p : 1.0f;
+        engine->bridge.top_k = sampling->top_k;
+        engine->bridge.prefill_min_p = sampling->min_p;
+        engine->bridge.rng_seed = sampling->rng_seed;
+        const int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
+        engine->bridge.has_prefill_sampling = false;
+        if (rc == BE_OK) {
+            *out_first_token = engine->bridge.out_first_token;
+            if (out_stats) *out_stats = engine->bridge.out_stats;
+        }
+        return rc;
+    }
+    engine->bridge.has_prefill_sampling = false;
+    auto t_pf0 = std::chrono::steady_clock::now();
+    int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
+    if (rc != BE_OK) return rc;
+    *out_first_token = engine->bridge.out_first_token;
+    be_session_step_out_v2_t st = engine->bridge.out_stats;
+    if (want_sample) {
+        rc = be_v2_eval_and_draw(engine, session_id, prompt_ids[prompt_len - 1u], sampling->temperature, sampling->top_p,
+                                 sampling->top_k, sampling->min_p, sampling->rng_seed, out_first_token, false);
+        st.ttft_or_step_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pf0).count();
+    }
+    if (rc == BE_OK && out_stats) *out_stats = st;
     return rc;
 }
 
@@ -49753,6 +50058,17 @@ BE_V2_EXPORT int32_t be_engine_v2_decode_next(
 {
     if (!engine || !out_tokens || max_out_tokens == 0u) return BE_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> clk(engine->call_mu);
+    if (temperature > 1e-6f && top_k != 1u && !engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire)) {
+        /* DeepSeek V4.1 and Mistral 5: their own DECODE always takes the best word. */
+        auto t_d0 = std::chrono::steady_clock::now();
+        const int32_t rc = be_v2_eval_and_draw(engine, session_id, last_token, temperature, top_p, top_k, 0.0f, rng_seed, out_tokens, true);
+        if (rc == BE_OK && out_stats) {
+            *out_stats = engine->bridge.out_stats;
+            out_stats->emitted_count = 1u;
+            out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_d0).count();
+        }
+        return rc;
+    }
     engine->bridge.session_id = session_id;
     engine->bridge.last_token = last_token;
     engine->bridge.temperature = temperature;

@@ -423,7 +423,6 @@ using namespace metal;
 constant uint  kCertTopPerCta      = 24u;
 constant uint  kCertMaxCtas        = 40u;
 constant uint  kCertShortlistCap   = 1024u;
-constant uint  kCertStageCap       = 1024u;
 constant uint  kCertMaxTopLogprobs = 20u;
 constant ulong kCertQ45One         = 0x0000200000000000ul;
 constant float kCertNonFiniteLp    = -1000.0f;
@@ -1046,17 +1045,18 @@ kernel void be_m_cert_pass_list(
         bool  need_stage1_gumbel = non_greedy && (cfg.top_k == 0u) && (cfg.top_p >= 1.0f);
         float inv_temp_f         = non_greedy ? cfg.inv_temperature : 1.0f;
         bool  same_temp_one      = non_greedy && (cfg.temperature == 1.0f);
+        bool  need_raw_z         = ((cfg.pad0 & 1u) == 0u) || same_temp_one;
         float minp_cut_f         = cfg.minp_delta_cut;
         bool  has_minp           = non_greedy && (cfg.min_p > 0.0f);
 
-        uint raw_chunk = (cfg.vocab_size + n_cta - 1u) / n_cta;
-        uint chunk     = (raw_chunk + 3u) & ~3u;
-        uint lo        = cta * chunk;
-        uint hi        = (lo < cfg.vocab_size)
-                       ? ((lo + chunk < cfg.vocab_size) ? (lo + chunk) : cfg.vocab_size)
-                       : lo;
+        /* 32-token (128-byte cacheline) CTA-striped partitioning: 100% coalesced per simdgroup while
+         * spreading low-ID high-frequency BPE tokens evenly across all CTAs so top_k/top_p stay certified! */
+        uint n_stripes   = (cfg.vocab_size + 31u) >> 5u;
+        uint cta_stripes = (n_stripes > cta) ? (((n_stripes - 1u - cta) / n_cta) + 1u) : 0u;
+        uint n_waves     = (cta_stripes + 31u) >> 5u;
+        uint wave_q_base = 0u;
 
-        for (uint wave = lo; wave < hi; wave += kCertStageCap) {
+        for (uint w_it = 0u; w_it < n_waves; ++w_it, wave_q_base += 32u) {
             ulong cur_cut = (ulong(s_u[1]) << 32ul) | ulong(s_u[0]);
             ulong k0 = 0ul;
             ulong k1 = 0ul;
@@ -1064,10 +1064,12 @@ kernel void be_m_cert_pass_list(
             ulong k3 = 0ul;
             uint  pass_cnt = 0u;
 
-            #define CERT_PASS_STEP(OFF, KVAR)                                                    \
+            #define CERT_PASS_STEP(SG_OFF, KVAR)                                                 \
                 do {                                                                             \
-                    uint _idx = wave + (OFF) + tid;                                              \
-                    if (_idx < hi) {                                                             \
+                    uint _q      = wave_q_base + (SG_OFF) + sg;                                  \
+                    uint _stripe = _q * n_cta + cta;                                             \
+                    uint _idx    = _stripe * 32u + lane;                                         \
+                    if (_idx < cfg.vocab_size) {                                                 \
                         uint _u = d_logits[_idx];                                                \
                         uint _g = cfg.vocab_offset + _idx;                                       \
                         if (cert_is_finite_u32(_u) &&                                            \
@@ -1075,7 +1077,7 @@ kernel void be_m_cert_pass_list(
                             float _x = as_type<float>(_u);                                       \
                             valid_loc += 1u;                                                     \
                             float _df = _x - gmax;                                               \
-                            ulong _qr = cert_exp_q45_f32(_df);                                   \
+                            ulong _qr = need_raw_z ? cert_exp_q45_f32(_df) : 0ul;                \
                             z_raw_loc += _qr;                                                    \
                             if (non_greedy) {                                                    \
                                 if (!has_minp || _df >= minp_cut_f) {                            \
@@ -1103,10 +1105,10 @@ kernel void be_m_cert_pass_list(
                     }                                                                            \
                 } while (0)
 
-            CERT_PASS_STEP(0u,   k0);
-            CERT_PASS_STEP(256u, k1);
-            CERT_PASS_STEP(512u, k2);
-            CERT_PASS_STEP(768u, k3);
+            CERT_PASS_STEP(0u,  k0);
+            CERT_PASS_STEP(8u,  k1);
+            CERT_PASS_STEP(16u, k2);
+            CERT_PASS_STEP(24u, k3);
             #undef CERT_PASS_STEP
 
             /* Register-first simdgroup top-24 extraction (0 atomics, 0 barriers in loop!). */
@@ -1812,22 +1814,28 @@ kernel void be_m_cert_fallback_resolve(
     device CertDeviceState    *d_state    [[buffer(2)]],
     device CertSampleResult   *d_out      [[buffer(3)]],
     constant CertSampleConfig &cfg        [[buffer(4)]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]])
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg      [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
 {
-    threadgroup uint  s_wmass_lo[8];
-    threadgroup uint  s_wmass_hi[8];
-    threadgroup uint  s_wcnt[8];
-    threadgroup float s_wgumbel[8];
-    threadgroup int   s_wgid[8];
-    /* 0:mode, 1:minp_cnt, 2:has_k_cut, 3:k_key, 4:k_tie_id, 5:gt_cnt, 6:has_p_cut, 7:p_key, 8:p_tie_id */
+    threadgroup atomic_uint s_h_lo[256];
+    threadgroup atomic_uint s_h_hi[256];
+    threadgroup atomic_uint s_h_cnt[256];
+    threadgroup uint  s_wmass_lo[32];
+    threadgroup uint  s_wmass_hi[32];
+    threadgroup uint  s_wcnt[32];
+    threadgroup float s_wgumbel[32];
+    threadgroup int   s_wgid[32];
+    /* 0:mode, 1:minp_cnt, 2:has_k_cut, 3:k_key, 4:k_tie_id, 5:rem_k/need_ties,
+     * 6:has_p_cut, 7:p_key, 8:p_tie_id, 9:eq_cnt */
     threadgroup uint  s_u[10];
     /* 0:gmax, 1:log_z.x, 2:log_z.y */
     threadgroup float s_f[4];
-    /* 0:z_tmp_q45, 1:after_k_q45, 2:gt_mass_q45 */
+    /* 0:z_tmp_q45, 1:after_k_q45, 2:rem_q45, 3:bucket_mass_q45 */
     threadgroup ulong s_q[4];
 
+    uint  num_sgs = tg_size >> 5u;
     float neg_inf = cert_neg_inf();
 
     if (tid == 0u) {
@@ -1865,239 +1873,247 @@ kernel void be_m_cert_fallback_resolve(
         if (tid == 0u) {
             s_u[2] = (cfg.top_k > 0u && cfg.top_k < s_u[1]) ? 1u : 0u;
             s_u[3] = 0u;
-            s_u[4] = cfg.vocab_offset + V;
-            s_u[5] = 0u;
+            s_u[4] = V;
+            s_u[5] = cfg.top_k;
             s_u[6] = 0u;
             s_u[7] = 0u;
-            s_u[8] = cfg.vocab_offset + V;
+            s_u[8] = V;
+            s_u[9] = 0u;
             s_q[1] = s_q[0];
             s_q[2] = 0ul;
+            s_q[3] = 0ul;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* 1. Exact Top-K binary search over 32-bit IEEE order key + canonical vocab_id tie-break. */
+        /* 1. Exact Top-K 4-pass 8-bit radix histogram + canonical vocab_id tie-break. */
         if (s_u[2] != 0u) {
-            for (int bit = 31; bit >= 0; --bit) {
-                uint cand_key = s_u[3] | (1u << uint(bit));
-                uint c_loc = 0u;
-                for (uint i = tid; i < V; i += 256u) {
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint shift = 24u - pass * 8u;
+                uint pmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+                uint pref  = s_u[3];
+                if (tid < 256u) atomic_store_explicit(&s_h_cnt[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < V; i += tg_size) {
                     uint u = d_logits[i];
+                    if (!cert_is_finite_u32(u)) continue;
+                    uint kk = cert_u32_to_ord(u);
+                    if ((kk & pmask) != pref) continue;
                     uint gi = cfg.vocab_offset + i;
-                    if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                        float raw_df = as_type<float>(u) - gmax;
-                        if ((!has_minp || raw_df >= minp_cut_f) && cert_u32_to_ord(u) >= cand_key) {
-                            c_loc += 1u;
-                        }
-                    }
+                    if (!cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) continue;
+                    if (has_minp && (as_type<float>(u) - gmax) < minp_cut_f) continue;
+                    atomic_fetch_add_explicit(&s_h_cnt[(kk >> shift) & 0xFFu], 1u, memory_order_relaxed);
                 }
-                c_loc = simd_sum(c_loc);
-                if (lane == 0u) s_wcnt[sg] = c_loc;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid == 0u) {
-                    uint tot = 0u;
-                    #pragma clang loop unroll(full)
-                    for (uint w = 0u; w < 8u; ++w) tot += s_wcnt[w];
-                    if (tot >= cfg.top_k) s_u[3] = cand_key;
+                    uint rem = s_u[5];
+                    uint acc = 0u;
+                    uint cb  = 0u;
+                    uint cc  = 0u;
+                    for (int bi = 255; bi >= 0; --bi) {
+                        uint c = atomic_load_explicit(&s_h_cnt[bi], memory_order_relaxed);
+                        if (acc + c >= rem) { cb = uint(bi); cc = c; break; }
+                        acc += c;
+                    }
+                    s_u[3] = pref | (cb << shift);
+                    s_u[5] = (rem > acc) ? (rem - acc) : 1u;
+                    if (pass == 3u) s_u[9] = cc;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            uint k_key = s_u[3];
-            uint gt_loc = 0u;
-            for (uint i = tid; i < V; i += 256u) {
-                uint u = d_logits[i];
-                uint gi = cfg.vocab_offset + i;
-                if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                    float raw_df = as_type<float>(u) - gmax;
-                    if ((!has_minp || raw_df >= minp_cut_f) && cert_u32_to_ord(u) > k_key) {
-                        gt_loc += 1u;
-                    }
-                }
-            }
-            gt_loc = simd_sum(gt_loc);
-            if (lane == 0u) s_wcnt[sg] = gt_loc;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                uint tot = 0u;
-                #pragma clang loop unroll(full)
-                for (uint w = 0u; w < 8u; ++w) tot += s_wcnt[w];
-                s_u[5] = tot;
-                s_u[4] = 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint need_ties = (cfg.top_k > s_u[5]) ? (cfg.top_k - s_u[5]) : 1u;
-            for (int bit = 23; bit >= 0; --bit) {
-                uint step = 1u << uint(bit);
-                uint probe_hi = s_u[4] + step;
-                if (probe_hi <= V) {
-                    uint t_loc = 0u;
-                    for (uint i = tid; i < probe_hi; i += 256u) {
+            uint k_key     = s_u[3];
+            uint need_ties = s_u[5];
+            uint eq_cnt    = s_u[9];
+            if (eq_cnt <= need_ties) {
+                if (tid == 0u) s_u[4] = V;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (tid == 0u) s_u[4] = 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pass = 0u; pass < 3u; ++pass) {
+                    uint shift = 16u - pass * 8u;
+                    uint pmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+                    uint pref  = s_u[4];
+                    if (tid < 256u) atomic_store_explicit(&s_h_cnt[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint i = tid; i < V; i += tg_size) {
+                        if ((i & pmask) != pref) continue;
                         uint u = d_logits[i];
+                        if (!cert_is_finite_u32(u) || cert_u32_to_ord(u) != k_key) continue;
                         uint gi = cfg.vocab_offset + i;
-                        if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                            float raw_df = as_type<float>(u) - gmax;
-                            if ((!has_minp || raw_df >= minp_cut_f) && cert_u32_to_ord(u) == k_key) {
-                                t_loc += 1u;
-                            }
-                        }
+                        if (!cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) continue;
+                        if (has_minp && (as_type<float>(u) - gmax) < minp_cut_f) continue;
+                        atomic_fetch_add_explicit(&s_h_cnt[(i >> shift) & 0xFFu], 1u, memory_order_relaxed);
                     }
-                    t_loc = simd_sum(t_loc);
-                    if (lane == 0u) s_wcnt[sg] = t_loc;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (tid == 0u) {
-                        uint tot = 0u;
-                        #pragma clang loop unroll(full)
-                        for (uint w = 0u; w < 8u; ++w) tot += s_wcnt[w];
-                        if (tot < need_ties) s_u[4] = probe_hi;
+                        uint rem = s_u[5];
+                        uint acc = 0u;
+                        uint cb  = 0u;
+                        for (uint bi = 0u; bi < 256u; ++bi) {
+                            uint c = atomic_load_explicit(&s_h_cnt[bi], memory_order_relaxed);
+                            if (acc + c >= rem) { cb = bi; break; }
+                            acc += c;
+                        }
+                        s_u[4] = pref | (cb << shift);
+                        s_u[5] = (rem > acc) ? (rem - acc) : 1u;
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
 
-            uint k_tie = s_u[4];
-            ulong km_loc = 0ul;
-            for (uint i = tid; i < V; i += 256u) {
-                uint u = d_logits[i];
-                uint gi = cfg.vocab_offset + i;
-                if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                    float raw_df = as_type<float>(u) - gmax;
-                    uint kk = cert_u32_to_ord(u);
-                    if ((!has_minp || raw_df >= minp_cut_f) && (kk > k_key || (kk == k_key && i <= k_tie))) {
-                        km_loc += cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
-                    }
-                }
-            }
-            km_loc = cert_simd_sum_u64(km_loc);
-            if (lane == 0u) {
-                s_wmass_lo[sg] = uint(km_loc & 0xFFFFFFFFul);
-                s_wmass_hi[sg] = uint(km_loc >> 32ul);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                ulong tot = 0ul;
-                #pragma clang loop unroll(full)
-                for (uint w = 0u; w < 8u; ++w) {
-                    tot += (ulong(s_wmass_hi[w]) << 32ul) | ulong(s_wmass_lo[w]);
-                }
-                s_q[1] = tot;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        /* 2. Exact Q19.45 Top-P binary search + canonical vocab_id tie-break. */
-        if (tid == 0u && cfg.top_p < 1.0f && s_q[1] > 0ul) {
-            s_u[6] = 1u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (s_u[6] != 0u) {
-            ulong target_q45 = cert_top_p_target_q45(cfg.top_p, s_q[1]);
-            bool  k_active   = (s_u[2] != 0u);
-            uint  k_key      = s_u[3];
-            uint  k_tie      = s_u[4];
-
-            for (int bit = 31; bit >= 0; --bit) {
-                uint cand_key = s_u[7] | (1u << uint(bit));
-                ulong m_loc = 0ul;
-                for (uint i = tid; i < V; i += 256u) {
+            if (cfg.top_p < 1.0f) {
+                uint k_tie = s_u[4];
+                ulong km_loc = 0ul;
+                for (uint i = tid; i < V; i += tg_size) {
                     uint u = d_logits[i];
+                    if (!cert_is_finite_u32(u)) continue;
+                    uint kk = cert_u32_to_ord(u);
+                    if (!(kk > k_key || (kk == k_key && i <= k_tie))) continue;
                     uint gi = cfg.vocab_offset + i;
-                    if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                        float raw_df = as_type<float>(u) - gmax;
-                        uint kk = cert_u32_to_ord(u);
-                        if ((!has_minp || raw_df >= minp_cut_f) &&
-                            kk >= cand_key &&
-                            (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
-                            m_loc += cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
-                        }
-                    }
+                    if (!cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) continue;
+                    float raw_df = as_type<float>(u) - gmax;
+                    if (has_minp && raw_df < minp_cut_f) continue;
+                    km_loc += cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
                 }
-                m_loc = cert_simd_sum_u64(m_loc);
+                km_loc = cert_simd_sum_u64(km_loc);
                 if (lane == 0u) {
-                    s_wmass_lo[sg] = uint(m_loc & 0xFFFFFFFFul);
-                    s_wmass_hi[sg] = uint(m_loc >> 32ul);
+                    s_wmass_lo[sg] = uint(km_loc & 0xFFFFFFFFul);
+                    s_wmass_hi[sg] = uint(km_loc >> 32ul);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid == 0u) {
                     ulong tot = 0ul;
-                    #pragma clang loop unroll(full)
-                    for (uint w = 0u; w < 8u; ++w) {
+                    for (uint w = 0u; w < num_sgs; ++w) {
                         tot += (ulong(s_wmass_hi[w]) << 32ul) | ulong(s_wmass_lo[w]);
                     }
-                    if (tot >= target_q45) s_u[7] = cand_key;
+                    s_q[1] = tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        /* 2. Exact Q19.45 Top-P 4-pass 8-bit radix histogram + canonical vocab_id tie-break. */
+        if (tid == 0u && cfg.top_p < 1.0f && s_q[1] > 0ul) {
+            s_u[6] = 1u;
+            s_q[2] = cert_top_p_target_q45(cfg.top_p, s_q[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (s_u[6] != 0u) {
+            bool k_active = (s_u[2] != 0u);
+            uint k_key    = s_u[3];
+            uint k_tie    = s_u[4];
+
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint shift = 24u - pass * 8u;
+                uint pmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+                uint pref  = s_u[7];
+                if (tid < 256u) {
+                    atomic_store_explicit(&s_h_lo[tid], 0u, memory_order_relaxed);
+                    atomic_store_explicit(&s_h_hi[tid], 0u, memory_order_relaxed);
+                    if (pass == 3u) atomic_store_explicit(&s_h_cnt[tid], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint i = tid; i < V; i += tg_size) {
+                    uint u = d_logits[i];
+                    if (!cert_is_finite_u32(u)) continue;
+                    uint kk = cert_u32_to_ord(u);
+                    if ((kk & pmask) != pref) continue;
+                    if (k_active && !(kk > k_key || (kk == k_key && i <= k_tie))) continue;
+                    uint gi = cfg.vocab_offset + i;
+                    if (!cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) continue;
+                    float raw_df = as_type<float>(u) - gmax;
+                    if (has_minp && raw_df < minp_cut_f) continue;
+                    ulong qv = cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
+                    if (qv == 0ul) continue;
+                    uint b   = (kk >> shift) & 0xFFu;
+                    uint qlo = uint(qv & 0xFFFFFFFFul);
+                    uint qhi = uint(qv >> 32ul);
+                    if (qlo != 0u) {
+                        uint old = atomic_fetch_add_explicit(&s_h_lo[b], qlo, memory_order_relaxed);
+                        if (old + qlo < old) qhi += 1u;
+                    }
+                    if (qhi != 0u) {
+                        atomic_fetch_add_explicit(&s_h_hi[b], qhi, memory_order_relaxed);
+                    }
+                    if (pass == 3u) {
+                        atomic_fetch_add_explicit(&s_h_cnt[b], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    ulong rem = s_q[2];
+                    ulong acc = 0ul;
+                    uint  cb  = 0u;
+                    ulong cm  = 0ul;
+                    uint  cc  = 0u;
+                    for (int bi = 255; bi >= 0; --bi) {
+                        ulong lo = ulong(atomic_load_explicit(&s_h_lo[bi], memory_order_relaxed));
+                        ulong hi = ulong(atomic_load_explicit(&s_h_hi[bi], memory_order_relaxed));
+                        ulong m  = (hi << 32ul) | lo;
+                        if (acc + m >= rem) {
+                            cb = uint(bi);
+                            cm = m;
+                            if (pass == 3u) cc = atomic_load_explicit(&s_h_cnt[bi], memory_order_relaxed);
+                            break;
+                        }
+                        acc += m;
+                    }
+                    s_u[7] = pref | (cb << shift);
+                    s_q[2] = (rem > acc) ? (rem - acc) : 0ul;
+                    if (pass == 3u) { s_u[9] = cc; s_q[3] = cm; }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            uint p_key = s_u[7];
-            ulong gt_m_loc = 0ul;
-            for (uint i = tid; i < V; i += 256u) {
-                uint u = d_logits[i];
-                uint gi = cfg.vocab_offset + i;
-                if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                    float raw_df = as_type<float>(u) - gmax;
-                    uint kk = cert_u32_to_ord(u);
-                    if ((!has_minp || raw_df >= minp_cut_f) &&
-                        kk > p_key &&
-                        (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
-                        gt_m_loc += cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
+            uint  p_key  = s_u[7];
+            uint  eq_cnt = s_u[9];
+            ulong rem_p  = s_q[2];
+            ulong bm_p   = s_q[3];
+            uint  need_p = 1u;
+            if (eq_cnt > 1u && bm_p > 0ul) {
+                ulong unit_p = bm_p / ulong(eq_cnt);
+                need_p = (unit_p > 0ul && rem_p > 0ul) ? uint((rem_p + unit_p - 1ul) / unit_p) : 1u;
+            }
+            if (eq_cnt <= 1u || need_p >= eq_cnt) {
+                if (tid == 0u) s_u[8] = V;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (tid == 0u) { s_u[8] = 0u; s_u[5] = need_p; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pass = 0u; pass < 3u; ++pass) {
+                    uint shift = 16u - pass * 8u;
+                    uint pmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+                    uint pref  = s_u[8];
+                    if (tid < 256u) atomic_store_explicit(&s_h_cnt[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint i = tid; i < V; i += tg_size) {
+                        if ((i & pmask) != pref) continue;
+                        uint u = d_logits[i];
+                        if (!cert_is_finite_u32(u) || cert_u32_to_ord(u) != p_key) continue;
+                        if (k_active && !(p_key > k_key || (p_key == k_key && i <= k_tie))) continue;
+                        uint gi = cfg.vocab_offset + i;
+                        if (!cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) continue;
+                        if (has_minp && (as_type<float>(u) - gmax) < minp_cut_f) continue;
+                        atomic_fetch_add_explicit(&s_h_cnt[(i >> shift) & 0xFFu], 1u, memory_order_relaxed);
                     }
-                }
-            }
-            gt_m_loc = cert_simd_sum_u64(gt_m_loc);
-            if (lane == 0u) {
-                s_wmass_lo[sg] = uint(gt_m_loc & 0xFFFFFFFFul);
-                s_wmass_hi[sg] = uint(gt_m_loc >> 32ul);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                ulong tot = 0ul;
-                #pragma clang loop unroll(full)
-                for (uint w = 0u; w < 8u; ++w) {
-                    tot += (ulong(s_wmass_hi[w]) << 32ul) | ulong(s_wmass_lo[w]);
-                }
-                s_q[2] = tot;
-                s_u[8] = 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (target_q45 > s_q[2]) {
-                ulong rem_q45 = target_q45 - s_q[2];
-                for (int bit = 23; bit >= 0; --bit) {
-                    uint step = 1u << uint(bit);
-                    uint probe_hi = s_u[8] + step;
-                    if (probe_hi <= V) {
-                        ulong tm_loc = 0ul;
-                        for (uint i = tid; i < probe_hi; i += 256u) {
-                            uint u = d_logits[i];
-                            uint gi = cfg.vocab_offset + i;
-                            if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
-                                float raw_df = as_type<float>(u) - gmax;
-                                uint kk = cert_u32_to_ord(u);
-                                if ((!has_minp || raw_df >= minp_cut_f) &&
-                                    kk == p_key &&
-                                    (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
-                                    tm_loc += cert_exp_q45_f32(same_temp_one ? raw_df : (raw_df * inv_temp_f));
-                                }
-                            }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint rem = s_u[5];
+                        uint acc = 0u;
+                        uint cb  = 0u;
+                        for (uint bi = 0u; bi < 256u; ++bi) {
+                            uint c = atomic_load_explicit(&s_h_cnt[bi], memory_order_relaxed);
+                            if (acc + c >= rem) { cb = bi; break; }
+                            acc += c;
                         }
-                        tm_loc = cert_simd_sum_u64(tm_loc);
-                        if (lane == 0u) {
-                            s_wmass_lo[sg] = uint(tm_loc & 0xFFFFFFFFul);
-                            s_wmass_hi[sg] = uint(tm_loc >> 32ul);
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (tid == 0u) {
-                            ulong tot = 0ul;
-                            #pragma clang loop unroll(full)
-                            for (uint w = 0u; w < 8u; ++w) {
-                                tot += (ulong(s_wmass_hi[w]) << 32ul) | ulong(s_wmass_lo[w]);
-                            }
-                            if (tot < rem_q45) s_u[8] = probe_hi;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        s_u[8] = pref | (cb << shift);
+                        s_u[5] = (rem > acc) ? (rem - acc) : 1u;
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         }
@@ -2114,7 +2130,7 @@ kernel void be_m_cert_fallback_resolve(
         int   best_gi  = -1;
         uint  surv_loc = 0u;
 
-        for (uint i = tid; i < V; i += 256u) {
+        for (uint i = tid; i < V; i += tg_size) {
             uint u = d_logits[i];
             uint gi = cfg.vocab_offset + i;
             if (cert_is_finite_u32(u) && cert_fsm_allows(d_fsm_mask, cfg.has_fsm, cfg.fsm_words, gi)) {
@@ -2150,8 +2166,7 @@ kernel void be_m_cert_fallback_resolve(
             float gg = neg_inf;
             int   gi = -1;
             uint  sc = 0u;
-            #pragma clang loop unroll(full)
-            for (uint w = 0u; w < 8u; ++w) {
+            for (uint w = 0u; w < num_sgs; ++w) {
                 sc += s_wcnt[w];
                 if (cert_better_gumbel(s_wgumbel[w], s_wgid[w], gg, gi)) {
                     gg = s_wgumbel[w];
@@ -2349,6 +2364,9 @@ static inline void be_m_cert_sample_host_ref(
 
 class BeMetalCertifiedSampler {
 public:
+    static constexpr uint32_t kCertResultStride  = 256u;
+    static constexpr uint32_t kCertMaxBatchSlots = 33u;
+
     id<MTLDevice>               device                 = nil;
     id<MTLComputePipelineState> p_sample_gumbel        = nil;
     id<MTLComputePipelineState> p_sample_gumbel_reduce = nil;
@@ -2439,7 +2457,7 @@ public:
         b_tg_partials  = [dev newBufferWithLength:sizeof(BeMetalCertTgPartials) options:shared_opts];
         b_short_val    = [dev newBufferWithLength:kShortMax * sizeof(float) options:shared_opts];
         b_short_id     = [dev newBufferWithLength:kShortMax * sizeof(int32_t) options:shared_opts];
-        b_result       = [dev newBufferWithLength:sizeof(BeMetalCertSampleResult) options:shared_opts];
+        b_result       = [dev newBufferWithLength:static_cast<size_t>(kCertMaxBatchSlots) * kCertResultStride options:shared_opts];
         b_part_gumbel  = [dev newBufferWithLength:kPartMax * sizeof(float) options:shared_opts];
         b_part_gid     = [dev newBufferWithLength:kPartMax * sizeof(int32_t) options:shared_opts];
         b_batch_toks   = [dev newBufferWithLength:BE_M_CERT_MAX_VERIFY_ROWS * sizeof(int32_t) options:shared_opts];
@@ -2455,21 +2473,23 @@ public:
 
         std::memset([b_state contents], 0, sizeof(BeMetalCertDeviceState));
         std::memset([b_tg_partials contents], 0, sizeof(BeMetalCertTgPartials));
-        std::memset([b_result contents], 0, sizeof(BeMetalCertSampleResult));
+        std::memset([b_result contents], 0, static_cast<size_t>(kCertMaxBatchSlots) * kCertResultStride);
         std::memset([b_dummy contents], 0, 64u);
 
         ready = true;
         return true;
     }
 
-    /* Encode all 4 stages into an active serial MTLComputeCommandEncoder (0 host allocations!). */
+    /* Encode all 4 stages into an active MTLComputeCommandEncoder (serial or concurrent; 0 host allocations!). */
     void encode_sample(
         id<MTLComputeCommandEncoder>   enc,
         id<MTLBuffer>                  b_logits,
         NSUInteger                     logits_offset,
         id<MTLBuffer>                  b_fsm_mask,
         NSUInteger                     fsm_offset,
-        const BeMetalCertSampleConfig &cfg) const
+        const BeMetalCertSampleConfig &cfg,
+        NSUInteger                     result_offset = 0u,
+        bool                           is_concurrent = false) const
     {
         if (!ready || !enc || !b_logits || cfg.vocab_size == 0u) return;
         id<MTLBuffer> eff_fsm = (cfg.has_fsm != 0u && b_fsm_mask != nil) ? b_fsm_mask : b_dummy;
@@ -2485,6 +2505,7 @@ public:
             [enc setBytes:&cfg           length:sizeof(cfg)   atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(n_cta, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            if (is_concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
         [enc setComputePipelineState:p_pass_list];
@@ -2496,14 +2517,15 @@ public:
         [enc setBytes:&cfg           length:sizeof(cfg)   atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(n_cta, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        if (is_concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         [enc setComputePipelineState:p_shortlist_resolve];
         [enc setBuffer:b_short_val   offset:0           atIndex:0];
         [enc setBuffer:b_short_id    offset:0           atIndex:1];
         [enc setBuffer:b_tg_partials offset:0           atIndex:2];
         [enc setBuffer:b_state       offset:0           atIndex:3];
-        [enc setBuffer:b_result      offset:0           atIndex:4];
-        [enc setBytes:&cfg           length:sizeof(cfg) atIndex:5];
+        [enc setBuffer:b_result      offset:result_offset atIndex:4];
+        [enc setBytes:&cfg           length:sizeof(cfg)   atIndex:5];
         NSUInteger max_resolve_tg = p_shortlist_resolve.maxTotalThreadsPerThreadgroup;
         uint32_t resolve_tg = 512u;
         while (resolve_tg > 32u && (NSUInteger)resolve_tg > max_resolve_tg) {
@@ -2511,15 +2533,21 @@ public:
         }
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(resolve_tg, 1u, 1u)];
+        if (is_concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         [enc setComputePipelineState:p_fallback_resolve];
         [enc setBuffer:b_logits    offset:logits_offset atIndex:0];
         [enc setBuffer:eff_fsm     offset:eff_fsm_off   atIndex:1];
         [enc setBuffer:b_state     offset:0             atIndex:2];
-        [enc setBuffer:b_result    offset:0             atIndex:3];
+        [enc setBuffer:b_result    offset:result_offset atIndex:3];
         [enc setBytes:&cfg         length:sizeof(cfg)   atIndex:4];
+        NSUInteger max_fb_tg = p_fallback_resolve.maxTotalThreadsPerThreadgroup;
+        uint32_t fb_tg = 1024u;
+        while (fb_tg > 256u && (NSUInteger)fb_tg > max_fb_tg) {
+            fb_tg >>= 1u;
+        }
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(fb_tg, 1u, 1u)];
     }
 
     /* Single-command-buffer certified sample + 200-byte UMA readback (0 host allocations!). */
@@ -2572,7 +2600,8 @@ public:
         uint32_t top_k       = 0u;
         float    min_p       = 0.0f;
         uint64_t seed        = 0ULL;
-        uint64_t req_id      = 1ULL;
+        /* Not the chat's own number: a named seed gives the same words in company and with token scores asked for. */
+        const uint64_t req_id = 1ULL;
         uint32_t fsm_words   = 0u;
         bool     has_fsm     = false;
         id<MTLBuffer> fsm_buf = nil;
@@ -2583,7 +2612,6 @@ public:
             top_k       = params->top_k;
             min_p       = params->min_p;
             seed        = params->rng_seed;
-            req_id      = (params->session_id == 0ULL) ? 1ULL : params->session_id;
             if (params->fsm_bitmask_words > 0u && params->fsm_bitmask_ptr != 0ULL) {
                 if (params->fsm_bitmask_words > BE_M_CERT_MAX_FSM_WORDS) return false;
                 const auto *host_mask = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(params->fsm_bitmask_ptr));
