@@ -1919,6 +1919,8 @@ priv struct ParsedInferenceRequest {
     messages: Vec<ChatMessage>,
     has_messages: bool = false,
     has_prompt: bool = false,
+    /// `/v1/completions`: the reply is the text as the model writes it, thinking and tool calls included.
+    plain_text: bool = false,
     has_input: bool = false,
     instructions: str,
     previous_response_id: str,
@@ -6140,6 +6142,10 @@ priv fn configure_turn_pipeline_tools_for_family(
     parsed: ParsedInferenceRequest,
     family: ChatTemplateFamily,
 ) {
+    if parsed.plain_text {
+        pipe.tools.set_enabled(false)
+        return
+    }
     let tools_enabled = !parsed.declared_tools.is_empty() && parsed.tool_choice_mode != "none"
     let has_native_envelope = family_has_explicit_native_tool_envelope(family)
     let strip_only = !tools_enabled && has_native_envelope
@@ -7420,8 +7426,8 @@ priv fn execute_live_turn_seeded_with(
     }
 
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
-    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
+    let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
+    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -9212,6 +9218,7 @@ priv fn handle_completions(
     if !parsed.has_prompt {
         return error_door_response(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt is required" })
     }
+    parsed.plain_text = true
     apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
@@ -12053,6 +12060,7 @@ priv fn try_stream_live_tcp_request(
     if req.path == "/v1/completions" && !parsed.has_prompt {
         return false
     }
+    parsed.plain_text = req.path == "/v1/completions"
     if req.path == "/v1/responses" && !parsed.has_input && !parsed.has_messages && parsed.previous_response_id.is_empty() {
         return false
     }
@@ -12261,8 +12269,8 @@ priv fn try_stream_live_tcp_request(
         }
     }
 
-    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
+    let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
+    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
@@ -14846,6 +14854,7 @@ priv fn try_admit_streaming_request_into_batch(
     if req.path == "/v1/completions" && !parsed.has_prompt {
         return false
     }
+    parsed.plain_text = req.path == "/v1/completions"
     if req.path == "/v1/responses" && !parsed.has_input && !parsed.has_messages && parsed.previous_response_id.is_empty() {
         return false
     }
@@ -14963,8 +14972,8 @@ priv fn try_admit_streaming_request_into_batch(
         0u32
     }
 
-    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
-    let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model, rendered_prompt)
+    let syntax: ReasoningSyntax = if parsed.plain_text { .Disabled } else { resolve_server_reasoning_syntax_for_state(state, model) }
+    let resolved_stops = resolve_live_turn_stops(state, resolve_server_reasoning_syntax_for_state(state, model), parsed.stop_sequences, model, rendered_prompt)
     let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
     let eff_max_tokens = match compute_effective_output_budget(eff_ctx, prompt_tokens, parsed, eff_think) {
