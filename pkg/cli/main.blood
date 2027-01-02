@@ -12,13 +12,14 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
-/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, and Vulkan devices).
+/// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, and the Hexagon NPU).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
     bloodengine.metal.MlxCSys,
     bloodengine.cuda.spark.SparkSys,
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
+    bloodengine.hexagon.HexagonSys,
 } {
     let m = bloodengine.metal.probe_device()
     let mlxc = bloodengine.metal.probe_mlxc()
@@ -74,6 +75,8 @@ pub fn format_discover_report() -> str needs {
         }
         out.push("[4] Vulkan [dev${dev.device_index}]:         FOUND  | ${dev.name} (${what}, Vulkan ${dev.api_major}.${dev.api_minor}, mem=${gib_text(dev.memory_bytes)})\n")
     }
+
+    out.push(bloodengine.hexagon.discover_line(bloodengine.hexagon.probe_device()))
 
     out
 }
@@ -3768,7 +3771,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
     write_line("Usage:")?
-    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, and Vulkan")?
+    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), all Blackwell GPUs, Vulkan, and the Hexagon NPU")?
     write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
     write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
     write_line("  bloodengine serve [--port 8080] [--smoke] Start 5-door HTTP/1.1+SSE server (OpenAI/Responses/Anthropic/Ollama)")?
@@ -3828,6 +3831,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,
         bloodengine.vulkan.VulkanSys,
+        bloodengine.hexagon.HexagonSys,
     } {
         let args = std.os.args()
         if args.is_empty() {

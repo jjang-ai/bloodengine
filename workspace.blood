@@ -3,6 +3,7 @@
 ///   2. NVIDIA DGX Spark (GB10 sm_121a/sm_121f UMA + ConnectX-7 RoCEv2 + io_uring)
 ///   3. NVIDIA Blackwell Datacenter & Workstation (DGX Station GB300 / B300 sm_103a/sm_100a + RTX PRO 6000 sm_120a)
 ///   4. Vulkan 1.1 compute (AMD, Intel, NVIDIA; dense models so far, see native/vulkan)
+///   5. Hexagon NPU in Snapdragon phones (only the probe so far, see pkg/hexagon)
 Workspace {
     toolchain: "0.0.30"
     members: [
@@ -14,6 +15,7 @@ Workspace {
         "pkg/cuda_spark",
         "pkg/cuda_blackwell",
         "pkg/vulkan",
+        "pkg/hexagon",
         "pkg/cli",
     ]
 }
