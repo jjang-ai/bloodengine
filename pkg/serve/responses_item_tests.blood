@@ -1,0 +1,28 @@
+namespace bloodengine.serve
+
+// The fields OpenAI's Responses API always sends with an item. Codex reads the reply from `output_item.done`
+// and drops an item without them.
+test "streamed Responses items carry the fields of their type" {
+    let rs = ResponsesStreamState.new("resp_1", "m")
+    let m0 = rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: "msg_1", item_type: "message" })
+    assert m0.contains("\"role\":\"assistant\",\"content\":[]")
+    assert rs.emit_content_part_added(0u32, 0u32, "msg_1").contains("\"annotations\":[]")
+    let m1 = rs.emit_output_item_done(ResponsesItemSpec { output_index: 0u32, item_id: "msg_1", item_type: "message", status: "completed", final_payload: "Hello" })
+    assert m1.contains("\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\",\"annotations\":[]}]")
+
+    assert rs.emit_output_item_added(ResponsesItemSpec { output_index: 1u32, item_id: "rs_1", item_type: "reasoning" }).contains("\"summary\":[]")
+    let r1 = rs.emit_output_item_done(ResponsesItemSpec { output_index: 1u32, item_id: "rs_1", item_type: "reasoning", status: "completed", final_payload: "plan" })
+    assert r1.contains("\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]")
+
+    let f0 = rs.emit_output_item_added(ResponsesItemSpec { output_index: 2u32, item_id: "fc_1", item_type: "function_call", name: "now", call_id: "c1" })
+    assert f0.contains("\"name\":\"now\"") && f0.contains("\"call_id\":\"c1\"") && f0.contains("\"arguments\":\"\"")
+    let f1 = rs.emit_output_item_done(ResponsesItemSpec { output_index: 2u32, item_id: "fc_1", item_type: "function_call", name: "now", call_id: "c1", status: "completed" })
+    assert f1.contains("\"arguments\":\"{}\"")
+
+    let c = rs.emit_completed(OpenAiUsage { prompt_tokens: 1u32, completion_tokens: 1u32, total_tokens: 2u32 })
+    assert c.contains("\"text\":\"Hello\",\"annotations\":[]")
+    for ev in [m0, m1, r1, f0, f1, c] {
+        let .Some(d) = (try { .Some(ev.find("data: ")?) } catch { NotFound { .. } => .None }) else { assert false; return }
+        assert (std.json.Cursor.new(std.bytes.of_str(ev[d + 6u64..ev.len()].trim())).kind() catch { std.json.Bad { .. } => .Null }) == .Object
+    }
+}
