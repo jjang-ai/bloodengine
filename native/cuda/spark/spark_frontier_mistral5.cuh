@@ -3016,6 +3016,18 @@ struct Mistral5Runtime {
             scfg.opt_in_ram_bytes      = 0ULL; /* Strict GB10 UMA discipline: 0 B UMA RAM tier! */
             scfg.is_uma                = true;
             scfg.allow_ram_on_uma      = false;
+#if defined(__linux__)
+            /* Keep GB10/UMA defaults and the existing RAM-tier policy unchanged. Only opt in
+             * on a verified discrete CUDA device; Linux may reclaim the file-cache pages. */
+            if (be_strata_env_truthy("BE_M5_BUFFERED_EXPERT_READS")) {
+                int dev = -1, integrated = 1;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                    integrated == 0) {
+                    scfg.enable_buffered_expert_reads = true;
+                }
+            }
+#endif
             scfg.global_shared_pool    = true;
             scfg.enable_async_prefetch = (strata_lookahead > 0u);
             scfg.enable_pdl            = frontier_pdl_enabled();
