@@ -24,7 +24,7 @@ def string(s):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def make_gguf(path, model, q5=False, q6_only=False, q50=False):
+def make_gguf(path, model, *, rope_theta, q5=False, q6_only=False, q50=False):
     cfg = model.config
     arch = cfg.model_type
     meta = {
@@ -41,7 +41,7 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
         arch + ".feed_forward_length": (4, cfg.intermediate_size),
         arch + ".context_length": (4, cfg.max_position_embeddings),
         arch + ".attention.layer_norm_rms_epsilon": (6, cfg.rms_norm_eps),
-        arch + ".rope.freq_base": (6, cfg.rope_theta),
+        arch + ".rope.freq_base": (6, rope_theta),
     }
     front = {"model.embed_tokens.weight": "token_embd.weight",
              "model.norm.weight": "output_norm.weight", "lm_head.weight": "output.weight"}
@@ -145,6 +145,9 @@ def make_gguf(path, model, q5=False, q6_only=False, q50=False):
 
 def run_quant(library, quant, qwen2=False, width=256):
     arch = "qwen2" if qwen2 else "qwen3"
+    # Transformers versions store this either directly or in rope_parameters.
+    # Pass the same explicit fixture constant to both model and GGUF writer.
+    rope_theta = 1000000.0 if qwen2 else 10000.0
     q6_only = quant == "Q6_K"
     q5 = quant == "Q5_K_M"
     q50 = quant == "Q5_0"
@@ -154,10 +157,10 @@ def run_quant(library, quant, qwen2=False, width=256):
         tmp = Path(name)
         for tied in (True, False):
             model, vocab = m.build(tmp / ("hf-tied" if tied else "hf-untied"),
-                                  dict(model_type=arch, hidden_size=width, intermediate_size=512, num_hidden_layers=2, num_attention_heads=width//32, num_key_value_heads=2, head_dim=32, rope_theta=1000000.0 if qwen2 else 10000.0,
+                                  dict(model_type=arch, hidden_size=width, intermediate_size=512, num_hidden_layers=2, num_attention_heads=width//32, num_key_value_heads=2, head_dim=32, rope_theta=rope_theta,
                                        tie_word_embeddings=tied))
             gguf = tmp / (arch + ("-tied.gguf" if tied else "-untied.gguf"))
-            make_gguf(gguf, model, q5=q5, q6_only=q6_only, q50=q50)
+            make_gguf(gguf, model, rope_theta=rope_theta, q5=q5, q6_only=q6_only, q50=q50)
             worst, words = 0.0, 0
             with m.Engine(gguf, context=8192, prefix_mode=1) as engine:
                 for n in (1, 2, 137, 317, 1025, 4097):
