@@ -9973,3 +9973,43 @@ test "wave 29c qwen3 pre-think cutoff turn-2 short-prompt ssd hit and linear ove
     let r2_s = std.text.from_utf8_lossy(r2.body)
     assert r2_s.contains("\"cached_tokens\":${seen_cutoff_turn1}")
 }
+
+// Compound JSON equality is not implemented by the schema FSM. Reject these
+// schemas instead of treating their literals as unconstrained object/array types.
+test "compound const and enum schema literals fail closed" {
+    let cases: Vec<str> = [
+        "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"object\",\"const\":{\"x\":1}}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"array\",\"enum\":[[1,2],[3,4]]}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        "{\"const\":[1,2]}",
+        "{\"enum\":[{\"x\":1},{\"x\":2}]}",
+        "{\"enum\":[\"scalar\",{\"x\":1}]}",
+        "{\"const\":\"scalar\",\"enum\":[\"scalar\",[1]]}",
+        "{\"type\":\"array\",\"items\":{\"const\":{\"x\":1}}}",
+    ]
+    for doc in cases {
+        let .Err(msg) = CompiledJsonSchema.compile(doc) else { assert false; return }
+        assert msg.contains("compound") && (msg.contains("const") || msg.contains("enum"))
+    }
+}
+
+test "compound schema rejection preserves scalar enum and const semantics" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"n\":{\"enum\":[1,3]},\"s\":{\"const\":\"yes\"},\"b\":{\"const\":true},\"z\":{\"const\":null}},\"required\":[\"n\",\"s\",\"b\",\"z\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"n\":3,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":9,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"no\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":false,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":true,\"z\":0}")
+}
+
+test "compound schema literals return explicit invalid request before generation" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "compound-schema", max_context: 1024u32, allow_stub_placeholders: true })
+    let chat = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"object\",\"const\":{\"x\":1}}},\"required\":[\"v\"],\"additionalProperties\":false}}}}"
+    let r_chat = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", chat, [], true))
+    assert r_chat.status == 400u16
+    assert std.text.from_utf8_lossy(r_chat.body).contains("compound")
+    let responses = "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"array\",\"enum\":[[1,2],[3,4]]}},\"required\":[\"v\"],\"additionalProperties\":false}}}}"
+    let r_responses = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", responses, [], true))
+    assert r_responses.status == 400u16
+    assert std.text.from_utf8_lossy(r_responses.body).contains("compound")
+}

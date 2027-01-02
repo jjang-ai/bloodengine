@@ -2297,6 +2297,12 @@ priv fn execute_compile_task(
         let enum_item_blobs: Vec<Vec<u8>> = []
         let has_local_enum = false
         if (c.get_field("const") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+            let ck = cc.kind() catch { std.json.Bad { .. } => { return .Err("malformed const value") } }
+            // Object/array equality is not implemented by the compiled FSM.
+            // Reject rather than silently accepting any value of that type.
+            if ck == .Object || ck == .Array {
+                return .Err("unsupported compound const: object and array literals are not supported by the compiled JSON Schema FSM")
+            }
             let b = match cursor_raw_owned(cc) {
                 .Ok(v) => v,
                 .Err(e) => { return .Err(e.clone()) },
@@ -2315,6 +2321,10 @@ priv fn execute_compile_task(
                     std.json.Bad { .. } => { return .Err("malformed enum array") }
                 }
                 let .Some(ic) = item_opt else { break }
+                let ik = ic.kind() catch { std.json.Bad { .. } => { return .Err("malformed enum value") } }
+                if ik == .Object || ik == .Array {
+                    return .Err("unsupported compound enum: object and array literals are not supported by the compiled JSON Schema FSM")
+                }
                 let b = match cursor_raw_owned(ic) {
                     .Ok(v) => v,
                     .Err(e) => { return .Err(e.clone()) },
@@ -2374,9 +2384,6 @@ priv fn execute_compile_task(
                         local_nums.push(nv)
                     }
                     local_types = local_types | TYPE_BIT_NUMBER | TYPE_BIT_INTEGER
-                } else {
-                    if ik == .Object { local_types = local_types | TYPE_BIT_OBJECT }
-                    if ik == .Array { local_types = local_types | TYPE_BIT_ARRAY }
                 }
             }
 
