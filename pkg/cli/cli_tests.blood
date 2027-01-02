@@ -1087,10 +1087,27 @@ test "serve: a missing engine library gives the build command for this machine" 
 test "serve: a named engine library that doesn't load is named, not another platform's" {
     let p = missing_engine_problem("/opt/nope.dylib", .Metal)
     assert p.contains("'/opt/nope.dylib'") && p.contains("--engine-lib") && p.contains("BLOODENGINE_ENGINE_LIB")
+    for name in ENGINE_LIB_ENV {
+        assert p.contains(name)
+    }
     assert !p.contains("cuda")
 }
 
 test "serve: the notice says chat is off and that the server still runs" {
     let n = chat_off_notice("the reason")
     assert n.contains("Chat is off: the reason") && n.contains("still starts") && n.contains("restart")
+}
+
+test "serve: weights that the index places in a subfolder are found" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-index-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.write_text(td.join("config.json")?, "{}")?
+        std.sys.write_text(td.join("model.safetensors.index.json")?, "{\"weight_map\": {\"a.weight\": \"parts/one.safetensors\"}}")?
+        // The index often arrives first, so on its own it doesn't count as weights.
+        assert problem_with(td.path()).contains("no weights")
+        std.sys.Fs.make_dir_all(td.join("parts")?)?
+        std.sys.write_text(td.join("parts/one.safetensors")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
 }
