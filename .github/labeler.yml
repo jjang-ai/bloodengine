@@ -12,6 +12,13 @@
           - "pkg/hexagon/**"
           - "docs/HEXAGON.md"
 
+"area:hip":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "native/hip/**"
+          - "pkg/hip/**"
+          - "docs/HIP.md"
+
 "area:metal":
   - changed-files:
       - any-glob-to-any-file:
