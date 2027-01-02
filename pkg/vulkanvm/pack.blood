@@ -414,6 +414,7 @@ pub fn parse(spec: PackSpec, bytes: [u8]) -> Result<(PackHeader, Vec<ShardEntry>
         }
         // Refuse table entries pointing outside the file up front (BadRange)
         // instead of leaving it to read_shard later.
+        if offset < data_offset { return .Err(PackErr.BadRange) }
         if offset > bytes.len() { return .Err(PackErr.BadRange) }
         if size > bytes.len() - offset { return .Err(PackErr.BadRange) }
         table.push(ShardEntry { id, offset, size, hash })

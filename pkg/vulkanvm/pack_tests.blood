@@ -241,3 +241,24 @@ test "probe: a table entry that points outside the file is refused" {
     bytes[36 + 5] = 255
     assert parse(s, bytes) is .Err(PackErr.BadRange)
 }
+
+test "probe: a table entry whose offset lies in the header or table is refused" {
+    let s = spec_default()
+    let shards: Vec<ShardInput> = Vec.new()
+    shards.push(ShardInput { id: 1, data: to_vec([1u8, 2, 3]) })
+    let bytes = serialize(s, 20, shards)?
+    let (hdr, _) = must_parse(parse(s, bytes))
+    // Mutate the table entry's offset to point into the header (< data_offset).
+    // Header is 32 bytes, table starts at 32. Entry offset field is at 32 + 8 (id) + 8 (offset) = 48 for W64 offset.
+    let offset_field = 32 + 8
+    // Write offset = 16 (inside header) in LE.
+    bytes[offset_field] = 16
+    bytes[offset_field + 1] = 0
+    bytes[offset_field + 2] = 0
+    bytes[offset_field + 3] = 0
+    bytes[offset_field + 4] = 0
+    bytes[offset_field + 5] = 0
+    bytes[offset_field + 6] = 0
+    bytes[offset_field + 7] = 0
+    assert parse(s, bytes) is .Err(PackErr.BadRange)
+}
