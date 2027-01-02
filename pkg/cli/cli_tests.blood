@@ -15,6 +15,8 @@ test "discover roofline and model plan reports render cleanly" {
         assert disc.contains("Metal Engine")
         assert disc.contains("CUDA Spark (GB10)")
         assert disc.contains("CUDA Blackwell")
+        assert !disc.contains("Option.None")
+        assert !disc.contains("Option.Some")
 
         let roof = format_roofline_table()
         assert roof.contains("Apple M5 Max")
@@ -1399,4 +1401,51 @@ test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 byte
             _ => { assert false },
         }
     }
+}
+
+test "cli: discover Blackwell line never prints raw Option.None or Option.Some" {
+    let consumer = bloodengine.cuda.blackwell.BlackwellDeviceInfo {
+        device_index: 0,
+        available: true,
+        sku: .None,
+        memory_model: .None,
+        kernel_isa: .None,
+        device_count: 1,
+        name: "NVIDIA GeForce RTX 5090",
+        arch: "sm_120a",
+        sm_count: 170,
+        has_tcgen05_tmem: false,
+        has_nvlink_c2c: false,
+        vram_bytes_per_gpu: 34190753792u64,
+        host_ram_bytes: 0u64,
+        feature_flags: 0u64,
+    }
+    let line_none = format_blackwell_discover_line(consumer)
+    assert !line_none.contains("Option.None")
+    assert !line_none.contains("Option.Some")
+    assert !line_none.contains("isa=")
+    assert !line_none.contains("mem=")
+    assert line_none.contains("NVIDIA GeForce RTX 5090 (sm_120a, 170 SMs, default_kv=FP8 E4M3, vram=31.8 GiB)")
+
+    let pro = bloodengine.cuda.blackwell.BlackwellDeviceInfo {
+        device_index: 1,
+        available: true,
+        sku: .Some(.RtxPro6000),
+        memory_model: .Some(.DiscreteGddr7Pcie),
+        kernel_isa: .Some(.Sm120aWorkstation),
+        device_count: 1,
+        name: "NVIDIA RTX PRO 6000 Blackwell",
+        arch: "sm_120a",
+        sm_count: 188,
+        has_tcgen05_tmem: false,
+        has_nvlink_c2c: false,
+        vram_bytes_per_gpu: 103079215104u64,
+        host_ram_bytes: 0u64,
+        feature_flags: 0u64,
+    }
+    let line_some = format_blackwell_discover_line(pro)
+    assert !line_some.contains("Option.None")
+    assert !line_some.contains("Option.Some")
+    assert line_some.contains("isa=sm_120a_workstation")
+    assert line_some.contains("mem=GDDR7-PCIe")
 }
