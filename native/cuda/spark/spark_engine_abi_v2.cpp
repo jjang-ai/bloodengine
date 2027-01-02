@@ -3477,7 +3477,7 @@ int32_t be_engine_v2_create_configured(
     opts.dcp_size = st->dcp_size;
     opts.roce_port = st->roce_port;
     opts.roce_peer_host = st->peer_host.empty() ? nullptr : st->peer_host.c_str();
-    opts.load_vision = ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) ? 1u : 0u;
+    opts.load_vision = ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u && (cfg->flags & BE_CFG_FLAG_VISION_OFF) == 0u) ? 1u : 0u;
 
     st->prefix_cache_enabled = (cfg->prefix_cache_mode != BE_PREFIX_CACHE_OFF);
     if (st->prefix_cache_enabled) {
