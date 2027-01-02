@@ -134,8 +134,18 @@ pub fn format_roofline_table() -> str {
     out
 }
 
-/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig.
-pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
+/// Reject config.json files that lack both a model_type and hidden layers
+/// (for example CTranslate2 Whisper configs) so `inspect` does not emit a zeroed plan with exit 0.
+pub fn inspect_config_problem(cfg: bloodengine.core.ModelConfig) -> Option<str> {
+    if cfg.model_type.is_empty() && cfg.num_hidden_layers == 0u32 {
+        return .Some("missing model_type and 0 hidden layers (not a supported model config)")
+    }
+    .None
+}
+
+/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig,
+/// preserving an optional checkpoint identity hint (`_name_or_path` / file path) for family and reasoning detection.
+pub fn format_model_plan(cfg: bloodengine.core.ModelConfig, model_id: str) -> str {
     let single = bloodengine.core.ParallelPlan.single()
     let tp4_dcp4 = bloodengine.core.ParallelPlan {
         tp_size: 4,
@@ -155,16 +165,21 @@ pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
     out.push("KV Plan [Metal]:          ${kv_metal.precision} (${kv_metal.reason})\n")
     out.push("KV Plan [CUDA Spark]:     ${kv_spark.precision} (${kv_spark.reason})\n")
     out.push("KV Plan [CUDA Blackwell]: ${kv_bw.precision} (${kv_bw.reason})\n")
+    out.push("KV Plan [Vulkan]:         FP32 (VulkanDefaultFp32; optional FP16 via BE_VULKAN_KV_FP16=1)\n")
 
     if cfg.is_moe() && cfg.moe_intermediate_size > 0 {
         let sh = bloodengine.cuda.blackwell.plan_h128_moe_sharding(cfg.moe_intermediate_size, cfg.num_routed_experts, 4, false)
         out.push("TP=4 H128 Sharding:       ${sh.strategy} (h128_aligned=${sh.h128_aligned})\n")
     }
+    let id_hint = if model_id.is_empty() { cfg.model_type.clone() } else { model_id }
     let head_mode = bloodengine.runtime.select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, cfg.vocab_size)
-    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, cfg.model_type)
-    let reason_syn = bloodengine.serve.auto_detect_reasoning_syntax(cfg.model_type, cfg.model_type)
+    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, id_hint)
+    let reason_str = match bloodengine.serve.auto_detect_reasoning_syntax_opt(cfg.model_type, id_hint) {
+        .Some(syn) => "${syn}",
+        .None => "none",
+    }
     let m5_tile = bloodengine.runtime.plan_roofline_prefill(.AppleM5Max, .Affine { bits: 4, group_size: 64 }, 4096u32, cfg.hidden_size, cfg.intermediate_size)
-    out.push("Frontier / Reasoning:     family=${frontier_fam}, reasoning=${reason_syn}, m5_prefill=${m5_tile.compute_mode} (chunk=${m5_tile.slc_or_l2_chunk_tokens})\n")
+    out.push("Frontier / Reasoning:     family=${frontier_fam}, reasoning=${reason_str}, m5_prefill=${m5_tile.compute_mode} (chunk=${m5_tile.slc_or_l2_chunk_tokens})\n")
     out.push("SpecDec Verify Head:      ${head_mode} (Rule-0 Adaptive, zero hard depth caps)\n")
     out
 }
@@ -528,7 +543,7 @@ priv fn run_selftest() -> u8 needs {
 
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
-        let cfg = bloodengine.formats.read_model_config_file(path) catch {
+        let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
             bloodengine.formats.FormatError.InvalidJson { msg } => {
                 write_line("Failed to parse config JSON '${path}': ${msg}")?
                 return 1u8
@@ -538,7 +553,13 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
                 return 1u8
             },
         }
-        write_line(format_model_plan(cfg))?
+        let cfg = detailed.core
+        if inspect_config_problem(cfg) is .Some(reason) {
+            write_line("Unsupported model config '${path}': ${reason}")?
+            return 1u8
+        }
+        let id_hint = if !detailed.model_id_hint.is_empty() { "${detailed.model_id_hint} ${path}" } else { path }
+        write_line(format_model_plan(cfg, id_hint))?
         return 0u8
     }
     if path.ends_with(".gguf") {
