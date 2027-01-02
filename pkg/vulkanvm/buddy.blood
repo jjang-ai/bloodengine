@@ -1,0 +1,498 @@
+// Buddy allocator - Blood port of Vulkan-VM `src/allocator/buddy_allocator.cpp`
+// (include/vulkan_vm/buddy_allocator.hpp).
+//
+// Contract parity with the C++ original:
+//   - power-of-two block/min sizes, block >= min (enforced at construction
+//     with Result instead of the C++ maxOrder = -1 invalid state),
+//   - deterministic lowest-offset grants (free lists sorted by offset),
+//   - XOR-buddy upward coalescing,
+//   - exact-fit grants: a request hands out only its minSize-rounded size and
+//     returns the tail of the order-sized block to the free lists,
+//   - allocateAligned over-allocates and reshapes (leading slack + tail freed),
+//   - deallocate by recorded grant (size may be 0), double-free tolerated,
+//   - size-mismatch frees use the recorded size,
+//   - fail reasons: InvalidSize / TooLarge / Full / Fragmented.
+//
+// Deviations from C++ (documented, intentional):
+//   - threadSafe flag omitted (v1 is single-threaded; revisit with
+//     std.sync.Mutex when the pool layer lands),
+//   - reuse-fill hook omitted (pool-layer plumbing, not allocator logic),
+//   - construction is total: `Allocator.new` returns Result, so the
+//     Uninitialized fail reason cannot occur.
+
+namespace vulkanvm
+
+/// Why an allocation attempt failed. Matches C++ FailReason (minus
+/// Uninitialized, which construction makes impossible).
+@derive(Copy, Eq, Show)
+pub enum AllocFail {
+    InvalidSize
+    TooLarge
+    Full
+    Fragmented
+}
+
+/// One live grant: the order it was carved from, the granted size (a
+/// minSize multiple, possibly non-power-of-two for exact-fit grants) and
+/// the pre-rounding request (for waste accounting).
+@derive(Copy, Eq, Hash)
+pub struct Grant {
+    priv order: u64
+    priv size: u64
+    priv requested: u64
+}
+
+@derive(Eq, Hash)
+pub struct Allocator {
+    priv block_size: u64
+    priv min_size: u64
+    /// Order 0 = minSize, order max_order = blockSize.
+    priv max_order: u64
+    /// free_lists[o] holds offsets of free blocks of size (min_size << o),
+    /// sorted ascending so the lowest offset is index 0.
+    priv free_lists: Vec<Vec<u64>>
+    /// Live grants keyed by start offset, keys kept sorted ascending so
+    /// invariant checks are deterministic (C++ uses unordered_map).
+    priv allocated: Vec<(u64, Grant)>
+}
+
+const U64_BITS: u64 = 64
+
+fn is_pow2(v: u64) -> bool { v != 0 && (v & (v - 1)) == 0 }
+
+/// Smallest power of two >= v, or .None on v == 0 / overflow.
+fn ceil_pow2(v: u64) -> Option<u64> {
+    if v == 0 { return .None }
+    if v > (1u64 << (U64_BITS - 1)) { return .None }
+    let r = v - 1
+    r |= r >> 1
+    r |= r >> 2
+    r |= r >> 4
+    r |= r >> 8
+    r |= r >> 16
+    r |= r >> 32
+    .Some(r + 1)
+}
+
+fn floor_pow2(v: u64) -> u64 {
+    if v == 0 { return 0 }
+    let r: u64 = 1
+    while (r << 1) != 0 && (r << 1) <= v { r <<= 1 }
+    r
+}
+
+fn Allocator.block_len(a: Allocator, order: u64) -> u64 { a.min_size << order }
+
+/// Round `size` up to a multiple of min_size (assumes size >= min_size).
+fn round_up_min(size: u64, min_size: u64) -> u64 {
+    ((size + min_size - 1) / min_size) * min_size
+}
+
+/// Order of the ceil-power-of-two of `size` clamped to [min_size, block].
+/// .None when the request exceeds the block.
+fn size_to_order(a: Allocator, size: u64) -> Option<u64> {
+    let rounded = match ceil_pow2(size) {
+        .None => return .None
+        .Some(r) => r
+    }
+    let rounded = if rounded < a.min_size { a.min_size } else { rounded }
+    if rounded > a.block_size { return .None }
+    let order: u64 = 0
+    let s = a.min_size
+    while s < rounded { s <<= 1; order += 1 }
+    let _ = rounded
+    .Some(order)
+}
+
+/// Sorted insert into an ascending free list (no duplicates expected).
+/// Push at the tail, then bubble left - u64 writes are copies, so no
+/// raising calls are needed on this path.
+fn push_sorted(mut xs: Vec<u64>, v: u64) {
+    xs.push(v)
+    let i = xs.len() - 1
+    while i > 0 && xs[i - 1] > v {
+        let prev = xs[i - 1]
+        xs[i - 1] = v
+        xs[i] = prev
+        i -= 1
+    }
+}
+
+/// Remove value v from an ascending list; .Some(()) when found.
+fn take_sorted(mut xs: Vec<u64>, v: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == v {
+            let removed = xs.remove(i) catch { NotFound { .. } => return .None }
+            return .Some(removed)
+        }
+        if xs[i] > v { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Lowest free offset of exactly this order.
+fn pop_free(mut a: Allocator, order: u64) -> Option<u64> {
+    if a.free_lists[order].len() == 0 { return .None }
+    let off = a.free_lists[order].remove(0) catch { NotFound { .. } => return .None }
+    .Some(off)
+}
+
+/// Push a free block of the given order (kept sorted).
+fn push_free(mut a: Allocator, order: u64, offset: u64) {
+    push_sorted(mut a.free_lists[order], offset)
+}
+
+/// Split a free block of `order` down to `target_order`, freeing the right
+/// buddy at each level. Returns the kept block's offset.
+fn split_to(mut a: Allocator, order: u64, target_order: u64) -> Option<u64> {
+    let off = match pop_free(mut a, order) {
+        .None => return .None
+        .Some(o) => o
+    }
+    let cur = order
+    while cur > target_order {
+        cur -= 1
+        let half = a.block_len(cur)
+        push_free(mut a, cur, off + half)
+    }
+    .Some(off)
+}
+
+/// Coalesce upward from a just-freed block; pushes the block itself when the
+/// buddy is still allocated. Mirrors C++ BuddyAllocator::coalesce.
+fn coalesce(mut a: Allocator, order: u64, offset: u64) {
+    let cur_order = order
+    let cur_off = offset
+    while cur_order < a.max_order {
+        let buddy_size = a.block_len(cur_order)
+        let buddy = cur_off ^ buddy_size
+        match take_sorted(mut a.free_lists[cur_order], buddy) {
+            .None => {
+                push_free(mut a, cur_order, cur_off)
+                return
+            }
+            .Some(_) => {
+                cur_off = if cur_off < buddy { cur_off } else { buddy }
+                cur_order += 1
+            }
+        }
+    }
+    // Fully coalesced to the root.
+    push_free(mut a, a.max_order, 0)
+}
+
+/// Decompose [offset, offset + len) into buddy-aligned power-of-two chunks
+/// and coalesce each. Caller contract: offset and len are min_size multiples
+/// (violations are refused fail-soft, as in C++ pushFreeRange).
+fn push_free_range(mut a: Allocator, offset: u64, len: u64) {
+    if offset % a.min_size != 0 || len % a.min_size != 0 { return }
+    let cur_off = offset
+    let cur_len = len
+    while cur_len > 0 {
+        let align_limit = if cur_off == 0 { cur_len } else { cur_off & (~cur_off + 1) }
+        let fl = floor_pow2(cur_len)
+        let chunk = if align_limit < fl { align_limit } else { fl }
+        let order = match size_to_order(a, chunk) {
+            .None => return
+            .Some(o) => o
+        }
+        coalesce(mut a, order, cur_off)
+        cur_off += chunk
+        cur_len -= chunk
+    }
+}
+
+/// Insert or replace a grant, keeping keys sorted ascending.
+fn put_grant(mut a: Allocator, offset: u64, g: Grant) {
+    let i: u64 = 0
+    while i < a.allocated.len() && a.allocated[i].0 < offset { i += 1 }
+    if i < a.allocated.len() && a.allocated[i].0 == offset {
+        a.allocated[i].1 = g
+        return
+    }
+    // Push at the tail, then bubble left into sorted position (Grant is
+    // Copy, so the element writes are copies - no raising calls needed).
+    a.allocated.push((offset, g))
+    let j = a.allocated.len() - 1
+    while j > i {
+        let prev = a.allocated[j - 1]
+        a.allocated[j - 1] = a.allocated[j]
+        a.allocated[j] = prev
+        j -= 1
+    }
+}
+
+fn take_grant(mut a: Allocator, offset: u64) -> Option<Grant> {
+    let i: u64 = 0
+    while i < a.allocated.len() {
+        if a.allocated[i].0 == offset {
+            let entry = a.allocated.remove(i) catch { NotFound { .. } => return .None }
+            return .Some(entry.1)
+        }
+        if a.allocated[i].0 > offset { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Core allocation path. Mirrors C++ allocateUnlocked (exact-fit grants).
+fn alloc_unchecked(mut a: Allocator, size: u64) -> Result<u64, AllocFail> {
+    if size == 0 { return .Err(AllocFail.InvalidSize) }
+    let target = match size_to_order(a, size) {
+        .None => return .Err(AllocFail.TooLarge)
+        .Some(t) => t
+    }
+    // Smallest order >= target with a free block.
+    let order = target
+    while order <= a.max_order && a.free_lists[order].len() == 0 { order += 1 }
+    if order > a.max_order {
+        // Distinguish true-full from fragmented.
+        let total: u64 = 0
+        let largest: u64 = 0
+        let o: u64 = 0
+        while o <= a.max_order {
+            let n = a.free_lists[o].len()
+            if n > 0 {
+                total += a.block_len(o) * n
+                largest = a.block_len(o)
+            }
+            o += 1
+        }
+        return if total >= size && largest < size {
+            .Err(AllocFail.Fragmented)
+        } else {
+            .Err(AllocFail.Full)
+        }
+    }
+    let raw = if order == target {
+        pop_free(mut a, order)
+    } else {
+        split_to(mut a, order, target)
+    }
+    let raw = match raw {
+        .None => return .Err(AllocFail.Full)
+        .Some(r) => r
+    }
+    // Exact-fit grant: hand out only the requested size (rounded up to
+    // min_size) and return the tail of the block to the free lists.
+    let block = a.block_len(target)
+    let granted = if size < a.min_size { a.min_size } else { size }
+    granted = round_up_min(granted, a.min_size)
+    if granted > block { granted = block }
+    if granted < block {
+        push_free_range(mut a, raw + granted, block - granted)
+    }
+    put_grant(mut a, raw, Grant { order: target, size: granted, requested: size })
+    .Ok(raw)
+}
+
+/// Allocate `size` bytes. Fails like the C++ FailReason row.
+pub fn Allocator.allocate(mut a: Allocator, size: u64) -> Result<u64, AllocFail> {
+    alloc_unchecked(mut a, size)
+}
+
+/// Exact-fit grant whose start is aligned to `alignment` (power of two).
+/// Any block order >= alignment is itself aligned to `alignment`, so
+/// requesting max(granted, alignment) bytes gets an already-aligned block
+/// with no leading slack; only the trailing tail needs freeing. (The C++
+/// over-allocated by alignment-minSize, which overflowed near u64::MAX and
+/// rejected a whole-block aligned request as TooLarge.)
+pub fn Allocator.allocate_aligned(mut a: Allocator, size: u64, alignment: u64) -> Result<u64, AllocFail> {
+    if size == 0 { return .Err(AllocFail.InvalidSize) }
+    // Validate alignment even when it is <= min_size (the C++ shortcut
+    // accepted non-power-of-two alignments there).
+    if !is_pow2(alignment) { return .Err(AllocFail.TooLarge) }
+    if alignment <= a.min_size { return a.allocate(size) }
+    if alignment > a.block_size { return .Err(AllocFail.TooLarge) }
+    // A grant can never exceed the block; refusing here also keeps the
+    // rounding arithmetic below clear of the u64 limit.
+    if size > a.block_size { return .Err(AllocFail.TooLarge) }
+    let granted_raw = if size < a.min_size { a.min_size } else { size }
+    let granted = round_up_min(granted_raw, a.min_size)
+    let req = if granted > alignment { granted } else { alignment }
+    let raw = match alloc_unchecked(mut a, req) {
+        .Err(e) => return .Err(e)
+        .Ok(r) => r
+    }
+    // Re-shape the grant: alloc_unchecked handed out round_up_min(req) bytes
+    // at an order-aligned start (so already alignment-aligned) with the rest
+    // of the block free. Trim the grant down to `granted` and return the
+    // remainder of its own grant to the free lists.
+    let g = match take_grant(mut a, raw) {
+        .None => return .Err(AllocFail.Full)
+        .Some(x) => x
+    }
+    let order = g.order
+    let tail_start = raw + granted
+    let tail_len = g.size - granted
+    if tail_len > 0 {
+        push_free_range(mut a, tail_start, tail_len)
+    }
+    put_grant(mut a, raw, Grant { order, size: granted, requested: size })
+    .Ok(raw)
+}
+
+/// Free a live grant. size 0 frees by the recorded grant (pool convention);
+/// a mismatched size still frees the recorded grant (warn-and-continue in
+/// C++, silent here). Double-free / unknown offset is tolerated.
+pub fn Allocator.deallocate(mut a: Allocator, offset: u64, size: u64) {
+    let g = match take_grant(mut a, offset) {
+        .None => return
+        .Some(x) => x
+    }
+    let _ = size
+    push_free_range(mut a, offset, g.size)
+}
+
+/// Size of the largest free chunk across all orders.
+pub fn Allocator.largest_free(a: Allocator) -> u64 {
+    let o = a.max_order
+    while o > 0 {
+        if a.free_lists[o].len() > 0 { return a.block_len(o) }
+        o -= 1
+    }
+    if a.free_lists[0].len() > 0 { a.block_len(0) } else { 0 }
+}
+
+/// Fragmentation ratio: 1 - largest/total over free memory (0 when empty).
+pub fn Allocator.fragmentation(a: Allocator) -> f64 {
+    let total: u64 = 0
+    let largest: u64 = 0
+    let o: u64 = 0
+    while o <= a.max_order {
+        let n = a.free_lists[o].len()
+        if n > 0 {
+            total += a.block_len(o) * n
+            largest = a.block_len(o)
+        }
+        o += 1
+    }
+    if total == 0 { return 0.0 }
+    1.0 - largest.to_f64() / total.to_f64()
+}
+
+/// Sum of (granted - requested) over live grants.
+pub fn Allocator.internal_waste(a: Allocator) -> u64 {
+    let waste: u64 = 0
+    let i: u64 = 0
+    while i < a.allocated.len() {
+        let (_, g) = a.allocated[i]
+        if g.size > g.requested { waste += g.size - g.requested }
+        i += 1
+    }
+    waste
+}
+
+pub fn Allocator.live_count(a: Allocator) -> u64 { a.allocated.len() }
+
+/// Full invariant sweep. Checks: free blocks order-aligned and in-bounds, no
+/// overlapping free ranges, no free/allocated overlap, every grant sane, and
+/// free + allocated == blockSize exactly.
+pub fn Allocator.check_invariants(a: Allocator) -> bool {
+    // 1. Alignment + bounds of every free block.
+    let o: u64 = 0
+    while o <= a.max_order {
+        let sz = a.block_len(o)
+        let i: u64 = 0
+        while i < a.free_lists[o].len() {
+            let off = a.free_lists[o][i]
+            if off % sz != 0 || off + sz > a.block_size { return false }
+            i += 1
+        }
+        o += 1
+    }
+    // 2. Collect all free ranges sorted by start; check no overlap.
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    o = 0
+    while o <= a.max_order {
+        let sz = a.block_len(o)
+        let i: u64 = 0
+        while i < a.free_lists[o].len() {
+            let off = a.free_lists[o][i]
+            ranges.push((off, off + sz))
+            i += 1
+        }
+        o += 1
+    }
+    ranges.sort_by { x, y => x.0.cmp(y.0) }
+    let i: u64 = 1
+    while i < ranges.len() {
+        if ranges[i].0 < ranges[i - 1].1 { return false }
+        i += 1
+    }
+    // 3. Every grant sane; no overlap with any free range.
+    i = 0
+    while i < a.allocated.len() {
+        let (off, g) = a.allocated[i]
+        let order_sz = a.block_len(g.order)
+        if off % a.min_size != 0 { return false }
+        if g.size == order_sz && off % order_sz != 0 { return false }
+        if g.size == 0 || g.size > order_sz || g.size % a.min_size != 0 { return false }
+        if off + g.size > a.block_size { return false }
+        let j: u64 = 0
+        while j < ranges.len() {
+            let (rs, re) = ranges[j]
+            if off < re && off + g.size > rs { return false }
+            j += 1
+        }
+        i += 1
+    }
+    // 4. free + allocated == blockSize exactly.
+    let total: u64 = 0
+    o = 0
+    while o <= a.max_order {
+        total += a.block_len(o) * a.free_lists[o].len()
+        o += 1
+    }
+    i = 0
+    while i < a.allocated.len() {
+        total += a.allocated[i].1.size
+        i += 1
+    }
+    total == a.block_size
+}
+
+pub fn Allocator.block_size(a: Allocator) -> u64 { a.block_size }
+pub fn Allocator.min_size(a: Allocator) -> u64 { a.min_size }
+pub fn Allocator.max_order(a: Allocator) -> u64 { a.max_order }
+
+/// Whether a live grant starts at `offset` (keys sorted, so early exit).
+pub fn Allocator.has(a: Allocator, offset: u64) -> bool {
+    let i: u64 = 0
+    while i < a.allocated.len() {
+        if a.allocated[i].0 == offset { return true }
+        if a.allocated[i].0 > offset { return false }
+        i += 1
+    }
+    false
+}
+
+/// Construct. Fails when sizes are not powers of two or block < min
+/// (the C++ invalid-allocator state becomes a construction failure).
+pub fn Allocator.new(block_size: u64, min_size: u64) -> Result<Allocator, AllocFail> {
+    if !is_pow2(block_size) || !is_pow2(min_size) || block_size < min_size {
+        return .Err(AllocFail.InvalidSize)
+    }
+    let max_order: u64 = 0
+    let s = min_size
+    while s < block_size {
+        s <<= 1
+        max_order += 1
+    }
+    let free_lists: Vec<Vec<u64>> = Vec.new()
+    let o: u64 = 0
+    while o <= max_order {
+        free_lists.push(Vec.new())
+        o += 1
+    }
+    push_sorted(mut free_lists[max_order], 0)
+    .Ok(Allocator {
+        block_size,
+        min_size,
+        max_order,
+        free_lists,
+        allocated: Vec.new(),
+    })
+}

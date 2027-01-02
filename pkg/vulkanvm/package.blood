@@ -1,0 +1,8 @@
+/// VulkanVM memory control plane - PR 1: buddy allocator (ported from
+/// XxChonkExX/Vulkan-VM src/allocator/buddy_allocator.cpp).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: [Dep { name: "verify", source: .Blood }]
+}

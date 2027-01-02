@@ -1,0 +1,138 @@
+// Property tests + model check for the buddy allocator port.
+//
+// The property tests run seeded random alloc/free sequences (shrinking on
+// failure is built into the runner). The model check exhaustively explores
+// every reachable state of a 4-byte buddy allocator (block 4, min 1) driving
+// the REAL Allocator code, proving the invariant sweep holds everywhere -
+// what the C++ suite only spot-checks at sampled points.
+
+namespace vulkanvm
+
+// --- Property: random plain alloc/free sequences keep invariants, and a
+// full drain recovers the block exactly with zero internal waste.
+test "random sequences keep invariants and drain to the full block" (seed: u64, mut t: std.Tape) {
+    let a = mk()?
+    let live: Vec<(u64, u64)> = Vec.new()
+    for _ in 0..t.pick(80) {
+        if live.len() > 0 && t.pick(2) == 1 {
+            let idx = t.pick(live.len())
+            let (off, sz) = live[idx]
+            a.deallocate(off, sz)
+            live.remove(idx) ?? (0, 0)
+        } else {
+            let sz = MIN * (1 + t.pick(4))
+            match a.allocate(sz) {
+                .Ok(off) => live.push((off, sz))
+                .Err(_) => ()
+            }
+        }
+        assert a.check_invariants()
+    }
+    for pair in live {
+        a.deallocate(pair.0, pair.1)
+    }
+    assert a.largest_free() == BLOCK
+    assert a.internal_waste() == 0
+    assert a.check_invariants()
+}
+
+// --- Property: random aligned + plain grants on a 16 MB block.
+test "random aligned grants keep invariants and drain cleanly" (seed: u64, mut t: std.Tape) {
+    let a = Allocator.new(16 * MB, MB)?
+    let live: Vec<(u64, u64)> = Vec.new()
+    for _ in 0..t.pick(60) {
+        if live.len() > 0 && t.pick(2) == 1 {
+            let idx = t.pick(live.len())
+            let (off, sz) = live[idx]
+            a.deallocate(off, sz)
+            live.remove(idx) ?? (0, 0)
+        } else {
+            let align = 1 << (20 + t.pick(3))  // 1 MB, 2 MB, 4 MB
+            let sz = MB * (1 + t.pick(6))
+            match a.allocate_aligned(sz, align) {
+                .Ok(off) => live.push((off, sz))
+                .Err(_) => ()
+            }
+        }
+        assert a.check_invariants()
+    }
+    for pair in live {
+        a.deallocate(pair.0, pair.1)
+    }
+    assert a.largest_free() == 16 * MB
+    assert a.internal_waste() == 0
+    assert a.check_invariants()
+}
+
+// --- Model check actions: three allocation shapes (unit, order-1, and a
+// 3-byte exact-fit that leaves a 1-byte tail) plus free-by-offset.
+@derive(Copy, Eq, Hash, Show)
+pub enum BAct {
+    Alloc1
+    Alloc2
+    Alloc3
+    Free(u64)
+}
+
+@derive(Copy)
+pub struct BuddyModel {}
+
+impl verify.Model<Allocator, BAct> for BuddyModel {
+    fn init(m: Self, mut out: Vec<Allocator>) {
+        match Allocator.new(4, 1) {
+            .Ok(a) => out.push(a)
+            .Err(_) => ()
+        }
+    }
+    fn actions(m: Self, s: Allocator, mut out: Vec<BAct>) {
+        out.push(.Alloc1)
+        out.push(.Alloc2)
+        out.push(.Alloc3)
+        let off: u64 = 0
+        while off < s.block_size() {
+            out.push(.Free(off))
+            off += 1
+        }
+    }
+    fn step(m: Self, s: Allocator, a: BAct) -> Option<Allocator> {
+        let next = s.clone()
+        match a {
+            .Alloc1 => match next.allocate(1) {
+                .Ok(_) => .Some(next)
+                .Err(_) => .None
+            }
+            .Alloc2 => match next.allocate(2) {
+                .Ok(_) => .Some(next)
+                .Err(_) => .None
+            }
+            .Alloc3 => match next.allocate(3) {
+                .Ok(_) => .Some(next)
+                .Err(_) => .None
+            }
+            .Free(off) => {
+                if !next.has(off) { return .None }
+                next.deallocate(off, 0)
+                .Some(next)
+            }
+        }
+    }
+    fn check(m: Self, s: Allocator, mut broken: Vec<verify.FailureId>) {
+        if !s.check_invariants() {
+            broken.push(verify.FailureId.invariant(
+                "allocator",
+                verify.FailureKind.Custom("buddy invariants broken"),
+            ))
+        }
+        if s.live_count() > s.block_size() {
+            broken.push(verify.FailureId.invariant(
+                "capacity",
+                verify.FailureKind.Custom("more live grants than unit slots"),
+            ))
+        }
+    }
+}
+
+test "model check proves buddy invariants in every reachable state" {
+    let found = verify.spec<BuddyModel, Allocator, BAct>(BuddyModel {}).try_explore(.{ name: "buddy4" })
+    let assert .Proved { .. } = found.verdict
+}
