@@ -27,7 +27,7 @@ bloodengine run --backend vulkan --model path/to/model --prompt "Hello"
 
 The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, `native/vulkan/build`, `build`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
 
-Windows: the engine library also builds with MinGW, and that build gave the same logits as the Linux one under Wine, from a model folder with a non-ASCII name. A build with Visual Studio has flags but hasn't been tried, and neither has a real Windows machine or the `bloodengine` program there.
+Windows: see [On Windows](#on-windows-not-tried-on-a-real-pc-yet). The `bloodengine` program itself hasn't been tried there.
 
 | Variable | Meaning |
 |---|---|
@@ -62,3 +62,32 @@ python3 -m venv /tmp/vk && /tmp/vk/bin/pip install torch transformers safetensor
 ```
 
 The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
+
+### On Windows (not tried on a real PC yet)
+
+What has run so far: the library built for Windows with Clang and the Universal C runtime, under Wine with a software driver. There every shader check passes, and so do all the model checks with Python for Windows, except for the one that reads the engine's log (`restarts`). Visual Studio and a real graphics driver are untested, so the first report is worth a lot, also if it stops at the build.
+
+Install these first, all 64-bit:
+
+- Visual Studio 2022 or its Build Tools, with "Desktop development with C++" (that brings CMake and Ninja)
+- the Vulkan SDK from vulkan.lunarg.com, which has `glslangValidator`, `spirv-val` and `vulkaninfo`
+- Python 3.12 and Git
+- the newest graphics driver from the card's maker
+
+Then, in the "x64 Native Tools Command Prompt", from the top of the clone:
+
+```bat
+vulkaninfo --summary
+cmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/vulkan/build
+
+set BE_VULKAN_CPU_ONLY=0
+set BE_VULKAN_DEVICE=0
+native\vulkan\build\be_vulkan_ops_test.exe
+
+py -3.12 -m venv %TEMP%\vk
+%TEMP%\vk\Scripts\pip install torch transformers safetensors numpy
+%TEMP%\vk\Scripts\python native\vulkan\tests\vulkan_models_test.py native\vulkan\build\bloodengine_vulkan.dll
+```
+
+`BE_VULKAN_DEVICE` is the number from `vulkaninfo --summary`. Without `BE_VULKAN_CPU_ONLY=0` the model checks look for a software driver, and Windows has none. To run only some of the checks, put their names at the end, for example `llama qwen3-affine4 sessions`. A useful report has the `vulkaninfo --summary` text, the compiler version and the whole output of the build and both tests.

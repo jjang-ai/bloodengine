@@ -22,7 +22,10 @@
 #include <unistd.h>
 #endif
 
-#if defined(_WIN32)
+#if defined(_MSC_VER)
+/* The shared header declares these without dllexport, and adding it here is a linkage error for MSVC: CMake exports them. */
+#define BE_VK_EXPORT extern "C"
+#elif defined(_WIN32)
 #define BE_VK_EXPORT extern "C" __declspec(dllexport)
 #else
 #define BE_VK_EXPORT extern "C" __attribute__((visibility("default")))
