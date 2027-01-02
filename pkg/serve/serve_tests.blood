@@ -4366,6 +4366,18 @@ priv fn run_reasoning_chunk_size(
     (r_out, v_out)
 }
 
+test "muse visible terminal suffix regression" {
+    for chunk in [1u64, 7u64, 1000u64] {
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>t").1 == "t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|> t").1 == " t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>to").1 == "to"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>prefix t").1 == "prefix t"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>return result").1 == "return result"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>go to").1 == "go to"
+        assert run_reasoning_chunk_size(.MuseGlimmer, chunk, "to=user<|message|>Done<|eom|>to=sel").1 == "Done"
+    }
+}
+
 test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant streaming & ReasoningSyntax.Disabled" {
     // 1. Exact no-think assistant prefill across XML think (`Qwen3`, `DeepSeek`, `MiniCPM5`), `KimiThink`, `Gemma4Thought`, `Disabled`!
     assert render_no_think_assistant_prefill(.Qwen3Think) == "<think>\n\n</think>\n"
