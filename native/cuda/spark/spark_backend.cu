@@ -817,6 +817,9 @@ static int32_t verify_op_ssd_evict_dio(be_kernel_probe_t *p) {
     char rm_buf[160];
     for (uint32_t s = 0; s < 8; ++s) { snprintf(rm_buf, sizeof(rm_buf), "%s/slab_%05u.bkv", dir, s); (void)unlink(rm_buf); }
     snprintf(rm_buf, sizeof(rm_buf), "%s/manifest.bin", dir); (void)unlink(rm_buf);
+    /* be_ssd_cache_init creates both folders; they are empty once be_ssd_cache_free returns. */
+    snprintf(rm_buf, sizeof(rm_buf), "%s/blocks", dir); (void)rmdir(rm_buf);
+    snprintf(rm_buf, sizeof(rm_buf), "%s/.evict.rm", dir); (void)rmdir(rm_buf);
     (void)rmdir(dir);
 
     clock_gettime(CLOCK_MONOTONIC, &ts1);

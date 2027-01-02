@@ -7482,7 +7482,9 @@ priv fn execute_live_turn_seeded_with(
     let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let eff_seed = parsed.seed + seed_offset
     let rng = SplitMix64.new(eff_seed)
+    // A repetition penalty also counts the prompt's words, which only the sampler here knows.
     let try_logits_hook = should_prefer_eval_logits_for_cfg(parsed, state.config)
+        || parsed.validated_sampling.repetition_penalty != 1.0f32
     let logits_vocab_cap: u32 = resolve_eval_logits_vocab_cap(state)
 
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
@@ -7817,6 +7819,7 @@ priv fn execute_live_turn_seeded_with(
             } else {
                 try_fused_logprobs = false
                 try_logits_hook = should_prefer_eval_logits_for_cfg(parsed, state.config)
+                    || parsed.validated_sampling.repetition_penalty != 1.0f32
             }
         }
         if !used_logits_step && try_logits_hook {
