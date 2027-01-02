@@ -615,6 +615,22 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     0u8
 }
 
+/// `inspect` and `plan`: `--help` and `-h` print the usage, any other argument is a file path.
+priv fn run_inspect_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = args[0]
+    let usage = "usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>"
+    if args.len() < 2 {
+        write_line(usage)?
+        return 2u8
+    }
+    if args[1] == "--help" || args[1] == "-h" {
+        write_line(usage)?
+        write_line("Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
+        return 0u8
+    }
+    run_inspect(args[1])?
+}
+
 priv fn parse_csv_i32(csv: str) -> Vec<i32> {
     let out: Vec<i32> = []
     let raw: [u8] = csv
@@ -3974,13 +3990,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "selftest" => run_selftest()?,
             "serve" => run_serve_command(args)?,
             "run" => run_native_generate(args)?,
-            "inspect" | "plan" => {
-                if args.len() < 2 {
-                    write_line("usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>")?
-                    return 2u8
-                }
-                run_inspect(args[1])?
-            },
+            "inspect" | "plan" => run_inspect_command(args)?,
             "-h" | "--help" | "help" => {
                 print_help()?
                 0u8
