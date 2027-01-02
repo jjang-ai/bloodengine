@@ -375,6 +375,13 @@ def make_prompt(base, target):
     return text
 
 
+def bench_prefix(run_nonce, test, rep):
+    """Opening text of one request. The test name is in it because every base
+    is the same paragraph repeated: without it a longer test starts with the
+    whole text of a shorter one, and the prefix cache can skip that part."""
+    return "[bench %s %s %s] " % (run_nonce, test, rep)
+
+
 def median_or_none(vals):
     vals = [v for v in vals if v is not None]
     return statistics.median(vals) if vals else None
@@ -484,7 +491,7 @@ def main():
             # discarded, >=3 probes, median reported).
             try:
                 chat(srv.base,
-                     "[bench %s warm] " % run_nonce + bases[name],
+                     bench_prefix(run_nonce, name, "warm") + bases[name],
                      max_tokens, args.request_timeout)
                 log("  %-12s warmup done" % name)
             except Exception as e:
@@ -492,7 +499,7 @@ def main():
                 log("  %-12s warmup ERROR: %s" % (name, e))
             reps = []
             for rep in range(args.reps):
-                prompt = "[bench %s r%d] " % (run_nonce, rep) + bases[name]
+                prompt = bench_prefix(run_nonce, name, "r%d" % rep) + bases[name]
                 try:
                     r = chat(srv.base, prompt, max_tokens,
                              args.request_timeout)

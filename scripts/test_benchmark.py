@@ -196,6 +196,21 @@ ThreadingHTTPServer(("127.0.0.1",port),Handler).serve_forever()
 '''
 
 
+class BenchmarkPromptTest(unittest.TestCase):
+    def test_no_prompt_starts_with_the_text_of_another_size(self):
+        # Every base is the same paragraph repeated, as make_prompt builds it.
+        bases = {name: benchmark.PARA * (i + 1)
+                 for i, (name, _t, _m) in enumerate(benchmark.SUITE_FULL)}
+        seen = []
+        for name, base in bases.items():
+            for rep in ("warm", "r0", "r1", "r2"):
+                prompt = benchmark.bench_prefix("0123abcd", name, rep) + base
+                for earlier in seen:
+                    shared = len(os.path.commonprefix([earlier, prompt]))
+                    self.assertLess(shared, 40)
+                seen.append(prompt)
+
+
 class BenchmarkCliTest(unittest.TestCase):
     def test_cli_with_buffered_synthetic_engine(self):
         with tempfile.TemporaryDirectory() as temp:

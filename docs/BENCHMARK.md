@@ -33,9 +33,10 @@ header block plus a median table.
   `--max-batch 1` so small machines don't exhaust memory); no manual server
   needed. Serve logs go to the system temp dir as
   `bloodengine-bench-serve.log` (`$TMPDIR` on macOS).
-- Each request has a unique nonce prefix, preventing reuse of the entire
-  prompt. Fixed chat-template tokens can still be cached; `cached_tok`
-  in JSON reports the median server-reported cached token count.
+- Each request starts with its own text (run, test and repetition), so no
+  request can reuse another one's prompt, also not across sizes. Fixed
+  chat-template tokens can still be cached; `cached_tok` in JSON reports the
+  median server-reported cached token count.
 - `ttft_s` measures time until the client receives its first content or
   reasoning SSE delta, not necessarily engine prefill. `wall_s` measures
   request start through the completed SSE turn; `completion_e2e_tps` is
