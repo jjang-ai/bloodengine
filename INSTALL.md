@@ -34,6 +34,8 @@ done
 
 ### Fastest Path (Prebuilt Binary or Package Manager — Recommended When Available)
 
+> **Homebrew, PyPI and npm aren't available yet** (checked 2 January 2027). Use the shell script, or build from source.
+
 | Channel | Command | Best For |
 |---|---|---|
 | **Auto-Detect Shell Script** | `curl -fsSL https://bloodengine.ai/install.sh \| sh` | macOS Apple Silicon, DGX Spark, Linux Blackwell, Linux Vulkan (auto-falls back to source if no release tarball exists for your host yet) |
