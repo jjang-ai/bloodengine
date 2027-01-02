@@ -491,7 +491,6 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
     t.clear();
 }
 
-/* Direct VK_KHR_cooperative_matrix (F16*F16+F32) check against FP64: exercises interior direct coopMatStore (M=64, N=64, y_scale=1), sC_tail edge/scaled tiles, all 5 weight formats, BF16/FP16/FP32 affine scale formats, and non-zero row0/y_stride part splits. */
 /* The router against a plain sort: the same experts in the same order, and their share of the softmax. */
 static void expert_choose(Bench& t, uint32_t M, uint32_t E, uint32_t chosen, uint32_t norm, bool ties) {
     auto logits = noise(size_t(M) * E, 6.0);
@@ -521,6 +520,7 @@ static void expert_choose(Bench& t, uint32_t M, uint32_t E, uint32_t chosen, uin
     t.clear();
 }
 
+/* Direct VK_KHR_cooperative_matrix (F16*F16+F32) check against FP64: exercises interior direct coopMatStore (M=64, N=64, y_scale=1), sC_tail edge/scaled tiles, all 5 weight formats, BF16/FP16/FP32 affine scale formats, and non-zero row0/y_stride part splits. */
 static void coopmat_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t M, uint32_t N, uint32_t K, uint32_t gs, float y_scale, uint32_t sb_fmt = FMT_BF16, uint32_t row0 = 0, uint32_t y_stride = 0) {
     if (!t.ctx.coopmat_ready) return;
     if (y_stride == 0) y_stride = row0 + N;
