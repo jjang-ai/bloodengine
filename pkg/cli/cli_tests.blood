@@ -1005,6 +1005,38 @@ test "serve: a named context stays the limit when the engine holds more, and shr
     assert context_to_serve(0u32, 0u32) == 0u32
 }
 
+test "issue293: serve distinguishes implicit default max_batch from explicit --max-batch flag" {
+    provide { std.sys.Host } {
+        assert bloodengine.metal.BE_CFG_FLAG_VISION_OFF == 512u32
+        assert bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT == 1024u32
+        assert (bloodengine.metal.BE_CFG_FLAG_VISION_OFF & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+
+        let r_impl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off"],
+            true,
+        )
+        assert r_impl.is_ok()
+        if r_impl is .Ok(c_impl) {
+            assert c_impl.max_batch == 16u32 && !c_impl.max_batch_explicit
+            let rt_impl = build_metal_runtime_config(c_impl)
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_impl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) == 0u32
+        }
+
+        let r_expl = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "65536", "--vision", "off", "--max-batch", "4"],
+            true,
+        )
+        assert r_expl.is_ok()
+        if r_expl is .Ok(c_expl) {
+            assert c_expl.max_batch == 4u32 && c_expl.max_batch_explicit
+            let rt_expl = build_metal_runtime_config(c_expl)
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_expl.flags & bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT) != 0u32
+        }
+    }
+}
+
 test "servers that share a model keep one seed, however the node count was given" {
     assert default_request_seed(1u32, "") is .None
     assert default_request_seed(1u32, "0") is .None && default_request_seed(1u32, "1") is .None

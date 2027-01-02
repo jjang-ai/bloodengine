@@ -1386,7 +1386,7 @@ struct BeMetalDFly2 {
     static bool quantize_bf16_to_q4_g64(id<MTLDevice> dev, MetalMatrix& m, uint64_t& bytes_acc) {
         if (m.kind != 2u || !m.w || m.bias != nil || m.signs != nil || m.N == 0u || (m.K & 63u) != 0u) return false;
         const uint32_t N = m.N, K = m.K, gs = 64u, gpr = K >> 6u, wpr = K >> 3u;
-        const uint16_t* src = (const uint16_t*)[m.w contents];
+        const uint16_t* src = (const uint16_t*)((const uint8_t*)[m.w contents] + m.w_off);
         if (!src) return false;
         id<MTLBuffer> bw = [dev newBufferWithLength:(size_t)N * wpr * 4u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bs = [dev newBufferWithLength:(size_t)N * gpr * 2u options:MTLResourceStorageModeShared];
@@ -1434,7 +1434,8 @@ struct BeMetalDFly2 {
         uint64_t dummy_b = 0ULL;
         id<MTLBuffer> beff = mtl_build_beff_bf16(dev, bs, bb, (size_t)N * gpr, 4u, dummy_b);
         m.kind = 4u; m.bits = 4u; m.gs = 64u; m.wpr = wpr;
-        m.w = bw; m.s = bs; m.b = bb; m.b_eff = beff;
+        m.w = bw; m.w_off = 0u; m.w_len = (size_t)N * wpr * 4u; m.is_mmap = false;
+        m.s = bs; m.b = bb; m.b_eff = beff;
         bytes_acc += (uint64_t)N * wpr * 4ULL + (uint64_t)N * gpr * 4ULL + dummy_b;
         return true;
     }
@@ -1445,7 +1446,7 @@ struct BeMetalDFly2 {
         __strong id<MTLBuffer>& out_uk, __strong id<MTLBuffer>& out_uv, uint64_t& bytes_acc)
     {
         if (kv_b.kind != 2u || !kv_b.w || kv_b.N < qh * (nope + vd) || kv_b.K < kl) return false;
-        const uint16_t* src = (const uint16_t*)[kv_b.w contents];
+        const uint16_t* src = (const uint16_t*)((const uint8_t*)[kv_b.w contents] + kv_b.w_off);
         size_t uk_b = (size_t)qh * kl * nope * 2u;
         size_t uv_b = (size_t)qh * vd * kl * 2u;
         out_uk = [dev newBufferWithLength:uk_b options:MTLResourceStorageModeShared];

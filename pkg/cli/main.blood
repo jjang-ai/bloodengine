@@ -653,6 +653,7 @@ pub struct CliRunConfig {
     pub draft_k: u32,
     pub spec_parity: bool,
     pub max_batch: u32,
+    pub max_batch_explicit: bool,
     pub tp: u32,
     pub dcp: u32,
     pub rank: u32,
@@ -819,6 +820,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         draft_k: 0u32,
         spec_parity: false,
         max_batch: if is_serve { 16u32 } else { 1u32 },
+        max_batch_explicit: false,
         tp: 1u32,
         dcp: 1u32,
         rank: 0u32,
@@ -1100,6 +1102,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 let b = parse_u32_or(args[i], 1u32)
                 cfg.max_batch = if b == 0u32 { 1u32 } else { b }
+                cfg.max_batch_explicit = true
             },
             "--tp" => {
                 if !has_next { return .Err("missing value for --tp") }
@@ -1375,6 +1378,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.vision == "off" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_OFF }
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
+    if cfg.max_batch_explicit { flags = flags | bloodengine.metal.BE_CFG_FLAG_MAX_BATCH_EXPLICIT }
     if !cfg.ssd_async { flags = flags | CLI_CFG_FLAG_SSD_SYNC_FLUSH }
     if cfg.expert_lookahead && cfg.expert_lookahead_depth >= 2u32 {
         flags = flags | CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2
