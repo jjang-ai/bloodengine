@@ -23050,7 +23050,8 @@ kernel void be_m5_nax_bf16_coop(
             }
             if (hc_count > 0u) load_hc_block(mpref + "hyper_connection_mixer", hc_final, false);
 
-            if (is_qwen35 && ts.count(mpref + "layers.0.input_layernorm.weight")) {
+            /* Some MLX exports of Qwen3.5 and Muse have the 1 added to their layer norms already. */
+            if ((is_qwen35 || (is_muse && unit_off != 0u)) && ts.count(mpref + "layers.0.input_layernorm.weight")) {
                 const auto& ne = ts.at(mpref + "layers.0.input_layernorm.weight");
                 std::vector<uint8_t> rn(ne.len);
                 if (!ne.shape.empty() && g_mtl_fds.read_at(ne.file, ne.off, rn.data(), rn.size())) {
@@ -23059,6 +23060,11 @@ kernel void be_m5_nax_bf16_coop(
                     for (size_t i = 0; i < cnt; ++i) s += (double)mtl_elem_to_f32(rn.data(), ne.dtype, i);
                     unit_off = ((s / (double)cnt) <= 0.85) ? 1u : 0u;
                 }
+            }
+            if (is_muse && unit_off != 0u && final_norm) {
+                /* Muse stores its layer norms as weight - 1, but its last norm plain. Every pass adds 1 to both. */
+                float* fw = (float*)[final_norm contents];
+                for (uint32_t i = 0u; i < H; ++i) fw[i] -= 1.0f;
             }
 
             /* PR #50: OLMo 2 and 3 only norm attention/MLP outputs; reject cleanly instead of reading nil pre-attn norm. */
