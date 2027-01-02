@@ -15547,4 +15547,68 @@ inline bool q4_shared_expert_can_shard(uint32_t si_full, uint32_t tp_ws, uint32_
     return (si_loc % col_align) == 0u && (si_loc % 32u) == 0u;
 }
 
+/* Universal GDN TP=1/2/3/4 Head Split (gdn_hk=16, gdn_hv=32 -> 2x: 8/16, 3x: {6/12,5/10,5/10}, 4x: 4/8).
+ * Guarantees codec-aligned Q/K/V row slices and out_proj column slices for BOTH Safetensors/EXL3 (tiled_v=0)
+ * and GGUF tiled V-heads (tiled_v=1, where each V-tile has hk_loc * dv contiguous columns). */
+struct Q4TpGdnSplit {
+    uint32_t hk_start = 0u;
+    uint32_t hk_loc   = 0u;
+    uint32_t hv_start = 0u;
+    uint32_t hv_loc   = 0u;
+    uint32_t gqa      = 1u;
+    uint32_t hk_align = 1u;
+    bool     sharded  = false;
+    bool     ok       = false;
+};
+
+inline Q4TpGdnSplit q4_tp_gdn_head_split(
+    uint32_t hk_full, uint32_t hv_full, uint32_t dk, uint32_t dv,
+    uint32_t tp_rank, uint32_t tp_ws,
+    uint32_t o_col_align = 1u, uint32_t qkv_row_align = 1u, uint32_t tiled_v = 0u)
+{
+    Q4TpGdnSplit s{};
+    if (tp_ws == 0u || tp_rank >= tp_ws || hk_full == 0u || hv_full == 0u ||
+        dk == 0u || dv == 0u || (hv_full % hk_full) != 0u) {
+        return s;
+    }
+    const uint32_t gqa = hv_full / hk_full;
+    s.gqa = gqa;
+    s.hk_start = 0u;
+    s.hk_loc   = hk_full;
+    s.hv_start = 0u;
+    s.hv_loc   = hv_full;
+    s.hk_align = 1u;
+    s.sharded  = false;
+    s.ok       = true;
+    if (tp_ws <= 1u || hk_full < tp_ws) return s;
+    if (tiled_v != 0u && gqa > 2u) return s;
+
+    const uint32_t o_al = (o_col_align == 0u) ? 1u : o_col_align;
+    const uint32_t r_al = (qkv_row_align == 0u) ? 1u : qkv_row_align;
+    uint32_t hk_al = 1u;
+    while (hk_al <= hk_full) {
+        const uint32_t qk_u = hk_al * dk;
+        const uint32_t v_u  = (tiled_v != 0u) ? (hk_al * dv) : (hk_al * gqa * dv);
+        if ((qk_u % r_al) == 0u && (v_u % r_al) == 0u && (v_u % o_al) == 0u) break;
+        ++hk_al;
+    }
+    if (hk_al > hk_full || (hk_full % hk_al) != 0u) return s;
+    const uint32_t units = hk_full / hk_al;
+    if (units < tp_ws) return s;
+
+    const uint32_t base = units / tp_ws;
+    const uint32_t rem  = units % tp_ws;
+    const uint32_t u0   = tp_rank * base + ((tp_rank < rem) ? tp_rank : rem);
+    const uint32_t uc   = base + ((tp_rank < rem) ? 1u : 0u);
+    if (uc == 0u) return s;
+
+    s.hk_start = u0 * hk_al;
+    s.hk_loc   = uc * hk_al;
+    s.hv_start = (tiled_v != 0u) ? s.hk_start : (s.hk_start * gqa);
+    s.hv_loc   = s.hk_loc * gqa;
+    s.hk_align = hk_al;
+    s.sharded  = true;
+    return s;
+}
+
 } // namespace bloodengine::spark::qwen4
