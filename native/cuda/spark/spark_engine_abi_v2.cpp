@@ -19,6 +19,7 @@
 #include "bloodengine_abi.h"
 #include "bloodengine_engine_abi.h"
 #include "spark_engine.h"
+#include "spark_m5_no_mtp_diag.h"
 #include "spark_sampling_gpu.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
@@ -1791,7 +1792,15 @@ int32_t be_engine_v2_create_configured(
         opts.engram_dir = nullptr;
     }
 
-    const int32_t rc = be_engine_load(&opts, &st->eng, &st->info);
+    // Opt-in M5 no-MTP memory diagnostic: only an explicit ABI-v2 spec-off
+    // load may opt in. Keep this scope around the native load, not later API
+    // requests; the legacy opts.draft_k==0 can also mean adaptive drafting.
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    {
+        bloodengine::spark::m5_mtp_diag::ScopedV2LoadRequest request(
+            std::getenv("BE_M5_NO_MTP_LOAD"), cfg->spec_mode == BE_SPEC_MODE_OFF);
+        rc = be_engine_load(&opts, &st->eng, &st->info);
+    }
     if (rc != BE_OK || !st->eng) {
         return (rc != BE_OK) ? rc : BE_ERR_UNAVAILABLE;
     }
