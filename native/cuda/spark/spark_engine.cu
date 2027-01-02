@@ -1406,6 +1406,7 @@ struct GgufPairedRows {
     uint32_t heads;
     bool bias;
     uint32_t rotated; // Leading rows of each head that hold pairs. 0 means all of them.
+    uint32_t fused_q_heads = 0u; // Qwen3.5/4 fused Q+gate: unscramble [Q heads 0..H-1 | gate heads 0..H-1] to [head Q, head gate, ...]
 };
 
 /* Load matrix with optional tensor parallel sharding:
@@ -1479,6 +1480,46 @@ static bool read_matrix(
             const uint32_t to = r - lane + lane / 2u + (lane % 2u) * (paired_rows / 2u);
             memcpy(rows.data() + to * width, file.data() + r * width, width);
         }
+    };
+
+    // Qwen3.5/4 fused Q+gate: the loader stored rows as [Q heads 0..H-1 | gate heads 0..H-1].
+    // The fused kernels expect [head 0 Q, head 0 gate, head 1 Q, head 1 gate, ...].
+    auto unscramble_fused_q_gate = [&](std::vector<uint8_t>& rows) {
+        if (!pairs.fused_q_heads || rows.empty()) return;
+        const uint32_t nqh = pairs.fused_q_heads;
+        const uint32_t rows_per_half = full_N / 2u;
+        const uint32_t head_dim = rows_per_half / nqh;
+        if (head_dim == 0u || nqh * head_dim != rows_per_half) {
+            return;
+        }
+        // HuggingFace Qwen3.5/4 emits q_proj rows already per-head interleaved:
+        // torch.chunk(q_proj(x).view(B,S,-1,2*head_dim), 2, dim=-1) yields, for each
+        // head, a [head_dim q | head_dim gate] block — i.e. [q_h0, g_h0, q_h1, g_h1, ...].
+        // That is exactly the layout k_eng_split_q_gate_f32 / k_mega_qknorm_rope_kv_append
+        // consume, so for HF-ordered weights the correct transform is the identity.
+        // Only a concatenated [all Q | all gate] source needs the permutation below;
+        // opt in with BE_UNSCRAMBLE_FUSED_QG=concat.
+        const bool do_permute = (std::getenv("BE_UNSCRAMBLE_FUSED_QG") != nullptr &&
+                                 std::string(std::getenv("BE_UNSCRAMBLE_FUSED_QG")) == "concat");
+        if (!do_permute) return;  // rows already interleaved — leave as-is.
+        const size_t width = rows.size() / n_loc;
+        std::vector<uint8_t> new_rows(rows.size());
+        for (uint32_t h = 0u; h < nqh; ++h) {
+            const uint32_t src_q_base = h * head_dim;
+            const uint32_t src_g_base = rows_per_half + h * head_dim;
+            const uint32_t dst_q_base = (h * 2u) * head_dim;
+            const uint32_t dst_g_base = (h * 2u + 1u) * head_dim;
+            if (dst_q_base + head_dim <= n_loc && src_q_base + head_dim <= n_loc &&
+                dst_g_base + head_dim <= n_loc && src_g_base + head_dim <= n_loc) {
+                for (uint32_t j = 0u; j < head_dim; ++j) {
+                    memcpy(new_rows.data() + static_cast<size_t>(dst_q_base + j) * width,
+                           rows.data() + static_cast<size_t>(src_q_base + j) * width, width);
+                    memcpy(new_rows.data() + static_cast<size_t>(dst_g_base + j) * width,
+                           rows.data() + static_cast<size_t>(src_g_base + j) * width, width);
+                }
+            }
+        }
+        rows = new_rows;
     };
 
     // A partial index can omit an entire shard. Only rescan on a missing
@@ -2262,6 +2303,7 @@ static bool read_matrix(
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
         if (!read_rows(pw, row_bytes, (c0 / qblk) * bsz, (k_loc / qblk) * bsz, hw.data())) return false;
         unpair_rows(hw);
+        unscramble_fused_q_gate(hw);
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
@@ -2361,6 +2403,7 @@ static bool read_matrix(
     std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * loc_rb);
     if (!read_rows(pw, row_bytes, size_t(c0) * elem_sz, loc_rb, hw.data())) return false;
     unpair_rows(hw);
+    unscramble_fused_q_gate(hw);
     out.N = n_loc; out.K = k_loc;
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
         __nv_bfloat16* d_tmp = nullptr;
@@ -5093,7 +5136,7 @@ static void run_linear(
 #endif
 
 #ifdef BE_HAS_BLACKWELL
-    if (e->bw_ctx && e->bw_caps.is_blackwell && M <= 16u && !w.d_signs) {
+    if (e->bw_ctx && e->bw_caps.is_blackwell && M <= 16u && !w.d_signs && !std::getenv("BE_NO_BW_GEMV")) {
         int32_t bw_rc = BE_ERR_UNAVAILABLE;
         if (w.kind == MAT_BF16) {
             bw_rc = be_bw_bf16_gemv_f32io(e->bw_ctx, e->stream, d_x, w.d_w, d_y, M, w.N, w.K);
@@ -7103,7 +7146,8 @@ static bool forward_causal_internal(
             }
             bool ran_bw_gdn = false;
 #ifdef BE_HAS_BLACKWELL
-            if (e->bw_ctx && e->bw_caps.is_blackwell && L.gdn_dk <= 128u && L.gdn_hk > 0u && (L.gdn_hv % L.gdn_hk) == 0u) {
+            if (e->bw_ctx && e->bw_caps.is_blackwell && L.gdn_dk <= 128u && L.gdn_hk > 0u && (L.gdn_hv % L.gdn_hk) == 0u &&
+                !std::getenv("BE_NO_BW_GDN")) {
                 /* Route BOTH prefill (M>=16 2-phase WY TC) and decode (M<16 recurrent) consistently through
                  * Blackwell so the [hv, dv, dk] GDN state layout is never mixed with Spark's [hv, dk, dv]. */
                 uint32_t bw_l = 0u;
@@ -7577,7 +7621,7 @@ static bool forward_causal_internal(
                     bool ran_split = false;
 #ifdef BE_HAS_BLACKWELL
                     if (e->bw_ctx && e->bw_caps.is_blackwell && M == 1u &&
-                        HD >= 32u && HD <= 256u && (HD & 31u) == 0u) {
+                        HD >= 32u && HD <= 256u && (HD & 31u) == 0u && !std::getenv("BE_NO_BW_ATTN")) {
                         if (be_bw_fp8_splitk_sdpa_f32(
                                 e->bw_ctx, e->stream, e->d_q,
                                 reinterpret_cast<const uint8_t*>(lk_cache), lk_scale,
@@ -8966,6 +9010,31 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
         uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
+        // Qwen3.x MTP/draft handling: some GGUFs (e.g. Qwen3.8) count the
+        // nextn/draft block(s) in <arch>.block_count. Those blocks are MTP heads,
+        // not trunk decoder layers, and must not be run as plain transformer
+        // layers. Derive the trunk count by subtracting
+        // <arch>.nextn_predict_layers (scalar, or array -- first entry stands for
+        // the whole model, matching the ffl_lookup convention below).
+        uint64_t g_mtp = 0ULL;
+        {
+            const auto nx = ts.gguf_u64_kv.find(arch + ".nextn_predict_layers");
+            if (nx != ts.gguf_u64_kv.end() && nx->second > 0ULL) {
+                g_mtp = nx->second;
+            } else {
+                const auto nxa = ts.gguf_u64_arr_kv.find(arch + ".nextn_predict_layers");
+                if (nxa != ts.gguf_u64_arr_kv.end() && !nxa->second.empty() && nxa->second.front() > 0ULL) {
+                    g_mtp = nxa->second.front();
+                }
+            }
+        }
+        uint64_t g_trunk_layers = g_layers;
+        if (g_mtp > 0ULL && g_mtp < g_layers) g_trunk_layers -= g_mtp;
+        if (g_trunk_layers != g_layers) {
+            fprintf(stderr, "Spark: %s block_count=%llu includes %llu MTP/nextn draft layer(s); running %llu trunk layers\n",
+                    arch.c_str(), static_cast<unsigned long long>(g_layers),
+                    static_cast<unsigned long long>(g_mtp), static_cast<unsigned long long>(g_trunk_layers));
+        }
         // Some converters emit only expert-specific FFN keys. Fall back from the
         // generic key to the shared-expert (closest dense-FFN analogue) and then
         // to the per-expert FFN length before giving up. A key may also arrive as
@@ -9017,7 +9086,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
         }
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
-        e->info.num_layers        = static_cast<uint32_t>(g_layers);
+        e->info.num_layers        = static_cast<uint32_t>(g_trunk_layers);
         e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
         e->info.intermediate_size = static_cast<uint32_t>(g_inter);
         e->info.num_q_heads       = static_cast<uint32_t>(g_qheads);
@@ -9129,6 +9198,31 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (e->info.num_layers == (arch == "gemma2" ? 46u : 62u))
                 e->attn_scale_mult = sqrtf(static_cast<float>(e->info.head_dim) * e->info.num_q_heads / e->info.hidden_size);
         }
+        const bool is_gguf_q35 = (arch == "qwen3_5" || arch == "qwen3_5_text" || arch == "qwen3_5_moe" ||
+                                  arch == "qwen3_5_moe_text" || arch == "qwen35moe" ||
+                                  arch == "qwen35" || arch == "qwen3.5" || arch == "qwen3_5_moe_text_v2");
+        if (is_gguf_q35) {
+            /* Data-driven like the Muse path: GGUF norm weights are usually stored as-is
+             * (mean ~1); only a conversion shifted by -1 (mean <= 0.85) needs the +1 offset. */
+            e->rmsnorm_unit_offset = false;
+            if (const TensorEntry* ne = ts.get("blk.0.attn_norm.weight")) {
+                std::vector<uint8_t> rn;
+                if (ts.read_tensor_host("blk.0.attn_norm.weight", rn) && !ne->shape.empty()) {
+                    size_t cnt = static_cast<size_t>(ne->shape[0]);
+                    double s = 0.0;
+                    for (size_t i = 0; i < cnt; ++i) s += static_cast<double>(host_elem_to_f32(rn.data(), ne->dtype, i));
+                    e->rmsnorm_unit_offset = ((s / static_cast<double>(cnt)) <= 0.85);
+                }
+            }
+        }
+
+        /* Partial RoPE: some GGUFs (e.g. Qwen3.5/3.6 hybrids) rotate only the first
+         * <arch>.rope.dimension_count dims of each head instead of the full head_dim. */
+        const auto rope_dim_kv = ts.gguf_u64_kv.find(arch + ".rope.dimension_count");
+        if (rope_dim_kv != ts.gguf_u64_kv.end() && rope_dim_kv->second > 0ULL && rope_dim_kv->second <= e->info.head_dim) {
+            e->rope_dim = static_cast<uint32_t>(rope_dim_kv->second);
+        }
+
         if (is_gguf_muse) {
             e->embed_rmsnorm = true; e->has_sandwich_norm = true; e->has_attn_gate = true; e->has_qk_norm = true;
             e->post_norm_eps = 1e-8f;
@@ -9490,7 +9584,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 const bool l_paired_qk = paired_qk && (!is_gguf_muse || L.rope_theta > 0.0f);
                 load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
                 load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
-                load_shard(lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.q_proj, true, 0u, {l_paired_qk ? e->info.num_q_heads : 0u, paired_bias});
+                // Qwen3.5/4 full-attn: q_proj packs [Q, gate] = 2 * q_dim rows.
+                uint32_t q_full = e->info.num_q_heads * e->info.head_dim;
+                bool l_fused_q = false;
+                if (const TensorEntry* qte = ts.get(lp + ".attn_q.weight")) {
+                    if (!qte->shape.empty() && qte->shape[0] == static_cast<uint64_t>(q_full) * 2ULL) {
+                        L.fused_q_gate = true;
+                        l_fused_q = true;
+                        q_full *= 2u;
+                    }
+                }
+                GgufPairedRows q_pairs;
+                q_pairs.heads = (l_paired_qk && !l_fused_q) ? e->info.num_q_heads : 0u;
+                q_pairs.bias = paired_bias;
+                q_pairs.fused_q_heads = l_fused_q ? e->info.num_q_heads : 0u;
+                load_shard(lp + ".attn_q", q_full, e->info.hidden_size, Rows, L.q_proj, true, 0u, q_pairs);
                 load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {l_paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
                 load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
                 if (ts.has(lp + ".attn_gate.weight")) {
@@ -10238,6 +10346,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             }
                         }
                         GgufPairedRows q_pairs = {}, k_pairs = {};
+                        if (L.fused_q_gate) q_pairs.fused_q_heads = e->info.num_q_heads;
                         if (mt == "glm4") {
                             // GLM-4-0414 rotates adjacent channels. Reorder plain Q and K rows so the
                             // fused kernels can pair halves. Packed rows stay in place and use the slower path.
@@ -10246,7 +10355,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 return t && (t->dtype == "BF16" || t->dtype == "F16" || t->dtype == "F32");
                             };
                             L.interleaved_rope = !plain(".q_proj.weight") || !plain(".k_proj.weight");
-                            if (!L.interleaved_rope) {
+                            if (!L.interleaved_rope && !L.fused_q_gate) {
                                 q_pairs = {e->info.num_q_heads, true, e->rope_dim};
                                 k_pairs = {e->info.num_kv_heads, true, e->rope_dim};
                             }
