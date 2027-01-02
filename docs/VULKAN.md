@@ -2,7 +2,7 @@
 
 The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in through the same C ABI v2 (`be_engine_v2_*`) as the CUDA engines.
 
-**Status:** every shader and model check passes on a real NVIDIA GB10 (Linux, driver 580.196.11), with small random models against FP64 references. One published model, Qwen2-0.5B, also writes sensible text there through `bloodengine run`, but its words weren't compared with a reference. AMD and Intel cards haven't been tried, and no speed work has been done.
+**Status:** every shader and model check passes on a real NVIDIA GB10 (Linux, driver 580.196.11), with small random models against FP64 references. One published model has run there, Qwen2-0.5B: all 48 words of a greedy reply through `bloodengine run` are the reference's first choice. AMD and Intel cards haven't been tried, and no speed work has been done.
 
 ## What runs
 
