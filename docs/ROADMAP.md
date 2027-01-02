@@ -272,7 +272,6 @@ Vulkan opens BloodEngine to AMD, Intel and older NVIDIA cards. The engine is in 
 | V5 | **Speed:** cooperative matrices, 8-bit dot products and 16-bit floats where the card has them, with a plain path where it doesn't. Weights are already read in bigger pieces ([227](https://github.com/jjang-ai/bloodengine/pull/227)). Plan: [206](https://github.com/jjang-ai/bloodengine/issues/206). | vk | busy; before and after figures from your card help | Before and after figures per vendor, same words |
 | V6 | **`run`, `serve` and `--backend vulkan`** with the same flags as the other engines. They work on Linux. Missing: the apps people use, tried on an AMD card, and the program on Windows (`X3`). | vk | part | The `A4` app checks pass on an AMD card |
 | V7 | **Expert models and split memory.** Qwen3 expert models that fit on the card run. Qwen4 is being worked on ([192](https://github.com/jjang-ai/bloodengine/issues/192)): its attention shaders are in, the model is in review ([238](https://github.com/jjang-ai/bloodengine/pull/238)), and normal Qwen4 files need one more kind of attention layer after that. Missing: other families, and part of the model in system RAM for 8 to 16 GB cards. | vk | part | A model larger than the card's memory answers correctly |
-| V8 | **Vulkan in CI** on a software driver. Plan: [202](https://github.com/jjang-ai/bloodengine/issues/202). | any | busy | Every pull request runs the shader and model checks |
 | V9 | **Cards and targets.** The engine's checks on your card, its `vulkaninfo` file, and how fast it runs models today in llama.cpp or LM Studio. [Steps](#amd-intel-and-older-nvidia-cards). | vk | open | One report per card; the list of supported cards and the speed to beat follow from them |
 
 ## Priority 3: nothing breaks without us noticing
@@ -351,6 +350,7 @@ Good places to make a mark. Open an issue with a short plan first.
 - [x] Spark engine: direct `io_uring` loading, dense, expert and hybrid models, 1 to 4 Sparks with recorded graphs
 - [x] Vulkan engine for AMD, Intel and older NVIDIA cards: small dense models end to end, checked against a reference ([`VULKAN.md`](VULKAN.md))
 - [x] Vulkan real-card verification across NVIDIA, AMD and Intel ([157](https://github.com/jjang-ai/bloodengine/issues/157), [178](https://github.com/jjang-ai/bloodengine/issues/178), [198](https://github.com/jjang-ai/bloodengine/issues/198), [201](https://github.com/jjang-ai/bloodengine/issues/201))
+- [x] Vulkan in CI on Mesa lavapipe: config, GGUF, shader, model and CLI checks when `native/vulkan` or the workflow changes ([202](https://github.com/jjang-ai/bloodengine/issues/202))
 - [x] Blackwell kernels for B200, B300 / GB300 and RTX PRO 6000
 - [x] Chat server on single Blackwell cards: `serve` answers on RTX 50 cards and on an RTX PRO 6000, where the whole server test passed ([231](https://github.com/jjang-ai/bloodengine/issues/231))
 - [x] Tokenizer from `tokenizer.json` and from inside GGUF files
