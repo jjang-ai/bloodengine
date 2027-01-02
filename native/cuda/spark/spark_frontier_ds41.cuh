@@ -4874,6 +4874,9 @@ struct Ds41Runtime {
     float    dsp_conf_bias     = 0.0f;
     float    dsp_last_confs[16]{};
     uint32_t dsp_last_k        = 0u;
+    uint32_t dsp_last_rounds   = 1u;
+    /* One Spark: words kept from the drafter's later rounds when the first was right throughout, as this reply shows. */
+    float    dsp_round_gain    = 3.0f;
     float    dsp_draft_ms_ema  = 2.6f;
     float    dsp_ver_base_ms   = 15.5f;
     float    dsp_ver_slope_ms  = 2.2f;
@@ -16880,6 +16883,8 @@ struct Ds41Runtime {
         for (int i = 0; i < 16; ++i) dsp_q_ema[i] = kSeedQ[i];
         dsp_conf_bias = 0.0f;
         dsp_last_k    = 0u;
+        dsp_last_rounds = 1u;
+        dsp_round_gain  = 3.0f;
         for (int i = 0; i < 16; ++i) dsp_last_confs[i] = 0.5f;
         /* Rank-deterministic per-tp_ws hardware timing constants (prevents wall-clock divergence on TP>1!). */
         if (tp_ws >= 4u) {
@@ -18415,7 +18420,28 @@ struct Ds41Runtime {
             return (64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f) * 0.78f;
         };
 
+        /* Best words a millisecond from the first guesses of `c`, after `rounds` of drafting. */
+        auto best_prefix = [&](const std::vector<float>& c, uint32_t rounds, uint32_t& best_m) noexcept -> float {
+            const float t_draft_paid = static_cast<float>(rounds) * dsp_draft_ms_ema;
+            float best_rate = -1.0f;
+            float surv = 1.0f;
+            float exp_emit = 1.0f;
+            best_m = 1u;
+            for (uint32_t m = 1u; m <= static_cast<uint32_t>(c.size()); ++m) {
+                surv *= cal_prob(c[m - 1u]);
+                exp_emit += surv;
+                const float t_tot = t_draft_paid + dsp_ver_base_ms + dsp_ver_slope_ms * eff_u(1u + m);
+                const float rate  = exp_emit / std::max(0.1f, t_tot);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_m = m;
+                }
+            }
+            return best_rate;
+        };
+
         dsp_last_cap_draft = false;
+        dsp_last_rounds = 1u;
         std::vector<int32_t> toks_r;
         std::vector<float>   confs_r;
         std::vector<int32_t> all_toks;
@@ -18443,6 +18469,14 @@ struct Ds41Runtime {
                     const float min_surv = (rd == 2u) ? 0.35f : 0.28f;
                     const float last_p   = cal_prob(all_confs.back());
                     want_next = (surv >= min_surv && last_p >= 0.65f);
+                    if (want_next && tp_ws <= 1u) {
+                        /* A further round has to win more words than its own time and its rows would bring otherwise. */
+                        uint32_t m = 0u;
+                        const float rate = best_prefix(all_confs, n_rounds, m);
+                        const uint32_t n_next = std::min<uint32_t>(max_k, hoff + sub_sz);
+                        const float cost = dsp_draft_ms_ema + dsp_ver_slope_ms * (eff_u(1u + n_next) - eff_u(1u + hoff));
+                        want_next = surv * dsp_round_gain > rate * cost;
+                    }
                 }
                 if (!want_next) break;
                 const uint32_t nr = std::min<uint32_t>(max_k - hoff, sub_sz);
@@ -18463,26 +18497,12 @@ struct Ds41Runtime {
             }
         } else if (!fixed_k && dsp_has_conf) {
             /* Exact Calibrated Dinkelbach Optimal Prefix Trimming over m = 1..n_tot! */
-            const float t_draft_paid = static_cast<float>(n_rounds) * dsp_draft_ms_ema;
-            float best_rate = -1.0f;
-            uint32_t best_m = 1u;
-            float surv = 1.0f;
-            float exp_emit = 1.0f;
-            for (uint32_t m = 1u; m <= n_tot; ++m) {
-                surv *= cal_prob(all_confs[m - 1u]);
-                exp_emit += surv;
-                const float t_tot = t_draft_paid + dsp_ver_base_ms + dsp_ver_slope_ms * eff_u(1u + m);
-                const float rate  = exp_emit / std::max(0.1f, t_tot);
-                if (rate > best_rate) {
-                    best_rate = rate;
-                    best_m = m;
-                }
-            }
-            keep_k = best_m;
+            (void)best_prefix(all_confs, n_rounds, keep_k);
         }
 
         out_draft.assign(all_toks.begin(), all_toks.begin() + static_cast<std::ptrdiff_t>(keep_k));
         dsp_last_k = std::min<uint32_t>(keep_k, 16u);
+        dsp_last_rounds = n_rounds;
         for (uint32_t i = 0u; i < dsp_last_k; ++i) dsp_last_confs[i] = all_confs[i];
         invalidate_fp8_x_cache(e);
         return !out_draft.empty();
@@ -18728,10 +18748,20 @@ struct Ds41Runtime {
                 }
             }
             if (!skip_draft_tm && k_sent > 0u && draft_ms > 0.05f && draft_ms < 200.0f) {
-                dsp_draft_ms_ema = 0.85f * dsp_draft_ms_ema + 0.15f * draft_ms;
+                dsp_draft_ms_ema = 0.85f * dsp_draft_ms_ema + 0.15f * draft_ms / static_cast<float>(dsp_last_rounds);
             }
         }
         if (k_sent == 0u) return;
+        const uint32_t first = std::max<uint32_t>(1u, std::min<uint32_t>(dsp_block_size, 5u));
+        if (dsp_last_rounds > 1u) {
+            if (n_acc >= first || k_sent <= first) {
+                const float extra = (n_acc > first) ? static_cast<float>(n_acc - first) : 0.0f;
+                dsp_round_gain = 0.75f * dsp_round_gain + 0.25f * extra;
+            }
+        } else if (n_acc >= first) {
+            /* So that it is tried again now and then, also where it has to win more than the 3 words it starts with. */
+            dsp_round_gain = std::min(10.0f, dsp_round_gain + (dsp_round_gain < 3.0f ? 0.05f : 0.01f));
+        }
         constexpr float kAlpha = 0.25f;
         const uint32_t k_obs = std::min<uint32_t>(k_sent, 15u);
         for (uint32_t j = 1u; j <= std::min<uint32_t>(n_acc, k_obs); ++j) {
@@ -18928,7 +18958,8 @@ struct Ds41Runtime {
             std::vector<int32_t> copied;
             const bool from_copy = copy_draft.propose(*history, copy_rows, k_avail, copied);
             const size_t sam_lim = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u);
-            const bool from_sam  = !from_copy && sam_probe(*history, nullptr, 0u, sam_lim, copied, true);
+            const bool from_sam  = !from_copy && sam_probe(*history, nullptr, 0u, sam_lim, copied, true) &&
+                                   copy_draft.trust.alone(static_cast<uint32_t>(copied.size()));
             if (from_copy || from_sam) {
                 /* The drafter reads its window of the last rows here; without it that window starts empty. */
                 dspark_sync_win_from_taps(e, pos);
@@ -18940,6 +18971,7 @@ struct Ds41Runtime {
                 if (!ok) return false;
                 out_drafted = static_cast<uint32_t>(copied.size());
                 if (from_copy) copy_draft.observe(out_accepted);
+                else copy_draft.trust.saw_alone(out_drafted, out_accepted);
                 return true;
             }
         }
@@ -18956,7 +18988,7 @@ struct Ds41Runtime {
             if (has_valid_hist && draft.size() < std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u)) {
                 std::vector<int32_t> tail;
                 const size_t room = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u) - draft.size();
-                if (sam_probe(*history, draft.data(), draft.size(), room, tail, false) && !tail.empty()) {
+                if (sam_probe(*history, draft.data(), draft.size(), room, tail, false) && !tail.empty() && copy_draft.trust.tail()) {
                     draft.insert(draft.end(), tail.begin(), tail.end());
                 }
             }
@@ -18974,6 +19006,8 @@ struct Ds41Runtime {
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
             e->prof_mark(be_engine::PB_NONE);
             out_drafted = static_cast<uint32_t>(draft.size());
+            copy_draft.trust.saw_draft(dsp_k, std::min(out_accepted, dsp_k));
+            if (out_drafted > dsp_k) copy_draft.trust.saw_tail(out_drafted - dsp_k, out_accepted > dsp_k ? out_accepted - dsp_k : 0u);
             dsp_observe_step(dsp_k, std::min(out_accepted, dsp_k), draft_ms, ver_ms,
                              dsp_last_cap_draft || !had_synced_win, dsp_last_cap_verify);
             return true;

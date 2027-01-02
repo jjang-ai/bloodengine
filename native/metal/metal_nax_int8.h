@@ -11222,7 +11222,7 @@ struct LmHead8rArgmaxP {
 inline float lm8_post(float v, device const float *bias, uint row, constant LmHead8rArgmaxP &p) {
     if (p.has_bias != 0u) v += bias[row];
     v *= p.out_mult;
-    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(clamp(v / p.softcap, -15.0f, 15.0f));
     return v;
 }
 inline float lm8_dot_aff4_32(uint4 wv, float4 x0, float4 x1, float4 x2, float4 x3,
@@ -11382,6 +11382,62 @@ kernel void be_m_lmhead_8r_argmax_bf16(
             a1 += dot(float4(as_type<bfloat4>(u1.xy)), x0) + dot(float4(as_type<bfloat4>(u1.zw)), x1);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1);
+        if (lane == 0u) {
+            float v0 = lm8_post(a0, bias_vec, r0, p);
+            if (v0 > bv || (v0 == bv && int(r0) < bi)) { bv = v0; bi = int(r0); }
+            if (has1) {
+                float v1 = lm8_post(a1, bias_vec, r1, p);
+                if (v1 > bv || (v1 == bv && int(r1) < bi)) { bv = v1; bi = int(r1); }
+            }
+        }
+    }
+    if (lane == 0u) { sm_v[sg] = bv; sm_i[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float tv = sm_v[0]; int ti = sm_i[0];
+        for (uint s = 1u; s < 4u; ++s) {
+            if (sm_v[s] > tv || (sm_v[s] == tv && sm_i[s] < ti)) { tv = sm_v[s]; ti = sm_i[s]; }
+        }
+        part_val[tgid] = tv;
+        part_idx[tgid] = ti;
+    }
+}
+
+kernel void be_m_lmhead_8r_argmax_fp16(
+    device const uint16_t *w [[buffer(0)]],
+    device const float *bias_vec [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *part_val [[buffer(3)]],
+    device int *part_idx [[buffer(4)]],
+    constant LmHead8rArgmaxP &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (tgid >= p.n_splits) return;
+    threadgroup float sm_v[4];
+    threadgroup int   sm_i[4];
+    uint k8 = p.K >> 3u;
+    uint rows_per_tg = (((p.V + p.n_splits - 1u) / p.n_splits) + 7u) & ~7u;
+    uint row_beg = tgid * rows_per_tg;
+    uint row_end = min(p.V, row_beg + rows_per_tg);
+    float bv = -INFINITY;
+    int bi = 0;
+
+    for (uint r0 = row_beg + sg * 2u; r0 < row_end; r0 += 8u) {
+        bool has1 = (r0 + 1u < row_end);
+        uint r1 = has1 ? (r0 + 1u) : r0;
+        device const uint4 *p0 = (device const uint4 *)(w + ulong(r0) * p.K);
+        device const uint4 *p1 = (device const uint4 *)(w + ulong(r1) * p.K);
+        device const float4 *x4 = (device const float4 *)x;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint c = lane; c < k8; c += 32u) {
+            float4 x0 = x4[c * 2u], x1 = x4[c * 2u + 1u];
+            uint4 u0 = p0[c], u1 = p1[c];
+            a0 += dot(float4(as_type<half4>(u0.xy)), x0) + dot(float4(as_type<half4>(u0.zw)), x1);
+            if (has1) a1 += dot(float4(as_type<half4>(u1.xy)), x0) + dot(float4(as_type<half4>(u1.zw)), x1);
+        }
+        a0 = simd_sum(a0); a1 = has1 ? simd_sum(a1) : 0.0f;
         if (lane == 0u) {
             float v0 = lm8_post(a0, bias_vec, r0, p);
             if (v0 > bv || (v0 == bv && int(r0) < bi)) { bv = v0; bi = int(r0); }
@@ -27439,6 +27495,7 @@ struct BeMetalNaxEngine {
     id<MTLComputePipelineState> p_mhc_mega_up_col_aff8 = nil;
     id<MTLComputePipelineState> p_lmhead_8r_argmax_aff = nil;
     id<MTLComputePipelineState> p_lmhead_8r_argmax_bf16 = nil;
+    id<MTLComputePipelineState> p_lmhead_8r_argmax_fp16 = nil;
     id<MTLComputePipelineState> p_moe_gguf_q5k_gu = nil;
     id<MTLComputePipelineState> p_moe_gguf_q5k_dn = nil;
     /* Sprint 32A: Tree Verify4 Gated SDPA, Specialized r1 Affine, & Metal 3 Sorted MoE */
@@ -27739,6 +27796,7 @@ struct BeMetalNaxEngine {
         p_mhc_mega_up_col_aff8 = mk_c("be_m_mhc_mega_up_col_aff8");
         p_lmhead_8r_argmax_aff  = mk_c("be_m_lmhead_8r_argmax_aff");
         p_lmhead_8r_argmax_bf16 = mk_c("be_m_lmhead_8r_argmax_bf16");
+        p_lmhead_8r_argmax_fp16 = mk_c("be_m_lmhead_8r_argmax_fp16");
         p_moe_gguf_q5k_gu       = mk_c("be_m_moe_gguf_q5k_gu");
         p_moe_gguf_q5k_dn       = mk_c("be_m_moe_gguf_q5k_dn");
         p_sdpa_q8_tree_verify4_gated = mk_c("be_m_sdpa_q8_tree_verify4_gated");

@@ -46,16 +46,24 @@ Pick your machine interactively at **[`bloodengine.ai/install`](https://bloodeng
 ```sh
 # Auto-detect installer (macOS Apple Silicon, DGX Spark, Blackwell, Linux Vulkan)
 curl -fsSL https://bloodengine.ai/install.sh | sh
+export PATH="$HOME/.bloodengine/bin:$PATH"
 
-# Package managers
+# Or with a package manager, on a Mac or a Vulkan card (not DGX Spark or Blackwell yet)
 brew install jjang-ai/bloodengine/bloodengine        # Homebrew (macOS / Linux)
 uv tool install bloodengine                          # PyPI (or: pip install bloodengine)
-npm install -g bloodengine                           # npm  (or: npx bloodengine doctor)
 
-# Probe hardware, inspect any .gguf / safetensors file, and start the 5-door API server
+# See what this machine can run, then start the 5-door API server with a small model
 bloodengine discover
-bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --port 8080
+bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080
 ```
+
+- **No ready-made build for your machine yet?** The installer then builds from source. That needs Git, plus Apple's command line tools on a Mac (`xcode-select --install`), or Clang 18+ and CMake on Linux. NVIDIA Blackwell cards and DGX Spark also need CUDA 13. Vulkan needs a C++ compiler, `glslang-tools`, `spirv-tools` and your card's Vulkan driver.
+- **First model:** [`Qwen3-1.7B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF) (1.8 GB). On AMD, Intel and older NVIDIA cards, take [`Qwen3-0.6B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) (0.6 GB).
+- **More room?** Raise `--max-batch` and `--max-context`. Without them the server plans for 16 chats, which can fill a Mac or a card with little memory.
+- **On a DGX Spark:** use `--max-context 32768`, so long prompts fit.
+- **Windows:** use WSL for RTX 50 cards. AMD, Intel and older NVIDIA cards can run the [engine checks](docs/VULKAN.md#on-windows) in Windows itself, not the server yet.
+- **DGX Spark, RTX 50 and RTX PRO Blackwell:** use the installer. The Homebrew and PyPI packages carry the Metal and Vulkan engines, not CUDA.
+- **npm** comes later; the package doesn't include the program yet.
 
 > Want to test your GPU or pick an open task? Run `python3 scripts/contribute.py` (zero dependencies) or read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
@@ -68,7 +76,7 @@ bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --port 8080
 | **Apple Metal** | **Apple M1–M5 Max / Ultra** (macOS) | `0.67 ms` AOT startup, Metal 4 NAX + Metal 3 parity, `INT8` KV default, `10M` context, pure-SSD prefix cache, native image/video/audio | [`docs/METAL.md`](docs/METAL.md) |
 | **CUDA Spark** | **1×–4× NVIDIA DGX Spark** (`GB10`, 128 GiB UMA) | Switchless ConnectX-7 RoCEv2 scaling (`13.8 µs`), `8,276+` zero-spill kernels, `io_uring O_DIRECT` NVMe Engram & Strata MoE offload | [`docs/CUDA-SPARK.md`](docs/CUDA-SPARK.md) |
 | **CUDA Blackwell** | **GB300, B300, B200, RTX PRO 6000, RTX 50 Series** | `5,784 GB/s` HBM3e (`GB300`), `1,586 GB/s` (`88.5%`) GDDR7 (`PRO 6000`), hardware `NVFP4`/`MXFP8`, `20/20` suites verified | [`docs/CUDA-BLACKWELL.md`](docs/CUDA-BLACKWELL.md) |
-| **Vulkan** | **AMD Radeon, Intel Arc, Older NVIDIA (RTX 20–40 / A / Quadro), Android** | Real-card verified on RX 7900 XTX, RX 9060 XT, BC-250, Intel Arc 140T, RTX A4500, Quadro RTX 4000 & Galaxy S23 Ultra; safetensors + Qwen3 `Q8_0`/`Q4_K_M` GGUF | [`docs/VULKAN.md`](docs/VULKAN.md) |
+| **Vulkan** | **AMD Radeon, Intel Arc, Older NVIDIA (RTX 20–40 / A / Quadro), Android** | Real-card verified on RX 7900 XTX, RX 9060 XT, BC-250, Intel Arc 140T, RTX A4500, Quadro RTX 4000 & Galaxy S23 Ultra; small models so far (safetensors + Qwen3 `Q8_0`/`Q4_K_M` GGUF), not yet tuned for speed | [`docs/VULKAN.md`](docs/VULKAN.md) |
 
 ```mermaid
 flowchart LR
@@ -115,7 +123,7 @@ Median of $\ge 3$ warmup-discarded runs with `0-ULP` greedy parity. See **[`docs
 > **Linux prerequisite:** `blood test` and `blood build` require **Clang 18+** in `PATH` (`clang --version`).
 
 ```sh
-# 1. Install Blood v0.0.30 and verify the workspace (444 tests, 0 lint findings)
+# 1. Install Blood v0.0.30 and verify the workspace
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood lint && blood test --show-output

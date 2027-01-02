@@ -2393,6 +2393,10 @@ inline float be_cr_dot_bf16_u4(uint4 wv, float4 x0, float4 x1) {
     return dot(float4(as_type<bfloat4>(wv.xy)), x0) + dot(float4(as_type<bfloat4>(wv.zw)), x1);
 }
 
+inline float be_cr_dot_fp16_u4(uint4 wv, float4 x0, float4 x1) {
+    return dot(float4(as_type<half4>(wv.xy)), x0) + dot(float4(as_type<half4>(wv.zw)), x1);
+}
+
 /* 4-SG x 2-row/SG (= 8 rows/TG, 128 threads/TG) 128-bit aligned BF16 GEMV (hardware bfloat4, 0 B TG) */
 kernel void be_cr_gemv_bf16_sol(
     device const uint16_t *w [[buffer(0)]],
@@ -2424,6 +2428,95 @@ kernel void be_cr_gemv_bf16_sol(
     if (lane == 0u) {
         y[ulong(m) * ulong(p.N) + r0] = s0;
         if (has1) y[ulong(m) * ulong(p.N) + r1] = s1;
+    }
+}
+
+/* 4-SG x 2-row/SG (= 8 rows/TG, 128 threads/TG) 128-bit aligned FP16 GEMV (hardware half4, 0 B TG, 0-ULP to M=16!) */
+kernel void be_cr_gemv_fp16_sol(
+    device const uint16_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant BeCrBf16GemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = tgid.x * 8u + sg * 2u;
+    uint m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    bool has1 = (r0 + 1u < p.N);
+    uint r1 = has1 ? (r0 + 1u) : r0;
+    uint k8 = p.K >> 3u;
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * ulong(p.K));
+    device const uint4 *w1 = (device const uint4 *)(w + ulong(r1) * ulong(p.K));
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * ulong(p.K));
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < k8; c += 32u) {
+        float4 x0 = x4[c * 2u], x1 = x4[c * 2u + 1u];
+        a0 += be_cr_dot_fp16_u4(w0[c], x0, x1);
+        if (has1) a1 += be_cr_dot_fp16_u4(w1[c], x0, x1);
+    }
+    float s0 = simd_sum(a0) + ((p.has_bias != 0u) ? bias[r0] : 0.0f);
+    float s1 = has1 ? (simd_sum(a1) + ((p.has_bias != 0u) ? bias[r1] : 0.0f)) : 0.0f;
+    if (lane == 0u) {
+        y[ulong(m) * ulong(p.N) + r0] = s0;
+        if (has1) y[ulong(m) * ulong(p.N) + r1] = s1;
+    }
+}
+
+/* 1-SG x 1-row/TG (32 threads/TG, 0 B TG) 128-bit aligned BF16 small-N GEMV (0-ULP parity for N<=256 routers!) */
+kernel void be_cr_gemv_bf16_1r_sol(
+    device const uint16_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant BeCrBf16GemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint r0 = tgid.x;
+    uint m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint k8 = p.K >> 3u;
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * ulong(p.K));
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * ulong(p.K));
+    float a0 = 0.0f;
+    for (uint c = lane; c < k8; c += 32u) {
+        a0 += be_cr_dot_bf16_u4(w0[c], x4[c * 2u], x4[c * 2u + 1u]);
+    }
+    float s0 = simd_sum(a0) + ((p.has_bias != 0u) ? bias[r0] : 0.0f);
+    if (lane == 0u) y[ulong(m) * ulong(p.N) + r0] = s0;
+}
+
+/* 4-SG Split-K x 1-row/TG (128 threads/TG, 16 B TG) 128-bit aligned BF16 small-N router GEMV (512 SGs on N=128!) */
+kernel void be_cr_gemv_bf16_smalln_sk4(
+    device const uint16_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant BeCrBf16GemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = tgid.x;
+    uint m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint k8 = p.K >> 3u;
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * ulong(p.K));
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * ulong(p.K));
+    float a0 = 0.0f;
+    for (uint c = sg * 32u + lane; c < k8; c += 128u) {
+        a0 += be_cr_dot_bf16_u4(w0[c], x4[c * 2u], x4[c * 2u + 1u]);
+    }
+    a0 = simd_sum(a0);
+    threadgroup float sm[4];
+    if (lane == 0u) sm[sg] = a0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float s0 = ((sm[0] + sm[1]) + (sm[2] + sm[3])) + ((p.has_bias != 0u) ? bias[r0] : 0.0f);
+        y[ulong(m) * ulong(p.N) + r0] = s0;
     }
 }
 
@@ -5134,6 +5227,9 @@ struct BeCleanroomSpeedupsPipelines {
     id<MTLComputePipelineState> p_hy4_super_ihc_proj_m3     = nil;
     id<MTLComputePipelineState> p_hy4_super_ihc_finish      = nil;
     id<MTLComputePipelineState> p_gemv_bf16_sol             = nil;
+    id<MTLComputePipelineState> p_gemv_fp16_sol             = nil;
+    id<MTLComputePipelineState> p_gemv_bf16_1r_sol          = nil;
+    id<MTLComputePipelineState> p_gemv_bf16_smalln_sk4      = nil;
     id<MTLComputePipelineState> p_qkv_bf16_sol              = nil;
 
     /* Metal 4.0 NAX pipelines (Apple10 M5; nil when BE_EMULATE_NO_NAX=1 or M1-M4) */
@@ -5258,6 +5354,9 @@ struct BeCleanroomSpeedupsPipelines {
         p_hy4_super_ihc_proj_m3     = mk(lib3, "be_cr_hy4_super_ihc_post_proj_m3", false);
         p_hy4_super_ihc_finish      = mk(lib3, "be_cr_hy4_super_ihc_finish", false);
         p_gemv_bf16_sol             = mk(lib3, "be_cr_gemv_bf16_sol", false);
+        p_gemv_fp16_sol             = mk(lib3, "be_cr_gemv_fp16_sol", false);
+        p_gemv_bf16_1r_sol          = mk(lib3, "be_cr_gemv_bf16_1r_sol", false);
+        p_gemv_bf16_smalln_sk4      = mk(lib3, "be_cr_gemv_bf16_smalln_sk4", false);
         p_qkv_bf16_sol              = mk(lib3, "be_cr_qkv_bf16_sol", false);
 
         if (!p_fp4_e2m1_gemv_m3 || !p_fp4_e2m1_gemm_m3 || !p_k_meancenter_quant_i8 ||
@@ -5268,7 +5367,8 @@ struct BeCleanroomSpeedupsPipelines {
             !p_safe_topk_reduce_m3 || !p_lmhead_2bit_shortlist_m3 ||
             !p_lmhead_exact_top32_rerank || !p_q2_regdirect_verify_m3 ||
             !p_hy4_super_ihc_proj_m3 || !p_hy4_super_ihc_finish ||
-            !p_gemv_bf16_sol || !p_qkv_bf16_sol) {
+            !p_gemv_bf16_sol || !p_gemv_fp16_sol || !p_gemv_bf16_1r_sol ||
+            !p_gemv_bf16_smalln_sk4 || !p_qkv_bf16_sol) {
             return false;
         }
 

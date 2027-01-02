@@ -1204,7 +1204,8 @@ public:
         const uint32_t cap = std::min(max_depth_, remaining_budget - 1u);
         /* One row's time, from its own steps or from the width checked last. */
         const double est_ar = (ar_ms_ > 0.0) ? ar_ms_ : ((last_w_ > 0u) ? verify_ms_[last_w_] / width_cost(last_w_) : 0.0);
-        if (est_ar <= 0.0) return std::min(15u, cap);
+        /* Nothing timed yet: 8 rows, the widest check that no kernel makes dearer than its rows. */
+        if (est_ar <= 0.0) return std::min(7u, cap);
 
         /* K = 15 gives the widest check the kernels take, 16 rows. */
         static constexpr uint32_t kLadder[] = { 3u, 5u, 7u, 9u, 11u, 13u, 15u };

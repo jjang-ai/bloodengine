@@ -97,10 +97,12 @@ MockState g_mock;
 
 extern "C" {
 
+uint32_t be_engine_context_tokens(const be_engine_t *eng) { return eng->opts.max_seq_len; }
 int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info) {
     if (!opts || !out_eng) return BE_ERR_INVALID_ARG;
     be_engine *e = new be_engine();
     e->opts = *opts;
+    if (e->opts.max_seq_len == 0u) e->opts.max_seq_len = 9000u; /* what the engine picks itself */
     std::snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", g_mock.arch_name.c_str());
     std::snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "JANG_4M");
     e->info.num_layers = 4u;
@@ -533,6 +535,16 @@ static void test_early_stop_prefix_ssd_and_spec_off() {
         assert(g_mock.forward_logits_calls == 0u);
         assert(st.emitted_count == 1u && st.specdec_accepted == 0u && st.total_tokens_in_ctx == 4098u);
 
+        be_engine_v2_destroy(eng);
+    }
+
+    /* No context named: the engine gets the 0 and picks it, and the server gets what it picked. */
+    {
+        be_engine_v2_t *eng = make_engine("muse_glimmer", 0u, BE_SPEC_MODE_DFLASH2);
+        assert(be_engine_v2_context_tokens(eng) == 9000u);
+        std::vector<int32_t> prompt(8500u, 1);
+        int32_t first_tok = -1;
+        assert(be_engine_v2_prefill_ids(eng, 79u, prompt.data(), 8500u, &first_tok, nullptr) == BE_OK);
         be_engine_v2_destroy(eng);
     }
 

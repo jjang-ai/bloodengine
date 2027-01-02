@@ -85,6 +85,11 @@ __attribute__((weak)) uint32_t be_engine_max_batch_slots(const be_engine_t *eng)
     return 1u;
 }
 
+__attribute__((weak)) uint32_t be_engine_context_tokens(const be_engine_t *eng) {
+    (void)eng;
+    return 2048u;
+}
+
 __attribute__((weak)) uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len) {
     (void)eng;
     (void)seq_len;
@@ -1687,7 +1692,7 @@ int32_t be_engine_v2_create_configured(
     }
 
     opts.weight_mode = static_cast<uint32_t>(BE_WEIGHT_NATIVE);
-    opts.max_seq_len = (cfg->max_context > 0u) ? cfg->max_context : 2048u;
+    opts.max_seq_len = cfg->max_context;
     const uint32_t req_batch = (cfg->max_batch > 0u) ? cfg->max_batch : 1u;
     opts.max_batch_size = std::min<uint32_t>(req_batch, kSparkEngineMaxBatch);
     opts.use_cuda_graph = 1u;
@@ -1740,7 +1745,7 @@ int32_t be_engine_v2_create_configured(
         be_engine_set_exact_prefill_parity(st->eng, 1u);
     }
 
-    st->max_seq_len = opts.max_seq_len;
+    st->max_seq_len = (opts.max_seq_len > 0u) ? opts.max_seq_len : be_engine_context_tokens(st->eng);
     st->num_batch_slots = std::min<uint32_t>(
         std::max<uint32_t>(be_engine_max_batch_slots(st->eng), 1u),
         kSparkMaxBatchV2);
@@ -1763,7 +1768,7 @@ int32_t be_engine_v2_create(
     if (!model_dir || model_dir[0] == '\0' || !out_engine) return BE_ERR_INVALID_ARG;
     be_runtime_config_v2_t cfg{};
     cfg.abi_version = BLOODENGINE_ABI_V2;
-    cfg.max_context = (max_context > 0u) ? max_context : 2048u;
+    cfg.max_context = max_context;
     cfg.max_batch = (max_batch > 0u) ? max_batch : 1u;
     cfg.kv_mode = BE_KV_MODE_FP8;
     cfg.expert_offload_mode = BE_EXPERT_OFFLOAD_AUTO;

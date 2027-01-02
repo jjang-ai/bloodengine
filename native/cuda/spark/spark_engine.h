@@ -49,7 +49,7 @@ typedef struct be_engine_opts_t {
     const char *model_path;       /* Directory with config.json + *.safetensors, OR a .gguf file */
     uint32_t    kv_mode;          /* be_kv_mode_t (default 0 = FP8 E4M3) */
     uint32_t    weight_mode;      /* be_weight_mode_t (default 0 = native, 1 = BF12) */
-    uint32_t    max_seq_len;      /* Max KV context capacity (default 2048) */
+    uint32_t    max_seq_len;      /* Max KV context capacity (0 = automatic: 32768, less if the model or the memory holds less) */
     uint32_t    max_batch_size;   /* Max concurrent batch slots (default 1, up to 16) */
     uint32_t    use_cuda_graph;   /* 1 = capture M=1 decode CUDA Graph */
     uint32_t    use_direct_io;    /* 1 = O_DIRECT zero-page-cache weight load */
@@ -191,6 +191,7 @@ void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ct
 
 /* Multi-slot (`B = 1..64`) state management & telemetry queries. */
 uint32_t be_engine_max_batch_slots(const be_engine_t *eng);
+uint32_t be_engine_context_tokens(const be_engine_t *eng);
 uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len);
 int32_t  be_engine_reset_slot_state(be_engine_t *eng, uint32_t slot_idx);
 
