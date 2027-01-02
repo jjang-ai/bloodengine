@@ -6882,6 +6882,440 @@ kernel void be_m_moe_add_dn_bias(
     y[yi] = fma(p.rsc, acc, y[yi]);
 }
 
+/* Universal Strided-Slot Offload FP4 (MXFP4/NVFP4) with Interleaved Gate+Up + Optional Biases (gpt-oss-20b, Gemma-4, LFM2.5!)
+ * 128-bit uint4 (32 elems/iter), 2 rows/SG (8 rows/TG), 0 B TG SRAM, exact 0-ULP parity with resident be_m_moe_fp4_gu_bias! */
+struct MoeOffFp4P {
+    ulong slot_stride; ulong off_w0; ulong off_s0; ulong off_w1; ulong off_s1;
+    uint tk; uint N; uint K; uint is_nv; uint ak;
+    uint interleaved; uint has_gb; uint has_ub; uint has_db;
+    float rsc; uint has_sh; uint has_sg; uint pad;
+};
+kernel void be_m_moe_offload_gu_fp4(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *ggm [[buffer(1)]],
+    device const float *ugm [[buffer(2)]],
+    device const float *gbias [[buffer(3)]],
+    device const float *ubias [[buffer(4)]],
+    device const int *moe_slots [[buffer(5)]],
+    device const int *top_ids [[buffer(6)]],
+    device const float *x [[buffer(7)]],
+    device float *act_out [[buffer(8)]],
+    constant MoeOffFp4P &p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint n0 = (tgid.x * 4u + sg) * 2u;
+    uint k_slot = tgid.y;
+    if (n0 >= p.N) return;
+    bool v1 = (n0 + 1u < p.N);
+    uint n1 = v1 ? (n0 + 1u) : n0;
+    uint m_tok = k_slot / p.tk;
+    uint sid = uint(max(moe_slots[k_slot], 0));
+    uint ex  = uint(max(top_ids[k_slot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    const bool is_nv = (p.is_nv != 0u);
+    uint wpr = p.K >> 3u;
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    ulong gr0 = (p.interleaved != 0u) ? ulong(2u * n0) : ulong(n0);
+    ulong ur0 = (p.interleaved != 0u) ? ulong(2u * n0 + 1u) : ulong(n0);
+    ulong gr1 = (p.interleaved != 0u) ? ulong(2u * n1) : ulong(n1);
+    ulong ur1 = (p.interleaved != 0u) ? ulong(2u * n1 + 1u) : ulong(n1);
+    device const uint *gq_b = (device const uint *)(pool + sb + p.off_w0);
+    device const uint *uq_b = (device const uint *)(pool + sb + ((p.interleaved != 0u) ? p.off_w0 : p.off_w1));
+    device const uint8_t *gs_b = pool + sb + p.off_s0;
+    device const uint8_t *us_b = pool + sb + ((p.interleaved != 0u) ? p.off_s0 : p.off_s1);
+    device const uint4 *gw0 = (device const uint4 *)(gq_b + gr0 * wpr);
+    device const uint4 *uw0 = (device const uint4 *)(uq_b + ur0 * wpr);
+    device const uint4 *gw1 = (device const uint4 *)(gq_b + gr1 * wpr);
+    device const uint4 *uw1 = (device const uint4 *)(uq_b + ur1 * wpr);
+    device const uint8_t *gsp0 = gs_b + gr0 * gpr, *usp0 = us_b + ur0 * gpr;
+    device const uint8_t *gsp1 = gs_b + gr1 * gpr, *usp1 = us_b + ur1 * gpr;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m_tok) * p.K);
+    float gg = is_nv ? ggm[ex] : 1.0f;
+    float ug = is_nv ? ugm[ex] : 1.0f;
+    float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+
+    for (uint i = lane; i < n32; i += 32u) {
+        uint xbase = i << 3u;
+        float4 xv0 = x4[xbase + 0u], xv1 = x4[xbase + 1u], xv2 = x4[xbase + 2u], xv3 = x4[xbase + 3u];
+        float4 xv4 = x4[xbase + 4u], xv5 = x4[xbase + 5u], xv6 = x4[xbase + 6u], xv7 = x4[xbase + 7u];
+        #define BE_OFF_FP4_ACC32(Q4, SP, GM, ACC) do { \
+            float _sa = is_nv ? (be_e4m3_u8_f32((SP)[i * 2u]) * (GM)) : (be_ue8m0_u8_f32((SP)[i]) * (GM)); \
+            float _sb = is_nv ? (be_e4m3_u8_f32((SP)[i * 2u + 1u]) * (GM)) : _sa; \
+            float _d0 = dot(be_e2m1x4_f4((Q4).x), xv0) + dot(be_e2m1x4_f4((Q4).x >> 16u), xv1) \
+                      + dot(be_e2m1x4_f4((Q4).y), xv2) + dot(be_e2m1x4_f4((Q4).y >> 16u), xv3); \
+            float _d1 = dot(be_e2m1x4_f4((Q4).z), xv4) + dot(be_e2m1x4_f4((Q4).z >> 16u), xv5) \
+                      + dot(be_e2m1x4_f4((Q4).w), xv6) + dot(be_e2m1x4_f4((Q4).w >> 16u), xv7); \
+            (ACC) = fma(_d0, _sa, fma(_d1, _sb, (ACC))); \
+        } while (0)
+        uint4 gq0 = gw0[i], uq0 = uw0[i];
+        BE_OFF_FP4_ACC32(gq0, gsp0, gg, ga0);
+        BE_OFF_FP4_ACC32(uq0, usp0, ug, ua0);
+        if (v1) {
+            uint4 gq1 = gw1[i], uq1 = uw1[i];
+            BE_OFF_FP4_ACC32(gq1, gsp1, gg, ga1);
+            BE_OFF_FP4_ACC32(uq1, usp1, ug, ua1);
+        }
+        #undef BE_OFF_FP4_ACC32
+    }
+    ga0 = simd_sum(ga0); ua0 = simd_sum(ua0);
+    if (v1) { ga1 = simd_sum(ga1); ua1 = simd_sum(ua1); }
+    if (lane == 0u) {
+        ulong b0 = ulong(ex) * p.N + n0;
+        float fg0 = ga0 + ((p.has_gb != 0u) ? gbias[b0] : 0.0f);
+        float fu0 = ua0 + ((p.has_ub != 0u) ? ubias[b0] : 0.0f);
+        act_out[ulong(k_slot) * p.N + n0] = be_act_mul(fg0, fu0, p.ak);
+        if (v1) {
+            ulong b1 = ulong(ex) * p.N + n1;
+            float fg1 = ga1 + ((p.has_gb != 0u) ? gbias[b1] : 0.0f);
+            float fu1 = ua1 + ((p.has_ub != 0u) ? ubias[b1] : 0.0f);
+            act_out[ulong(k_slot) * p.N + n1] = be_act_mul(fg1, fu1, p.ak);
+        }
+    }
+}
+
+kernel void be_m_moe_offload_dn_fp4(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *dgm [[buffer(1)]],
+    device const float *dbias [[buffer(2)]],
+    device const int *moe_slots [[buffer(3)]],
+    device const int *top_ids [[buffer(4)]],
+    device const float *top_w [[buffer(5)]],
+    device const float *act_in [[buffer(6)]],
+    device float *y_out [[buffer(7)]],
+    device const float *sh_out [[buffer(8)]],
+    device const float *sh_gate [[buffer(9)]],
+    constant MoeOffFp4P &p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint n0 = (tgid.x * 4u + sg) * 2u;
+    uint m_tok = tgid.y;
+    if (n0 >= p.N) return;
+    bool v1 = (n0 + 1u < p.N);
+    uint n1 = v1 ? (n0 + 1u) : n0;
+    const bool is_nv = (p.is_nv != 0u);
+    uint wpr = p.K >> 3u;
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n32 = p.K >> 5u;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    for (uint s = 0u; s < p.tk; ++s) {
+        uint gslot = m_tok * p.tk + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex  = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot];
+        ulong sb = ulong(sid) * p.slot_stride;
+        device const uint *dq_b = (device const uint *)(pool + sb + p.off_w0);
+        device const uint8_t *ds_b = pool + sb + p.off_s0;
+        device const uint4 *dw0 = (device const uint4 *)(dq_b + ulong(n0) * wpr);
+        device const uint4 *dw1 = (device const uint4 *)(dq_b + ulong(n1) * wpr);
+        device const uint8_t *dsp0 = ds_b + ulong(n0) * gpr;
+        device const uint8_t *dsp1 = ds_b + ulong(n1) * gpr;
+        device const float4 *x4 = (device const float4 *)(act_in + ulong(gslot) * p.K);
+        float dg = is_nv ? dgm[ex] : 1.0f;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint i = lane; i < n32; i += 32u) {
+            uint xbase = i << 3u;
+            float4 xv0 = x4[xbase + 0u], xv1 = x4[xbase + 1u], xv2 = x4[xbase + 2u], xv3 = x4[xbase + 3u];
+            float4 xv4 = x4[xbase + 4u], xv5 = x4[xbase + 5u], xv6 = x4[xbase + 6u], xv7 = x4[xbase + 7u];
+            #define BE_OFF_FP4_DN32(Q4, SP, ACC) do { \
+                float _sa = is_nv ? (be_e4m3_u8_f32((SP)[i * 2u]) * dg) : (be_ue8m0_u8_f32((SP)[i]) * dg); \
+                float _sb = is_nv ? (be_e4m3_u8_f32((SP)[i * 2u + 1u]) * dg) : _sa; \
+                float _d0 = dot(be_e2m1x4_f4((Q4).x), xv0) + dot(be_e2m1x4_f4((Q4).x >> 16u), xv1) \
+                          + dot(be_e2m1x4_f4((Q4).y), xv2) + dot(be_e2m1x4_f4((Q4).y >> 16u), xv3); \
+                float _d1 = dot(be_e2m1x4_f4((Q4).z), xv4) + dot(be_e2m1x4_f4((Q4).z >> 16u), xv5) \
+                          + dot(be_e2m1x4_f4((Q4).w), xv6) + dot(be_e2m1x4_f4((Q4).w >> 16u), xv7); \
+                (ACC) = fma(_d0, _sa, fma(_d1, _sb, (ACC))); \
+            } while (0)
+            uint4 dq0 = dw0[i];
+            BE_OFF_FP4_DN32(dq0, dsp0, a0);
+            if (v1) {
+                uint4 dq1 = dw1[i];
+                BE_OFF_FP4_DN32(dq1, dsp1, a1);
+            }
+            #undef BE_OFF_FP4_DN32
+        }
+        float v0 = simd_sum(a0) + ((p.has_db != 0u) ? dbias[ulong(ex) * p.N + n0] : 0.0f);
+        tot0 = fma(v0, ew, tot0);
+        if (v1) {
+            float v1s = simd_sum(a1) + ((p.has_db != 0u) ? dbias[ulong(ex) * p.N + n1] : 0.0f);
+            tot1 = fma(v1s, ew, tot1);
+        }
+    }
+    if (lane == 0u) {
+        float sgv = (p.has_sh != 0u) ? ((p.has_sg != 0u) ? sigmoid_f(sh_gate[m_tok]) : 1.0f) : 0.0f;
+        y_out[ulong(m_tok) * p.N + n0] = fma(tot0, p.rsc, (p.has_sh != 0u) ? (sgv * sh_out[ulong(m_tok) * p.N + n0]) : 0.0f);
+        if (v1) {
+            y_out[ulong(m_tok) * p.N + n1] = fma(tot1, p.rsc, (p.has_sh != 0u) ? (sgv * sh_out[ulong(m_tok) * p.N + n1]) : 0.0f);
+        }
+    }
+}
+
+/* Universal Strided-Slot Offload JANGT / JANGHT Kernels (exact 0-ULP parity with be_m_moe_gu_jangt & be_m_moe_dn_jt!) */
+struct MoeOffJangtGuP {
+    ulong slot_stride; ulong off_g; ulong off_u;
+    uint top_k; uint N; uint K; uint W; uint O;
+    uint b2; uint mul; uint has_out; uint act_kind;
+    float mu0; float mu1; float isd0; float isd1;
+};
+kernel void be_m_moe_offload_gu_jangt(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *g_scale [[buffer(1)]],
+    device const int *g_ocol [[buffer(2)]],    device const uint16_t *g_wout [[buffer(3)]],
+    device const float *u_scale [[buffer(4)]],
+    device const int *u_ocol [[buffer(5)]],    device const uint16_t *u_wout [[buffer(6)]],
+    device const int *moe_slots [[buffer(7)]],
+    device const int *top_ids [[buffer(8)]],
+    device const float *x_orig [[buffer(9)]],
+    device const float *x_rot_g [[buffer(10)]],
+    device const float *x_rot_u [[buffer(11)]],
+    device float *act_out [[buffer(12)]],
+    constant MoeOffJangtGuP &p [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 2u, slot = tgid.y;
+    if (r0 >= p.N || slot >= p.top_k) return;
+    uint r1 = (r0 + 1u < p.N) ? (r0 + 1u) : r0;
+    uint sid = uint(max(moe_slots[slot], 0));
+    uint ex  = uint(max(top_ids[slot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    ulong er0 = ulong(ex) * p.N + r0, er1 = ulong(ex) * p.N + r1;
+    device const uint *g_base = (device const uint *)(pool + sb + p.off_g);
+    device const uint *u_base = (device const uint *)(pool + sb + p.off_u);
+    device const uint *wg0 = g_base + ulong(r0) * p.W, *wg1 = g_base + ulong(r1) * p.W;
+    device const uint *wu0 = u_base + ulong(r0) * p.W, *wu1 = u_base + ulong(r1) * p.W;
+    device const float2 *xrg2 = (device const float2 *)(x_rot_g + ulong(slot) * p.K);
+    device const float2 *xru2 = (device const float2 *)(x_rot_u + ulong(slot) * p.K);
+    uint hk = p.K >> 1u;
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    if (p.b2 == 2u && (p.K & 15u) == 0u) {
+        uint ok16 = p.K >> 4u;
+        device const float4 *xrg4 = (device const float4 *)(x_rot_g + ulong(slot) * p.K);
+        device const float4 *xru4 = (device const float4 *)(x_rot_u + ulong(slot) * p.K);
+        const float4 isd4 = float4(p.isd0, p.isd1, p.isd0, p.isd1);
+        const float4 mu4  = float4(p.mu0, p.mu1, p.mu0, p.mu1);
+        float s_xg = 0.0f, s_xu = 0.0f;
+        #define OFF_JT_B2_ACC16(WP, X0, X1, X2, X3, ACC) do { \
+            uint lo = (WP)[wi], hi = nh ? (WP)[wi + 1u] : 0u; \
+            uint bb = (sh == 0u) ? lo : ((lo >> 16u) | (hi << 16u)); \
+            uint p0 = (((bb & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p1 = ((((bb >> 2u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p2 = ((((bb >> 4u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p3 = ((((bb >> 6u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p4 = ((((bb >> 8u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p5 = ((((bb >> 10u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p6 = ((((bb >> 12u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p7 = ((((bb >> 14u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            (ACC) += dot(float4(float2(as_type<half2>(p0)), float2(as_type<half2>(p1))), (X0)) \
+                   + dot(float4(float2(as_type<half2>(p2)), float2(as_type<half2>(p3))), (X1)) \
+                   + dot(float4(float2(as_type<half2>(p4)), float2(as_type<half2>(p5))), (X2)) \
+                   + dot(float4(float2(as_type<half2>(p6)), float2(as_type<half2>(p7))), (X3)); \
+        } while (0)
+        for (uint k16 = lane; k16 < ok16; k16 += 32u) {
+            uint wi = k16 >> 1u, sh = (k16 & 1u) << 4u;
+            bool nh = (wi + 1u < p.W);
+            uint c4 = k16 << 2u;
+            float4 xg0 = xrg4[c4 + 0u] * isd4, xg1 = xrg4[c4 + 1u] * isd4, xg2 = xrg4[c4 + 2u] * isd4, xg3 = xrg4[c4 + 3u] * isd4;
+            float4 xu0 = xru4[c4 + 0u] * isd4, xu1 = xru4[c4 + 1u] * isd4, xu2 = xru4[c4 + 2u] * isd4, xu3 = xru4[c4 + 3u] * isd4;
+            s_xg += dot((xg0 + xg1) + (xg2 + xg3), mu4);
+            s_xu += dot((xu0 + xu1) + (xu2 + xu3), mu4);
+            OFF_JT_B2_ACC16(wg0, xg0, xg1, xg2, xg3, ag0); OFF_JT_B2_ACC16(wg1, xg0, xg1, xg2, xg3, ag1);
+            OFF_JT_B2_ACC16(wu0, xu0, xu1, xu2, xu3, au0); OFF_JT_B2_ACC16(wu1, xu0, xu1, xu2, xu3, au1);
+        }
+        #undef OFF_JT_B2_ACC16
+        ag0 -= s_xg; ag1 -= s_xg; au0 -= s_xu; au1 -= s_xu;
+    } else if (p.b2 == 3u && (p.K & 15u) == 0u) {
+        uint ok16 = p.K >> 4u;
+        device const float4 *xrg4 = (device const float4 *)(x_rot_g + ulong(slot) * p.K);
+        device const float4 *xru4 = (device const float4 *)(x_rot_u + ulong(slot) * p.K);
+        const float4 isd4 = float4(p.isd0, p.isd1, p.isd0, p.isd1);
+        const float4 mu4  = float4(p.mu0, p.mu1, p.mu0, p.mu1);
+        float s_xg = 0.0f, s_xu = 0.0f;
+        #define OFF_JT_B3_ACC16(WP, X0, X1, X2, X3, ACC) do { \
+            uint lo = (WP)[wi], hi = nh ? (WP)[wi + 1u] : 0u; \
+            uint b0 = (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh))); \
+            uint b1 = (sh2 < 32u) ? ((lo >> sh2) | (hi << (32u - sh2))) : (hi >> (sh2 - 32u)); \
+            uint p0 = (((b0 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p1 = ((((b0 >> 2u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p2 = ((((b0 >> 6u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p3 = ((((b0 >> 8u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p4 = (((b1 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p5 = ((((b1 >> 2u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p6 = ((((b1 >> 6u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p7 = ((((b1 >> 8u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            (ACC) += dot(float4(float2(as_type<half2>(p0)), float2(as_type<half2>(p1))), (X0)) \
+                   + dot(float4(float2(as_type<half2>(p2)), float2(as_type<half2>(p3))), (X1)) \
+                   + dot(float4(float2(as_type<half2>(p4)), float2(as_type<half2>(p5))), (X2)) \
+                   + dot(float4(float2(as_type<half2>(p6)), float2(as_type<half2>(p7))), (X3)); \
+        } while (0)
+        for (uint k16 = lane; k16 < ok16; k16 += 32u) {
+            uint off = k16 * 24u, wi = off >> 5u, sh = off & 31u, sh2 = sh + 12u;
+            bool nh = (wi + 1u < p.W);
+            uint c4 = k16 << 2u;
+            float4 xg0 = xrg4[c4 + 0u] * isd4, xg1 = xrg4[c4 + 1u] * isd4, xg2 = xrg4[c4 + 2u] * isd4, xg3 = xrg4[c4 + 3u] * isd4;
+            float4 xu0 = xru4[c4 + 0u] * isd4, xu1 = xru4[c4 + 1u] * isd4, xu2 = xru4[c4 + 2u] * isd4, xu3 = xru4[c4 + 3u] * isd4;
+            s_xg += dot((xg0 + xg1) + (xg2 + xg3), mu4);
+            s_xu += dot((xu0 + xu1) + (xu2 + xu3), mu4);
+            OFF_JT_B3_ACC16(wg0, xg0, xg1, xg2, xg3, ag0); OFF_JT_B3_ACC16(wg1, xg0, xg1, xg2, xg3, ag1);
+            OFF_JT_B3_ACC16(wu0, xu0, xu1, xu2, xu3, au0); OFF_JT_B3_ACC16(wu1, xu0, xu1, xu2, xu3, au1);
+        }
+        #undef OFF_JT_B3_ACC16
+        ag0 -= s_xg; ag1 -= s_xg; au0 -= s_xu; au1 -= s_xu;
+    } else if (p.b2 == 4u && (p.K & 15u) == 0u) {
+        uint ok16 = p.K >> 4u;
+        device const float4 *xrg4 = (device const float4 *)(x_rot_g + ulong(slot) * p.K);
+        device const float4 *xru4 = (device const float4 *)(x_rot_u + ulong(slot) * p.K);
+        const float4 isd4 = float4(p.isd0, p.isd1, p.isd0, p.isd1);
+        const float4 mu4  = float4(p.mu0, p.mu1, p.mu0, p.mu1);
+        float s_xg = 0.0f, s_xu = 0.0f;
+        #define OFF_JT_B4_ACC16(WP, X0, X1, X2, X3, ACC) do { \
+            uint lo = (WP)[k16], hi = nh ? (WP)[k16 + 1u] : 0u; \
+            uint b1 = (lo >> 16u) | (hi << 16u); \
+            uint p0 = (((lo & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p1 = ((((lo >> 4u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p2 = ((((lo >> 8u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p3 = ((((lo >> 12u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p4 = (((b1 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p5 = ((((b1 >> 4u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p6 = ((((b1 >> 8u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            uint p7 = ((((b1 >> 12u) & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u; \
+            (ACC) += dot(float4(float2(as_type<half2>(p0)), float2(as_type<half2>(p1))), (X0)) \
+                   + dot(float4(float2(as_type<half2>(p2)), float2(as_type<half2>(p3))), (X1)) \
+                   + dot(float4(float2(as_type<half2>(p4)), float2(as_type<half2>(p5))), (X2)) \
+                   + dot(float4(float2(as_type<half2>(p6)), float2(as_type<half2>(p7))), (X3)); \
+        } while (0)
+        for (uint k16 = lane; k16 < ok16; k16 += 32u) {
+            bool nh = (k16 + 1u < p.W);
+            uint c4 = k16 << 2u;
+            float4 xg0 = xrg4[c4 + 0u] * isd4, xg1 = xrg4[c4 + 1u] * isd4, xg2 = xrg4[c4 + 2u] * isd4, xg3 = xrg4[c4 + 3u] * isd4;
+            float4 xu0 = xru4[c4 + 0u] * isd4, xu1 = xru4[c4 + 1u] * isd4, xu2 = xru4[c4 + 2u] * isd4, xu3 = xru4[c4 + 3u] * isd4;
+            s_xg += dot((xg0 + xg1) + (xg2 + xg3), mu4);
+            s_xu += dot((xu0 + xu1) + (xu2 + xu3), mu4);
+            OFF_JT_B4_ACC16(wg0, xg0, xg1, xg2, xg3, ag0); OFF_JT_B4_ACC16(wg1, xg0, xg1, xg2, xg3, ag1);
+            OFF_JT_B4_ACC16(wu0, xu0, xu1, xu2, xu3, au0); OFF_JT_B4_ACC16(wu1, xu0, xu1, xu2, xu3, au1);
+        }
+        #undef OFF_JT_B4_ACC16
+        ag0 -= s_xg; ag1 -= s_xg; au0 -= s_xu; au1 -= s_xu;
+    } else {
+        const float2 isd2 = float2(p.isd0, p.isd1), mu2 = float2(p.mu0, p.mu1);
+        for (uint t = lane; t < hk; t += 32u) {
+            uint off = msl_jt_step_off(t, p.b2);
+            uint wi = off >> 5u, sh = off & 31u;
+            bool has_hi = (wi + 1u < p.W);
+            float2 xg = xrg2[t], xu = xru2[t];
+            uint stg0 = uint((ulong(wg0[wi]) | (ulong(has_hi ? wg0[wi + 1u] : 0u) << 32u)) >> sh);
+            uint stu0 = uint((ulong(wu0[wi]) | (ulong(has_hi ? wu0[wi + 1u] : 0u) << 32u)) >> sh);
+            uint stg1 = uint((ulong(wg1[wi]) | (ulong(has_hi ? wg1[wi + 1u] : 0u) << 32u)) >> sh);
+            uint stu1 = uint((ulong(wu1[wi]) | (ulong(has_hi ? wu1[wi + 1u] : 0u) << 32u)) >> sh);
+            uint prg0 = (((stg0 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            uint pru0 = (((stu0 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            uint prg1 = (((stg1 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            uint pru1 = (((stu1 & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            ag0 += dot((float2(as_type<half2>(prg0)) - mu2) * isd2, xg);
+            au0 += dot((float2(as_type<half2>(pru0)) - mu2) * isd2, xu);
+            ag1 += dot((float2(as_type<half2>(prg1)) - mu2) * isd2, xg);
+            au1 += dot((float2(as_type<half2>(pru1)) - mu2) * isd2, xu);
+        }
+    }
+    float og0 = 0.0f, ou0 = 0.0f, og1 = 0.0f, ou1 = 0.0f;
+    if (p.has_out != 0u && p.O > 0u) {
+        device const int *goc = g_ocol + ulong(ex) * p.O, *uoc = u_ocol + ulong(ex) * p.O;
+        device const uint16_t *gwo0 = g_wout + er0 * p.O, *uwo0 = u_wout + er0 * p.O;
+        device const uint16_t *gwo1 = g_wout + er1 * p.O, *uwo1 = u_wout + er1 * p.O;
+        for (uint o = lane; o < p.O; o += 32u) {
+            int cg = goc[o], cu = uoc[o];
+            if (cg >= 0 && uint(cg) < p.K) { float xv = x_orig[cg]; og0 = fma(xv, fp16_to_f32(gwo0[o]), og0); og1 = fma(xv, fp16_to_f32(gwo1[o]), og1); }
+            if (cu >= 0 && uint(cu) < p.K) { float xv = x_orig[cu]; ou0 = fma(xv, fp16_to_f32(uwo0[o]), ou0); ou1 = fma(xv, fp16_to_f32(uwo1[o]), ou1); }
+        }
+    }
+    float gv0 = simd_sum(ag0) * g_scale[er0] + simd_sum(og0);
+    float uv0 = simd_sum(au0) * u_scale[er0] + simd_sum(ou0);
+    float gv1 = simd_sum(ag1) * g_scale[er1] + simd_sum(og1);
+    float uv1 = simd_sum(au1) * u_scale[er1] + simd_sum(ou1);
+    if (lane == 0u) {
+        act_out[ulong(slot) * p.N + r0] = be_act_mul(gv0, uv0, p.act_kind);
+        if (r0 + 1u < p.N) act_out[ulong(slot) * p.N + r0 + 1u] = be_act_mul(gv1, uv1, p.act_kind);
+    }
+}
+
+struct MoeOffJangtDnP {
+    ulong slot_stride; ulong off_d;
+    uint M; uint tk; uint N; uint K; uint W; uint O;
+    uint b2; uint mul; uint ho;
+    float mu0; float mu1; float isd0; float isd1;
+    float rsc; uint hsh; uint hsg;
+};
+kernel void be_m_moe_offload_dn_jangt(
+    device const uint8_t *pool [[buffer(0)]],
+    device const float *ds [[buffer(1)]],
+    device const int *d_ocol [[buffer(2)]],
+    device const uint16_t *d_wout [[buffer(3)]],
+    device const int *moe_slots [[buffer(4)]],
+    device const int *top_ids [[buffer(5)]],
+    device const float *top_w [[buffer(6)]],
+    device const float *act [[buffer(7)]],
+    device const float *act_rot [[buffer(8)]],
+    device float *out [[buffer(9)]],
+    device const float *sh_out [[buffer(10)]],
+    device const float *sh_gate [[buffer(11)]],
+    constant MoeOffJangtDnP &p [[buffer(12)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m_tok = tgid.y;
+    if (row >= p.N || m_tok >= p.M) return;
+    uint pairs = p.K >> 1u;
+    float tot = 0.0f;
+    for (uint s = 0u; s < p.tk; ++s) {
+        uint gslot = m_tok * p.tk + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex  = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot];
+        ulong er = ulong(ex) * p.N + row;
+        device const uint *wr = (device const uint *)(pool + ulong(sid) * p.slot_stride + p.off_d) + ulong(row) * p.W;
+        float rsc_e = ds[er];
+        device const float *xr = act_rot + ulong(gslot) * p.K;
+        float acc = 0.0f;
+        for (uint t = lane; t < pairs; t += 32u) {
+            uint off = t * p.b2 - ((p.b2 & 1u) * (t & 1u));
+            uint wi = off >> 5u, sh = off & 31u;
+            bool has_hi = (wi + 1u < p.W);
+            uint st = uint((ulong(wr[wi]) | (ulong(has_hi ? wr[wi + 1u] : 0u) << 32u)) >> sh);
+            uint pr = (((st & 0xFFFu) * p.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            float w0 = (fp16_to_f32(uint16_t(pr & 0xFFFFu)) - p.mu0) * p.isd0;
+            float w1 = (fp16_to_f32(uint16_t(pr >> 16u))   - p.mu1) * p.isd1;
+            device const float *xp = xr + 2u * t;
+            float2 xv = ((uintptr_t(xp) & 7UL) == 0UL) ? *(device const float2 *)xp : float2(xp[0], xp[1]);
+            acc = fma(w0, xv.x, fma(w1, xv.y, acc));
+        }
+        float val = simd_sum(acc) * rsc_e;
+        if (lane == 0u && p.ho != 0u && p.O > 0u) {
+            device const int *oc = d_ocol + ulong(ex) * p.O;
+            device const uint16_t *wo = d_wout + er * p.O;
+            device const float *ao = act + ulong(gslot) * p.K;
+            for (uint o = 0u; o < p.O; ++o) {
+                int c = oc[o];
+                if (c >= 0 && uint(c) < p.K) val = fma(ao[c], fp16_to_f32(wo[o]), val);
+            }
+        }
+        tot = fma(val, ew, tot);
+    }
+    if (lane == 0u) {
+        float fv = tot * p.rsc;
+        if (p.hsh != 0u) {
+            float sh = sh_out[ulong(m_tok) * p.N + row];
+            fv += (p.hsg != 0u) ? (sigmoid_f(sh_gate[m_tok]) * sh) : sh;
+        }
+        out[ulong(m_tok) * p.N + row] = fv;
+    }
+}
+
 /* Wave 23C Helper Kernels (0 B TG SRAM GOLD, 0 B alloca, 0 BC):
  *   1. be_m_kv_tq4_write_contig: Head-major [kvh, max_seq, 3*D/4] H32 affine TQ4 KV writer
  *   2. be_m_kv_tq4_hm_deq_q8:    Incremental head-major TQ4 -> Q8_0 KV dequantizer for Tier-A FA
@@ -8552,6 +8986,7 @@ struct MetalLayer {
     id<MTLBuffer> moe_g_bias = nil, moe_u_bias = nil, moe_d_bias = nil;
     /* Universal SSD MoE Expert Offload Slot Pool (0 duplicate CPU RAM on Apple Silicon UMA!) */
     bool moe_offloaded = false;
+    bool moe_off_gu_interleaved = false;
     uint32_t moe_offload_idx = UINT32_MAX;
     uint32_t moe_offload_slots = 0u;
     uint64_t moe_offload_stride = 0ULL;
@@ -16944,7 +17379,19 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         std::string spec_mode = "off", draft_dir, peer_host, fabric_mode = "auto";
         double expert_ram_gb = getenv("BE_EXPERT_RAM_GB") ? atof(getenv("BE_EXPERT_RAM_GB")) : 0.0;
         double engram_ram_gb = getenv("BE_ENGRAM_RAM_GB") ? atof(getenv("BE_ENGRAM_RAM_GB")) : 0.0;
-        bool expert_lookahead = (getenv("BE_EXPERT_LOOKAHEAD") == nullptr || strcmp(getenv("BE_EXPERT_LOOKAHEAD"), "off") != 0);
+        uint32_t expert_lookahead_depth = 2u;
+        if (const char* la_env = getenv("BE_EXPERT_LOOKAHEAD")) {
+            if (strcmp(la_env, "0") == 0 || strcmp(la_env, "off") == 0 || strcmp(la_env, "false") == 0 || strcmp(la_env, "no") == 0) {
+                expert_lookahead_depth = 0u;
+            } else if (strcmp(la_env, "1") == 0) {
+                expert_lookahead_depth = 1u;
+            } else if (strcmp(la_env, "on") == 0 || strcmp(la_env, "true") == 0 || strcmp(la_env, "yes") == 0) {
+                expert_lookahead_depth = 2u;
+            } else {
+                expert_lookahead_depth = (uint32_t)std::clamp(atoi(la_env), 0, 2);
+            }
+        }
+        bool expert_lookahead = (expert_lookahead_depth > 0u);
         uint32_t expert_offload_pct = getenv("BE_EXPERT_OFFLOAD_PCT") ? (uint32_t)std::max(0, std::min(100, atoi(getenv("BE_EXPERT_OFFLOAD_PCT")))) : 0u;
         bool metal_aot_on = !be_metal_force_jit();
         bool direct_io = true, spec_parity = false, replay_on = false, multiturn_parity = false, batch_parity = false;
@@ -19336,6 +19783,45 @@ kernel void be_m5_nax_bf16_coop(
         };
         std::vector<PendingOffloadLayer> pending_offload_layers;
         std::deque<std::vector<BeExpertIndivSpan>> exp_indiv_spans_store;
+        auto gguf_gt_to_offload_codec = [](uint32_t gt) -> BeExpertCodecKind {
+            if (gt == 12u || gt == 13u || gt == 10u || gt == 11u || gt == 2u || gt == 3u || gt == 6u || gt == 7u) return BE_EXPERT_CODEC_GGUF_Q4K;
+            if (gt == 14u) return BE_EXPERT_CODEC_GGUF_Q6K;
+            if (gt == 8u)  return BE_EXPERT_CODEC_GGUF_Q8;
+            if (gt == 39u) return BE_EXPERT_CODEC_MXFP4;
+            return BE_EXPERT_CODEC_GGUF_IQ;
+        };
+        auto build_offload_router_shared = [](const MetalLayer& ly, uint32_t li, uint32_t n_exp, uint32_t h_dim,
+                                              uint32_t tk, float rms_eps, BeLookaheadKind la_kind,
+                                              BeRouterProjection& rp) -> bool {
+            if (!ly.moe_router.w || n_exp == 0u || h_dim == 0u) return false;
+            rp.kind = la_kind;
+            rp.layer_id = li;
+            rp.num_experts = n_exp;
+            rp.hidden_dim = h_dim;
+            rp.top_k = tk;
+            rp.n_group = ly.moe_n_group ? ly.moe_n_group : 1u;
+            rp.topk_group = ly.moe_topk_group ? ly.moe_topk_group : 1u;
+            rp.rms_eps = rms_eps;
+            rp.weight.resize((size_t)n_exp * h_dim);
+            if (ly.moe_router.kind == 2u) {
+                const uint8_t* bp = (const uint8_t*)[ly.moe_router.w contents];
+                for (size_t k = 0; k < rp.weight.size(); ++k) rp.weight[k] = mtl_elem_to_f32(bp, "BF16", k);
+            } else if (ly.moe_router.kind == 1u) {
+                memcpy(rp.weight.data(), [ly.moe_router.w contents], rp.weight.size() * 4u);
+            } else if (ly.moe_router.kind == 3u) {
+                const uint8_t* fp = (const uint8_t*)[ly.moe_router.w contents];
+                for (size_t k = 0; k < rp.weight.size(); ++k) rp.weight[k] = mtl_elem_to_f32(fp, "F16", k);
+            } else {
+                rp.weight.clear();
+                return false;
+            }
+            id<MTLBuffer> b_src = ly.expert_bias ? ly.expert_bias : ly.moe_router.bias;
+            if (b_src && [b_src length] >= (size_t)n_exp * 4u) {
+                rp.bias.resize(n_exp);
+                memcpy(rp.bias.data(), [b_src contents], (size_t)n_exp * 4u);
+            }
+            return true;
+        };
         BePerCacheMRoPE omni_mrope_cache;
         (void)omni_mrope_cache;
         MetalMatrix emb, head;
@@ -20056,6 +20542,29 @@ kernel void be_m5_nax_bf16_coop(
                     }
                 }
             };
+            /* Auto-plan Universal SSD MoE Offload for pure GGUF models (0 overhead when expert_offload_pct == 0!) */
+            if (expert_offload == "auto" && expert_offload_pct == 0u && num_experts > 0u) {
+                uint64_t gg_tot = 0ULL, gg_ple = 0ULL;
+                for (const auto& kv : ts) {
+                    gg_tot += kv.second.len;
+                    if (kv.first.find(".ple.") != std::string::npos || kv.first.find("engram") != std::string::npos) {
+                        gg_ple += kv.second.len;
+                    }
+                }
+                if (!engram_vram && gg_ple > 0ULL) gg_tot = (gg_tot > gg_ple) ? (gg_tot - gg_ple) : 0ULL;
+                uint64_t tot_uma = be_platform_total_ram_bytes();
+                uint64_t ws_lim_auto = (uint64_t)[dev recommendedMaxWorkingSetSize];
+                uint64_t reserve = be_uma_headroom_reserve_bytes(tot_uma);
+                uint64_t usable_uma = (tot_uma > reserve) ? (tot_uma - reserve) : 0ULL;
+                uint64_t usable_ws  = (ws_lim_auto > (10ULL << 30)) ? (ws_lim_auto - (10ULL << 30)) : usable_uma;
+                uint64_t usable = std::min(usable_uma, usable_ws);
+                if (usable > 0ULL && gg_tot > usable) {
+                    double keep = (double)usable / (double)gg_tot;
+                    expert_offload_pct = (uint32_t)std::max(10.0, std::min(95.0, (1.0 - keep) * 100.0 + 10.0));
+                }
+            }
+            const bool gguf_use_expert_offload = (expert_offload != "off") && (expert_offload_pct > 0u) && (num_experts > 0u);
+            if (gguf_use_expert_offload) exp_store_ready = true;
             auto load_gguf_one_layer = [&](const std::string& lp, uint32_t li, MetalLayer& ly, bool is_mtp_ly) -> bool {
                 ly.rope_theta = theta; ly.window = swa_win;
                 if (!is_mtp_ly && is_gguf_muse) {
@@ -20524,43 +21033,115 @@ kernel void be_m5_nax_bf16_coop(
                     if (!ly.expert_bias) ly.expert_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_gate_inp.bias", tot_bytes);
                     ly.moe_use_sigmoid = (g_gate_fn == 2u) || (ly.expert_bias != nil) || (arch == "lfm2moe");
                     const auto& de_t = ts.at(lp + ".ffn_down_exps.weight");
+                    const bool is_gg_gptoss = (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss");
                     if (has_g_exps) {
                         const auto& ge_t = ts.at(lp + ".ffn_gate_exps.weight");
                         const auto& ue_t = ts.at(lp + ".ffn_up_exps.weight");
                         if (ge_t.shape.size() == 3u) ly.moe_inter = (uint32_t)ge_t.shape[1];
                         gguf_dtype_info(ge_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits);
                         gguf_dtype_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits);
-                        ly.moe_gq = load_mtl_buf_nocache(dev, ge_t, tot_bytes);
-                        ly.moe_uq = load_mtl_buf_nocache(dev, ue_t, tot_bytes);
-                        ly.moe_dq = load_mtl_buf_nocache(dev, de_t, tot_bytes);
+                        const uint32_t ggt = mtl_gguf_kind_to_gt(ly.moe_kind, ly.moe_bits);
+                        const uint32_t dgt = mtl_gguf_kind_to_gt(ly.moe_dn_kind, ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits);
+                        if (gguf_use_expert_offload && exp_store_ready && !is_mtp_ly &&
+                            ggt > 0u && ggt < 44u && dgt > 0u && dgt < 44u) {
+                            /* Universal SSD MoE Expert Offload (GGUF Separate Gate/Up/Down — 0 resident expert bytes, read_amp==1.000!) */
+                            uint64_t g_bpe = (uint64_t)ly.moe_inter * ly.moe_gu_bsz_row;
+                            uint64_t u_bpe = g_bpe;
+                            uint64_t d_bpe = (uint64_t)H * ly.moe_dn_bsz_row;
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + g_bpe + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + u_bpe + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = gguf_gt_to_offload_codec(ggt);
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 3u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ge_t.file), ge_t.off, g_bpe, g_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ggt, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ue_t.file), ue_t.off, u_bpe, u_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)ggt, num_experts, nullptr };
+                            edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(de_t.file), de_t.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)dgt, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_off_gu_interleaved = false;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0; ly.moe_off_u = o1; ly.moe_off_d = o2;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            BeLookaheadKind la_k = (arch == "lfm2moe") ? BE_LOOKAHEAD_LFM
+                                : ((arch == "deepseek2" || arch == "deepseek") ? BE_LOOKAHEAD_DEEPSEEK
+                                : (ly.use_ergo_relu2 ? BE_LOOKAHEAD_ERGO : BE_LOOKAHEAD_STANDARD));
+                            po.has_router = build_offload_router_shared(ly, li, num_experts, H, top_k, eps, la_k, po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                        } else {
+                            ly.moe_gq = load_mtl_buf_nocache(dev, ge_t, tot_bytes);
+                            ly.moe_uq = load_mtl_buf_nocache(dev, ue_t, tot_bytes);
+                            ly.moe_dq = load_mtl_buf_nocache(dev, de_t, tot_bytes);
+                        }
                     } else {
                         const auto& gue_t = ts.at(lp + ".ffn_gate_up_exps.weight");
                         if (gue_t.shape.size() == 3u && gue_t.shape[1] >= 2u) ly.moe_inter = (uint32_t)(gue_t.shape[1] / 2u);
                         gguf_dtype_info(gue_t.dtype, H, ly.moe_kind, ly.moe_gu_bsz_row, ly.moe_bits);
                         gguf_dtype_info(de_t.dtype, ly.moe_inter, ly.moe_dn_kind, ly.moe_dn_bsz_row, ly.moe_dn_bits);
+                        const uint32_t ggt = mtl_gguf_kind_to_gt(ly.moe_kind, ly.moe_bits);
+                        const uint32_t dgt = mtl_gguf_kind_to_gt(ly.moe_dn_kind, ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits);
                         size_t one_exp_b = (size_t)ly.moe_inter * ly.moe_gu_bsz_row;
-                        std::vector<uint8_t> raw_gu(gue_t.len);
-                        g_mtl_fds.read_at(gue_t.file, gue_t.off, raw_gu.data(), gue_t.len);
-                        ly.moe_gq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
-                        ly.moe_uq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
-                        uint8_t* gp_d = (uint8_t*)[ly.moe_gq contents];
-                        uint8_t* up_d = (uint8_t*)[ly.moe_uq contents];
-                        for (uint32_t e = 0u; e < num_experts; ++e) {
-                            const uint8_t* src_e = raw_gu.data() + (size_t)e * 2u * one_exp_b;
-                            if (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss") {
-                                for (uint32_t r = 0u; r < ly.moe_inter; ++r) {
-                                    memcpy(gp_d + ((size_t)e * ly.moe_inter + r) * ly.moe_gu_bsz_row,
-                                           src_e + (size_t)(2u * r) * ly.moe_gu_bsz_row, ly.moe_gu_bsz_row);
-                                    memcpy(up_d + ((size_t)e * ly.moe_inter + r) * ly.moe_gu_bsz_row,
-                                           src_e + (size_t)(2u * r + 1u) * ly.moe_gu_bsz_row, ly.moe_gu_bsz_row);
+                        if (gguf_use_expert_offload && exp_store_ready && !is_mtp_ly &&
+                            ggt > 0u && ggt < 44u && dgt > 0u && dgt < 44u) {
+                            /* Universal SSD MoE Expert Offload (GGUF Fused gate_up_exps incl. gpt-oss interleaved -> 1 contiguous read!) */
+                            uint64_t gu_bpe = (uint64_t)2u * one_exp_b;
+                            uint64_t d_bpe  = (uint64_t)H * ly.moe_dn_bsz_row;
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + gu_bpe + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o1 + d_bpe + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = gguf_gt_to_offload_codec(ggt);
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 2u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(gue_t.file), gue_t.off, gu_bpe, gu_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ggt, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(de_t.file), de_t.off, d_bpe, d_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)dgt, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_off_gu_interleaved = is_gg_gptoss;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0;
+                            ly.moe_off_u = is_gg_gptoss ? o0 : (o0 + one_exp_b);
+                            ly.moe_off_d = o1;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            BeLookaheadKind la_k = (arch == "lfm2moe") ? BE_LOOKAHEAD_LFM
+                                : ((arch == "deepseek2" || arch == "deepseek") ? BE_LOOKAHEAD_DEEPSEEK
+                                : (ly.use_ergo_relu2 ? BE_LOOKAHEAD_ERGO : BE_LOOKAHEAD_STANDARD));
+                            po.has_router = build_offload_router_shared(ly, li, num_experts, H, top_k, eps, la_k, po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                        } else {
+                            std::vector<uint8_t> raw_gu(gue_t.len);
+                            g_mtl_fds.read_at(gue_t.file, gue_t.off, raw_gu.data(), gue_t.len);
+                            ly.moe_gq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
+                            ly.moe_uq = [dev newBufferWithLength:(size_t)num_experts * one_exp_b options:MTLResourceStorageModeShared];
+                            uint8_t* gp_d = (uint8_t*)[ly.moe_gq contents];
+                            uint8_t* up_d = (uint8_t*)[ly.moe_uq contents];
+                            for (uint32_t e = 0u; e < num_experts; ++e) {
+                                const uint8_t* src_e = raw_gu.data() + (size_t)e * 2u * one_exp_b;
+                                if (is_gg_gptoss) {
+                                    for (uint32_t r = 0u; r < ly.moe_inter; ++r) {
+                                        memcpy(gp_d + ((size_t)e * ly.moe_inter + r) * ly.moe_gu_bsz_row,
+                                               src_e + (size_t)(2u * r) * ly.moe_gu_bsz_row, ly.moe_gu_bsz_row);
+                                        memcpy(up_d + ((size_t)e * ly.moe_inter + r) * ly.moe_gu_bsz_row,
+                                               src_e + (size_t)(2u * r + 1u) * ly.moe_gu_bsz_row, ly.moe_gu_bsz_row);
+                                    }
+                                } else {
+                                    memcpy(gp_d + (size_t)e * one_exp_b, src_e, one_exp_b);
+                                    memcpy(up_d + (size_t)e * one_exp_b, src_e + one_exp_b, one_exp_b);
                                 }
-                            } else {
-                                memcpy(gp_d + (size_t)e * one_exp_b, src_e, one_exp_b);
-                                memcpy(up_d + (size_t)e * one_exp_b, src_e + one_exp_b, one_exp_b);
                             }
+                            tot_bytes += (size_t)num_experts * 2u * one_exp_b;
+                            ly.moe_dq = load_mtl_buf_nocache(dev, de_t, tot_bytes);
                         }
-                        tot_bytes += (size_t)num_experts * 2u * one_exp_b;
-                        ly.moe_dq = load_mtl_buf_nocache(dev, de_t, tot_bytes);
                     }
                     /* Task 4: Optional GGUF per-expert biases (gpt-oss-20b GGUF!) */
                     if (ts.count(lp + ".ffn_gate_exps.bias")) ly.moe_g_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_gate_exps.bias", tot_bytes);
@@ -20717,6 +21298,7 @@ kernel void be_m5_nax_bf16_coop(
                         if (ly.moe_gq) loaded_expert_bytes += (uint64_t)[ly.moe_gq length];
                         if (ly.moe_uq) loaded_expert_bytes += (uint64_t)[ly.moe_uq length];
                         if (ly.moe_dq) loaded_expert_bytes += (uint64_t)[ly.moe_dq length];
+                        if (ly.moe_offloaded && ly.moe_offload_stride > 0ULL) loaded_expert_bytes += ly.moe_offload_stride * num_experts;
                     }
                 }
                 if (num_experts > 0u && loaded_expert_bytes == 0ULL) {
@@ -22579,32 +23161,11 @@ kernel void be_m5_nax_bf16_coop(
                     }
 
                     auto build_offload_router = [&](BeRouterProjection& rp) -> bool {
-                        if (!ly.moe_router.w) return false;
-                        rp.kind = is_lfm2 ? BE_LOOKAHEAD_LFM
-                                : (is_g4_pmoe ? BE_LOOKAHEAD_GEMMA4
-                                : (is_ds41 ? BE_LOOKAHEAD_DEEPSEEK
-                                : (ly.use_ergo_relu2 ? BE_LOOKAHEAD_ERGO : BE_LOOKAHEAD_STANDARD)));
-                        rp.layer_id = li;
-                        rp.num_experts = num_experts;
-                        rp.hidden_dim = H;
-                        rp.top_k = top_k;
-                        rp.n_group = ly.moe_n_group ? ly.moe_n_group : 1u;
-                        rp.topk_group = ly.moe_topk_group ? ly.moe_topk_group : 1u;
-                        rp.rms_eps = eps;
-                        rp.weight.resize((size_t)num_experts * H);
-                        if (ly.moe_router.kind == 2) {
-                            const uint16_t* bp = (const uint16_t*)[ly.moe_router.w contents];
-                            for (size_t k = 0; k < rp.weight.size(); ++k) rp.weight[k] = mtl_elem_to_f32((const uint8_t*)bp, "BF16", k);
-                        } else if (ly.moe_router.kind == 1) {
-                            memcpy(rp.weight.data(), [ly.moe_router.w contents], rp.weight.size() * 4u);
-                        } else {
-                            return false;
-                        }
-                        if (ly.expert_bias) {
-                            rp.bias.resize(num_experts);
-                            memcpy(rp.bias.data(), [ly.expert_bias contents], (size_t)num_experts * 4u);
-                        }
-                        return true;
+                        BeLookaheadKind la_k = is_lfm2 ? BE_LOOKAHEAD_LFM
+                            : (is_g4_pmoe ? BE_LOOKAHEAD_GEMMA4
+                            : (is_ds41 ? BE_LOOKAHEAD_DEEPSEEK
+                            : (ly.use_ergo_relu2 ? BE_LOOKAHEAD_ERGO : BE_LOOKAHEAD_STANDARD)));
+                        return build_offload_router_shared(ly, li, num_experts, H, top_k, eps, la_k, rp);
                     };
 
                     auto load_sw3d_sb_only = [&](const std::string& sp, uint32_t eN, uint32_t eK, __strong id<MTLBuffer>& os, __strong id<MTLBuffer>& ob, uint32_t& obits, uint32_t& ogs, uint32_t& owpr) {
@@ -22778,12 +23339,11 @@ kernel void be_m5_nax_bf16_coop(
                         pending_offload_layers.push_back(std::move(po));
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.jt_packed")) {
                         const auto& gp_t = ts.at(sw_pref + ".gate_proj.jt_packed");
+                        const auto& up_t = ts.at(sw_pref + ".up_proj.jt_packed");
                         ly.moe_gu_wpr = (uint32_t)gp_t.shape[2];
                         be_jangt_resolve_rate(H, ly.moe_gu_wpr, &ly.moe_jt_p);
-                        ly.moe_gq   = load_mtl_buf_nocache(dev, gp_t, tot_bytes);
                         ly.moe_gs_b = load_vec_f32_mtl(dev, ts, sw_pref + ".gate_proj.jt_scale", tot_bytes);
                         ly.moe_g_su = load_vec_f32_mtl(dev, ts, sw_pref + ".gate_proj.jt_su", tot_bytes);
-                        ly.moe_uq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".up_proj.jt_packed"), tot_bytes);
                         ly.moe_us_b = load_vec_f32_mtl(dev, ts, sw_pref + ".up_proj.jt_scale", tot_bytes);
                         ly.moe_u_su = load_vec_f32_mtl(dev, ts, sw_pref + ".up_proj.jt_su", tot_bytes);
                         if (ts.count(sw_pref + ".gate_proj.jt_ocol") && ts.count(sw_pref + ".gate_proj.jt_wout")) {
@@ -22808,50 +23368,136 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_jt_same_su = (memcmp([ly.moe_g_su contents], [ly.moe_u_su contents], [ly.moe_g_su length]) == 0);
                         }
                         ly.moe_kind = 21;
-                        if (ts.count(sw_pref + ".down_proj.jt_packed")) {
-                            /* Ling-3.3 JANGT1.5 & DS4.1 JANGT Down MoE (with optional per-expert jt_cs!) */
-                            const auto& dp_t = ts.at(sw_pref + ".down_proj.jt_packed");
-                            ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
-                            be_jangt_resolve_rate(moe_inter, ly.moe_dn_wpr, &ly.moe_dn_jt_p);
-                            ly.moe_dq   = load_mtl_buf_nocache(dev, dp_t, tot_bytes);
-                            ly.moe_ds_b = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_scale", tot_bytes);
-                            ly.moe_d_su = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_su", tot_bytes);
-                            if (ts.count(sw_pref + ".down_proj.jt_cs")) ly.moe_d_cs = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_cs", tot_bytes);
-                            if (ts.count(sw_pref + ".down_proj.jt_ocol") && ts.count(sw_pref + ".down_proj.jt_wout")) {
-                                const auto& doc = ts.at(sw_pref + ".down_proj.jt_ocol");
-                                ly.moe_dn_jt_ocol_n = (doc.shape.size() >= 2) ? (uint32_t)doc.shape[1] : 1u;
-                                ly.moe_d_ocol = load_mtl_buf_nocache(dev, doc, tot_bytes);
-                                ly.moe_d_wout = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.jt_wout"), tot_bytes);
-                                bool all_neg = true;
-                                const int32_t* dop = (const int32_t*)[ly.moe_d_ocol contents];
-                                size_t n_oc = (size_t)num_experts * ly.moe_dn_jt_ocol_n;
-                                for (size_t oi = 0; oi < n_oc; ++oi) {
-                                    if (dop[oi] >= 0) { all_neg = false; break; }
+                        const bool janght_can_offload = use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly &&
+                            (ts.count(sw_pref + ".down_proj.jt_packed") ||
+                             (ts.count(sw_pref + ".down_proj.tq2_packed") && ts.count(sw_pref + ".down_proj.tq2_scales") &&
+                              ts.at(sw_pref + ".down_proj.tq2_scales").dtype == "F16") ||
+                             (ts.count(sw_pref + ".down_proj.weight") && ts.count(sw_pref + ".down_proj.scales") &&
+                              ts.count(sw_pref + ".down_proj.biases")));
+                        if (janght_can_offload) {
+                            /* Universal SSD MoE Expert Offload (JANGHT / JANGT): bulk packed slabs offloaded, tiny scales/su/ocol resident! */
+                            uint64_t g_bpe = (uint64_t)moe_inter * ly.moe_gu_wpr * 4ULL;
+                            uint64_t u_bpe = g_bpe;
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + g_bpe + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + u_bpe + 63ULL) & ~63ULL;
+                            uint64_t o3 = 0ULL, tot_bpe = 0ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.layer_id = li; edesc.num_experts = num_experts;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(gp_t.file), gp_t.off, g_bpe, g_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ly.moe_jt_p.b2, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(up_t.file), up_t.off, u_bpe, u_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)ly.moe_jt_p.b2, num_experts, nullptr };
+                            if (ts.count(sw_pref + ".down_proj.jt_packed")) {
+                                const auto& dp_t = ts.at(sw_pref + ".down_proj.jt_packed");
+                                ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
+                                be_jangt_resolve_rate(moe_inter, ly.moe_dn_wpr, &ly.moe_dn_jt_p);
+                                ly.moe_ds_b = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_scale", tot_bytes);
+                                ly.moe_d_su = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_su", tot_bytes);
+                                if (ts.count(sw_pref + ".down_proj.jt_cs")) ly.moe_d_cs = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_cs", tot_bytes);
+                                if (ts.count(sw_pref + ".down_proj.jt_ocol") && ts.count(sw_pref + ".down_proj.jt_wout")) {
+                                    const auto& doc = ts.at(sw_pref + ".down_proj.jt_ocol");
+                                    ly.moe_dn_jt_ocol_n = (doc.shape.size() >= 2) ? (uint32_t)doc.shape[1] : 1u;
+                                    ly.moe_d_ocol = load_mtl_buf_nocache(dev, doc, tot_bytes);
+                                    ly.moe_d_wout = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.jt_wout"), tot_bytes);
+                                    bool all_neg = true;
+                                    const int32_t* dop = (const int32_t*)[ly.moe_d_ocol contents];
+                                    size_t n_oc = (size_t)num_experts * ly.moe_dn_jt_ocol_n;
+                                    for (size_t oi = 0; oi < n_oc; ++oi) {
+                                        if (dop[oi] >= 0) { all_neg = false; break; }
+                                    }
+                                    ly.moe_dn_jt_no_ocol = all_neg;
+                                } else {
+                                    ly.moe_dn_jt_no_ocol = true;
                                 }
-                                ly.moe_dn_jt_no_ocol = all_neg;
+                                ly.moe_dn_kind = 21;
+                                uint64_t d_bpe = (uint64_t)H * ly.moe_dn_wpr * 4ULL;
+                                tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                                edesc.codec = BE_EXPERT_CODEC_JANGT;
+                                edesc.num_components = 3u;
+                                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(dp_t.file), dp_t.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ly.moe_dn_jt_p.b2, num_experts, nullptr };
+                            } else if (ts.count(sw_pref + ".down_proj.tq2_packed")) {
+                                const auto& dp_t = ts.at(sw_pref + ".down_proj.tq2_packed");
+                                const auto& ds_t = ts.at(sw_pref + ".down_proj.tq2_scales");
+                                ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
+                                ly.moe_dn_bits = (ly.moe_dn_wpr * 32u) / moe_inter;
+                                ly.moe_dn_kind = 20; ly.moe_dn_gs = 32u;
+                                uint64_t dw_b = (uint64_t)H * ly.moe_dn_wpr * 4ULL;
+                                uint64_t ds_b = (uint64_t)H * 2ULL;
+                                o3 = (o2 + dw_b + 63ULL) & ~63ULL;
+                                tot_bpe = (o3 + ds_b + 63ULL) & ~63ULL;
+                                edesc.codec = BE_EXPERT_CODEC_JANGHT;
+                                edesc.num_components = 4u;
+                                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(dp_t.file), dp_t.off, dw_b, dw_b, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ly.moe_dn_bits, num_experts, nullptr };
+                                edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ds_t.file), ds_t.off, ds_b, ds_b, 0ULL, o3, 0ULL, 0u, 0u, 16u, num_experts, nullptr };
                             } else {
-                                ly.moe_dn_jt_no_ocol = true;
+                                load_sw3d_sb_only(sw_pref + ".down_proj", H, moe_inter, ly.moe_ds_b, ly.moe_db, ly.moe_dn_bits, ly.moe_dn_gs, ly.moe_dn_wpr);
+                                const auto& dp_t = ts.at(sw_pref + ".down_proj.weight");
+                                ly.moe_dn_kind = 4;
+                                uint64_t d_bpe = (uint64_t)H * ly.moe_dn_wpr * 4ULL;
+                                tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                                edesc.codec = BE_EXPERT_CODEC_JANGHT;
+                                edesc.num_components = 3u;
+                                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(dp_t.file), dp_t.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ly.moe_dn_bits, num_experts, nullptr };
                             }
-                            ly.moe_dn_kind = 21;
-                        } else if (ts.count(sw_pref + ".down_proj.tq2_packed")) {
-                            const auto& dp_t = ts.at(sw_pref + ".down_proj.tq2_packed");
-                            const auto& ds_t = ts.at(sw_pref + ".down_proj.tq2_scales");
-                            ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
-                            ly.moe_dn_bits = (ly.moe_dn_wpr * 32u) / moe_inter;
-                            ly.moe_dq = load_mtl_buf_nocache(dev, dp_t, tot_bytes);
-                            if (ds_t.dtype == "F16") ly.moe_ds_b = load_mtl_buf_nocache(dev, ds_t, tot_bytes);
-                            else {
-                                size_t nsc = (size_t)num_experts * H;
-                                ly.moe_ds_b = [dev newBufferWithLength:nsc * 2 options:MTLResourceStorageModeShared];
-                                std::vector<uint8_t> rs(ds_t.len); g_mtl_fds.read_at(ds_t.file, ds_t.off, rs.data(), ds_t.len);
-                                __fp16* d16 = (__fp16*)[ly.moe_ds_b contents];
-                                for (size_t i = 0; i < nsc; ++i) d16[i] = (__fp16)mtl_elem_to_f32(rs.data(), ds_t.dtype, i);
-                                tot_bytes += nsc * 2;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0; ly.moe_off_u = o1; ly.moe_off_d = o2; ly.moe_off_ds = o3;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            po.has_router = build_offload_router(po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                        } else {
+                            ly.moe_gq = load_mtl_buf_nocache(dev, gp_t, tot_bytes);
+                            ly.moe_uq = load_mtl_buf_nocache(dev, up_t, tot_bytes);
+                            if (ts.count(sw_pref + ".down_proj.jt_packed")) {
+                                /* Ling-3.3 JANGT1.5 & DS4.1 JANGT Down MoE (with optional per-expert jt_cs!) */
+                                const auto& dp_t = ts.at(sw_pref + ".down_proj.jt_packed");
+                                ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
+                                be_jangt_resolve_rate(moe_inter, ly.moe_dn_wpr, &ly.moe_dn_jt_p);
+                                ly.moe_dq   = load_mtl_buf_nocache(dev, dp_t, tot_bytes);
+                                ly.moe_ds_b = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_scale", tot_bytes);
+                                ly.moe_d_su = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_su", tot_bytes);
+                                if (ts.count(sw_pref + ".down_proj.jt_cs")) ly.moe_d_cs = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.jt_cs", tot_bytes);
+                                if (ts.count(sw_pref + ".down_proj.jt_ocol") && ts.count(sw_pref + ".down_proj.jt_wout")) {
+                                    const auto& doc = ts.at(sw_pref + ".down_proj.jt_ocol");
+                                    ly.moe_dn_jt_ocol_n = (doc.shape.size() >= 2) ? (uint32_t)doc.shape[1] : 1u;
+                                    ly.moe_d_ocol = load_mtl_buf_nocache(dev, doc, tot_bytes);
+                                    ly.moe_d_wout = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.jt_wout"), tot_bytes);
+                                    bool all_neg = true;
+                                    const int32_t* dop = (const int32_t*)[ly.moe_d_ocol contents];
+                                    size_t n_oc = (size_t)num_experts * ly.moe_dn_jt_ocol_n;
+                                    for (size_t oi = 0; oi < n_oc; ++oi) {
+                                        if (dop[oi] >= 0) { all_neg = false; break; }
+                                    }
+                                    ly.moe_dn_jt_no_ocol = all_neg;
+                                } else {
+                                    ly.moe_dn_jt_no_ocol = true;
+                                }
+                                ly.moe_dn_kind = 21;
+                            } else if (ts.count(sw_pref + ".down_proj.tq2_packed")) {
+                                const auto& dp_t = ts.at(sw_pref + ".down_proj.tq2_packed");
+                                const auto& ds_t = ts.at(sw_pref + ".down_proj.tq2_scales");
+                                ly.moe_dn_wpr = (uint32_t)dp_t.shape[2];
+                                ly.moe_dn_bits = (ly.moe_dn_wpr * 32u) / moe_inter;
+                                ly.moe_dq = load_mtl_buf_nocache(dev, dp_t, tot_bytes);
+                                if (ds_t.dtype == "F16") ly.moe_ds_b = load_mtl_buf_nocache(dev, ds_t, tot_bytes);
+                                else {
+                                    size_t nsc = (size_t)num_experts * H;
+                                    ly.moe_ds_b = [dev newBufferWithLength:nsc * 2 options:MTLResourceStorageModeShared];
+                                    std::vector<uint8_t> rs(ds_t.len); g_mtl_fds.read_at(ds_t.file, ds_t.off, rs.data(), ds_t.len);
+                                    __fp16* d16 = (__fp16*)[ly.moe_ds_b contents];
+                                    for (size_t i = 0; i < nsc; ++i) d16[i] = (__fp16)mtl_elem_to_f32(rs.data(), ds_t.dtype, i);
+                                    tot_bytes += nsc * 2;
+                                }
+                                ly.moe_dn_kind = 20;
+                            } else if (ts.count(sw_pref + ".down_proj.weight") && ts.count(sw_pref + ".down_proj.scales")) {
+                                load_sw3d(sw_pref + ".down_proj", H, moe_inter, ly.moe_dq, ly.moe_ds_b, ly.moe_db, ly.moe_dn_bits, ly.moe_dn_gs, ly.moe_dn_wpr);
+                                ly.moe_dn_kind = 4;
                             }
-                            ly.moe_dn_kind = 20;
-                        } else if (ts.count(sw_pref + ".down_proj.weight") && ts.count(sw_pref + ".down_proj.scales")) {
-                            load_sw3d(sw_pref + ".down_proj", H, moe_inter, ly.moe_dq, ly.moe_ds_b, ly.moe_db, ly.moe_dn_bits, ly.moe_dn_gs, ly.moe_dn_wpr);
-                            ly.moe_dn_kind = 4;
                         }
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.tq2_packed")) {
                         load_tq3d(sw_pref + ".gate_proj", ly.moe_inter, H, ly.moe_gq, ly.moe_gs_b, ly.moe_bits, ly.moe_gu_wpr);
@@ -22890,32 +23536,69 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_dn_kind = 4;
                         }
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj.tq2_packed") && ts.count(sw_pref + ".gate_up_proj.tq2_scales")) {
-                        /* Hy4.1-JANGH2 Fused 3D tq2_packed experts.gate_up_proj [E, 2*I, wpr] -> split cleanly into contiguous moe_gq/moe_uq! */
+                        /* Hy4.1-JANGH2 Fused 3D tq2_packed experts.gate_up_proj [E, 2*I, wpr] */
                         const auto& tw = ts.at(sw_pref + ".gate_up_proj.tq2_packed");
                         const auto& ts_ = ts.at(sw_pref + ".gate_up_proj.tq2_scales");
+                        const auto& tdw = ts.at(sw_pref + ".down_proj.tq2_packed");
+                        const auto& tds = ts.at(sw_pref + ".down_proj.tq2_scales");
                         ly.moe_gu_wpr = (uint32_t)tw.shape[2];
                         ly.moe_bits   = (ly.moe_gu_wpr * 32u) / moe_k;
                         ly.moe_gs     = 32u;
+                        ly.moe_dn_wpr = (uint32_t)tdw.shape[2];
+                        ly.moe_dn_bits = (ly.moe_dn_wpr * 32u) / moe_inter;
+                        ly.moe_dn_gs  = 32u;
+                        ly.moe_kind = 20; ly.moe_dn_kind = 20;
                         size_t e_wb = (size_t)moe_inter * ly.moe_gu_wpr * 4u;
                         size_t e_sb = (size_t)moe_inter * 2u;
-                        ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
-                        uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
-                        uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
-                        for (uint32_t ex = 0u; ex < num_experts; ++ex) {
-                            g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
-                            memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
-                            memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
-                            g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
-                            memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
-                            memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
+                        if (use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly &&
+                            ts_.dtype == "F16" && tds.dtype == "F16") {
+                            uint64_t gu_wb = (uint64_t)2u * e_wb, gu_sb = (uint64_t)2u * e_sb;
+                            uint64_t dw_b  = (uint64_t)moe_k * ly.moe_dn_wpr * 4ULL, ds_b = (uint64_t)moe_k * 2ULL;
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                            uint64_t o3 = (o2 + dw_b + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o3 + ds_b + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = BE_EXPERT_CODEC_JANGH;
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 4u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tw.file),  tw.off,  gu_wb, gu_wb, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ly.moe_bits, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_.file), ts_.off, gu_sb, gu_sb, 0ULL, o1, 0ULL, 0u, 0u, 16u, num_experts, nullptr };
+                            edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tdw.file), tdw.off, dw_b,  dw_b,  0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ly.moe_dn_bits, num_experts, nullptr };
+                            edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tds.file), tds.off, ds_b,  ds_b,  0ULL, o3, 0ULL, 0u, 0u, 16u, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0; ly.moe_off_u = o0 + e_wb;
+                            ly.moe_off_gs = o1; ly.moe_off_us = o1 + e_sb;
+                            ly.moe_off_d = o2; ly.moe_off_ds = o3;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            po.has_router = build_offload_router(po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                        } else {
+                            ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
+                            uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
+                            uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
+                            for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
+                                memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
+                                memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
+                                g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
+                                memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
+                                memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
+                            }
+                            tot_bytes += num_experts * (2u * e_wb + 2u * e_sb);
+                            load_tq3d(sw_pref + ".down_proj", moe_k, moe_inter, ly.moe_dq, ly.moe_ds_b, ly.moe_dn_bits, ly.moe_dn_wpr);
                         }
-                        tot_bytes += num_experts * (2u * e_wb + 2u * e_sb);
-                        load_tq3d(sw_pref + ".down_proj", moe_k, moe_inter, ly.moe_dq, ly.moe_ds_b, ly.moe_dn_bits, ly.moe_dn_wpr);
-                        ly.moe_kind = 20; ly.moe_dn_kind = 20; ly.moe_dn_gs = 32u;
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj_blocks") && ts.count(sw_pref + ".gate_up_proj_scales") &&
                                ts.count(sw_pref + ".down_proj_blocks") && ts.count(sw_pref + ".down_proj_scales")) {
                         /* HF OpenAI GPT-OSS 3D MXFP4 gate_up_proj_blocks [E, 2*I, K/32, 16] + down_proj_blocks -> contiguous 3D MXFP4! */
@@ -22926,32 +23609,6 @@ kernel void be_m5_nax_bf16_coop(
                         const uint32_t gpr_g = moe_k / 32u;
                         const size_t row_wb = moe_k / 2u, row_sb = gpr_g;
                         const size_t e_wb = (size_t)moe_inter * row_wb, e_sb = (size_t)moe_inter * row_sb;
-                        ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
-                        uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
-                        uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
-                        for (uint32_t ex = 0u; ex < num_experts; ++ex) {
-                            g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
-                            g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
-                            if (is_gpt_oss) {
-                                for (uint32_t r = 0u; r < moe_inter; ++r) {
-                                    memcpy(gq_p + ((size_t)ex * moe_inter + r) * row_wb, rw_tmp.data() + (size_t)(2u * r) * row_wb, row_wb);
-                                    memcpy(uq_p + ((size_t)ex * moe_inter + r) * row_wb, rw_tmp.data() + (size_t)(2u * r + 1u) * row_wb, row_wb);
-                                    memcpy(gs_p + ((size_t)ex * moe_inter + r) * row_sb, rs_tmp.data() + (size_t)(2u * r) * row_sb, row_sb);
-                                    memcpy(us_p + ((size_t)ex * moe_inter + r) * row_sb, rs_tmp.data() + (size_t)(2u * r + 1u) * row_sb, row_sb);
-                                }
-                            } else {
-                                memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
-                                memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
-                                memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
-                                memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
-                            }
-                        }
-                        ly.moe_dq   = load_mtl_buf_nocache(dev, td, tot_bytes);
-                        ly.moe_ds_b = load_mtl_buf_nocache(dev, tsd, tot_bytes);
                         ly.moe_g_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_u_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_d_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
@@ -22961,8 +23618,68 @@ kernel void be_m5_nax_bf16_coop(
                         ly.moe_bits = 0u; ly.moe_dn_bits = 0u;
                         ly.moe_gs = 32u; ly.moe_dn_gs = 32u;
                         ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
-                        tot_bytes += num_experts * (2u * e_wb + 2u * e_sb + 12u);
-                        /* Task 4: Load optional per-expert biases (gpt-oss-20b Harmony!) */
+                        if (use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly) {
+                            /* Universal SSD MoE Expert Offload (HF MXFP4 gate_up_proj_blocks incl. gpt-oss-20b interleaved, read_amp==1.000!) */
+                            uint64_t gu_wb = (uint64_t)2u * e_wb, gu_sb = (uint64_t)2u * e_sb;
+                            uint64_t dn_wb = (uint64_t)moe_k * (moe_inter / 2u), dn_sb = (uint64_t)moe_k * (moe_inter / 32u);
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                            uint64_t o3 = (o2 + dn_wb + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o3 + dn_sb + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = BE_EXPERT_CODEC_MXFP4;
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 4u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tw.file),  tw.off,  gu_wb, gu_wb, 0ULL, o0, 0ULL, 0u, 0u, 4u, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_.file), ts_.off, gu_sb, gu_sb, 0ULL, o1, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(td.file),  td.off,  dn_wb, dn_wb, 0ULL, o2, 0ULL, 0u, 0u, 4u, num_experts, nullptr };
+                            edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tsd.file), tsd.off, dn_sb, dn_sb, 0ULL, o3, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_off_gu_interleaved = is_gpt_oss;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g  = o0; ly.moe_off_u  = is_gpt_oss ? o0 : (o0 + e_wb);
+                            ly.moe_off_gs = o1; ly.moe_off_us = is_gpt_oss ? o1 : (o1 + e_sb);
+                            ly.moe_off_d  = o2; ly.moe_off_ds = o3;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            po.has_router = build_offload_router(po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                            tot_bytes += (uint64_t)num_experts * 12u;
+                        } else {
+                            ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
+                            uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
+                            uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
+                            for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
+                                g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
+                                if (is_gpt_oss) {
+                                    for (uint32_t r = 0u; r < moe_inter; ++r) {
+                                        memcpy(gq_p + ((size_t)ex * moe_inter + r) * row_wb, rw_tmp.data() + (size_t)(2u * r) * row_wb, row_wb);
+                                        memcpy(uq_p + ((size_t)ex * moe_inter + r) * row_wb, rw_tmp.data() + (size_t)(2u * r + 1u) * row_wb, row_wb);
+                                        memcpy(gs_p + ((size_t)ex * moe_inter + r) * row_sb, rs_tmp.data() + (size_t)(2u * r) * row_sb, row_sb);
+                                        memcpy(us_p + ((size_t)ex * moe_inter + r) * row_sb, rs_tmp.data() + (size_t)(2u * r + 1u) * row_sb, row_sb);
+                                    }
+                                } else {
+                                    memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
+                                    memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
+                                    memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
+                                    memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
+                                }
+                            }
+                            ly.moe_dq   = load_mtl_buf_nocache(dev, td, tot_bytes);
+                            ly.moe_ds_b = load_mtl_buf_nocache(dev, tsd, tot_bytes);
+                            tot_bytes += num_experts * (2u * e_wb + 2u * e_sb + 12u);
+                        }
+                        /* Task 4: Load optional per-expert biases (gpt-oss-20b Harmony! Tiny -> always resident!) */
                         if (ts.count(sw_pref + ".gate_up_proj_bias")) {
                             const auto& tb = ts.at(sw_pref + ".gate_up_proj_bias");
                             std::vector<uint8_t> raw_b(tb.len);
@@ -22990,28 +23707,25 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_d_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj_bias", tot_bytes);
                         }
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.weight") && ts.count(sw_pref + ".gate_proj.scales") && !ts.count(sw_pref + ".gate_proj.biases")) {
-                        /* MLX Unfused 3D MXFP4 / NVFP4 / MXFP8 experts (Gemma-4-26B-A4B-MXFP4 / GPT-OSS-20B-MXFP4 / LFM2.5-MXFP8): zero-copy 3D load! */
+                        /* MLX Unfused 3D MXFP4 / NVFP4 / MXFP8 experts (Gemma-4-26B-A4B-MXFP4 / GPT-OSS-20B-MXFP4 / LFM2.5-MXFP8) */
                         const auto& twg = ts.at(sw_pref + ".gate_proj.weight");
                         const auto& ts_g = ts.at(sw_pref + ".gate_proj.scales");
+                        const auto& twu = ts.at(sw_pref + ".up_proj.weight");
+                        const auto& ts_u = ts.at(sw_pref + ".up_proj.scales");
+                        const auto& twd = ts.at(sw_pref + ".down_proj.weight");
                         const auto& ts_d = ts.at(sw_pref + ".down_proj.scales");
                         uint32_t gpr_g = (uint32_t)ts_g.shape[2];
                         uint32_t gs_g  = (gpr_g > 0u) ? (moe_k / gpr_g) : 32u;
                         uint32_t gpr_d = (uint32_t)ts_d.shape[2];
                         uint32_t gs_d  = (gpr_d > 0u) ? (moe_inter / gpr_d) : 32u;
                         bool is_fp8_g = (twg.dtype == "F8_E4M3") || (twg.dtype == "U32" && twg.shape[2] * 4ULL == moe_k) || (twg.dtype == "U8" && twg.shape[2] == moe_k);
-                        ly.moe_gq   = load_mtl_buf_nocache(dev, twg, tot_bytes);
-                        ly.moe_gs_b = load_mtl_buf_nocache(dev, ts_g, tot_bytes);
-                        ly.moe_uq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".up_proj.weight"), tot_bytes);
-                        ly.moe_us_b = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".up_proj.scales"), tot_bytes);
-                        ly.moe_dq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.weight"), tot_bytes);
-                        ly.moe_ds_b = load_mtl_buf_nocache(dev, ts_d, tot_bytes);
+                        bool is_nv_g = !is_fp8_g && (gs_g == 16u || ts_g.dtype == "F8_E4M3");
+                        bool is_nv_d = !is_fp8_g && (gs_d == 16u || ts_d.dtype == "F8_E4M3");
                         if (is_fp8_g) {
                             ly.moe_kind = 22; ly.moe_dn_kind = 22;
                             ly.moe_gs = 32u; ly.moe_dn_gs = 32u;
                             ly.moe_gu_wpr = moe_k; ly.moe_dn_wpr = moe_inter;
                         } else {
-                            bool is_nv_g = (gs_g == 16u || ts_g.dtype == "F8_E4M3");
-                            bool is_nv_d = (gs_d == 16u || ts_d.dtype == "F8_E4M3");
                             ly.moe_g_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                             ly.moe_u_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                             ly.moe_d_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
@@ -23022,6 +23736,50 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_gs = gs_g; ly.moe_dn_gs = gs_d;
                             ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
                             tot_bytes += (size_t)num_experts * 12u;
+                        }
+                        if (use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly) {
+                            /* Universal SSD MoE Expert Offload (3D Unfused MXFP4 / NVFP4 / MXFP8 — 6 stacked components, read_amp==1.000!) */
+                            uint64_t gu_wb = is_fp8_g ? ((uint64_t)moe_inter * moe_k) : ((uint64_t)moe_inter * (moe_k >> 1u));
+                            uint64_t gu_sb = (uint64_t)moe_inter * gpr_g;
+                            uint64_t dn_wb = is_fp8_g ? ((uint64_t)moe_k * moe_inter) : ((uint64_t)moe_k * (moe_inter >> 1u));
+                            uint64_t dn_sb = (uint64_t)moe_k * gpr_d;
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                            uint64_t o3 = (o2 + gu_wb + 63ULL) & ~63ULL;
+                            uint64_t o4 = (o3 + gu_sb + 63ULL) & ~63ULL;
+                            uint64_t o5 = (o4 + dn_wb + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o5 + dn_sb + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = is_fp8_g ? BE_EXPERT_CODEC_MXFP8 : (is_nv_g ? BE_EXPERT_CODEC_NVFP4 : BE_EXPERT_CODEC_MXFP4);
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 6u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            const uint16_t wb_bits = is_fp8_g ? 8u : 4u;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(twg.file),  twg.off,  gu_wb, gu_wb, 0ULL, o0, 0ULL, 0u, 0u, wb_bits, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_g.file), ts_g.off, gu_sb, gu_sb, 0ULL, o1, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(twu.file),  twu.off,  gu_wb, gu_wb, 0ULL, o2, 0ULL, 0u, 0u, wb_bits, num_experts, nullptr };
+                            edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_u.file), ts_u.off, gu_sb, gu_sb, 0ULL, o3, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            edesc.components[4] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(twd.file),  twd.off,  dn_wb, dn_wb, 0ULL, o4, 0ULL, 0u, 0u, wb_bits, num_experts, nullptr };
+                            edesc.components[5] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_d.file), ts_d.off, dn_sb, dn_sb, 0ULL, o5, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_off_gu_interleaved = false;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0; ly.moe_off_gs = o1; ly.moe_off_u = o2; ly.moe_off_us = o3; ly.moe_off_d = o4; ly.moe_off_ds = o5;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            po.has_router = build_offload_router(po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                        } else {
+                            ly.moe_gq   = load_mtl_buf_nocache(dev, twg, tot_bytes);
+                            ly.moe_gs_b = load_mtl_buf_nocache(dev, ts_g, tot_bytes);
+                            ly.moe_uq   = load_mtl_buf_nocache(dev, twu, tot_bytes);
+                            ly.moe_us_b = load_mtl_buf_nocache(dev, ts_u, tot_bytes);
+                            ly.moe_dq   = load_mtl_buf_nocache(dev, twd, tot_bytes);
+                            ly.moe_ds_b = load_mtl_buf_nocache(dev, ts_d, tot_bytes);
                         }
                         if (ts.count(sw_pref + ".gate_proj.bias")) ly.moe_g_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".gate_proj.bias", tot_bytes);
                         if (ts.count(sw_pref + ".up_proj.bias"))   ly.moe_u_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".up_proj.bias", tot_bytes);
@@ -23072,7 +23830,7 @@ kernel void be_m5_nax_bf16_coop(
                                ((ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales") && !ts.count(sw_pref + ".gate_up_proj.biases")) ||
                                 (ts.count(sw_pref + ".gate_up_proj.weight_packed") && ts.count(sw_pref + ".gate_up_proj.weight_scale") &&
                                  ts.count(sw_pref + ".down_proj.weight_packed") && ts.count(sw_pref + ".down_proj.weight_scale")))) {
-                        /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj (.weight/.scales or .weight_packed/.weight_scale) + down_proj -> contiguous 3D MXFP4! */
+                        /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj (.weight/.scales or .weight_packed/.weight_scale) + down_proj */
                         const bool is_ct_pk = ts.count(sw_pref + ".gate_up_proj.weight_packed") && ts.count(sw_pref + ".gate_up_proj.weight_scale");
                         const auto& tw  = ts.at(sw_pref + (is_ct_pk ? ".gate_up_proj.weight_packed" : ".gate_up_proj.weight"));
                         const auto& ts_ = ts.at(sw_pref + (is_ct_pk ? ".gate_up_proj.weight_scale"  : ".gate_up_proj.scales"));
@@ -23083,23 +23841,6 @@ kernel void be_m5_nax_bf16_coop(
                         bool is_nv = (gs == 16u || ts_.dtype == "F8_E4M3");
                         size_t e_wb = (size_t)moe_inter * (moe_k / 2u);
                         size_t e_sb = (size_t)moe_inter * gpr;
-                        ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
-                        ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
-                        std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
-                        uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
-                        uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
-                        for (uint32_t ex = 0u; ex < num_experts; ++ex) {
-                            g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
-                            memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
-                            memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
-                            g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
-                            memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
-                            memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
-                        }
-                        ly.moe_dq   = load_mtl_buf_nocache(dev, td, tot_bytes);
-                        ly.moe_ds_b = load_mtl_buf_nocache(dev, tsd, tot_bytes);
                         ly.moe_g_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_u_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_d_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
@@ -23109,7 +23850,58 @@ kernel void be_m5_nax_bf16_coop(
                         ly.moe_bits = is_nv ? 1u : 0u; ly.moe_dn_bits = ly.moe_bits;
                         ly.moe_gs = gs; ly.moe_dn_gs = gs;
                         ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
-                        tot_bytes += num_experts * (2u * e_wb + 2u * e_sb + 12u);
+                        if (use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly) {
+                            uint64_t gu_wb = (uint64_t)2u * e_wb, gu_sb = (uint64_t)2u * e_sb;
+                            uint64_t dn_wb = (uint64_t)moe_k * (moe_inter / 2u);
+                            uint64_t dn_sb = (uint64_t)moe_k * (moe_inter / gs);
+                            uint64_t o0 = 0ULL;
+                            uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                            uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                            uint64_t o3 = (o2 + dn_wb + 63ULL) & ~63ULL;
+                            uint64_t tot_bpe = (o3 + dn_sb + 63ULL) & ~63ULL;
+                            BeExpertDescriptor edesc{};
+                            edesc.codec = is_nv ? BE_EXPERT_CODEC_NVFP4 : BE_EXPERT_CODEC_MXFP4;
+                            edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 4u;
+                            edesc.total_bytes_per_expert = tot_bpe;
+                            edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tw.file),  tw.off,  gu_wb, gu_wb, 0ULL, o0, 0ULL, 0u, 0u, 4u, num_experts, nullptr };
+                            edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(ts_.file), ts_.off, gu_sb, gu_sb, 0ULL, o1, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(td.file),  td.off,  dn_wb, dn_wb, 0ULL, o2, 0ULL, 0u, 0u, 4u, num_experts, nullptr };
+                            edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tsd.file), tsd.off, dn_sb, dn_sb, 0ULL, o3, 0ULL, 0u, 0u, 8u, num_experts, nullptr };
+                            BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                            uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                            ly.moe_offloaded = true;
+                            ly.moe_off_gu_interleaved = false;
+                            ly.moe_offload_slots = sp.gpu_slots;
+                            ly.moe_offload_stride = slot_stride;
+                            ly.moe_off_g = o0; ly.moe_off_u = o0 + e_wb;
+                            ly.moe_off_gs = o1; ly.moe_off_us = o1 + e_sb;
+                            ly.moe_off_d = o2; ly.moe_off_ds = o3;
+                            exp_total_experts_sum += num_experts;
+                            PendingOffloadLayer po{};
+                            po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                            po.has_router = build_offload_router(po.rp);
+                            pending_offload_layers.push_back(std::move(po));
+                            tot_bytes += (uint64_t)num_experts * 12u;
+                        } else {
+                            ly.moe_gq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_uq   = [dev newBufferWithLength:num_experts * e_wb options:MTLResourceStorageModeShared];
+                            ly.moe_gs_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            ly.moe_us_b = [dev newBufferWithLength:num_experts * e_sb options:MTLResourceStorageModeShared];
+                            std::vector<uint8_t> rw_tmp(2u * e_wb), rs_tmp(2u * e_sb);
+                            uint8_t* gq_p = (uint8_t*)[ly.moe_gq contents]; uint8_t* uq_p = (uint8_t*)[ly.moe_uq contents];
+                            uint8_t* gs_p = (uint8_t*)[ly.moe_gs_b contents]; uint8_t* us_p = (uint8_t*)[ly.moe_us_b contents];
+                            for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)ex * 2u * e_wb, rw_tmp.data(), 2u * e_wb);
+                                memcpy(gq_p + (size_t)ex * e_wb, rw_tmp.data(), e_wb);
+                                memcpy(uq_p + (size_t)ex * e_wb, rw_tmp.data() + e_wb, e_wb);
+                                g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)ex * 2u * e_sb, rs_tmp.data(), 2u * e_sb);
+                                memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
+                                memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
+                            }
+                            ly.moe_dq   = load_mtl_buf_nocache(dev, td, tot_bytes);
+                            ly.moe_ds_b = load_mtl_buf_nocache(dev, tsd, tot_bytes);
+                            tot_bytes += num_experts * (2u * e_wb + 2u * e_sb + 12u);
+                        }
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales")) {
                         /* Hy4.1 Fused 3D Affine experts.gate_up_proj [E, 2*I, wpr] -> split cleanly into contiguous moe_gq/moe_uq for full M5 NAX & Metal 3 speed! */
                         const auto& tw = ts.at(sw_pref + ".gate_up_proj.weight");
@@ -23260,17 +24052,16 @@ kernel void be_m5_nax_bf16_coop(
                             uint32_t g_tn = (tg.shape.size() == 4u) ? (uint32_t)tg.shape[2] : ((moe_inter + 15u) / 16u);
                             uint32_t d_tn = (td.shape.size() == 4u) ? (uint32_t)td.shape[2] : ((moe_k + 15u) / 16u);
                             uint32_t gw = (uint32_t)tg.shape.back(), dw = (uint32_t)td.shape.back();
+                            const BeExl3CodebookKind cg = detect_exl3_cb(sw_pref + ".gate_proj");
+                            const BeExl3CodebookKind cd = detect_exl3_cb(sw_pref + ".down_proj");
                             ly.moe_kind = 23u; ly.moe_dn_kind = 23u;
                             ly.moe_bits = gw / 8u; ly.moe_dn_bits = dw / 8u;
-                            ly.moe_exl3_gu_var = be_exl3_cb_to_variant(detect_exl3_cb(sw_pref + ".gate_proj"));
-                            ly.moe_exl3_dn_var = be_exl3_cb_to_variant(detect_exl3_cb(sw_pref + ".down_proj"));
+                            ly.moe_exl3_gu_var = be_exl3_cb_to_variant(cg);
+                            ly.moe_exl3_dn_var = be_exl3_cb_to_variant(cd);
                             ly.moe_exl3_i_pad = (g_tn * 16u + 127u) & ~127u;
                             ly.moe_exl3_h_pad = (d_tn * 16u + 127u) & ~127u;
                             ly.moe_exl3_side_dt = (uint32_t)BE_EXL3_SIDE_F16;
-                            ly.moe_exl3_use_offs = false; ly.moe_exl3_per_exp_cb = false; ly.moe_exl3_k_major = true;
-                            ly.moe_gq = load_mtl_buf_nocache(dev, tg, tot_bytes);
-                            ly.moe_uq = load_mtl_buf_nocache(dev, tu, tot_bytes);
-                            ly.moe_dq = load_mtl_buf_nocache(dev, td, tot_bytes);
+                            ly.moe_exl3_per_exp_cb = false; ly.moe_exl3_k_major = true;
                             std::vector<uint16_t> su_g, su_u, su_d, sv_g, sv_u, sv_d;
                             read_exl3_side_f16(sw_pref + ".gate_proj", false, num_experts * ly.moe_exl3_h_pad, su_g);
                             read_exl3_side_f16(sw_pref + ".up_proj",   false, num_experts * ly.moe_exl3_h_pad, su_u);
@@ -23285,6 +24076,69 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_us_b = [dev newBufferWithBytes:sv_u.data() length:sv_u.size() * 2u options:MTLResourceStorageModeShared];
                             ly.moe_ds_b = [dev newBufferWithBytes:sv_d.data() length:sv_d.size() * 2u options:MTLResourceStorageModeShared];
                             tot_bytes += (su_g.size() + su_u.size() + su_d.size() + sv_g.size() + sv_u.size() + sv_d.size()) * 2u;
+                            if (use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly) {
+                                /* Universal SSD MoE Expert Offload (Stacked 3D EXL3): offload bulk trellis weights, tiny su/sv resident! */
+                                uint64_t g_bpe = tg.len / std::max<uint32_t>(1u, num_experts);
+                                uint64_t u_bpe = tu.len / std::max<uint32_t>(1u, num_experts);
+                                uint64_t d_bpe = td.len / std::max<uint32_t>(1u, num_experts);
+                                uint64_t o0 = 0ULL;
+                                uint64_t o1 = (o0 + g_bpe + 63ULL) & ~63ULL;
+                                uint64_t o2 = (o1 + u_bpe + 63ULL) & ~63ULL;
+                                uint64_t tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                                std::vector<uint64_t> gu_suo(2u * num_experts, 0ULL), u_suo(num_experts, 0ULL), d_suo(num_experts, 0ULL);
+                                std::vector<uint64_t> gu_svo(2u * num_experts, 0ULL), d_svo(num_experts, 0ULL);
+                                std::vector<uint64_t> gu_cbo(2u * num_experts, 0ULL), u_cbo(num_experts, 0ULL), d_cbo(num_experts, 0ULL);
+                                const uint64_t cbm_gu = be_exl3_pack_cb_meta(ly.moe_bits, cg);
+                                const uint64_t cbm_dn = be_exl3_pack_cb_meta(ly.moe_dn_bits, cd);
+                                for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                    gu_suo[ex] = (uint64_t)ex * ly.moe_exl3_h_pad * 2ULL;
+                                    gu_suo[num_experts + ex] = gu_suo[ex];
+                                    u_suo[ex] = gu_suo[ex];
+                                    d_suo[ex] = (uint64_t)ex * ly.moe_exl3_i_pad * 2ULL;
+                                    gu_svo[ex] = (uint64_t)ex * ly.moe_exl3_i_pad * 2ULL;
+                                    gu_svo[num_experts + ex] = gu_svo[ex];
+                                    d_svo[ex] = (uint64_t)ex * ly.moe_exl3_h_pad * 2ULL;
+                                    gu_cbo[ex] = cbm_gu; gu_cbo[num_experts + ex] = cbm_gu; u_cbo[ex] = cbm_gu; d_cbo[ex] = cbm_dn;
+                                }
+                                ly.moe_exl3_gu_offs   = [dev newBufferWithLength:(size_t)2u * num_experts * 8u options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_u_offs    = [dev newBufferWithLength:(size_t)num_experts * 8u      options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_d_offs    = [dev newBufferWithLength:(size_t)num_experts * 8u      options:MTLResourceStorageModeShared];
+                                memset([ly.moe_exl3_gu_offs contents], 0, (size_t)2u * num_experts * 8u);
+                                memset([ly.moe_exl3_u_offs contents],  0, (size_t)num_experts * 8u);
+                                memset([ly.moe_exl3_d_offs contents],  0, (size_t)num_experts * 8u);
+                                ly.moe_exl3_gu_suoffs = [dev newBufferWithBytes:gu_suo.data() length:gu_suo.size() * 8u options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_u_suoffs  = [dev newBufferWithBytes:u_suo.data()  length:u_suo.size() * 8u  options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_d_suoffs  = [dev newBufferWithBytes:d_suo.data()  length:d_suo.size() * 8u  options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_gu_svoffs = [dev newBufferWithBytes:gu_svo.data() length:gu_svo.size() * 8u options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_d_svoffs  = [dev newBufferWithBytes:d_svo.data()  length:d_svo.size() * 8u  options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_gu_cboffs = [dev newBufferWithBytes:gu_cbo.data() length:gu_cbo.size() * 8u options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_u_cboffs  = [dev newBufferWithBytes:u_cbo.data()  length:u_cbo.size() * 8u  options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_d_cboffs  = [dev newBufferWithBytes:d_cbo.data()  length:d_cbo.size() * 8u  options:MTLResourceStorageModeShared];
+                                ly.moe_exl3_use_offs = true;
+                                BeExpertDescriptor edesc{};
+                                edesc.codec = BE_EXPERT_CODEC_EXL3;
+                                edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 3u;
+                                edesc.total_bytes_per_expert = tot_bpe;
+                                edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tg.file), tg.off, g_bpe, g_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ly.moe_bits, num_experts, nullptr };
+                                edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(tu.file), tu.off, u_bpe, u_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)ly.moe_bits, num_experts, nullptr };
+                                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)exp_fd_cache.register_shard(td.file), td.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ly.moe_dn_bits, num_experts, nullptr };
+                                BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                                ly.moe_offloaded = true;
+                                ly.moe_offload_slots = sp.gpu_slots;
+                                ly.moe_offload_stride = slot_stride;
+                                ly.moe_off_g = o0; ly.moe_off_u = o1; ly.moe_off_d = o2;
+                                exp_total_experts_sum += num_experts;
+                                PendingOffloadLayer po{};
+                                po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                                po.has_router = build_offload_router(po.rp);
+                                pending_offload_layers.push_back(std::move(po));
+                            } else {
+                                ly.moe_exl3_use_offs = false;
+                                ly.moe_gq = load_mtl_buf_nocache(dev, tg, tot_bytes);
+                                ly.moe_uq = load_mtl_buf_nocache(dev, tu, tot_bytes);
+                                ly.moe_dq = load_mtl_buf_nocache(dev, td, tot_bytes);
+                            }
                         } else {
                             /* Per-expert EXL3 (e.g. 384E Qwen3-Coder / Qwen3.5 EXL3 with heterogeneous bit-rates/codebooks!) */
                             const bool w123 = ts.count(mp + ".experts.0.w1.trellis") > 0;
@@ -23300,6 +24154,7 @@ kernel void be_m5_nax_bf16_coop(
                             std::vector<uint64_t> gu_svo(2u * num_experts, 0ULL), d_svo(num_experts, 0ULL);
                             std::vector<uint64_t> gu_cbo(2u * num_experts, 0ULL), u_cbo(num_experts, 0ULL), d_cbo(num_experts, 0ULL);
                             uint64_t g_tot = 0ULL, u_tot = 0ULL, d_tot = 0ULL;
+                            uint64_t max_g_len = 0ULL, max_u_len = 0ULL, max_d_len = 0ULL;
                             uint32_t b0_g = 0u, v0_g = 0u, b0_d = 0u, v0_d = 0u;
                             bool hetero_cb = false;
                             for (uint32_t ex = 0u; ex < num_experts; ++ex) {
@@ -23307,6 +24162,9 @@ kernel void be_m5_nax_bf16_coop(
                                 const auto& tg = ts.at(ep + g_nm + ".trellis");
                                 const auto& tu = ts.at(ep + u_nm + ".trellis");
                                 const auto& td = ts.at(ep + d_nm + ".trellis");
+                                max_g_len = std::max(max_g_len, tg.len);
+                                max_u_len = std::max(max_u_len, tu.len);
+                                max_d_len = std::max(max_d_len, td.len);
                                 gu_offs[ex] = g_tot; g_tot += (tg.len + 15ULL) & ~15ULL;
                                 gu_offs[num_experts + ex] = u_tot; u_offs[ex] = u_tot; u_tot += (tu.len + 15ULL) & ~15ULL;
                                 d_offs[ex] = d_tot; d_tot += (td.len + 15ULL) & ~15ULL;
@@ -23327,33 +24185,39 @@ kernel void be_m5_nax_bf16_coop(
                                 gu_svo[num_experts + ex] = (uint64_t)ex * i_pad * 2ULL;
                                 d_svo[ex] = (uint64_t)ex * h_pad * 2ULL;
                             }
-                            ly.moe_gq = mtl_new_buffer_checked(dev, (size_t)g_tot, MTLResourceStorageModeShared, "exl3_moe_g");
-                            ly.moe_uq = mtl_new_buffer_checked(dev, (size_t)u_tot, MTLResourceStorageModeShared, "exl3_moe_u");
-                            ly.moe_dq = mtl_new_buffer_checked(dev, (size_t)d_tot, MTLResourceStorageModeShared, "exl3_moe_d");
                             ly.moe_g_su = mtl_new_buffer_checked(dev, (size_t)num_experts * h_pad * 2u, MTLResourceStorageModeShared, "exl3_sug");
                             ly.moe_u_su = mtl_new_buffer_checked(dev, (size_t)num_experts * h_pad * 2u, MTLResourceStorageModeShared, "exl3_suu");
                             ly.moe_d_su = mtl_new_buffer_checked(dev, (size_t)num_experts * i_pad * 2u, MTLResourceStorageModeShared, "exl3_sud");
                             ly.moe_gs_b = mtl_new_buffer_checked(dev, (size_t)num_experts * i_pad * 2u, MTLResourceStorageModeShared, "exl3_svg");
                             ly.moe_us_b = mtl_new_buffer_checked(dev, (size_t)num_experts * i_pad * 2u, MTLResourceStorageModeShared, "exl3_svu");
                             ly.moe_ds_b = mtl_new_buffer_checked(dev, (size_t)num_experts * h_pad * 2u, MTLResourceStorageModeShared, "exl3_svd");
-                            uint8_t* gp_d = (uint8_t*)[ly.moe_gq contents];
-                            uint8_t* up_d = (uint8_t*)[ly.moe_uq contents];
-                            uint8_t* dp_d = (uint8_t*)[ly.moe_dq contents];
                             uint16_t* sug_d = (uint16_t*)[ly.moe_g_su contents];
                             uint16_t* suu_d = (uint16_t*)[ly.moe_u_su contents];
                             uint16_t* sud_d = (uint16_t*)[ly.moe_d_su contents];
                             uint16_t* svg_d = (uint16_t*)[ly.moe_gs_b contents];
                             uint16_t* svu_d = (uint16_t*)[ly.moe_us_b contents];
                             uint16_t* svd_d = (uint16_t*)[ly.moe_ds_b contents];
+                            const bool offload_exl3_indiv = use_expert_offload && exp_store_ready && !is_g4_pmoe && !is_mtp_ly;
+                            uint8_t* gp_d = nullptr; uint8_t* up_d = nullptr; uint8_t* dp_d = nullptr;
+                            if (!offload_exl3_indiv) {
+                                ly.moe_gq = mtl_new_buffer_checked(dev, (size_t)g_tot, MTLResourceStorageModeShared, "exl3_moe_g");
+                                ly.moe_uq = mtl_new_buffer_checked(dev, (size_t)u_tot, MTLResourceStorageModeShared, "exl3_moe_u");
+                                ly.moe_dq = mtl_new_buffer_checked(dev, (size_t)d_tot, MTLResourceStorageModeShared, "exl3_moe_d");
+                                gp_d = (uint8_t*)[ly.moe_gq contents];
+                                up_d = (uint8_t*)[ly.moe_uq contents];
+                                dp_d = (uint8_t*)[ly.moe_dq contents];
+                            }
                             std::vector<uint16_t> tmp_s;
                             for (uint32_t ex = 0u; ex < num_experts; ++ex) {
                                 std::string ep = mp + ".experts." + std::to_string(ex);
-                                const auto& tg = ts.at(ep + g_nm + ".trellis");
-                                const auto& tu = ts.at(ep + u_nm + ".trellis");
-                                const auto& td = ts.at(ep + d_nm + ".trellis");
-                                g_mtl_fds.read_at(tg.file, tg.off, gp_d + gu_offs[ex], tg.len);
-                                g_mtl_fds.read_at(tu.file, tu.off, up_d + u_offs[ex],  tu.len);
-                                g_mtl_fds.read_at(td.file, td.off, dp_d + d_offs[ex],  td.len);
+                                if (!offload_exl3_indiv) {
+                                    const auto& tg = ts.at(ep + g_nm + ".trellis");
+                                    const auto& tu = ts.at(ep + u_nm + ".trellis");
+                                    const auto& td = ts.at(ep + d_nm + ".trellis");
+                                    g_mtl_fds.read_at(tg.file, tg.off, gp_d + gu_offs[ex], tg.len);
+                                    g_mtl_fds.read_at(tu.file, tu.off, up_d + u_offs[ex],  tu.len);
+                                    g_mtl_fds.read_at(td.file, td.off, dp_d + d_offs[ex],  td.len);
+                                }
                                 read_exl3_side_f16(ep + g_nm, false, h_pad, tmp_s); memcpy(sug_d + (size_t)ex * h_pad, tmp_s.data(), h_pad * 2u);
                                 read_exl3_side_f16(ep + u_nm, false, h_pad, tmp_s); memcpy(suu_d + (size_t)ex * h_pad, tmp_s.data(), h_pad * 2u);
                                 read_exl3_side_f16(ep + d_nm, false, i_pad, tmp_s); memcpy(sud_d + (size_t)ex * i_pad, tmp_s.data(), i_pad * 2u);
@@ -23378,7 +24242,53 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_exl3_i_pad = i_pad; ly.moe_exl3_h_pad = h_pad;
                             ly.moe_exl3_side_dt = (uint32_t)BE_EXL3_SIDE_F16;
                             ly.moe_exl3_use_offs = true; ly.moe_exl3_per_exp_cb = hetero_cb; ly.moe_exl3_k_major = true;
-                            tot_bytes += g_tot + u_tot + d_tot + (uint64_t)num_experts * (h_pad * 6u + i_pad * 6u);
+                            if (offload_exl3_indiv) {
+                                /* Universal SSD MoE Expert Offload (Per-Expert Heterogeneous EXL3): 3 INDIVIDUAL spans, exact read_amp==1.000! */
+                                uint64_t o0 = 0ULL;
+                                uint64_t o1 = (o0 + max_g_len + 63ULL) & ~63ULL;
+                                uint64_t o2 = (o1 + max_u_len + 63ULL) & ~63ULL;
+                                uint64_t tot_bpe = (o2 + max_d_len + 63ULL) & ~63ULL;
+                                const uint64_t offs3[3] = { o0, o1, o2 };
+                                const uint64_t lens3[3] = { max_g_len, max_u_len, max_d_len };
+                                const char* nms3[3] = { g_nm, u_nm, d_nm };
+                                BeExpertDescriptor edesc{};
+                                edesc.codec = BE_EXPERT_CODEC_EXL3;
+                                edesc.layer_id = li; edesc.num_experts = num_experts; edesc.num_components = 3u;
+                                edesc.total_bytes_per_expert = tot_bpe;
+                                for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                                    exp_indiv_spans_store.emplace_back(num_experts);
+                                    auto& spv = exp_indiv_spans_store.back();
+                                    for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                        const auto& te = ts.at(mp + ".experts." + std::to_string(ex) + nms3[ci] + ".trellis");
+                                        BeExpertIndivSpan sp{};
+                                        sp.shard_id = (uint32_t)exp_fd_cache.register_shard(te.file);
+                                        sp.bits_per_weight = (uint32_t)(te.shape.back() / 8u);
+                                        sp.file_offset = te.off;
+                                        sp.byte_len = te.len;
+                                        sp.rows = (ci < 2u) ? i_pad : h_pad;
+                                        sp.cols = (ci < 2u) ? h_pad : i_pad;
+                                        spv[ex] = sp;
+                                    }
+                                    edesc.components[ci] = {
+                                        BE_EXPERT_LAYOUT_INDIVIDUAL, 0u, 0ULL, lens3[ci], lens3[ci], 0ULL,
+                                        offs3[ci], 0ULL, 0u, 0u, (uint16_t)(ci < 2u ? b0_g : b0_d), num_experts, spv.data()
+                                    };
+                                }
+                                BeExpertSlotPlan sp = be_expert_plan_slots(num_experts, top_k, expert_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                                ly.moe_offloaded = true;
+                                ly.moe_offload_slots = sp.gpu_slots;
+                                ly.moe_offload_stride = slot_stride;
+                                ly.moe_off_g = o0; ly.moe_off_u = o1; ly.moe_off_d = o2;
+                                exp_total_experts_sum += num_experts;
+                                PendingOffloadLayer po{};
+                                po.li = li; po.req_slots = sp.gpu_slots; po.slot_stride = slot_stride; po.edesc = edesc;
+                                po.has_router = build_offload_router(po.rp);
+                                pending_offload_layers.push_back(std::move(po));
+                                tot_bytes += (uint64_t)num_experts * (h_pad * 6u + i_pad * 6u);
+                            } else {
+                                tot_bytes += g_tot + u_tot + d_tot + (uint64_t)num_experts * (h_pad * 6u + i_pad * 6u);
+                            }
                         }
                     } else if (ts.count(mp + ".experts.0.gate_proj.weight_packed") &&
                                ts.count(mp + ".experts.0.gate_proj.weight_scale") &&
@@ -23789,53 +24699,6 @@ kernel void be_m5_nax_bf16_coop(
             for (uint32_t li = 0; li < L; ++li) {
                 load_one_layer(mpref + "layers." + std::to_string(li), li, layers[li], false);
             }
-            if (!pending_offload_layers.empty()) {
-                /* Wave 15A-Core: Initialize single shared cross-layer BeGlobalHotExpertPool + BePrefillRouterHistogram + BeDualStageExpertLookahead! */
-                const uint32_t n_off = (uint32_t)pending_offload_layers.size();
-                uint64_t global_stride = 0ULL;
-                uint32_t total_req_slots = 0u;
-                std::vector<uint32_t> tk_per_layer(n_off, std::max(1u, top_k));
-                for (uint32_t oi = 0u; oi < n_off; ++oi) {
-                    global_stride = std::max(global_stride, pending_offload_layers[oi].slot_stride);
-                    total_req_slots += pending_offload_layers[oi].req_slots;
-                }
-                const uint64_t tot_uma = be_platform_total_ram_bytes();
-                BeGlobalPoolPlan gplan = be_plan_global_expert_pool(
-                    tot_uma, tot_bytes, n_off, total_req_slots, global_stride, tk_per_layer.data(), 0ULL);
-                if (gplan.total_gpu_slots > 0u && gplan.gpu_arena_bytes > 0ULL) {
-                    b_global_exp_pool = [dev newBufferWithLength:(size_t)gplan.gpu_arena_bytes options:MTLResourceStorageModeShared];
-                }
-                if (b_global_exp_pool != nil &&
-                    global_exp_pool.init(n_off, num_experts, gplan.total_gpu_slots, global_stride,
-                                         tk_per_layer.data(), &exp_io_pool, &exp_fd_cache,
-                                         0ULL, 0ULL, 0ULL, BE_EXPERT_DEFAULT_COALESCE_B,
-                                         (uint8_t*)[b_global_exp_pool contents]) == 0 &&
-                    prefill_hist.init(n_off, num_experts) == 0 &&
-                    dual_lookahead.init(&global_exp_pool, &exp_io_pool, nullptr) == 0) {
-                    for (uint32_t oi = 0u; oi < n_off; ++oi) {
-                        auto& po = pending_offload_layers[oi];
-                        auto& ly = layers[po.li];
-                        po.edesc.layer_id = oi;
-                        (void)global_exp_pool.configure_layer_descriptor(oi, po.edesc);
-                        if (po.has_router) {
-                            po.rp.layer_id = oi;
-                            (void)dual_lookahead.register_router(oi, po.rp);
-                        }
-                        ly.moe_offload_idx    = oi;
-                        ly.moe_offload_pool   = b_global_exp_pool;
-                        ly.moe_offload_stride = global_stride;
-                        ly.moe_offload_slots  = std::max(top_k, std::min(po.req_slots, gplan.total_gpu_slots));
-                    }
-                    global_pool_ready = true;
-                    exp_offload_layers = n_off;
-                    exp_resident_slots_sum = global_exp_pool.total_gpu_slots();
-                    tot_bytes += gplan.gpu_arena_bytes;
-                } else {
-                    fprintf(stderr, "METAL_EXPERT_OFFLOAD ERROR: failed to initialize global expert pool (%llu B)\n",
-                            (unsigned long long)gplan.gpu_arena_bytes);
-                    return 1;
-                }
-            }
 
             /* Native MTP Head Loader (activated on --spec mtp, or --spec auto when no dflash2/ sidecar exists!) */
             bool has_df2_dir = !draft_dir.empty();
@@ -24160,6 +25023,54 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
         }
+        /* Universal Global Cross-Layer Hot Expert Pool Finalization (shared by BOTH pure GGUF AND HF/Safetensors!) */
+        if (!pending_offload_layers.empty()) {
+            const uint32_t n_off = (uint32_t)pending_offload_layers.size();
+            uint64_t global_stride = 0ULL;
+            uint32_t total_req_slots = 0u;
+            std::vector<uint32_t> tk_per_layer(n_off, std::max(1u, top_k));
+            for (uint32_t oi = 0u; oi < n_off; ++oi) {
+                global_stride = std::max(global_stride, pending_offload_layers[oi].slot_stride);
+                total_req_slots += pending_offload_layers[oi].req_slots;
+            }
+            const uint64_t tot_uma = be_platform_total_ram_bytes();
+            BeGlobalPoolPlan gplan = be_plan_global_expert_pool(
+                tot_uma, tot_bytes, n_off, total_req_slots, global_stride, tk_per_layer.data(), 0ULL);
+            if (gplan.total_gpu_slots > 0u && gplan.gpu_arena_bytes > 0ULL) {
+                b_global_exp_pool = [dev newBufferWithLength:(size_t)gplan.gpu_arena_bytes options:MTLResourceStorageModeShared];
+            }
+            if (b_global_exp_pool != nil &&
+                global_exp_pool.init(n_off, num_experts, gplan.total_gpu_slots, global_stride,
+                                     tk_per_layer.data(), &exp_io_pool, &exp_fd_cache,
+                                     0ULL, 0ULL, 0ULL, BE_EXPERT_DEFAULT_COALESCE_B,
+                                     (uint8_t*)[b_global_exp_pool contents]) == 0 &&
+                prefill_hist.init(n_off, num_experts) == 0 &&
+                dual_lookahead.init(&global_exp_pool, &exp_io_pool, nullptr) == 0) {
+                for (uint32_t oi = 0u; oi < n_off; ++oi) {
+                    auto& po = pending_offload_layers[oi];
+                    auto& ly = layers[po.li];
+                    po.edesc.layer_id = oi;
+                    (void)global_exp_pool.configure_layer_descriptor(oi, po.edesc);
+                    if (po.has_router) {
+                        po.rp.layer_id = oi;
+                        (void)dual_lookahead.register_router(oi, po.rp);
+                    }
+                    ly.moe_offload_idx    = oi;
+                    ly.moe_offload_pool   = b_global_exp_pool;
+                    ly.moe_offload_stride = global_stride;
+                    ly.moe_offload_slots  = std::max(top_k, std::min(po.req_slots, gplan.total_gpu_slots));
+                }
+                global_pool_ready = true;
+                exp_offload_layers = n_off;
+                exp_resident_slots_sum = global_exp_pool.total_gpu_slots();
+                tot_bytes += gplan.gpu_arena_bytes;
+                adaptive_la_gate.reset(std::clamp(1.0 - (double)expert_offload_pct / 100.0, 0.05, 0.90));
+            } else {
+                fprintf(stderr, "METAL_EXPERT_OFFLOAD ERROR: failed to initialize global expert pool (%llu B)\n",
+                        (unsigned long long)gplan.gpu_arena_bytes);
+                return 1;
+            }
+        }
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
         printf("METAL_LOADED device=%s arch=%s L=%u H=%u I=%u Q/KV=%u/%u HD=%u V=%u hc=%u ple_mode=%s ple_ssd=%.2fGB kv=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
                [[dev name] UTF8String], mt.c_str(), L, H, I, QH, KVH, HD, V, hc_count,
@@ -24174,6 +25085,8 @@ kernel void be_m5_nax_bf16_coop(
         id<MTLComputePipelineState> p_moe_off_gu_aff = mk("be_m_moe_offload_gu_affine"), p_moe_off_dn_aff = mk("be_m_moe_offload_dn_affine");
         id<MTLComputePipelineState> p_moe_off_gu_chunk_aff = mk("be_m_moe_offload_gu_chunk_affine"), p_moe_off_dn_chunk_aff = mk("be_m_moe_offload_dn_chunk_affine"), p_moe_off_comb = mk("be_m_moe_offload_combine_f32");
         id<MTLComputePipelineState> p_moe_off_gu_slot = mk("be_m_moe_offload_gu_slot"), p_moe_off_dn_slot = mk("be_m_moe_offload_dn_slot");
+        id<MTLComputePipelineState> p_moe_off_gu_fp4 = mk("be_m_moe_offload_gu_fp4"), p_moe_off_dn_fp4 = mk("be_m_moe_offload_dn_fp4");
+        id<MTLComputePipelineState> p_moe_off_gu_jt = mk("be_m_moe_offload_gu_jangt"), p_moe_off_dn_jt = mk("be_m_moe_offload_dn_jangt");
         id<MTLComputePipelineState> p_m2_split_in = mk("be_m_mamba2_split_inproj"), p_m2_split_xbc = mk("be_m_mamba2_split_xbc");
         id<MTLComputePipelineState> p_kv_tq4_write_contig = mk("be_m_kv_tq4_write_contig"), p_kv_tq4_hm_deq_q8 = mk("be_m_kv_tq4_hm_deq_q8");
         id<MTLComputePipelineState> p_exl3_moe_csr_plan = mk("be_m_exl3_moe_csr_plan"), p_exl3_moe_rot_f32_sorted = mk("be_m_exl3_moe_rot_f32_sorted");
@@ -25195,12 +26108,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     (void)gf_eng.get_m_moe_gguf_gu(ggt);
                     if (nax_eng.has_m5_nax) (void)gf_eng.get_m5_moe_gu_gguf(ggt);
                     else                    (void)gf_eng.get_m3_moe_gu_gguf(ggt);
+                    if (ly.moe_offloaded)   (void)gf_eng.get_m_moe_offload_gu_gguf(ggt);
                 }
                 if (dgt != 0u && dgt < 44u && !(warmed_dn & (1ULL << dgt))) {
                     warmed_dn |= (1ULL << dgt);
                     (void)gf_eng.get_m_moe_gguf_dn(dgt);
                     if (nax_eng.has_m5_nax) (void)gf_eng.get_m5_moe_dn_gguf(dgt);
                     else                    (void)gf_eng.get_m3_moe_dn_gguf(dgt);
+                    if (ly.moe_offloaded)   (void)gf_eng.get_m_moe_offload_dn_gguf(dgt);
                 }
             }
         }
@@ -25544,6 +26459,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         id<MTLBuffer> b_exl3_m_mid   = has_exl3_moe ? mtl_new_buffer_checked(dev, (size_t)max_moe_slots * max_exl3_moe_pad * 4u, MTLResourceStorageModePrivate, "exl3_mid") : nil;
         id<MTLBuffer> b_exl3_m_xi8   = (has_exl3_moe && nax_eng.has_m5_nax) ? mtl_new_buffer_checked(dev, (size_t)max_moe_slots * max_exl3_moe_pad, MTLResourceStorageModePrivate, "exl3_xi8") : nil;
         id<MTLBuffer> b_exl3_m_xsc   = (has_exl3_moe && nax_eng.has_m5_nax) ? mtl_new_buffer_checked(dev, (size_t)max_moe_slots * 4u, MTLResourceStorageModePrivate, "exl3_xsc") : nil;
+        id<MTLBuffer> b_exl3_wave_ids = (has_exl3_moe && global_pool_ready) ? mtl_new_buffer_checked(dev, (size_t)max_moe_slots * 4u, MTLResourceStorageModeShared, "exl3_wids") : nil;
+        id<MTLBuffer> b_exl3_wave_w   = (has_exl3_moe && global_pool_ready) ? mtl_new_buffer_checked(dev, (size_t)max_moe_slots * 4u, MTLResourceStorageModeShared, "exl3_ww") : nil;
 
         /* Pre-wire model/KV/scratch via MTLResidencySet ONLY within safe_wired_ceiling (16/24 GB wired-limit safety!). */
         const uint64_t host_ram_bytes = be_host_physical_ram_bytes();
@@ -25612,6 +26529,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     add_b(ly.moe_gq); add_b(ly.moe_gs_b); add_b(ly.moe_gb); add_b(ly.moe_gb_eff); add_b(ly.moe_g_su); add_b(ly.moe_g_ocol); add_b(ly.moe_g_gm);
                     add_b(ly.moe_uq); add_b(ly.moe_us_b); add_b(ly.moe_ub); add_b(ly.moe_ub_eff); add_b(ly.moe_u_su); add_b(ly.moe_u_ocol); add_b(ly.moe_u_gm);
                     add_b(ly.moe_dq); add_b(ly.moe_ds_b); add_b(ly.moe_db); add_b(ly.moe_db_eff); add_b(ly.moe_d_gm);
+                    add_b(ly.moe_d_su); add_b(ly.moe_d_cs); add_b(ly.moe_d_ocol); add_b(ly.moe_d_wout);
+                    add_b(ly.moe_exl3_gu_offs); add_b(ly.moe_exl3_u_offs); add_b(ly.moe_exl3_d_offs);
+                    add_b(ly.moe_exl3_gu_suoffs); add_b(ly.moe_exl3_u_suoffs); add_b(ly.moe_exl3_d_suoffs);
+                    add_b(ly.moe_exl3_gu_svoffs); add_b(ly.moe_exl3_d_svoffs);
+                    add_b(ly.moe_exl3_gu_cboffs); add_b(ly.moe_exl3_u_cboffs); add_b(ly.moe_exl3_d_cboffs);
                     add_m(ly.sc_in); add_m(ly.sc_out);
                     add_m(ly.gdn_qkv); add_m(ly.gdn_z); add_m(ly.gdn_a); add_m(ly.gdn_b); add_m(ly.gdn_out);
                     add_b(ly.sc_w); add_b(ly.sc_st);
@@ -25645,6 +26567,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     b_nax_x, b_nax_w, b_nax_xi8, b_nax_xsb, b_nax_act_i8, b_nax_act_sb, b_gdn_conv, b_gdn_qkn, b_gdn_yraw,
                     b_gdn_tinv, b_gdn_qkt, b_gdn_gam, b_gdn_beta, b_g4_pli, b_g4_pli_proj, b_g4_pli_tmp,
                     b_moe_ids_bat, b_moe_w_bat, b_moe_stoks, b_moe_inv, b_moe_tiles, b_moe_ntiles,
+                    b_moe_slots, b_global_exp_pool, b_exl3_wave_ids, b_exl3_wave_w, b_jt_dn_rot, b_iq_grids,
                     b_moe_act_i8, b_moe_act_sb, b_moe_act_f32, b_moe_sdn, b_moe_rot_gi8, b_moe_rot_gsb, b_moe_rot_ui8, b_moe_rot_usb,
                     b_ink_blocks, b_ink_stk, b_ink_pre_h, b_ink_pre_b, b_ink_prev_b, b_ink_qkv_in, b_ink_qkv_n,
                     b_ink_msgs, b_ink_res, b_ink_r, b_ink_sinks, b_ink_dyn
@@ -32348,7 +33271,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             conc_barrier(enc);
                         }
                         inv_i8(b_act); inv_i8(moe_y_out);
-                    } else if (ly.moe_kind == 23u && ly.moe_dn_kind == 23u && b_exl3_m_mid != nil &&
+                    } else if (!ly.moe_offloaded && ly.moe_kind == 23u && ly.moe_dn_kind == 23u && b_exl3_m_mid != nil &&
                                (moe_k & 127u) == 0u && ly.moe_exl3_h_pad == moe_k && (ly.moe_exl3_i_pad & 127u) == 0u) {
                         /* Wave 20A: Native EXL3 MoE (M=1 fused GEMV, M=2..8 verify GEMV, M>=9 35.5 TF NAX / M3 h8x8 sorted prefill!) */
                         used_grouped_moe = true;
@@ -32929,11 +33852,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             }
                                         }
                                         const BeLookaheadDecision la_dec = adaptive_la_gate.evaluate(top_k, num_experts, h_bits);
-                                        if (la_dec.enable_l1 && la_dec.k_l1 > 0u) {
+                                        uint32_t req_l1 = la_dec.enable_l1 ? la_dec.k_l1 : 0u;
+                                        uint32_t req_l2 = (expert_lookahead_depth >= 2u && la_dec.enable_l2) ? la_dec.k_l2 : 0u;
+                                        if (expert_lookahead_depth >= 2u && req_l1 > 0u && req_l2 == 0u && expert_offload_pct >= 50u && la_dec.regime != 0u) {
+                                            req_l2 = std::max<uint32_t>(1u, top_k / 2u);
+                                        }
+                                        if (req_l1 > 0u) {
                                             const float* h_last = x_host + (size_t)(M - 1u) * moe_k;
                                             dual_lookahead.trigger_dual_stage(
                                                 off_idx, h_last, prev_offload_experts.data(), prev_offload_experts.size(),
-                                                la_dec.k_l1, la_dec.enable_l2 ? la_dec.k_l2 : 0u, false, la_dec.enable_l2);
+                                                req_l1, req_l2, false, (req_l2 > 0u));
                                         }
                                     }
                                 }
@@ -32953,7 +33881,147 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     ? [wcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                                     : [wcb computeCommandEncoder];
                                 const uint32_t w_m = w_end - w_begin;
-                                if (ly.moe_kind == 17u && ly.moe_bits == 1u &&
+                                if (ly.moe_kind == 23u && ly.moe_dn_kind == 23u && b_exl3_m_mid != nil &&
+                                    ly.moe_exl3_gu_offs != nil && ly.moe_exl3_d_offs != nil) {
+                                    /* Universal Offloaded EXL3 MoE (Stacked 3D & Per-Expert Heterogeneous, 0-ULP via dynamic slot offset table!) */
+                                    uint64_t* gu_to = (uint64_t*)[ly.moe_exl3_gu_offs contents];
+                                    uint64_t* u_to  = ly.moe_exl3_u_offs ? (uint64_t*)[ly.moe_exl3_u_offs contents] : nullptr;
+                                    uint64_t* d_to  = (uint64_t*)[ly.moe_exl3_d_offs contents];
+                                    for (size_t wi = 0u; wi < wave_exps.size(); ++wi) {
+                                        uint32_t eid = wave_exps[wi];
+                                        uint64_t sb  = (uint64_t)wave_slots[wi] * ly.moe_offload_stride;
+                                        gu_to[eid]               = sb + ly.moe_off_g;
+                                        gu_to[num_experts + eid] = sb + ly.moe_off_u;
+                                        if (u_to) u_to[eid]      = sb + ly.moe_off_u;
+                                        d_to[eid]                = sb + ly.moe_off_d;
+                                    }
+                                    id<MTLBuffer> w_ids_buf = b_moe_ids_bat;
+                                    id<MTLBuffer> w_w_buf   = b_moe_w_bat;
+                                    if (w_begin > 0u && b_exl3_wave_ids != nil && b_exl3_wave_w != nil) {
+                                        memcpy([b_exl3_wave_ids contents], ids_ptr + (size_t)w_begin * top_k, (size_t)w_m * top_k * 4u);
+                                        memcpy([b_exl3_wave_w contents],   w_ptr   + (size_t)w_begin * top_k, (size_t)w_m * top_k * 4u);
+                                        w_ids_buf = b_exl3_wave_ids;
+                                        w_w_buf   = b_exl3_wave_w;
+                                    }
+                                    const BeExl3SideDtype ex_sdt = (BeExl3SideDtype)ly.moe_exl3_side_dt;
+                                    const uint32_t i_pad = ly.moe_exl3_i_pad, h_pad = ly.moe_exl3_h_pad;
+                                    const NSUInteger xw_off = (NSUInteger)w_begin * moe_k * 4u;
+                                    if (w_m == 1u) {
+                                        exl3_eng.encode_moe_fgu_gemv_m1(
+                                            wenc, ly.moe_offload_pool, ly.moe_offload_pool, moe_x_in, xw_off,
+                                            ly.moe_g_su, ly.moe_u_su, ly.moe_gs_b, ly.moe_us_b,
+                                            w_ids_buf, ly.moe_exl3_gu_offs, ly.moe_exl3_gu_suoffs, ly.moe_exl3_gu_svoffs, ly.moe_exl3_gu_cboffs,
+                                            b_exl3_m_mid, 0, 1u, h_pad, i_pad, i_pad, num_experts, top_k,
+                                            ly.moe_bits, ly.moe_exl3_gu_var, cur_act, 0.0f,
+                                            true, ly.moe_exl3_per_exp_cb, 0ULL, 0ULL, 0ULL,
+                                            false, ex_sdt, ex_sdt, ly.moe_exl3_k_major); cnt_disp();
+                                        conc_barrier(wenc);
+                                        exl3_eng.encode_moe_down_reduce_m1(
+                                            wenc, ly.moe_offload_pool, b_exl3_m_mid, 0, ly.moe_d_su, ly.moe_ds_b,
+                                            w_ids_buf, w_w_buf,
+                                            ly.moe_exl3_d_offs, ly.moe_exl3_d_suoffs, ly.moe_exl3_d_svoffs, ly.moe_exl3_d_cboffs,
+                                            moe_y_out, xw_off, 1u, i_pad, moe_k, h_pad, num_experts, top_k,
+                                            ly.moe_dn_bits, ly.moe_exl3_dn_var,
+                                            true, ly.moe_exl3_per_exp_cb, 0ULL, 0ULL, 0ULL,
+                                            false, false, routed_scaling_factor, ex_sdt, ex_sdt, ly.moe_exl3_k_major); cnt_disp();
+                                    } else {
+                                        exl3_eng.encode_moe_fgu_gemv_m8(
+                                            wenc, ly.moe_offload_pool, ly.moe_offload_pool, moe_x_in, xw_off,
+                                            ly.moe_g_su, ly.moe_u_su, ly.moe_gs_b, ly.moe_us_b,
+                                            w_ids_buf, nil, nil,
+                                            ly.moe_exl3_gu_offs, ly.moe_exl3_gu_suoffs, ly.moe_exl3_gu_svoffs, ly.moe_exl3_gu_cboffs,
+                                            b_exl3_m_mid, 0, w_m, h_pad, i_pad, i_pad, num_experts, top_k, w_m * top_k,
+                                            ly.moe_bits, ly.moe_exl3_gu_var, cur_act, 0.0f,
+                                            false, false, true, ly.moe_exl3_per_exp_cb, 0ULL, 0ULL, 0ULL,
+                                            false, ex_sdt, ex_sdt, ly.moe_exl3_k_major); cnt_disp();
+                                        conc_barrier(wenc);
+                                        exl3_eng.encode_moe_down_reduce_m8(
+                                            wenc, ly.moe_offload_pool, b_exl3_m_mid, 0, ly.moe_d_su, ly.moe_ds_b,
+                                            w_ids_buf, w_w_buf,
+                                            ly.moe_exl3_d_offs, ly.moe_exl3_d_suoffs, ly.moe_exl3_d_svoffs, ly.moe_exl3_d_cboffs,
+                                            moe_y_out, xw_off, w_m, i_pad, moe_k, h_pad, num_experts, top_k,
+                                            ly.moe_dn_bits, ly.moe_exl3_dn_var,
+                                            true, ly.moe_exl3_per_exp_cb, 0ULL, 0ULL, 0ULL,
+                                            false, false, routed_scaling_factor, ex_sdt, ex_sdt, ly.moe_exl3_k_major); cnt_disp();
+                                    }
+                                    conc_barrier(wenc);
+                                    if (hsh != 0u) {
+                                        if (hsg != 0u) {
+                                            struct { uint32_t M, H; } sgp = { w_m, H };
+                                            [wenc setComputePipelineState:p_sg_add];
+                                            [wenc setBuffer:moe_y_out offset:xw_off atIndex:0];
+                                            [wenc setBuffer:b_o offset:(NSUInteger)w_begin * H * 4u atIndex:1];
+                                            [wenc setBuffer:b_sg offset:(NSUInteger)w_begin * 4u atIndex:2];
+                                            [wenc setBytes:&sgp length:sizeof(sgp) atIndex:3];
+                                            [wenc dispatchThreads:MTLSizeMake(w_m * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                                        } else {
+                                            struct { uint32_t n, kind; } adp = { w_m * H, 0u };
+                                            [wenc setComputePipelineState:p_add_f];
+                                            [wenc setBuffer:moe_y_out offset:xw_off atIndex:0];
+                                            [wenc setBuffer:b_o offset:(NSUInteger)w_begin * H * 4u atIndex:1];
+                                            [wenc setBytes:&adp length:sizeof(adp) atIndex:2];
+                                            [wenc dispatchThreads:MTLSizeMake(w_m * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                                        }
+                                        conc_barrier(wenc);
+                                    }
+                                } else if (moe_gu_gt != 0u && moe_dn_gt != 0u && b_moe_act_f32 != nil &&
+                                           gf_eng.get_m_moe_offload_gu_gguf(moe_gu_gt) != nil &&
+                                           gf_eng.get_m_moe_offload_dn_gguf(moe_dn_gt) != nil) {
+                                    /* Universal Offloaded GGUF MoE (ALL 24 GGUF codecs incl. Q4_K/Q6_K/Q8_0/IQ/TQ/MXFP4 + gpt-oss interleaved + biases!) */
+                                    const NSUInteger xw_off = (NSUInteger)w_begin * moe_k * 4u;
+                                    const NSUInteger iw_off = (NSUInteger)w_begin * top_k * 4u;
+                                    struct {
+                                        uint64_t slot_stride, off_w0, off_w1;
+                                        uint32_t top_k, N, K, bsz_row, ak;
+                                        uint32_t interleaved, has_gb, has_ub, has_db;
+                                        float rsc; uint32_t has_sh, has_sg, pad;
+                                    } ggp = {
+                                        ly.moe_offload_stride, ly.moe_off_g, ly.moe_off_u,
+                                        top_k, ly.moe_inter, moe_k, ly.moe_gu_bsz_row, cur_act,
+                                        ly.moe_off_gu_interleaved ? 1u : 0u,
+                                        ly.moe_g_bias ? 1u : 0u, ly.moe_u_bias ? 1u : 0u, 0u,
+                                        routed_scaling_factor, 0u, 0u, 0u
+                                    };
+                                    [wenc setComputePipelineState:gf_eng.get_m_moe_offload_gu_gguf(moe_gu_gt)];
+                                    [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                    [wenc setBuffer:b_moe_slots offset:0 atIndex:1];
+                                    [wenc setBuffer:b_moe_ids_bat offset:iw_off atIndex:2];
+                                    [wenc setBuffer:moe_x_in offset:xw_off atIndex:3];
+                                    [wenc setBuffer:(ly.moe_g_bias ? ly.moe_g_bias : b_dummy) offset:0 atIndex:4];
+                                    [wenc setBuffer:(ly.moe_u_bias ? ly.moe_u_bias : b_dummy) offset:0 atIndex:5];
+                                    [wenc setBuffer:b_moe_act_f32 offset:0 atIndex:6];
+                                    [wenc setBytes:&ggp length:sizeof(ggp) atIndex:7];
+                                    [wenc setBuffer:b_iq_grids offset:0 atIndex:8];
+                                    [wenc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, w_m * top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                    conc_barrier(wenc);
+
+                                    struct {
+                                        uint64_t slot_stride, off_w0, off_w1;
+                                        uint32_t top_k, N, K, bsz_row, ak;
+                                        uint32_t interleaved, has_gb, has_ub, has_db;
+                                        float rsc; uint32_t has_sh, has_sg, pad;
+                                    } gdp = {
+                                        ly.moe_offload_stride, ly.moe_off_d, 0ULL,
+                                        top_k, moe_k, ly.moe_inter, ly.moe_dn_bsz_row, 0u,
+                                        0u, 0u, 0u, ly.moe_d_bias ? 1u : 0u,
+                                        routed_scaling_factor, hsh, hsg, 0u
+                                    };
+                                    [wenc setComputePipelineState:gf_eng.get_m_moe_offload_dn_gguf(moe_dn_gt)];
+                                    [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                    [wenc setBuffer:b_moe_slots offset:0 atIndex:1];
+                                    [wenc setBuffer:b_moe_ids_bat offset:iw_off atIndex:2];
+                                    [wenc setBuffer:b_moe_w_bat offset:iw_off atIndex:3];
+                                    [wenc setBuffer:b_moe_act_f32 offset:0 atIndex:4];
+                                    [wenc setBuffer:(ly.moe_d_bias ? ly.moe_d_bias : b_dummy) offset:0 atIndex:5];
+                                    [wenc setBuffer:moe_y_out offset:xw_off atIndex:6];
+                                    [wenc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)w_begin * H * 4u : 0u) atIndex:7];
+                                    [wenc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)w_begin * 4u : 0u) atIndex:8];
+                                    [wenc setBytes:&gdp length:sizeof(gdp) atIndex:9];
+                                    [wenc setBuffer:b_iq_grids offset:0 atIndex:10];
+                                    [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 3u) / 4u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                    conc_barrier(wenc);
+                                } else if (ly.moe_kind == 17u && ly.moe_bits == 1u &&
+                                    !ly.moe_off_gu_interleaved && !ly.moe_g_bias && !ly.moe_u_bias && !ly.moe_d_bias &&
                                     ly.moe_g_gm != nil && ly.moe_u_gm != nil && ly.moe_d_gm != nil &&
                                     fr_eng.p_hy41_moe_nvfp4_off_gu_v != nil && fr_eng.p_hy41_moe_nvfp4_off_dn_v != nil &&
                                     b_moe_act_f32 != nil) {
@@ -32999,11 +34067,209 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     [wenc setBytes:&ndp length:sizeof(ndp) atIndex:9];
                                     [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 3u) / 4u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
                                     conc_barrier(wenc);
+                                } else if (ly.moe_kind == 17u && ly.moe_dn_kind == 17u &&
+                                           p_moe_off_gu_fp4 != nil && p_moe_off_dn_fp4 != nil && b_moe_act_f32 != nil) {
+                                    /* Universal Offloaded MXFP4 / NVFP4 (incl. gpt-oss-20b interleaved + per-expert biases, Gemma-4, LFM2.5!) */
+                                    const NSUInteger xw_off = (NSUInteger)w_begin * moe_k * 4u;
+                                    const NSUInteger iw_off = (NSUInteger)w_begin * top_k * 4u;
+                                    struct {
+                                        uint64_t slot_stride, off_w0, off_s0, off_w1, off_s1;
+                                        uint32_t tk, N, K, is_nv, ak;
+                                        uint32_t interleaved, has_gb, has_ub, has_db;
+                                        float rsc; uint32_t has_sh, has_sg, pad;
+                                    } fgp = {
+                                        ly.moe_offload_stride, ly.moe_off_g, ly.moe_off_gs, ly.moe_off_u, ly.moe_off_us,
+                                        top_k, ly.moe_inter, moe_k, ly.moe_bits ? 1u : 0u, cur_act,
+                                        ly.moe_off_gu_interleaved ? 1u : 0u,
+                                        ly.moe_g_bias ? 1u : 0u, ly.moe_u_bias ? 1u : 0u, 0u,
+                                        routed_scaling_factor, 0u, 0u, 0u
+                                    };
+                                    [wenc setComputePipelineState:p_moe_off_gu_fp4];
+                                    [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                    [wenc setBuffer:(ly.moe_g_gm ? ly.moe_g_gm : b_dummy) offset:0 atIndex:1];
+                                    [wenc setBuffer:(ly.moe_u_gm ? ly.moe_u_gm : b_dummy) offset:0 atIndex:2];
+                                    [wenc setBuffer:(ly.moe_g_bias ? ly.moe_g_bias : b_dummy) offset:0 atIndex:3];
+                                    [wenc setBuffer:(ly.moe_u_bias ? ly.moe_u_bias : b_dummy) offset:0 atIndex:4];
+                                    [wenc setBuffer:b_moe_slots offset:0 atIndex:5];
+                                    [wenc setBuffer:b_moe_ids_bat offset:iw_off atIndex:6];
+                                    [wenc setBuffer:moe_x_in offset:xw_off atIndex:7];
+                                    [wenc setBuffer:b_moe_act_f32 offset:0 atIndex:8];
+                                    [wenc setBytes:&fgp length:sizeof(fgp) atIndex:9];
+                                    [wenc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 7u) / 8u, w_m * top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                    conc_barrier(wenc);
+
+                                    struct {
+                                        uint64_t slot_stride, off_w0, off_s0, off_w1, off_s1;
+                                        uint32_t tk, N, K, is_nv, ak;
+                                        uint32_t interleaved, has_gb, has_ub, has_db;
+                                        float rsc; uint32_t has_sh, has_sg, pad;
+                                    } fdp = {
+                                        ly.moe_offload_stride, ly.moe_off_d, ly.moe_off_ds, 0ULL, 0ULL,
+                                        top_k, moe_k, ly.moe_inter, ly.moe_dn_bits ? 1u : 0u, 0u,
+                                        0u, 0u, 0u, ly.moe_d_bias ? 1u : 0u,
+                                        routed_scaling_factor, hsh, hsg, 0u
+                                    };
+                                    [wenc setComputePipelineState:p_moe_off_dn_fp4];
+                                    [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                    [wenc setBuffer:(ly.moe_d_gm ? ly.moe_d_gm : b_dummy) offset:0 atIndex:1];
+                                    [wenc setBuffer:(ly.moe_d_bias ? ly.moe_d_bias : b_dummy) offset:0 atIndex:2];
+                                    [wenc setBuffer:b_moe_slots offset:0 atIndex:3];
+                                    [wenc setBuffer:b_moe_ids_bat offset:iw_off atIndex:4];
+                                    [wenc setBuffer:b_moe_w_bat offset:iw_off atIndex:5];
+                                    [wenc setBuffer:b_moe_act_f32 offset:0 atIndex:6];
+                                    [wenc setBuffer:moe_y_out offset:xw_off atIndex:7];
+                                    [wenc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)w_begin * H * 4u : 0u) atIndex:8];
+                                    [wenc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)w_begin * 4u : 0u) atIndex:9];
+                                    [wenc setBytes:&fdp length:sizeof(fdp) atIndex:10];
+                                    [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 7u) / 8u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                    conc_barrier(wenc);
                                 } else for (uint32_t m_i = w_begin; m_i < w_end; ++m_i) {
                                     NSUInteger xm_off = (NSUInteger)m_i * moe_k * 4u;
                                     NSUInteger id_off = (NSUInteger)m_i * top_k * 4u;
                                     NSUInteger sl_off = (NSUInteger)(m_i - w_begin) * top_k * 4u;
-                                    if (ly.moe_kind == 4u) {
+                                    if (ly.moe_kind == 21u && p_moe_off_gu_jt != nil) {
+                                        /* Universal Offloaded JANGHT / JANGT MoE (exact 0-ULP parity!) */
+                                        struct { uint32_t tk, K, O, ho; } rtp = { top_k, moe_k, ly.moe_jt_ocol_n, (ly.moe_g_ocol != nil) ? 1u : 0u };
+                                        [wenc setComputePipelineState:p_moe_jt_rot2];
+                                        [wenc setBuffer:moe_x_in offset:xm_off atIndex:0];
+                                        [wenc setBuffer:ly.moe_g_su offset:0 atIndex:1];
+                                        [wenc setBuffer:(ly.moe_g_ocol ? ly.moe_g_ocol : b_dummy) offset:0 atIndex:2];
+                                        [wenc setBuffer:ly.moe_u_su offset:0 atIndex:3];
+                                        [wenc setBuffer:(ly.moe_u_ocol ? ly.moe_u_ocol : b_dummy) offset:0 atIndex:4];
+                                        [wenc setBuffer:b_moe_ids_bat offset:id_off atIndex:5];
+                                        [wenc setBuffer:b_jt_rg offset:0 atIndex:6];
+                                        [wenc setBuffer:b_jt_ru offset:0 atIndex:7];
+                                        [wenc setBytes:&rtp length:sizeof(rtp) atIndex:8];
+                                        [wenc dispatchThreadgroups:MTLSizeMake(moe_k >> 7u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
+                                        conc_barrier(wenc);
+
+                                        struct {
+                                            uint64_t slot_stride, off_g, off_u;
+                                            uint32_t tk, N, K, W, O, b2, mul, ho, ak;
+                                            float mu0, mu1, isd0, isd1;
+                                        } jgp = {
+                                            ly.moe_offload_stride, ly.moe_off_g, ly.moe_off_u,
+                                            top_k, ly.moe_inter, moe_k, ly.moe_gu_wpr, ly.moe_jt_ocol_n,
+                                            ly.moe_jt_p.b2, ly.moe_jt_p.mul, (ly.moe_g_ocol && ly.moe_gb) ? 1u : 0u, cur_act,
+                                            ly.moe_jt_p.mu0, ly.moe_jt_p.mu1, ly.moe_jt_p.inv_sd0, ly.moe_jt_p.inv_sd1
+                                        };
+                                        [wenc setComputePipelineState:p_moe_off_gu_jt];
+                                        [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                        [wenc setBuffer:ly.moe_gs_b offset:0 atIndex:1];
+                                        [wenc setBuffer:(ly.moe_g_ocol ? ly.moe_g_ocol : b_dummy) offset:0 atIndex:2];
+                                        [wenc setBuffer:(ly.moe_gb ? ly.moe_gb : b_dummy) offset:0 atIndex:3];
+                                        [wenc setBuffer:ly.moe_us_b offset:0 atIndex:4];
+                                        [wenc setBuffer:(ly.moe_u_ocol ? ly.moe_u_ocol : b_dummy) offset:0 atIndex:5];
+                                        [wenc setBuffer:(ly.moe_ub ? ly.moe_ub : b_dummy) offset:0 atIndex:6];
+                                        [wenc setBuffer:b_moe_slots offset:sl_off atIndex:7];
+                                        [wenc setBuffer:b_moe_ids_bat offset:id_off atIndex:8];
+                                        [wenc setBuffer:moe_x_in offset:xm_off atIndex:9];
+                                        [wenc setBuffer:b_jt_rg offset:0 atIndex:10];
+                                        [wenc setBuffer:b_jt_ru offset:0 atIndex:11];
+                                        [wenc setBuffer:b_act offset:0 atIndex:12];
+                                        [wenc setBytes:&jgp length:sizeof(jgp) atIndex:13];
+                                        [wenc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; cnt_disp();
+                                        conc_barrier(wenc);
+
+                                        if (ly.moe_dn_kind == 21u && fr_eng.p_moe_dn_jt_rot && p_moe_off_dn_jt) {
+                                            struct {
+                                                uint32_t M, tk, N, K, W, O, b2, mul, ho, hcs;
+                                                float mu0, mu1, isd0, isd1, rsc; uint32_t hsh, hsg;
+                                            } jdr = {
+                                                1u, top_k, moe_k, ly.moe_inter, ly.moe_dn_wpr, ly.moe_dn_jt_ocol_n,
+                                                ly.moe_dn_jt_p.b2, ly.moe_dn_jt_p.mul, (ly.moe_d_ocol && ly.moe_d_wout) ? 1u : 0u,
+                                                (ly.moe_d_cs != nil) ? 1u : 0u,
+                                                ly.moe_dn_jt_p.mu0, ly.moe_dn_jt_p.mu1, ly.moe_dn_jt_p.inv_sd0, ly.moe_dn_jt_p.inv_sd1,
+                                                routed_scaling_factor, hsh, hsg
+                                            };
+                                            [wenc setComputePipelineState:fr_eng.p_moe_dn_jt_rot];
+                                            [wenc setBuffer:b_act offset:0 atIndex:0];
+                                            [wenc setBuffer:ly.moe_d_su offset:0 atIndex:1];
+                                            [wenc setBuffer:(ly.moe_d_cs ? ly.moe_d_cs : b_dummy) offset:0 atIndex:2];
+                                            [wenc setBuffer:(ly.moe_d_ocol ? ly.moe_d_ocol : b_dummy) offset:0 atIndex:3];
+                                            [wenc setBuffer:b_moe_ids_bat offset:id_off atIndex:4];
+                                            [wenc setBuffer:b_jt_dn_rot offset:0 atIndex:5];
+                                            [wenc setBytes:&jdr length:sizeof(jdr) atIndex:6];
+                                            [wenc dispatchThreadgroups:MTLSizeMake(ly.moe_inter >> 7u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
+                                            conc_barrier(wenc);
+
+                                            struct {
+                                                uint64_t slot_stride, off_d;
+                                                uint32_t M, tk, N, K, W, O, b2, mul, ho;
+                                                float mu0, mu1, isd0, isd1, rsc; uint32_t hsh, hsg;
+                                            } jdp = {
+                                                ly.moe_offload_stride, ly.moe_off_d,
+                                                1u, top_k, moe_k, ly.moe_inter, ly.moe_dn_wpr, ly.moe_dn_jt_ocol_n,
+                                                ly.moe_dn_jt_p.b2, ly.moe_dn_jt_p.mul, (ly.moe_d_ocol && ly.moe_d_wout) ? 1u : 0u,
+                                                ly.moe_dn_jt_p.mu0, ly.moe_dn_jt_p.mu1, ly.moe_dn_jt_p.inv_sd0, ly.moe_dn_jt_p.inv_sd1,
+                                                routed_scaling_factor, hsh, hsg
+                                            };
+                                            [wenc setComputePipelineState:p_moe_off_dn_jt];
+                                            [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                            [wenc setBuffer:ly.moe_ds_b offset:0 atIndex:1];
+                                            [wenc setBuffer:(ly.moe_d_ocol ? ly.moe_d_ocol : b_dummy) offset:0 atIndex:2];
+                                            [wenc setBuffer:(ly.moe_d_wout ? ly.moe_d_wout : b_dummy) offset:0 atIndex:3];
+                                            [wenc setBuffer:b_moe_slots offset:sl_off atIndex:4];
+                                            [wenc setBuffer:b_moe_ids_bat offset:id_off atIndex:5];
+                                            [wenc setBuffer:b_moe_w_bat offset:id_off atIndex:6];
+                                            [wenc setBuffer:b_act offset:0 atIndex:7];
+                                            [wenc setBuffer:b_jt_dn_rot offset:0 atIndex:8];
+                                            [wenc setBuffer:moe_y_out offset:xm_off atIndex:9];
+                                            [wenc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)m_i * H * 4u : 0u) atIndex:10];
+                                            [wenc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)m_i * 4u : 0u) atIndex:11];
+                                            [wenc setBytes:&jdp length:sizeof(jdp) atIndex:12];
+                                            [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                        } else if (ly.moe_dn_kind == 20u) {
+                                            struct { uint32_t n, kind; } fp = { ly.moe_inter, 0u };
+                                            [wenc setComputePipelineState:p_fwht32];
+                                            [wenc setBuffer:b_act offset:0 atIndex:0]; [wenc setBuffer:b_xhad offset:0 atIndex:1];
+                                            [wenc setBytes:&fp length:sizeof(fp) atIndex:2];
+                                            [wenc dispatchThreadgroups:MTLSizeMake(ly.moe_inter >> 5u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
+                                            conc_barrier(wenc);
+                                            struct {
+                                                uint64_t slot_stride, off_w0, off_s0, off_w1, off_s1;
+                                                uint32_t M, N, K, codec, bits, wpr, ak;
+                                                float rsc; uint32_t hsh, hsg, pad;
+                                            } sdp = {
+                                                ly.moe_offload_stride, ly.moe_off_d, ly.moe_off_ds, 0ULL, 0ULL,
+                                                top_k, moe_k, ly.moe_inter, 20u, d_bits, ly.moe_dn_wpr, 0u,
+                                                routed_scaling_factor, hsh, hsg, 0u
+                                            };
+                                            [wenc setComputePipelineState:p_moe_off_dn_slot];
+                                            [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                            [wenc setBuffer:b_moe_slots offset:sl_off atIndex:1];
+                                            [wenc setBuffer:b_moe_w_bat offset:id_off atIndex:2];
+                                            [wenc setBuffer:b_xhad offset:0 atIndex:3];
+                                            [wenc setBuffer:moe_y_out offset:xm_off atIndex:4];
+                                            [wenc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)m_i * H * 4u : 0u) atIndex:5];
+                                            [wenc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)m_i * 4u : 0u) atIndex:6];
+                                            [wenc setBytes:&sdp length:sizeof(sdp) atIndex:7];
+                                            [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                        } else {
+                                            struct {
+                                                uint64_t slot_stride, off_d;
+                                                uint32_t M, N, K, bits, gs, wpr, ak, gsh;
+                                                float rsc; uint32_t hsh, hsg, pad;
+                                            } odp = {
+                                                ly.moe_offload_stride, ly.moe_off_d,
+                                                top_k, moe_k, ly.moe_inter, d_bits, d_gs, ly.moe_dn_wpr, 0u, dsh,
+                                                routed_scaling_factor, hsh, hsg, 0u
+                                            };
+                                            [wenc setComputePipelineState:p_moe_off_dn_aff];
+                                            [wenc setBuffer:ly.moe_offload_pool offset:0 atIndex:0];
+                                            [wenc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [wenc setBuffer:ly.moe_db offset:0 atIndex:2];
+                                            [wenc setBuffer:b_moe_slots offset:sl_off atIndex:3];
+                                            [wenc setBuffer:b_moe_ids_bat offset:id_off atIndex:4];
+                                            [wenc setBuffer:b_moe_w_bat offset:id_off atIndex:5];
+                                            [wenc setBuffer:b_act offset:0 atIndex:6];
+                                            [wenc setBuffer:moe_y_out offset:xm_off atIndex:7];
+                                            [wenc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)m_i * H * 4u : 0u) atIndex:8];
+                                            [wenc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)m_i * 4u : 0u) atIndex:9];
+                                            [wenc setBytes:&odp length:sizeof(odp) atIndex:10];
+                                            [wenc dispatchThreadgroups:MTLSizeMake((moe_k + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; cnt_disp();
+                                        }
+                                        conc_barrier(wenc);
+                                    } else if (ly.moe_kind == 4u) {
                                         struct {
                                             uint64_t slot_stride, off_g, off_u;
                                             uint32_t M, N, K, bits, gs, wpr, ak, gsh;
@@ -42034,7 +43300,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             b_tq4_parts = nil; b_tq4_sums = nil; b_tq4_maxs = nil; b_q_half = nil;
                             b_kv_tmp_k = nil; b_kv_tmp_v = nil; b_kv_tmp_ks = nil; b_kv_tmp_vs = nil;
                             b_hc_post = nil; b_hc_comb = nil; b_msa_iq = nil; b_msa_sel = nil;
-                            b_exl3_m_mid = nil; b_spec_draft_ids = nil;
+                            b_exl3_m_mid = nil; b_exl3_wave_ids = nil; b_exl3_wave_w = nil; b_spec_draft_ids = nil;
                             b_nax_x = nil; b_nax_w = nil; b_nax_xi8 = nil; b_nax_xsb = nil;
                             b_nax_act_i8 = nil; b_nax_act_sb = nil;
                             b_gdn_conv = nil; b_gdn_qkn = nil; b_gdn_yraw = nil; b_gdn_tinv = nil;

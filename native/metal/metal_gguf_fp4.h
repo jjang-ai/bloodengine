@@ -5940,6 +5940,123 @@ kernel void be_m_moe_gguf_dn(
     }
 }
 
+/* 3d2. Strided-Slot Universal SSD-Offloaded GGUF MoE Gate+Up+Act & Down+Combine
+ *      (exact 0-ULP parity across ALL 24 GGUF codecs via FC_DEQ_KIND, supports interleaved gpt-oss & per-expert biases!) */
+inline float gf_off_act_mul(float g, float u, uint ak) {
+    if (ak == 1u) {
+        float gc = clamp(g, -15.0f, 15.0f);
+        float inner = clamp(0.7978845608028654f * (gc + 0.044715f * gc * gc * gc), -15.0f, 15.0f);
+        return 0.5f * g * (1.0f + metal::precise::tanh(inner)) * u;
+    }
+    if (ak == 2u) {
+        float gc = min(g, 10.0f);
+        return (gc * gf_sigmoid(gc)) * clamp(u, -10.0f, 10.0f);
+    }
+    if (ak == 3u) return min(g * gf_sigmoid(g), 10.0f) * clamp(u, -10.0f, 10.0f);
+    if (ak == 4u) {
+        float gc = min(g, 20.0f);
+        return (gc * gf_sigmoid(gc)) * clamp(u, -20.0f, 20.0f);
+    }
+    if (ak == 5u) { /* GPT-OSS clamp-7 QuickGELU/SwiGLU */
+        float cg = min(g, 7.0f);
+        float cu = clamp(u, -7.0f, 7.0f);
+        return cg * gf_sigmoid(1.702f * cg) * (cu + 1.0f);
+    }
+    if (ak == 6u) {
+        float r = max(g, 0.0f);
+        return (r * r) * u;
+    }
+    if (ak == 7u) return min(g * gf_sigmoid(g), 4.0f) * clamp(u, -4.0f, 4.0f);
+    return (g * gf_sigmoid(g)) * u;
+}
+
+struct GfMoeOffP {
+    ulong slot_stride; ulong off_w0; ulong off_w1;
+    uint top_k; uint N; uint K; uint bsz_row; uint ak;
+    uint interleaved; uint has_gb; uint has_ub; uint has_db;
+    float rsc; uint has_sh; uint has_sg; uint pad;
+};
+
+kernel void be_m_moe_offload_gu_gguf(
+    device const uint8_t *pool [[buffer(0)]],
+    device const int *moe_slots [[buffer(1)]],
+    device const int *top_ids [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const float *gbias [[buffer(4)]],
+    device const float *ubias [[buffer(5)]],
+    device float *act [[buffer(6)]],
+    constant GfMoeOffP &p [[buffer(7)]],
+    device const GfIqGrids *iq_gr [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, gslot = tgid.y;
+    if (row >= p.N) return;
+    uint m_tok = gslot / p.top_k;
+    uint sid = uint(max(moe_slots[gslot], 0));
+    uint ex  = uint(max(top_ids[gslot], 0));
+    ulong sb = ulong(sid) * p.slot_stride;
+    device const uint8_t *gb = (p.interleaved != 0u)
+        ? (pool + sb + p.off_w0 + ulong(2u * row) * p.bsz_row)
+        : (pool + sb + p.off_w0 + ulong(row) * p.bsz_row);
+    device const uint8_t *ub = (p.interleaved != 0u)
+        ? (pool + sb + p.off_w0 + ulong(2u * row + 1u) * p.bsz_row)
+        : (pool + sb + p.off_w1 + ulong(row) * p.bsz_row);
+    device const float *xr = x + ulong(m_tok) * p.K;
+    float ag = 0.0f, au = 0.0f;
+    gf_moe_gguf_dot_fc(FC_DEQ_KIND, gb, ub, true, iq_gr, xr, p.K, lane, ag, au);
+    ag = simd_sum(ag);
+    au = simd_sum(au);
+    if (lane == 0u) {
+        if (p.has_gb != 0u) ag += gbias[ulong(ex) * p.N + row];
+        if (p.has_ub != 0u) au += ubias[ulong(ex) * p.N + row];
+        act[ulong(gslot) * p.N + row] = gf_off_act_mul(ag, au, p.ak);
+    }
+}
+
+kernel void be_m_moe_offload_dn_gguf(
+    device const uint8_t *pool [[buffer(0)]],
+    device const int *moe_slots [[buffer(1)]],
+    device const int *top_ids [[buffer(2)]],
+    device const float *top_w [[buffer(3)]],
+    device const float *act [[buffer(4)]],
+    device const float *dbias [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    device const float *sh_out [[buffer(7)]],
+    device const float *sh_gate [[buffer(8)]],
+    constant GfMoeOffP &p [[buffer(9)]],
+    device const GfIqGrids *iq_gr [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m_tok = tgid.y;
+    if (row >= p.N) return;
+    float tot = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+        uint gslot = m_tok * p.top_k + s;
+        uint sid = uint(max(moe_slots[gslot], 0));
+        uint ex  = uint(max(top_ids[gslot], 0));
+        float ew = top_w[gslot];
+        device const uint8_t *db = pool + ulong(sid) * p.slot_stride + p.off_w0 + ulong(row) * p.bsz_row;
+        device const float *xr = act + ulong(gslot) * p.K;
+        float acc = 0.0f, dummy = 0.0f;
+        gf_moe_gguf_dot_fc(FC_DEQ_KIND, db, db, false, iq_gr, xr, p.K, lane, acc, dummy);
+        float dv = simd_sum(acc);
+        if (p.has_db != 0u) dv += dbias[ulong(ex) * p.N + row];
+        tot = fma(dv, ew, tot);
+    }
+    if (lane == 0u) {
+        float val = tot * p.rsc;
+        if (p.has_sh != 0u) {
+            float sh = sh_out[ulong(m_tok) * p.N + row];
+            val += (p.has_sg != 0u) ? (gf_sigmoid(sh_gate[m_tok]) * sh) : sh;
+        }
+        out[ulong(m_tok) * p.N + row] = val;
+    }
+}
+
 /* 3e. Parallel-Over-M ShortConv Prefill Kernel (replaces serial M-loop in be_m_shortconv_rows -> 10-30x faster LFM2.5!) */
 struct GfScParP { uint M; uint H; uint ck; };
 kernel void be_m_shortconv_prefill_par(
@@ -13002,6 +13119,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_m3_moe_dn_gguf[44] = {nil};
     id<MTLComputePipelineState> p_m5_moe_gu_gguf[44] = {nil};
     id<MTLComputePipelineState> p_m5_moe_dn_gguf[44] = {nil};
+    id<MTLComputePipelineState> p_moe_off_gu_gguf_fc[44] = {nil};
+    id<MTLComputePipelineState> p_moe_off_dn_gguf_fc[44] = {nil};
     id<MTLComputePipelineState> p_moe_gguf_unsort_comb = nil;
 
     /* Wave 29E: Universal M3.2 h8x8 (32x64 & 64x64), Universal 0-ULP Verify16,
@@ -13134,6 +13253,18 @@ struct MetalGgufFp4Engine {
         if (idx == 0u) return p_moe_gguf_dn;
         if (!p_moe_gguf_dn_fc[idx]) p_moe_gguf_dn_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_dn", idx);
         return p_moe_gguf_dn_fc[idx] ? p_moe_gguf_dn_fc[idx] : p_moe_gguf_dn;
+    }
+    id<MTLComputePipelineState> get_m_moe_offload_gu_gguf(uint32_t gt) {
+        uint32_t idx = (gt > 0u && gt < 44u) ? gt : 0u;
+        if (idx == 0u) return nil;
+        if (!p_moe_off_gu_gguf_fc[idx]) p_moe_off_gu_gguf_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_offload_gu_gguf", idx);
+        return p_moe_off_gu_gguf_fc[idx];
+    }
+    id<MTLComputePipelineState> get_m_moe_offload_dn_gguf(uint32_t gt) {
+        uint32_t idx = (gt > 0u && gt < 44u) ? gt : 0u;
+        if (idx == 0u) return nil;
+        if (!p_moe_off_dn_gguf_fc[idx]) p_moe_off_dn_gguf_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_offload_dn_gguf", idx);
+        return p_moe_off_dn_gguf_fc[idx];
     }
     id<MTLComputePipelineState> get_m3_moe_gu_gguf(uint32_t gt) {
         uint32_t idx = (gt < 44u) ? gt : 0u;
