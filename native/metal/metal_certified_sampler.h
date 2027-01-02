@@ -2830,12 +2830,16 @@ public:
 private:
     static id<MTLLibrary> compile_library_safe(id<MTLDevice> dev) {
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.languageVersion = MTLLanguageVersion3_2;
-#if defined(__MAC_15_0) || defined(MTL_MATH_MODE_SAFE)
-        if (@available(macOS 15.0, *)) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
             opts.mathMode = MTLMathModeSafe;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_1;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
         }
-#endif
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:kMetalCertifiedSamplerMSL];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];

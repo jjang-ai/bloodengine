@@ -811,7 +811,7 @@ static inline bool be_metal_wait_background_aot(uint32_t timeout_ms = 30000u) {
 
 static inline bool be_metal_device_supports_nax(id<MTLDevice> dev) {
     if (!dev || be_metal_emulate_no_nax()) return false;
-    if (@available(macOS 26.2, *)) {
+    if (@available(macOS 26.2, iOS 26.2, *)) {
         NSString *arch_name = nil;
         if ([dev respondsToSelector:@selector(architecture)]) {
             id aobj = [dev performSelector:@selector(architecture)];
@@ -908,7 +908,7 @@ static inline MTLCompileOptions *be_metal_make_compile_options(
     if (lang_version >= BE_METAL_LANG_4_0) {
         opts.languageVersion = static_cast<MTLLanguageVersion>(lang_version);
     } else if (lang_version >= BE_METAL_LANG_3_2) {
-        if (@available(macOS 15.0, *)) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
             opts.languageVersion = MTLLanguageVersion3_2;
         } else {
             opts.languageVersion = MTLLanguageVersion3_1;
@@ -917,7 +917,7 @@ static inline MTLCompileOptions *be_metal_make_compile_options(
         opts.languageVersion = static_cast<MTLLanguageVersion>(lang_version);
     }
 
-    if (@available(macOS 15.0, *)) {
+    if (@available(macOS 15.0, iOS 18.0, *)) {
         opts.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
     } else {
 #pragma clang diagnostic push

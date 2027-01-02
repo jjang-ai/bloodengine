@@ -27736,7 +27736,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 (getenv("BE_FORCE_NO_RSET") == nullptr || atoi(getenv("BE_FORCE_NO_RSET")) == 0);
         bool rset_active = false;
         id<MTLResidencySet> model_rset = nil;
-        if (allow_rset) if (@available(macOS 15.0, *)) {
+        if (allow_rset) if (@available(macOS 15.0, iOS 18.0, *)) {
             MTLResidencySetDescriptor *rdesc = [MTLResidencySetDescriptor new];
             rdesc.label = @"be_model_residency";
             rdesc.initialCapacity = 4096;
@@ -45711,7 +45711,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (has_mflash_async) mflash_async.drain_all();
                             if (has_mflash_recycler) mflash_recycler.drain_all();
                             if (model_rset) {
-                                if (@available(macOS 15.0, *)) {
+                                if (@available(macOS 15.0, iOS 18.0, *)) {
                                     [queue removeResidencySet:model_rset];
                                     [model_rset endResidency];
                                     [model_rset removeAllAllocations];

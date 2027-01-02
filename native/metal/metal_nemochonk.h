@@ -5285,10 +5285,11 @@ public:
         }
         if (!lib_m3_) {
             MTLCompileOptions *opt3 = [[MTLCompileOptions alloc] init];
-            opt3.languageVersion = MTLLanguageVersion3_2;
-            if (@available(macOS 15.0, *)) {
+            if (@available(macOS 15.0, iOS 18.0, *)) {
+                opt3.languageVersion = MTLLanguageVersion3_2;
                 opt3.mathMode = MTLMathModeFast;
             } else {
+                opt3.languageVersion = MTLLanguageVersion3_1;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 opt3.fastMathEnabled = YES;
@@ -5412,7 +5413,7 @@ public:
 #else
                 opt4.languageVersion = (MTLLanguageVersion)((4 << 16) | 0);
 #endif
-                if (@available(macOS 15.0, *)) {
+                if (@available(macOS 15.0, iOS 18.0, *)) {
                     opt4.mathMode = MTLMathModeFast;
                 } else {
 #pragma clang diagnostic push
