@@ -372,14 +372,29 @@ static void fp8_codes(Bench& t) {
     t.clear();
 }
 
-/* Stacked MoE expert weights cut across mid-expert row parts, testing odd output widths, both x_per_choice modes, and all splitk/fallback formats against FP64. */
+/* Which experts the rows of an expert_linear check choose. */
+enum Routing {
+    ROUTE_SPREAD, /* one after another */
+    ROUTE_SAME,   /* every choice of every row is expert 1 */
+    ROUTE_HOT,    /* every row's first choice is expert 1, the others go round the remaining experts */
+};
+
+/* Stacked MoE expert weights cut across mid-expert row parts, testing odd output widths, both x_per_choice modes, and all splitk/fallback formats against FP64.
+ * part_rows > 0 cuts the stack every part_rows rows instead. */
 static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt,
-                          uint32_t M, uint32_t E, uint32_t chosen, uint32_t rows, uint32_t K, uint32_t gs, bool x_per_choice) {
+                          uint32_t M, uint32_t E, uint32_t chosen, uint32_t rows, uint32_t K, uint32_t gs, bool x_per_choice,
+                          Routing routing = ROUTE_SPREAD, uint32_t part_rows = 0) {
     const uint32_t total_N = E * rows;
     const uint32_t x_rows = x_per_choice ? M * chosen : M;
-    const auto x = noise(size_t(x_rows) * K);
+    /* Long rows get smaller inputs, so that the plain shader's FP32 rounding stays well inside the limit. */
+    const auto x = noise(size_t(x_rows) * K, K > 512 ? 0.25 : 1.0);
     std::vector<uint32_t> ids(M * chosen);
-    for (uint32_t c = 0; c < M * chosen; ++c) ids[c] = (c + 1u) % E;
+    for (uint32_t c = 0; c < M * chosen; ++c) {
+        const uint32_t row = c / chosen, pick = c % chosen;
+        if (routing == ROUTE_SAME || (routing == ROUTE_HOT && pick == 0)) ids[c] = 1u % E;
+        else if (routing == ROUTE_HOT) ids[c] = (2u + (row + pick - 1u) % (E - 1u)) % E;
+        else ids[c] = (c + 1u) % E;
+    }
 
     std::vector<double> w(size_t(total_N) * K);
     std::vector<uint32_t> packed;
@@ -450,7 +465,7 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
                        : fmt == FMT_F32    ? reinterpret_cast<const uint8_t*>(full.data())
                                            : reinterpret_cast<const uint8_t*>(half.data());
     /* Cut across mid-expert row boundaries so active experts straddle Matrix::Part edges. */
-    const uint32_t stride = std::max<uint32_t>(1u, rows + rows / 2u + 1u);
+    const uint32_t stride = part_rows ? part_rows : std::max<uint32_t>(1u, rows + rows / 2u + 1u);
     for (uint32_t r = 0; r < total_N; r += stride) {
         const uint32_t n = std::min(stride, total_N - r);
         Matrix::Part p;
@@ -469,7 +484,10 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
         }
         m.parts.push_back(p);
     }
-    const Buf bx = t.in(x), bids = t.in(ids), by = t.out(size_t(M) * chosen * rows * 4);
+    const size_t y_count = size_t(M) * chosen * rows;
+    /* For 6-bit weights the output starts as NaN, so a value no part writes fails the check. */
+    const Buf bx = t.in(x), bids = t.in(ids);
+    const Buf by = bits == 6 ? t.in(std::vector<float>(y_count, NAN)) : t.out(y_count * 4);
     t.run([&](auto cb, auto pool) { record_expert_linear(t.ctx, cb, pool, m, bx, by, bids, M, chosen, rows, x_per_choice); });
 
     std::vector<double> want;
@@ -484,8 +502,14 @@ static void expert_linear(Bench& t, uint32_t fmt, uint32_t bits, uint32_t sb_fmt
         }
     }
     const char* names[] = {"bf16", "fp16", "fp32", "affine", "fp8"};
-    const std::string tag = std::string("expert ") + names[fmt] + (bits ? std::to_string(bits) : "")
-                          + (x_per_choice ? " per-c " : " shared ") + std::to_string(rows) + "x" + std::to_string(K);
+    std::string tag = std::string("expert ") + names[fmt] + (bits ? std::to_string(bits) : "")
+                    + (x_per_choice ? " per-c " : " shared ") + std::to_string(rows) + "x" + std::to_string(K);
+    if (bits == 6) {
+        tag += " g" + std::to_string(gs) + " m" + std::to_string(M);
+        if (routing == ROUTE_SAME) tag += " same";
+        if (routing == ROUTE_HOT) tag += " hot";
+        if (part_rows) tag += " cut" + std::to_string(part_rows);
+    }
     check(tag, t.read(by, want.size()), want, 2e-4);
     t.clear();
 }
@@ -660,6 +684,32 @@ int main() {
         expert_linear(t, FMT_AFFINE, 8, FMT_F16,  3, 5, 2, 13, 192, 16, true);
         expert_linear(t, FMT_AFFINE, 8, FMT_F32,  2, 5, 2, 18, 192, 32, false);
         expert_linear(t, FMT_FP8,    0, FMT_F32,  2, 4, 2, 13, 136,  0, true);  /* FP8 fallback */
+        /* 6-bit experts on the splitk path: one row and several, odd widths, every scale format, groups across 64-weight steps. */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  1, 4, 2, 13, 192, 16, false); /* the layout Q6_K files are loaded into */
+        expert_linear(t, FMT_AFFINE, 6, FMT_BF16, 1, 4, 2, 67, 192, 64, true);  /* odd number of 16-bit scales per row */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F16,  1, 4, 2,  1,  64, 32, true);  /* 1-row tail, one 64-weight step */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  5, 5, 3, 18, 256, 16, true);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F16,  7, 5, 2, 67, 192, 48, false); /* a group spans two 64-weight steps */
+        expert_linear(t, FMT_AFFINE, 6, FMT_BF16, 3, 5, 2, 19, 384, 128, false);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  3, 4, 2, 13, 2112, 16, true); /* more than 32 steps: lanes wrap */
+        /* Qwen3-30B-A3B expert shapes: down 2048x768, gate and up 768x2048. */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  1, 3, 2, 2048, 768, 16, true);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  1, 3, 2, 768, 2048, 16, false);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  5, 4, 3, 137, 768, 16, true);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  5, 4, 3, 67, 2048, 16, false);
+        /* Other cuts of the stack: all in one buffer, between experts, and several parts inside one expert. */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  3, 5, 2, 37, 256, 16, false, ROUTE_SPREAD, 185);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  3, 5, 2, 37, 256, 16, true,  ROUTE_SPREAD, 74);
+        expert_linear(t, FMT_AFFINE, 6, FMT_BF16, 3, 3, 2, 37, 192, 64, true,  ROUTE_SPREAD, 11);
+        /* Every row chooses the same expert; then one expert gets more than 64 rows (137) and the others fewer. */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  37, 5, 2, 67, 256, 16, false, ROUTE_SAME);
+        expert_linear(t, FMT_AFFINE, 6, FMT_BF16, 37, 5, 2, 19, 192, 64, true,  ROUTE_SAME);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  137, 8, 3, 29, 256, 16, false, ROUTE_HOT);
+        expert_linear(t, FMT_AFFINE, 6, FMT_F16,  137, 8, 3, 13, 192, 32, true,  ROUTE_HOT);
+        /* 6-bit shapes the splitk path can't read stay on the plain shader. */
+        expert_linear(t, FMT_AFFINE, 6, FMT_BF16, 2, 4, 2, 13, 96,  32, false); /* K % 64 != 0 fallback */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  2, 4, 2, 18, 192, 24, true);  /* gs % 16 != 0 fallback */
+        expert_linear(t, FMT_AFFINE, 6, FMT_F32,  2, 4, 2, 13, 128,  8, false); /* gs < 16 fallback */
         attention(t, 4, 2, 16, 0, 0);
         attention(t, 3, 1, 62, 1023, 0);
         attention(t, 2, 2, 128, 2100, 0);

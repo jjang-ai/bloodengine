@@ -1,7 +1,8 @@
 #version 450
 // K-parallel coalesced 16-byte MoE expert linear shader.
 // 32 threads cooperate across K per output row (coalesced uvec4 weight reads) and 4 rows share a workgroup.
-// Supports BF16/FP16 (K % 8 == 0), 4-bit affine (gs % 32 == 0), and 8-bit affine (gs % 16 == 0).
+// Supports BF16/FP16 (K % 8 == 0), 4-bit affine (gs % 32 == 0),
+// 6-bit affine (gs % 16 == 0, K % 64 == 0), and 8-bit affine (gs % 16 == 0).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InX { vec4 x[]; };
@@ -96,6 +97,36 @@ void main() {
                     uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
                     acc = fma(half_word(s_raw[wi], gi), dot(xq, vec4(1.0)), acc);
                     acc = fma(half_word(b_raw[wi], gi), dot(xs, vec4(1.0)), acc);
+                }
+            } else if (p.bits == 6u) {
+                // 6-bit affine: 64 weights = 12 uint32 = 3 uvec4 per iteration (4 chunks of 16 weights).
+                // Same unpacking as linear_splitk.comp, for the one input row of this choice.
+                uint chunks64 = p.K >> 6u;
+                uint g_per_16 = p.gs >> 4u;
+                uint row = rn * (p.wpr >> 2u);
+                for (uint i = tid; i < chunks64; i += 32u) {
+                    uvec4 a = w[row + 3u * i];
+                    uvec4 b = w[row + 3u * i + 1u];
+                    uvec4 c6 = w[row + 3u * i + 2u];
+                    uint u0[4] = uint[4](a.x, a.w, b.z, c6.y);
+                    uint u1[4] = uint[4](a.y, b.x, b.w, c6.z);
+                    uint u2[4] = uint[4](a.z, b.y, c6.x, c6.w);
+                    for (uint ch = 0u; ch < 4u; ++ch) {
+                        uint w0 = u0[ch], w1 = u1[ch], w2 = u2[ch];
+                        vec4 q0 = vec4(w0 & 63u, (w0 >> 6u) & 63u, (w0 >> 12u) & 63u, (w0 >> 18u) & 63u);
+                        vec4 q1 = vec4((w0 >> 24u) & 63u, ((w0 >> 30u) | (w1 << 2u)) & 63u, (w1 >> 4u) & 63u, (w1 >> 10u) & 63u);
+                        vec4 q2 = vec4((w1 >> 16u) & 63u, (w1 >> 22u) & 63u, ((w1 >> 28u) | (w2 << 4u)) & 63u, (w2 >> 2u) & 63u);
+                        vec4 q3 = vec4((w2 >> 8u) & 63u, (w2 >> 14u) & 63u, (w2 >> 20u) & 63u, (w2 >> 26u) & 63u);
+                        uint o = xb + 16u * i + 4u * ch;
+                        uint g = (4u * i + ch) / g_per_16;
+                        uint gi = rn * p.gpr + g;
+                        uint wi = p.sb_fmt == 2u ? gi : gi >> 1u;
+                        vec4 x0 = x[o], x1 = x[o + 1u], x2 = x[o + 2u], x3 = x[o + 3u];
+                        vec4 xq = fma(x3, q3, fma(x2, q2, fma(x1, q1, x0 * q0)));
+                        vec4 xs = (x0 + x1) + (x2 + x3);
+                        acc = fma(half_word(b_raw[wi], gi), dot(xs, vec4(1.0)), acc);
+                        acc = fma(half_word(s_raw[wi], gi), dot(xq, vec4(1.0)), acc);
+                    }
                 }
             } else {
                 // 8-bit affine: 16 weights per uvec4
