@@ -434,10 +434,18 @@ private:
         open_library();
         const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa_(nullptr, "vkCreateInstance"));
         if (!create) throw Unavailable("the Vulkan loader is broken");
+        uint32_t inst_ver = VK_API_VERSION_1_1;
+        using PFN_enum_ver = VkResult (*)(uint32_t*);
+        const auto enum_ver = reinterpret_cast<PFN_enum_ver>(gipa_(nullptr, "vkEnumerateInstanceVersion"));
+        if (enum_ver && enum_ver(&inst_ver) == VK_SUCCESS && inst_ver >= VK_API_VERSION_1_1) {
+            inst_ver = std::min<uint32_t>(inst_ver, VK_API_VERSION_1_3);
+        } else {
+            inst_ver = VK_API_VERSION_1_1;
+        }
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = app.pEngineName = "BloodEngine";
-        app.apiVersion = VK_API_VERSION_1_1;
+        app.apiVersion = inst_ver;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
@@ -601,10 +609,10 @@ private:
         };
 
         const bool has_16s = props.apiVersion >= VK_API_VERSION_1_1 || has_ext("VK_KHR_16bit_storage");
-        const bool has_8s = has_ext("VK_KHR_8bit_storage");
-        const bool has_f16i8 = has_ext("VK_KHR_shader_float16_int8");
-        const bool has_ssc = has_ext("VK_EXT_subgroup_size_control");
-        const bool has_dot = has_ext("VK_KHR_shader_integer_dot_product");
+        const bool has_8s = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_8bit_storage");
+        const bool has_f16i8 = props.apiVersion >= VK_API_VERSION_1_2 || has_ext("VK_KHR_shader_float16_int8");
+        const bool has_ssc = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_EXT_subgroup_size_control");
+        const bool has_dot = props.apiVersion >= VK_API_VERSION_1_3 || has_ext("VK_KHR_shader_integer_dot_product");
         const bool has_bf16 = has_ext("VK_KHR_shader_bfloat16");
         const bool has_cm = has_ext("VK_KHR_cooperative_matrix");
 
