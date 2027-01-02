@@ -414,6 +414,14 @@ pub fn fold_strict_alternation_messages(
             && out[out.len() - 1u64].tool_calls.is_empty()
         if can_coalesce {
             let last_idx = out.len() - 1u64
+            // A turn with parts is written from its parts alone, so the text of a turn without any becomes one.
+            if out[last_idx].parts.is_empty() != eff_parts.is_empty() {
+                if eff_parts.is_empty() {
+                    if !eff_content.is_empty() { eff_parts.push(.Text { text: eff_content.clone() }) }
+                } else if !out[last_idx].content.is_empty() {
+                    out[last_idx].parts.push(.Text { text: out[last_idx].content.clone() })
+                }
+            }
             if !eff_content.is_empty() {
                 if !out[last_idx].content.is_empty() {
                     out[last_idx].content.push("\n\n")

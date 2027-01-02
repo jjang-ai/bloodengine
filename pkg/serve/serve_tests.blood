@@ -2839,11 +2839,12 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool prop
     let folded = fold_strict_alternation_messages(.Gemma34, gemma_msgs)
     assert folded.len() == 1u64 && folded[0].role == "user"
     assert folded[0].content.contains("Be precise.") && folded[0].content.contains("Keep short.") && folded[0].content.contains("Second user msg")
-    assert folded[0].parts.len() == 4u64 // folded system text + Image + Audio + user Text!
+    assert folded[0].parts.len() == 5u64 // folded system text + Image + Audio + user Text + second user text!
 
     let gcache = RenderMemoCache.new(16u32)
     let gr = gcache.render_incremental(.Gemma34, gemma_msgs, [], ChatRenderOptions {})
     assert gr.prompt.contains("<start_of_image>") && gr.prompt.contains("<start_of_audio>") && gr.prompt.contains("<|channel>thought\n")
+    assert gr.prompt.contains("Second user msg")
 
     // 4. DeepSeek-V4.1 `<｜System｜>Reasoning Effort: 3` + `drop_thinking_with_context_count = 1` (`APPLE-MACOS-5NQ`)
     let ds_msgs: Vec<ChatMessage> = [

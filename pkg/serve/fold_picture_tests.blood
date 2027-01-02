@@ -1,0 +1,32 @@
+namespace bloodengine.serve
+
+test "text next to a picture from the same user stays in the prompt" {
+    let pic: Vec<ChatContentPart> = [.Text { text: "What is this?" }, .Image { url: "data:image/png;base64,iVBORw0KGgo=", detail: "auto" }]
+    for fam in [ChatTemplateFamily.Gemma3, ChatTemplateFamily.Gemma34, ChatTemplateFamily.MistralStrict] {
+        let after: Vec<ChatMessage> = [
+            ChatMessage { role: "user", content: "What is this?", parts: pic.clone(), media_count: 1u32 },
+            ChatMessage { role: "user", content: "Answer in one word." },
+        ]
+        let memo = RenderMemoCache.new(8u32)
+        let a = memo.render_incremental(fam, after, [], ChatRenderOptions {}).prompt
+        assert a.contains("What is this?") && a.contains("Answer in one word.")
+        let before: Vec<ChatMessage> = [
+            ChatMessage { role: "user", content: "Be brief." },
+            ChatMessage { role: "user", content: "What is this?", parts: pic.clone(), media_count: 1u32 },
+        ]
+        let b = memo.render_incremental(fam, before, [], ChatRenderOptions {}).prompt
+        assert b.contains("Be brief.") && b.contains("What is this?")
+    }
+}
+
+test "the system prompt stays when the first message holds a picture" {
+    for fam in [ChatTemplateFamily.Gemma3, ChatTemplateFamily.Gemma34, ChatTemplateFamily.MistralStrict, ChatTemplateFamily.ChatMlQwen, ChatTemplateFamily.Mistral5, ChatTemplateFamily.DeepSeekV4] {
+        let msgs: Vec<ChatMessage> = [
+            ChatMessage { role: "system", content: "You are a pirate." },
+            ChatMessage { role: "user", content: "What is this?", parts: [.Text { text: "What is this?" }, .Image { url: "data:image/png;base64,iVBORw0KGgo=", detail: "auto" }], media_count: 1u32 },
+        ]
+        let memo = RenderMemoCache.new(8u32)
+        let a = memo.render_incremental(fam, msgs, [], ChatRenderOptions {}).prompt
+        assert a.contains("You are a pirate.") && a.contains("What is this?")
+    }
+}
