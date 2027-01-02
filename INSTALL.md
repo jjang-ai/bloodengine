@@ -100,7 +100,7 @@ Start the 5-door HTTP/1.1 + SSE server (OpenAI, Responses, Anthropic, Ollama):
 
 ```sh
 # Apple Silicon / CUDA (use --max-batch 1 --max-context 4096 on <= 32 GB machines)
-# On a DGX Spark use --max-context 32768; without the flag a chat gets 2,048 tokens
+# On a DGX Spark use --max-context 32768, so long prompts fit
 ./bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-context 4096 --port 8080
 
 # Vulkan

@@ -60,7 +60,7 @@ bloodengine serve --model /path/to/Qwen3-1.7B-Q8_0.gguf --max-batch 1 --max-cont
 - **No ready-made build for your machine yet?** The installer then builds from source. That needs Git, plus Apple's command line tools on a Mac (`xcode-select --install`), or Clang 18+ and CMake on Linux. NVIDIA Blackwell cards and DGX Spark also need CUDA 13. Vulkan needs a C++ compiler, `glslang-tools`, `spirv-tools` and your card's Vulkan driver.
 - **First model:** [`Qwen3-1.7B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF) (1.8 GB). On AMD, Intel and older NVIDIA cards, take [`Qwen3-0.6B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) (0.6 GB).
 - **More room?** Raise `--max-batch` and `--max-context`. Without them the server plans for 16 chats, which can fill a Mac or a card with little memory.
-- **On a DGX Spark:** use `--max-context 32768`. Without it a chat gets 2,048 tokens, and longer prompts are refused.
+- **On a DGX Spark:** use `--max-context 32768`, so long prompts fit.
 - **Windows:** use WSL for RTX 50 cards. AMD, Intel and older NVIDIA cards can run the [engine checks](docs/VULKAN.md#on-windows) in Windows itself, not the server yet.
 - **DGX Spark, RTX 50 and RTX PRO Blackwell:** use the installer. The Homebrew and PyPI packages carry the Metal and Vulkan engines, not CUDA.
 - **npm** comes later; the package doesn't include the program yet.
