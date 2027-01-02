@@ -2039,6 +2039,111 @@ priv fn expand_conjuncts_iterative(
     .Ok((flat, saw_nullable_true))
 }
 
+// Raw enum spellings are already parsed JSON numbers. Check integral value
+// directly from their decimal digits, rather than rounding through f64 first.
+priv fn numeric_enum_is_integer(raw: [u8]) -> bool {
+    let after_dot = false
+    let fractional_digits: i64 = 0i64
+    let trailing_zeros: i64 = 0i64
+    let nonzero = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 101u8 || b == 69u8 { break }
+        if b == 46u8 {
+            after_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            if after_dot { fractional_digits += 1i64 }
+            if b == 48u8 { trailing_zeros += 1i64 }
+            else { nonzero = true; trailing_zeros = 0i64 }
+        }
+        i += 1u64
+    }
+    if !nonzero { return true }
+    let exponent: i64 = 0i64
+    let negative = false
+    if i < raw.len() {
+        i += 1u64
+        if i < raw.len() && (raw[i] == 43u8 || raw[i] == 45u8) {
+            negative = raw[i] == 45u8
+            i += 1u64
+        }
+        // Saturating beyond the spelling length is sufficient: the exponent
+        // can never need to cancel more digits than the spelling contains.
+        let cap = raw.len().to_i64() + 1i64
+        while i < raw.len() {
+            if exponent < cap {
+                exponent = exponent * 10i64 + (raw[i] - 48u8).to_i64()
+                if exponent > cap { exponent = cap }
+            }
+            i += 1u64
+        }
+    }
+    if negative { exponent = -exponent }
+    exponent >= fractional_digits - trailing_zeros
+}
+
+priv fn compile_numeric_bounds(conjunct_blobs: Vec<Vec<u8>>) -> Result<SchemaNumBounds, str> {
+    let has_min = false
+    let min_v: f64 = 0.0
+    let excl_min = false
+    let has_max = false
+    let max_v: f64 = 0.0
+    let excl_max = false
+    for cblob in conjunct_blobs {
+        let c = std.json.Cursor.new(cblob)
+        if (c.get_field("minimum") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+            let v = mc.as_f64() catch {
+                std.json.Bad { .. } => { return .Err("minimum must be a finite number") }
+            }
+            if !std.f64.is_finite(v) { return .Err("minimum must be a finite number") }
+            if !has_min || v > min_v {
+                has_min = true
+                min_v = v
+                excl_min = false
+            }
+        }
+        if (c.get_field("exclusiveMinimum") catch { std.json.Bad { .. } => .None }) is .Some(emc) {
+            let v = emc.as_f64() catch {
+                std.json.Bad { .. } => { return .Err("exclusiveMinimum must be a finite number") }
+            }
+            if !std.f64.is_finite(v) { return .Err("exclusiveMinimum must be a finite number") }
+            if !has_min || v > min_v || (v == min_v && !excl_min) {
+                has_min = true
+                min_v = v
+                excl_min = true
+            }
+        }
+        if (c.get_field("maximum") catch { std.json.Bad { .. } => .None }) is .Some(xc) {
+            let v = xc.as_f64() catch {
+                std.json.Bad { .. } => { return .Err("maximum must be a finite number") }
+            }
+            if !std.f64.is_finite(v) { return .Err("maximum must be a finite number") }
+            if !has_max || v < max_v {
+                has_max = true
+                max_v = v
+                excl_max = false
+            }
+        }
+        if (c.get_field("exclusiveMaximum") catch { std.json.Bad { .. } => .None }) is .Some(exc) {
+            let v = exc.as_f64() catch {
+                std.json.Bad { .. } => { return .Err("exclusiveMaximum must be a finite number") }
+            }
+            if !std.f64.is_finite(v) { return .Err("exclusiveMaximum must be a finite number") }
+            if !has_max || v < max_v || (v == max_v && !excl_max) {
+                has_max = true
+                max_v = v
+                excl_max = true
+            }
+        }
+    }
+    let bflags: u32 = (if has_min { 1u32 } else { 0u32 })
+        | (if excl_min { 2u32 } else { 0u32 })
+        | (if has_max { 4u32 } else { 0u32 })
+        | (if excl_max { 8u32 } else { 0u32 })
+    .Ok(SchemaNumBounds { minimum: min_v, maximum: max_v, flags: bflags })
+}
+
 /// Process a single `SchemaCompileTask` from `worklist`, writing `schema.nodes[task.target_id]`
 /// and queueing any child nodes onto `worklist` (`0` recursive calls!).
 priv fn execute_compile_task(
@@ -2455,6 +2560,40 @@ priv fn execute_compile_task(
         allowed_types = allowed_types | TYPE_BIT_NULL
     }
 
+    // Numeric enum/const choices must satisfy the same bounds as ordinary
+    // numbers. Filter before splitting a mixed-type enum into AnyOf children:
+    // an empty numeric branch must not invalidate remaining nonnumeric choices.
+    let numeric_mask = TYPE_BIT_NUMBER | TYPE_BIT_INTEGER
+    let numeric_bounds = SchemaNumBounds { minimum: 0.0, maximum: 0.0, flags: 0u32 }
+    if has_any_enum && (allowed_types & numeric_mask) != 0u32 {
+        numeric_bounds = match compile_numeric_bounds(conjunct_blobs) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e.clone()) },
+        }
+        let retained: Vec<Vec<u8>> = []
+        let integer_only = (allowed_types & TYPE_BIT_NUMBER) == 0u32
+        for nv in raw_num_vals {
+            if integer_only && !numeric_enum_is_integer(nv) { continue }
+            if numeric_bounds.flags != 0u32 {
+                let value = std.json.Cursor.new(nv).as_f64() catch {
+                    std.json.Bad { .. } => { return .Err("numeric enum value must be a finite number") }
+                }
+                if !std.f64.is_finite(value) { return .Err("numeric enum value must be a finite number") }
+                if (numeric_bounds.flags & 1u32) != 0u32
+                    && (value < numeric_bounds.minimum
+                        || (value == numeric_bounds.minimum && (numeric_bounds.flags & 2u32) != 0u32)) { continue }
+                if (numeric_bounds.flags & 4u32) != 0u32
+                    && (value > numeric_bounds.maximum
+                        || (value == numeric_bounds.maximum && (numeric_bounds.flags & 8u32) != 0u32)) { continue }
+            }
+            retained.push(nv.clone())
+        }
+        raw_num_vals = retained
+        if raw_num_vals.is_empty() {
+            allowed_types = allowed_types & (~numeric_mask)
+        }
+    }
+
     if allowed_types == 0u32 {
         return .Err("unsatisfiable JSON Schema type/enum intersection")
     }
@@ -2557,67 +2696,20 @@ priv fn execute_compile_task(
         }
         let kind: SchemaType = if chosen_bit == TYPE_BIT_INTEGER { .Integer } else { .Number }
         let nd = make_empty_schema_node(kind)
-        let has_min = false
-        let min_v: f64 = 0.0
-        let excl_min = false
-        let has_max = false
-        let max_v: f64 = 0.0
-        let excl_max = false
-        for cblob in conjunct_blobs {
-            let c = std.json.Cursor.new(cblob)
-            if (c.get_field("minimum") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
-                let v = mc.as_f64() catch {
-                    std.json.Bad { .. } => { return .Err("minimum must be a finite number") }
-                }
-                if !has_min || v > min_v {
-                    has_min = true
-                    min_v = v
-                    excl_min = false
-                }
-            }
-            if (c.get_field("exclusiveMinimum") catch { std.json.Bad { .. } => .None }) is .Some(emc) {
-                let v = emc.as_f64() catch {
-                    std.json.Bad { .. } => { return .Err("exclusiveMinimum must be a finite number") }
-                }
-                if !has_min || v > min_v || (v == min_v && !excl_min) {
-                    has_min = true
-                    min_v = v
-                    excl_min = true
-                }
-            }
-            if (c.get_field("maximum") catch { std.json.Bad { .. } => .None }) is .Some(xc) {
-                let v = xc.as_f64() catch {
-                    std.json.Bad { .. } => { return .Err("maximum must be a finite number") }
-                }
-                if !has_max || v < max_v {
-                    has_max = true
-                    max_v = v
-                    excl_max = false
-                }
-            }
-            if (c.get_field("exclusiveMaximum") catch { std.json.Bad { .. } => .None }) is .Some(exc) {
-                let v = exc.as_f64() catch {
-                    std.json.Bad { .. } => { return .Err("exclusiveMaximum must be a finite number") }
-                }
-                if !has_max || v < max_v || (v == max_v && !excl_max) {
-                    has_max = true
-                    max_v = v
-                    excl_max = true
-                }
-            }
+        // Unconstrained scalars follow their original compile path.
+        numeric_bounds = match compile_numeric_bounds(conjunct_blobs) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e.clone()) },
         }
-        if has_min && has_max {
-            if min_v > max_v || (min_v == max_v && (excl_min || excl_max)) {
+        if (numeric_bounds.flags & 5u32) == 5u32 {
+            if numeric_bounds.minimum > numeric_bounds.maximum
+                || (numeric_bounds.minimum == numeric_bounds.maximum && (numeric_bounds.flags & 10u32) != 0u32) {
                 return .Err("unsatisfiable numeric bounds: minimum > maximum")
             }
         }
-        if has_min || has_max {
-            let bflags: u32 = (if has_min { 1u32 } else { 0u32 })
-                | (if excl_min { 2u32 } else { 0u32 })
-                | (if has_max { 4u32 } else { 0u32 })
-                | (if excl_max { 8u32 } else { 0u32 })
+        if numeric_bounds.flags != 0u32 {
             nd.bounds_idx = schema.num_bounds.len().to_u32()
-            schema.num_bounds.push(SchemaNumBounds { minimum: min_v, maximum: max_v, flags: bflags })
+            schema.num_bounds.push(numeric_bounds)
         }
         schema.nodes[task.target_id.to_u64()] = nd
         return .Ok(())

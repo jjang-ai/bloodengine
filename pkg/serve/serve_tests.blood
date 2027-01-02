@@ -10013,3 +10013,66 @@ test "compound schema literals return explicit invalid request before generation
     assert r_responses.status == 400u16
     assert std.text.from_utf8_lossy(r_responses.body).contains("compound")
 }
+
+test "numeric enums obey inclusive bounds and preserve valid choices" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"enum\":[1,5,9,11],\"minimum\":5,\"maximum\":9}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":5}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":9}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":1}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":11}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":7}")
+}
+
+test "numeric enums obey exclusive bounds across allOf and integer type" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"enum\":[-5,-1,0,1.5,2,5],\"allOf\":[{\"minimum\":-5,\"maximum\":5},{\"exclusiveMinimum\":-5,\"exclusiveMaximum\":5}]}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":-1}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":0}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":2}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":-5}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":5}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":1.5}")
+}
+
+test "numeric enums reject empty intersections and retain mixed scalar choices" {
+    assert CompiledJsonSchema.compile("{\"type\":\"integer\",\"enum\":[1,9],\"minimum\":10}").is_err()
+    assert CompiledJsonSchema.compile("{\"type\":\"number\",\"const\":2.5,\"exclusiveMaximum\":2.5}").is_err()
+    assert CompiledJsonSchema.compile("{\"type\":\"integer\",\"enum\":[1.5,2.5]}").is_err()
+    assert CompiledJsonSchema.compile("{\"type\":\"number\",\"enum\":[1,9],\"minimum\":9,\"maximum\":1}").is_err()
+    let .Ok(mixed) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"enum\":[1,\"keep\",true,null],\"minimum\":5}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(mixed, "{\"v\":\"keep\"}")
+    assert zero_alloc_compiled_schema_validate(mixed, "{\"v\":true}")
+    assert zero_alloc_compiled_schema_validate(mixed, "{\"v\":null}")
+    assert !zero_alloc_compiled_schema_validate(mixed, "{\"v\":1}")
+}
+
+test "numeric enums retain unbounded scalar choices and fractional numbers" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"number\",\"enum\":[-1.5,2.5,3e1]}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":-1.5}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":2.5}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":3e1}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":5}")
+    let .Ok(bounded) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"number\",\"enum\":[-1.5,0,2.5,4.5],\"exclusiveMinimum\":-1.5,\"maximum\":2.5}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(bounded, "{\"v\":2.5}")
+    assert zero_alloc_compiled_schema_validate(bounded, "{\"v\":0}")
+    assert !zero_alloc_compiled_schema_validate(bounded, "{\"v\":-1.5}")
+    assert !zero_alloc_compiled_schema_validate(bounded, "{\"v\":4.5}")
+}
+
+test "numeric enums reject impossible strict schema before generation" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "enum-test", allow_stub_placeholders: true })
+    let invalid = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"enum\":[1,2],\"minimum\":5}},\"required\":[\"v\"],\"additionalProperties\":false}}}}"
+    let response = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/chat/completions", invalid, [], true))
+    assert response.status == 400u16
+}
+
+
+test "numeric enums check integer type without rounding away fractional digits" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"enum\":[1.0,2.5,15e-1,10e-1,9007199254740992.5,1e-1000,0e-1000]}},\"required\":[\"v\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":1.0}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":10e-1}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"v\":0e-1000}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":2.5}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":15e-1}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":9007199254740992.5}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"v\":1e-1000}")
+}
