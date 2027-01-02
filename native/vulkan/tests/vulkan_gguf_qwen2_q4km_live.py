@@ -3,11 +3,12 @@
 Generate independent reference with vulkan_gguf_qwen2_q4km_reference.py.
 No model downloads, SSD cache, speculation or runtime weight changes.
 """
-import argparse,ctypes as C,hashlib,json,math,os
+import argparse,ctypes as C,hashlib,json,math,os,subprocess,sys
 from pathlib import Path
 import numpy as np
 from vulkan_gguf_q8_live import Engine,Stats,I,F,U,prompt,require,DECODE_PROMPT
 from vulkan_gguf_q4_live import DECODE_IDS as FORCED_IDS
+from vulkan_gguf_qwen2_q4km_contract import validate_library, physical_env, require_physical_gpu
 
 SHA256 = {
     "0.5b":"74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
@@ -31,12 +32,15 @@ def lp(scores,token):
     top=float(np.max(scores))
     return float(scores[token]-top-np.log(np.sum(np.exp(scores-top))))
 
-def main():
+def parse_args():
     a=argparse.ArgumentParser(description=__doc__)
     for n in ("model","library","fp64-logits","reference"):a.add_argument("--"+n,type=Path,required=True)
     a.add_argument("--variant",choices=list(SHA256),required=True)
     a.add_argument("--device",type=int,default=0)
-    c=a.parse_args()
+    return a.parse_args()
+
+def worker():
+    c=parse_args()
     with c.model.open("rb") as f:require(hashlib.file_digest(f,"sha256").hexdigest()==SHA256[c.variant],"wrong model file")
     os.environ.update(BE_VULKAN_CPU_ONLY="0",BE_VULKAN_DEVICE=str(c.device),BE_VULKAN_KV_FP16="0",BE_VULKAN_COOPMAT="0")
     oracle=np.load(c.fp64_logits,allow_pickle=False)
@@ -73,5 +77,21 @@ def main():
                 print(f"{name}: {hit} prefix hits, max logit delta {delta:.6g}",flush=True)
     finally:
         if search:search.close()
+
+def main():
+    c=parse_args()
+    library=validate_library(c.library)
+    # Capture the worker's native stderr, including C/C++ driver warnings.
+    # Python redirect_stderr does not capture native writes (notably on Windows).
+    cmd=[sys.executable,"-c","import vulkan_gguf_qwen2_q4km_live as m; m.worker()",
+         "--model",str(c.model.resolve()),"--library",str(library),
+         "--fp64-logits",str(c.fp64_logits.resolve()),"--reference",str(c.reference.resolve()),
+         "--variant",c.variant,"--device",str(c.device)]
+    run=subprocess.run(cmd,cwd=Path(__file__).resolve().parent,env=physical_env(library,c.device),
+                       capture_output=True,text=True,timeout=1800)
+    print(run.stdout,end="",flush=True)
+    print(run.stderr,end="",file=sys.stderr,flush=True)
+    require(run.returncode==0,"native Vulkan reference worker failed")
+    require_physical_gpu(run.stderr,expected_loads=2)
     print("6/6 first tokens, 16/16 greedy IDs, 3/3 FP64 prefixes, 3/3 RAM-prefix checks passed")
 if __name__=="__main__":main()
