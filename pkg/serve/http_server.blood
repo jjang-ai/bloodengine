@@ -6099,7 +6099,9 @@ priv fn configure_turn_pipeline_tools_for_family(
     let strip_only = !tools_enabled && has_native_envelope
     pipe.tools.set_enabled(tools_enabled || strip_only)
     pipe.tools.set_strip_only(strip_only)
-    pipe.tools.set_fallback_raw_on_malformed(tools_enabled && !has_native_envelope)
+    // A call nobody can read is shown as text: an empty reply with "stop" looks like a finished answer.
+    pipe.tools.set_fallback_raw_on_malformed(tools_enabled)
+    pipe.tools.set_hand_on_wrong_calls(tools_enabled)
     pipe.tools.set_bare_json_array_fallback(tools_enabled && (family == .MistralStrict || family == .Mistral5))
     pipe.tools.set_xml_literal_string_mode(family == .MiMo)
     if tools_enabled {

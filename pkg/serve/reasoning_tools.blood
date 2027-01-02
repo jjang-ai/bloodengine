@@ -3976,7 +3976,10 @@ priv fn parse_qwen3_coder_xml_calls_mode(
             fn_cur = gt + 1u64
             continue
         }
-        let .Some(end_fn) = find_qwen_function_close(t, gt + 1u64) else {
+        // Without `</function>` the call is whole only when its last value is closed.
+        let close = find_qwen_function_close(t, gt + 1u64)
+        if close.is_none() && t.ends_with("</parameter>") { close = .Some(t.len()) }
+        let .Some(end_fn) = close else {
             rejected += 1u32
             break
         }
@@ -5212,6 +5215,9 @@ pub struct StreamingToolParser {
     pub parallel_tool_calls: bool,
     pub strip_only: bool,
     pub enforce_allowlist: bool = false,
+    pub hand_on_wrong_calls: bool = false,
+    /// Calls to unknown tools, handed on at the end only when the turn has no other call.
+    pub held_unknown_calls: Vec<ParsedToolCall> = [],
     pub fallback_raw_on_malformed: bool = false,
     pub bare_json_array_fallback: bool = false,
     pub xml_literal_string_mode: bool = false,
@@ -5361,6 +5367,8 @@ pub fn StreamingToolParser.new(parallel_tool_calls: bool) -> StreamingToolParser
         parallel_tool_calls: parallel_tool_calls,
         strip_only: false,
         enforce_allowlist: false,
+        hand_on_wrong_calls: false,
+        held_unknown_calls: [],
         unbalanced_fallback: "outer",
         active_kind: .None,
         active_raw_open_tag: Vec.with_capacity(64),
@@ -5407,6 +5415,13 @@ pub fn StreamingToolParser.set_enabled(mut parser: StreamingToolParser, enabled:
 /// Enforce strict rejection of tool names not listed in `allowed_tool_names` when `allowed_tool_names` is non-empty.
 pub fn StreamingToolParser.set_enforce_allowlist(mut parser: StreamingToolParser, enforce: bool) {
     parser.enforce_allowlist = enforce
+}
+
+/// Hand on a readable call that misses a required argument or has a wrong type, so the client can answer the
+/// model with its own error. A call to an unknown tool is handed on only when the turn has no other call and
+/// `tool_choice` doesn't limit the tools. Off: all of them are rejected.
+pub fn StreamingToolParser.set_hand_on_wrong_calls(mut parser: StreamingToolParser, enabled: bool) {
+    parser.hand_on_wrong_calls = enabled
 }
 
 /// Enable `strip_only` mode (strips tool markup cleanly without emitting calls).
@@ -5688,11 +5703,54 @@ priv fn starts_like_json(hay: [u8]) -> bool {
     i < hay.len() && (hay[i] == 123u8 || hay[i] == 91u8)
 }
 
+/// `</tool_call>` in the middle of a line of a `<parameter=..>` value is text the model writes, such as code.
+/// The real one starts a line or follows `</function>` or `</parameter>`.
+priv fn is_close_tag_in_qwen_value(hay: [u8], pos: u64) -> bool {
+    let start: u64 = 0u64
+    while start < pos && is_ascii_ws(hay[start]) {
+        start += 1u64
+    }
+    if !bytes_starts_with_at(hay, start, std.bytes.of_str("<function=")) || hay[pos - 1u64] == 10u8 {
+        return false
+    }
+    let end = pos
+    while end > start && is_ascii_ws(hay[end - 1u64]) {
+        end -= 1u64
+    }
+    !hay[0u64..end].ends_with(std.bytes.of_str("</function>")) && !hay[0u64..end].ends_with(std.bytes.of_str("</parameter>"))
+}
+
+/// Text that names `</tool_call>` may name `<tool_call>` after it. In the middle of a line that one is text too, and
+/// counting it as a nested call would take the real end away. Returns where to go on reading.
+priv fn after_opening_tag_in_line(hay: [u8], from: u64) -> u64 {
+    let .Some(open) = find_subslice_from(hay, std.bytes.of_str("<tool_call>"), from) else { return from }
+    if find_subslice_from(hay, std.bytes.of_str("</tool_call>"), from) is .Some(close) {
+        if close < open { return from }
+    }
+    if hay[open - 1u64] == 10u8 { from } else { open + 11u64 }
+}
+
+/// The first `</tool_call>` that isn't part of a value, else the first one.
+priv fn find_tool_call_end(body: str) -> Option<u64> {
+    let first = opt_find(body, "</tool_call>")
+    let cur = first
+    while cur is .Some(p) {
+        if !is_close_tag_in_qwen_value(body, p) { return cur }
+        cur = opt_find_from(body, "</tool_call>", p + 12u64)
+    }
+    first
+}
+
 priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u64) -> Option<(u64, u64)> {
     let qa = starts_like_json(hay)
     match kind {
         .StandardXmlJson => {
             let c1 = find_structural_close_tag(hay, std.bytes.of_str("<tool_call>"), std.bytes.of_str("</tool_call>"), start_at, qa)
+            while c1 is .Some(p) {
+                if !is_close_tag_in_qwen_value(hay, p) { break }
+                let from = after_opening_tag_in_line(hay, p + 12u64)
+                c1 = find_structural_close_tag(hay, std.bytes.of_str("<tool_call>"), std.bytes.of_str("</tool_call>"), from, qa)
+            }
             let c2 = find_subslice_from(hay, std.bytes.of_str("<|observation|>"), start_at)
             match (c1, c2) {
                 (.Some(p1), .Some(p2)) => if p1 <= p2 { .Some((p1, 12u64)) } else { .Some((p2, 15u64)) },
@@ -6092,16 +6150,25 @@ priv fn emit_parsed_batch(
     let enforce_allowlist = !parser.allowed_tool_names.is_empty() || !parser.tool_schemas.is_empty()
     for call in move batch {
         let clean_raw_name = strip_opensource_suffix(call.name)
+        // The arguments must still be a JSON object, or the client can't send the call back in its history.
+        let hand_on = parser.hand_on_wrong_calls && is_json_object_tool_args(call.arguments_json)
+            && !contains_unquoted_non_finite_json(call.arguments_json)
         if enforce_allowlist && !matches_declared_tool_list(clean_raw_name, parser.allowed_tool_names, parser.tool_schemas) {
             parser.rejected_calls += 1u32
             parser.undeclared_rejected_calls += 1u32
             parser.rejections.push(ToolCallRejection {
                 kind: .UndeclaredToolName,
-                tool_name: clean_raw_name,
+                tool_name: clean_raw_name.clone(),
             })
+            if hand_on && !parser.enforce_allowlist && is_bare_tool_ident(clean_raw_name)
+                && (parser.parallel_tool_calls || parser.held_unknown_calls.is_empty())
+            {
+                call.name = clean_raw_name
+                parser.held_unknown_calls.push(call)
+            }
             continue
         }
-        if !parser.tool_schemas.is_empty() && !validate_tool_call_against_schema(clean_raw_name, call.arguments_json, parser.tool_schemas) {
+        if !hand_on && !parser.tool_schemas.is_empty() && !validate_tool_call_against_schema(clean_raw_name, call.arguments_json, parser.tool_schemas) {
             parser.rejected_calls += 1u32
             parser.rejections.push(ToolCallRejection {
                 kind: .MalformedPayload,
@@ -7141,7 +7208,7 @@ pub fn StreamingToolParser.finish_with_truncation_mode(
                 if body_s.contains("</tool_call>") {
                     let raw_inner = body_s.trim()
                     let cleaned = strip_repeated_open_tags(raw_inner)
-                    if opt_find(cleaned, "</tool_call>") is .Some(end_inner) {
+                    if find_tool_call_end(cleaned) is .Some(end_inner) {
                         let recovered: [u8] = cleaned[0u64..end_inner]
                         dispatch_completed_block(mut parser, .StandardXmlJson, recovered, mut calls)
                     } else {
@@ -7175,6 +7242,13 @@ pub fn StreamingToolParser.finish_with_truncation_mode(
         parser.holdback.clear()
     }
     parser.pending_capped_ws.clear()
+    if parser.emitted_calls == 0u32 && !parser.strip_only {
+        for call in parser.held_unknown_calls {
+            calls.push(call.clone())
+            parser.emitted_calls += 1u32
+        }
+    }
+    parser.held_unknown_calls.clear()
 
     ToolParseDelta {
         visible_delta: bytes_to_str_lossless(vis_buf),
