@@ -274,6 +274,8 @@ pub struct ChatRenderOptions {
     pub drop_thinking_with_context_count: u32 = 1u32,
     pub adaptive_thinking: bool = false,
     pub preserve_thinking: bool = false,
+    /// Earlier answers lose the blanks and line ends around them, as in Qwen3.5's template (`template_trims_answers`).
+    pub trim_answers: bool = false,
     pub tool_choice_directive: str = "",
     /// The reply has to follow a schema, which starts at its first word or behind the thinking.
     pub schema_reply: bool = false,
@@ -287,6 +289,26 @@ pub fn gemma4_template_closes_thought(chat_template: str) -> bool {
     chat_template.contains("<|channel>thought\\n<channel|>") || chat_template.contains("<|channel>thought\n<channel|>")
 }
 
+/// Whether the chat template trims what an earlier answer says, as Qwen3.5's does. Qwen2.5 and Qwen3 keep it.
+pub fn template_trims_answers(chat_template: str) -> bool {
+    chat_template.contains("render_content(message.content, true)|trim")
+        || chat_template.contains("render_content(message.content, true) | trim")
+}
+
+priv fn trim_earlier_answers(mut turns: Vec<ChatMessage>) {
+    let i: u64 = 0u64
+    while i < turns.len() {
+        if turns[i].role == "assistant" {
+            if turns[i].parts.is_empty() {
+                turns[i].content = turns[i].content.trim().clone()
+            } else if turns[i].parts.len() == 1u64 {
+                if turns[i].parts[0] is .Text { text } { turns[i].parts[0] = .Text { text: text.trim().clone() } }
+            }
+        }
+        i += 1u64
+    }
+}
+
 /// Deterministically disable reasoning/thinking for internal utility calls
 /// (e.g. title generation, classification, routing) so utility calls never burn thinking tokens!
 pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) -> ChatRenderOptions {
@@ -298,6 +320,7 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: false,
         preserve_thinking: false,
+        trim_answers: opts.trim_answers,
         tool_choice_directive: opts.tool_choice_directive.clone(),
         schema_reply: opts.schema_reply,
         gemma4_closed_thought: opts.gemma4_closed_thought,
@@ -1900,9 +1923,11 @@ priv fn render_single_turn(
                     out.push(think_text)
                     out.push("\n</think>\n")
                 }
-                out.push(body)
+                // The line ends behind "</think>" are written above, and a client sends the answer back with them.
+                let text = if think_text.is_empty() || msg.role != "assistant" { body } else { trim_leading_newlines(body) }
+                out.push(text)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
-                    if !body.is_empty() { out.push("\n") }
+                    if !text.is_empty() { out.push("\n") }
                     let ci: u64 = 0u64
                     while ci < msg.tool_calls.len() {
                         if ci > 0u64 { out.push("\n") }
@@ -3107,6 +3132,7 @@ pub fn render_completed_conversation_prefix(
         opts
     }
     let folded = fold_strict_alternation_messages(family, messages)
+    if opts.trim_answers { trim_earlier_answers(mut folded) }
     let tools_json = serialize_tools_for_family(family, tools)
     let lead_system = take_lead_system(family, mut folded)
     let out = render_preamble(family, tools_json, lead_system, eff_opts)
@@ -3135,6 +3161,7 @@ pub fn RenderMemoCache.render_incremental(
         opts
     }
     let folded = fold_strict_alternation_messages(family, messages)
+    if opts.trim_answers { trim_earlier_answers(mut folded) }
     let tools_json = serialize_tools_for_family(family, tools)
     // Pictures in a system text that moves into the preamble still count for every turn after it.
     let folded_len = folded.len()

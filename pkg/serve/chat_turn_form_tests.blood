@@ -13,3 +13,51 @@ test "gpt-oss sees its earlier answers in the final channel" {
     assert rendered_chat("gpt_oss", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello!\"},{\"role\":\"user\",\"content\":\"Again?\"}]}")
         .contains("<|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>final<|message|>Hello!<|end|><|start|>user<|message|>Again?<|end|>")
 }
+
+priv fn chat_with_template(arch: str, template: str, body: str) -> str {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: arch.clone(), chat_template: template.clone() })
+    let r = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/chat/apply-template", body, [], true))
+    assert r.status == 200u16
+    std.json.Cursor.new(r.body).str_or("prompt", "") catch { std.json.Bad { .. } => "no prompt in the reply" }
+}
+
+priv fn bye_after(content: str) -> str {
+    "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":${content}},{\"role\":\"user\",\"content\":\"Bye\"}]}"
+}
+
+// A client sends an answer back as it got it, with the two line ends the model wrote behind "</think>". Qwen3.5's own
+// template drops them. Kept, they make one token with the line end behind "assistant", so no saved prompt fits any more.
+test "an earlier answer is trimmed when the model's template does it" {
+    let qwen35 = "{%- for message in messages %}{%- set content = render_content(message.content, true)|trim %}<|im_start|>"
+    let qwen3 = "{%- for message in messages %}{%- set content = message.content %}<|im_start|>"
+    let head = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    let tail = "<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+    for answer in ["\"Hello.\\n\\nYou?\"", "\"\\n\\nHello.\\n\\nYou?\"", "\" \\n\\nHello.\\n\\nYou?\\n\"", "[{\"type\":\"text\",\"text\":\"\\n\\nHello.\\n\\nYou?\"}]"] {
+        assert chat_with_template("qwen3_5", qwen35, bye_after(answer)).starts_with("${head}Hello.\n\nYou?${tail}")
+    }
+    // Qwen2.5, Qwen3 and its Instruct models write an earlier answer as it is.
+    for arch in ["qwen2", "qwen3"] {
+        assert chat_with_template(arch, qwen3, bye_after("\"\\n\\nHello.\"")).starts_with("${head}\n\nHello.${tail}")
+        assert chat_with_template(arch, "", bye_after("\"\\n\\nHello.\"")).starts_with("${head}\n\nHello.${tail}")
+    }
+    // What the user wrote stays as it is, and a turn that is only a call has no blank lines in front of it.
+    assert chat_with_template("qwen3_5", qwen35, "{\"messages\":[{\"role\":\"user\",\"content\":\"\\n\\nHi\"}]}").starts_with("<|im_start|>user\n\n\nHi<|im_end|>")
+    let call = chat_with_template("qwen3_5", qwen35, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"\\n\\n\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"1\"}]}")
+    assert call.contains("<|im_start|>assistant\n<tool_call>\n")
+}
+
+test "the key behind a reply is made from the trimmed answer, as the next turn writes it" {
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "Hi" }, ChatMessage { role: "assistant", content: "\n\nHello." }]
+    let opts = ChatRenderOptions { trim_answers: true, drop_thinking_with_context_count: 0u32 }
+    assert render_completed_conversation_prefix(.ChatMlQwen, msgs, [], opts).ends_with("<|im_start|>assistant\nHello.<|im_end|>\n")
+    let memo = RenderMemoCache.new(8u32)
+    assert memo.render_incremental(.ChatMlQwen, msgs, [], opts).prompt.contains("<|im_start|>assistant\nHello.<|im_end|>\n")
+    let kept = ChatRenderOptions { drop_thinking_with_context_count: 0u32 }
+    assert memo.render_incremental(.ChatMlQwen, msgs, [], kept).prompt.contains("<|im_start|>assistant\n\n\nHello.<|im_end|>\n")
+}
+
+test "a qwen answer behind its kept thinking has the template's line ends only" {
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "Hi" }, ChatMessage { role: "assistant", content: "\n\nHello.", reasoning_content: "Greet." }]
+    let p = render_completed_conversation_prefix(.ChatMlQwen, msgs, [], ChatRenderOptions { preserve_thinking: true })
+    assert p.contains("<think>\nGreet.\n</think>\n") && !p.contains("\n\n\n") && p.contains("\nHello.<|im_end|>")
+}
