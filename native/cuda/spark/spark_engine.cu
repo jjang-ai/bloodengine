@@ -12253,6 +12253,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 2u && e->hy41_rt != nullptr && e->hy41_rt->has_short_row_aff8()) {
         model ^= 0x4138485934314138ULL; /* "A8HY41A8" */
     }
+    /* Same for a Qwen4 whose BF16 weights were changed to fewer bits at load. */
+    if (e->frontier_kind == 1u && e->qwen4_rt != nullptr && e->qwen4_rt->dense_bits != 0u) {
+        model ^= 0x5157454E34445700ULL ^ e->qwen4_rt->dense_bits;
+    }
 #ifdef BE_HAS_CUBLASLT
     /* A prompt read in BF16 (BE_PREFILL_FP8=0) leaves another chat memory than one read with FP8 copies. */
     if (bloodengine::spark::prefill::SparkFp8PrefillEngine::prefill_in_bf16()) {

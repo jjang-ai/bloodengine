@@ -423,6 +423,103 @@ static inline void q4_precompute_affine_sw(BeMatrix& m, cudaStream_t stream) {
 #endif
 }
 
+/* BE_QWEN4_DENSE_BITS=8: change the BF16 weights to 8 bits at load. Anything else keeps them. */
+static inline uint32_t q4_dense_bits() {
+    const char* v = getenv("BE_QWEN4_DENSE_BITS");
+    const int b = v ? atoi(v) : 0;
+    return b == 8 ? 8u : 0u;
+}
+
+/* One number for the set of changed matrices. When memory runs out some stay in BF16, and two starts can differ in which. */
+static inline uint64_t q4_dense_tag(uint64_t tag, uint32_t place) {
+    const uint64_t x = (tag ^ place) * 0x9E3779B97F4A7C15ULL;
+    return (x ^ (x >> 29)) | 1ULL;
+}
+
+static inline bool q4_dense_eligible(const BeMatrix& m) {
+    return (m.kind == MAT_BF16) && (m.d_w != nullptr) &&
+           (m.N > 0u) && (m.K >= 64u) && ((m.K & 63u) == 0u) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr);
+}
+
+static inline bool q4_maybe_pack_dense(
+    BeMatrix& m,
+    cudaStream_t stream,
+    uint64_t& tot_bytes,
+    uint64_t& saved_bytes,
+    uint32_t& packed_cnt,
+    BeMatrix* beside = nullptr) /* set: m stays as it is and the small form goes here */
+{
+    const uint32_t bits = q4_dense_bits();
+    if (bits == 0u || !q4_dense_eligible(m)) return false;
+    const uint32_t wpr = (m.K >> 5u) * bits;
+    const uint32_t gpr = m.K >> 6u;
+    const size_t w_bytes = static_cast<size_t>(m.N) * wpr * sizeof(uint32_t);
+    const size_t s_bytes = static_cast<size_t>(m.N) * gpr * sizeof(__nv_bfloat16);
+    const size_t b_bytes = s_bytes;
+
+    uint32_t* d_w_new = nullptr;
+    __nv_bfloat16* d_s_new = nullptr;
+    __nv_bfloat16* d_b_new = nullptr;
+    if (cudaMalloc(&d_w_new, w_bytes) != cudaSuccess ||
+        cudaMalloc(&d_s_new, s_bytes) != cudaSuccess ||
+        cudaMalloc(&d_b_new, b_bytes) != cudaSuccess) {
+        if (d_w_new) cudaFree(d_w_new);
+        if (d_s_new) cudaFree(d_s_new);
+        if (d_b_new) cudaFree(d_b_new);
+        return false;
+    }
+
+    const cudaError_t lrc = bloodengine::spark::qwen4::launch_q4_pack_bf16_to_affine_g64(
+        reinterpret_cast<const __nv_bfloat16*>(m.d_w), d_w_new, d_s_new, d_b_new, m.N, m.K, bits, stream);
+    const cudaError_t src = (lrc == cudaSuccess) ? cudaStreamSynchronize(stream) : lrc;
+    if (src != cudaSuccess) {
+        cudaFree(d_w_new);
+        cudaFree(d_s_new);
+        cudaFree(d_b_new);
+        return false;
+    }
+
+    const uint64_t old_bytes = m.bytes;
+    const uint64_t new_bytes = static_cast<uint64_t>(w_bytes + s_bytes + b_bytes);
+    if (beside != nullptr) {
+        *beside = BeMatrix{};
+        beside->kind  = MAT_JANG_AFFINE;
+        beside->N     = m.N;
+        beside->K     = m.K;
+        beside->bits  = bits;
+        beside->gs    = 64u;
+        beside->wpr   = wpr;
+        beside->d_w   = d_w_new;
+        beside->d_s   = d_s_new;
+        beside->d_b   = d_b_new;
+        beside->bytes = new_bytes;
+        tot_bytes += new_bytes;
+        ++packed_cnt;
+        return true;
+    }
+    cudaFree(m.d_w);
+    if (m.d_fp8_sw) { cudaFree(m.d_fp8_sw); m.d_fp8_sw = nullptr; }
+    m.kind  = MAT_JANG_AFFINE;
+    m.bits  = bits;
+    m.gs    = 64u;
+    m.wpr   = wpr;
+    m.d_w   = d_w_new;
+    m.d_s   = d_s_new;
+    m.d_b   = d_b_new;
+    m.bytes = new_bytes;
+    if (old_bytes > new_bytes) {
+        const uint64_t diff = old_bytes - new_bytes;
+        tot_bytes = (tot_bytes >= diff) ? (tot_bytes - diff) : 0ULL;
+        saved_bytes += diff;
+    } else {
+        tot_bytes += (new_bytes - old_bytes);
+    }
+    q4_precompute_affine_sw(m, stream);
+    ++packed_cnt;
+    return true;
+}
+
 static inline uint32_t q4_dtype_code(const std::string& dt) {
     if (dt == "F32")  return 0u;
     if (dt == "BF16") return 1u;
@@ -2396,12 +2493,15 @@ static inline bool q4_load_gdn_tiled_small_mat(
  * Global-Scope Qwen4Runtime Struct (Forward-Declared by be_engine)
  * ============================================================================ */
 struct Qwen4Runtime {
+    uint64_t dense_bits = 0u; /* which matrices were changed to fewer bits, or 0: part of the tag of saved prompts */
     struct HcBlock {
         float*         d_norm     = nullptr; /* [hc_count, H] */
         __nv_bfloat16* d_inj_bf16 = nullptr; /* optional [4, 8192] BF16 pre-dequantized hc.inject for GGUF/EXL3 */
         BeMatrix down;              /* [lowrank, hc_count * H] */
         BeMatrix up;                /* [hc_count * H, lowrank] */
         BeMatrix inject;            /* [hc_count, hc_count * H] (unused on final mixer) */
+        BeMatrix down_few;          /* BE_QWEN4_DENSE_BITS: down and up in 8 bits for passes of 1 to 16 rows; */
+        BeMatrix up_few;            /* longer passes keep reading the BF16 ones, which are faster there. */
         uint32_t lowrank = bloodengine::spark::qwen4::kQwen4HcRank;
         bool     unit_offset = false;
         bool     active = false;
@@ -2412,6 +2512,8 @@ struct Qwen4Runtime {
             down.free_gpu();
             up.free_gpu();
             inject.free_gpu();
+            down_few.free_gpu();
+            up_few.free_gpu();
             active = false;
         }
     };
@@ -3748,8 +3850,12 @@ struct Qwen4Runtime {
 
         if (hc_block_mega_ok(hc, need_inj)) {
             Qwen4HcWeightKind dk{}, uk{}, ik{};
-            (void)qwen4_rt_detail::q4_hc_mat_ok(hc.down, dk);
-            (void)qwen4_rt_detail::q4_hc_mat_ok(hc.up, uk);
+            const bool few = M <= 16u && qwen4_rt_detail::q4_hc_mat_ok(hc.down_few, dk) &&
+                             qwen4_rt_detail::q4_hc_mat_ok(hc.up_few, uk);
+            const BeMatrix& w_down = few ? hc.down_few : hc.down;
+            const BeMatrix& w_up   = few ? hc.up_few : hc.up;
+            (void)qwen4_rt_detail::q4_hc_mat_ok(w_down, dk);
+            (void)qwen4_rt_detail::q4_hc_mat_ok(w_up, uk);
             if (need_inj) (void)qwen4_rt_detail::q4_hc_mat_ok(hc.inject, ik);
 
             const bool do_inj = pending_inj && (d_prev_y != nullptr) && (d_prev_z != nullptr);
@@ -3766,13 +3872,13 @@ struct Qwen4Runtime {
             dd.low_act     = d_hc_a;
             dd.next_inj    = need_inj ? d_inj_out : nullptr;
             dd.splitk_buf  = (M >= 17u) ? d_bank1 : nullptr;
-            dd.down_w      = hc.down.d_w;
-            dd.down_s      = reinterpret_cast<const __nv_bfloat16*>(hc.down.d_s);
-            dd.down_b      = reinterpret_cast<const __nv_bfloat16*>(hc.down.d_b);
+            dd.down_w      = w_down.d_w;
+            dd.down_s      = reinterpret_cast<const __nv_bfloat16*>(w_down.d_s);
+            dd.down_b      = reinterpret_cast<const __nv_bfloat16*>(w_down.d_b);
             dd.down_kind   = static_cast<uint32_t>(dk);
-            dd.down_bits   = hc.down.bits;
-            dd.down_gs     = hc.down.gs;
-            dd.down_wpr    = hc.down.wpr;
+            dd.down_bits   = w_down.bits;
+            dd.down_gs     = w_down.gs;
+            dd.down_wpr    = w_down.wpr;
             if (need_inj) {
                 dd.inj_w    = hc.inject.d_w;
                 dd.inj_s    = reinterpret_cast<const __nv_bfloat16*>(hc.inject.d_s);
@@ -3795,14 +3901,14 @@ struct Qwen4Runtime {
             Qwen4HcUpMixDesc ud{};
             ud.low_act = d_hc_a;
             ud.hn      = d_bank0;
-            ud.up_w    = hc.up.d_w;
-            ud.up_s    = reinterpret_cast<const __nv_bfloat16*>(hc.up.d_s);
-            ud.up_b    = reinterpret_cast<const __nv_bfloat16*>(hc.up.d_b);
+            ud.up_w    = w_up.d_w;
+            ud.up_s    = reinterpret_cast<const __nv_bfloat16*>(w_up.d_s);
+            ud.up_b    = reinterpret_cast<const __nv_bfloat16*>(w_up.d_b);
             ud.out     = d_x_out;
             ud.up_kind = static_cast<uint32_t>(uk);
-            ud.up_bits = hc.up.bits;
-            ud.up_gs   = hc.up.gs;
-            ud.up_wpr  = hc.up.wpr;
+            ud.up_bits = w_up.bits;
+            ud.up_gs   = w_up.gs;
+            ud.up_wpr  = w_up.wpr;
             ud.rows    = M;
             ud.dim     = H;
             ud.hc      = hc_count;
@@ -7042,6 +7148,51 @@ struct Qwen4Runtime {
             if (!load_one_layer(ts, side_ts, li, lp, false, trunk_plus1, layers[li])) {
                 fprintf(stderr, "[qwen4] failed to load trunk layer %u (%s)\n", li, lp.c_str());
                 return false;
+            }
+        }
+        if (const char* want = getenv("BE_QWEN4_DENSE_BITS"); want && want[0] && strcmp(want, "0") != 0 &&
+            (q4_dense_bits() == 0u || e->opts.tp_world_size > 1u)) {
+            fprintf(stderr, "[qwen4] BE_QWEN4_DENSE_BITS=%s ignored: %s\n", want,
+                    q4_dense_bits() == 0u ? "only 8 is supported" : "one Spark only");
+        }
+        if (q4_dense_bits() != 0u && e->opts.tp_world_size <= 1u) { /* not tried on more than one Spark */
+            const uint64_t before = tot_bytes;
+            uint64_t saved_bytes = 0ULL;
+            uint32_t packed_cnt  = 0u;
+            uint64_t which = 0ULL;
+            uint32_t place = 0u;
+            const auto pack = [&](BeMatrix& m, BeMatrix* beside = nullptr) {
+                ++place;
+                if (q4_maybe_pack_dense(m, e->stream, tot_bytes, saved_bytes, packed_cnt, beside)) which = q4_dense_tag(which, place);
+            };
+            for (auto& L : layers) {
+                if (!L.is_qsa) {
+                    pack(L.gdn_qkv);
+                    pack(L.gdn_z);
+                    pack(L.gdn_out);
+                } else {
+                    pack(L.q_proj);
+                    pack(L.k_proj);
+                    pack(L.v_proj);
+                    pack(L.o_proj);
+                    pack(L.idx_qk_proj);
+                    pack(L.idx_q_proj);
+                    pack(L.idx_k_proj);
+                }
+                pack(L.hc_attn.down, &L.hc_attn.down_few);
+                pack(L.hc_attn.up, &L.hc_attn.up_few);
+                pack(L.hc_mlp.down, &L.hc_mlp.down_few);
+                pack(L.hc_mlp.up, &L.hc_mlp.up_few);
+                if (L.has_shared_expert) {
+                    pack(L.shared_gate);
+                    pack(L.shared_up);
+                    pack(L.shared_down);
+                }
+            }
+            if (packed_cnt > 0u) {
+                dense_bits = which;
+                fprintf(stderr, "[qwen4] BE_QWEN4_DENSE_BITS=%u: changed %u BF16 dense matrices to %u bits (saved %.1f MiB)\n",
+                        q4_dense_bits(), packed_cnt, q4_dense_bits(), (static_cast<double>(before) - static_cast<double>(tot_bytes)) / (1024.0 * 1024.0));
             }
         }
         shared_inter_loc = 0u;
