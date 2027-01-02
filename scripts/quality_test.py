@@ -9,7 +9,10 @@ produces genuinely useful, non-degenerate answers across deterministic tasks:
   - needle_1k_mid: ~1K-token needle-in-a-haystack passkey recall at 50% depth.
   - needle_2p8k_late: ~2.8K-token needle-in-a-haystack passkey recall at 70% depth.
   - needle_8k_{start,mid,end}: added automatically when --max-context >= 10240.
-  - needle_16k_{start,mid,end}: added automatically when --max-context >= 18432.
+  - needle_16k_{start,mid,end}: added automatically when --max-context >= 20480.
+  - coding_merge_intervals: opt-in (--run-code) pure-Python coding check run via
+    python -I in an empty temp dir with a cleaned environment and CPU/memory/time
+    limits (best-effort isolation only, NOT a security sandbox).
 
 Every check uses a fixed nonce list for direct cross-run comparability, requires
 natural EOS (finish_reason == "stop"), and rejects both doubled-word stutter and
@@ -21,6 +24,7 @@ Python 3.9+, standard library only.
 Exit codes: 0 = passed (no regressions), 1 = regression or server error, 2 = bad arguments.
 """
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
@@ -28,8 +32,10 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -60,7 +66,92 @@ FIXED_CASES_META = {
     "needle_16k_start": {"nonce": "Q8-3C1F", "passkey": "2741-6908", "paragraphs": 216, "depth": 0.15},
     "needle_16k_mid": {"nonce": "Q9-6F5B", "passkey": "5186-3429", "paragraphs": 216, "depth": 0.50},
     "needle_16k_end": {"nonce": "Q10-0E9A", "passkey": "9635-1842", "paragraphs": 216, "depth": 0.88},
+    "coding_merge_intervals": {"nonce": "Q11-3B8E"},
 }
+
+FORBIDDEN_CODE_NAMES = frozenset({
+    "__import__", "breakpoint", "compile", "delattr", "dir", "eval", "exec",
+    "getattr", "globals", "input", "locals", "memoryview", "object", "open",
+    "setattr", "type", "vars",
+})
+
+FORBIDDEN_CODE_ATTRS = frozenset({
+    "ag_await", "ag_code", "ag_frame", "cr_await", "cr_code", "cr_frame",
+    "f_back", "f_builtins", "f_code", "f_globals", "f_locals",
+    "func_closure", "func_code", "func_globals",
+    "gi_code", "gi_frame", "gi_yieldfrom", "tb_frame", "tb_next",
+})
+
+MAX_CANDIDATE_CODE_BYTES = 16384
+
+CODE_HARNESS_TEMPLATE = r"""
+import sys
+try:
+    import resource
+except ImportError:
+    resource = None
+
+def _apply_limits():
+    if resource is None:
+        return
+    for name, soft, hard in (
+        ("RLIMIT_CPU", {cpu_limit}, {cpu_limit}),
+        ("RLIMIT_CORE", 0, 0),
+        ("RLIMIT_FSIZE", 0, 0),
+        ("RLIMIT_AS", 512 * 1024 * 1024, 512 * 1024 * 1024),
+    ):
+        lim = getattr(resource, name, None)
+        if lim is not None:
+            try:
+                cur_soft, cur_hard = resource.getrlimit(lim)
+                if cur_hard != resource.RLIM_INFINITY:
+                    hard = min(hard, cur_hard)
+                soft = min(soft, hard)
+                resource.setrlimit(lim, (soft, hard))
+            except (OSError, ValueError):
+                pass
+
+_apply_limits()
+
+_CODE = {code_repr}
+_NS = {{"__builtins__": {{
+    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
+    "divmod": divmod, "enumerate": enumerate, "filter": filter, "float": float,
+    "int": int, "isinstance": isinstance, "iter": iter, "len": len,
+    "list": list, "map": map, "max": max, "min": min, "next": next,
+    "pow": pow, "range": range, "reversed": reversed, "round": round,
+    "set": set, "slice": slice, "sorted": sorted, "str": str, "sum": sum,
+    "tuple": tuple, "zip": zip, "IndexError": IndexError, "KeyError": KeyError,
+    "StopIteration": StopIteration, "TypeError": TypeError, "ValueError": ValueError,
+}}}}
+exec(compile(_CODE, "<candidate>", "exec"), _NS, _NS)
+_fn = _NS.get("merge_intervals")
+if not callable(_fn):
+    sys.stderr.write("merge_intervals is not defined or callable\n")
+    sys.exit(2)
+
+_TESTS = [
+    ([], []),
+    ([[5, 7]], [[5, 7]]),
+    ([[1, 3], [8, 10], [2, 6], [15, 18]], [[1, 6], [8, 10], [15, 18]]),
+    ([[1, 4], [4, 5]], [[1, 5]]),
+    ([[1, 10], [2, 3], [4, 8]], [[1, 10]]),
+    ([[-5, -1], [-3, 2], [-3, 2], [4, 6]], [[-5, 2], [4, 6]]),
+]
+for _idx, (_inp, _want) in enumerate(_TESTS):
+    _got = _fn([list(pair) for pair in _inp])
+    if type(_got) is not list:
+        sys.stderr.write(f"case {{_idx}}: expected list, got {{type(_got).__name__}}\n")
+        sys.exit(3)
+    if _got != _want or any(
+        type(item) is not list or len(item) != 2 or type(item[0]) is not int or type(item[1]) is not int
+        for item in _got
+    ):
+        sys.stderr.write(f"case {{_idx}}: expected {{_want!r}}, got {{_got!r}}\n")
+        sys.exit(4)
+
+print({sentinel_repr})
+"""
 
 
 def repetition_issue(text, ngram=4, threshold=6):
@@ -116,6 +207,137 @@ def verify_json_schema(text):
     return True, ""
 
 
+def extract_python_code(text):
+    """Extract a Python function snippet from a fenced block or plain definition."""
+    blocks = re.findall(r"```(?:python3?|py)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    for block in reversed(blocks):
+        if "def merge_intervals" in block:
+            return block.strip(), ""
+    if blocks:
+        return blocks[-1].strip(), ""
+    if "def merge_intervals" in text:
+        return text.strip(), ""
+    return None, "missing Python merge_intervals function"
+
+
+def _has_def_time_eval(expr):
+    if expr is None:
+        return False
+    eval_nodes = (
+        ast.Call, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+        ast.Await, ast.Yield, ast.YieldFrom,
+    )
+    return any(isinstance(sub, eval_nodes) for sub in ast.walk(expr))
+
+
+def check_code_ast(code):
+    """Reject imports, dunder/frame attributes, forbidden builtins, decorators, and def-time eval."""
+    if len(code.encode("utf-8")) > MAX_CANDIDATE_CODE_BYTES:
+        return False, "candidate code exceeds size limit"
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return False, f"Python syntax error: {exc.msg}"
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return False, f"Python parse error: {type(exc).__name__}"
+
+    has_target = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            if stmt.name == "merge_intervals":
+                has_target = True
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        else:
+            return False, f"disallowed top-level statement: {type(stmt).__name__}"
+    if not has_target:
+        return False, "missing top-level def merge_intervals"
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False, "imports are not allowed in coding check"
+        if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef)):
+            return False, f"disallowed construct: {type(node).__name__}"
+        if isinstance(node, ast.FunctionDef):
+            if node.decorator_list:
+                return False, "decorators are not allowed in coding check"
+            for default in list(node.args.defaults) + list(node.args.kw_defaults):
+                if _has_def_time_eval(default):
+                    return False, "disallowed executable default argument expression"
+            ann_nodes = [node.returns] + [
+                arg.annotation for arg in (
+                    list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                )
+            ]
+            for ann in ann_nodes:
+                if _has_def_time_eval(ann):
+                    return False, "disallowed executable annotation expression"
+        if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in FORBIDDEN_CODE_ATTRS):
+            return False, f"disallowed attribute: {node.attr}"
+        if isinstance(node, ast.Name) and (node.id in FORBIDDEN_CODE_NAMES or node.id.startswith("__")):
+            return False, f"disallowed identifier: {node.id}"
+    return True, ""
+
+
+def clean_code_env(tmpdir):
+    """Build a minimal environment for isolated Python subprocess execution."""
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": tmpdir, "TMP": tmpdir, "TEMP": tmpdir}
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "COMSPEC", "WINDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    else:
+        env["LC_ALL"] = "C"
+    return env
+
+
+def verify_coding_merge_intervals(text, timeout_s=5.0):
+    """Run model-written merge_intervals via python -I in an empty temp dir (not a sandbox)."""
+    code, err = extract_python_code(text)
+    if err:
+        return False, err
+    ok, ast_err = check_code_ast(code)
+    if not ok:
+        return False, ast_err
+
+    sentinel = f"BE_CODE_OK_{secrets.token_hex(16)}"
+    cpu_limit = max(1, int(math.ceil(timeout_s)))
+    harness = CODE_HARNESS_TEMPLATE.format(
+        cpu_limit=cpu_limit,
+        code_repr=repr(code),
+        sentinel_repr=repr(sentinel),
+    )
+    with tempfile.TemporaryDirectory(prefix="be-quality-code-") as tmpdir:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", harness],
+                cwd=tmpdir,
+                env=clean_code_env(tmpdir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"candidate code timed out after {timeout_s:.1f}s"
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            return False, f"failed to launch isolated Python subprocess: {reason}"
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = detail[-1][:160] if detail else f"exit code {proc.returncode}"
+            for secret_path in (tmpdir, sys.executable):
+                if secret_path:
+                    msg = msg.replace(secret_path, "<redacted>")
+            return False, f"candidate code failed tests: {msg}"
+    if proc.stdout.strip() != sentinel:
+        return False, "candidate code produced unexpected stdout"
+    return True, ""
+
+
 def build_haystack_prompt(nonce, paragraphs, depth_fraction, passkey):
     insert_at = max(1, min(paragraphs - 1, int(paragraphs * depth_fraction)))
     parts = []
@@ -136,7 +358,7 @@ def build_haystack_prompt(nonce, paragraphs, depth_fraction, passkey):
     )
 
 
-def build_cases(max_context=4096):
+def build_cases(max_context=4096, run_code=False):
     cases = [
         {
             "id": "reasoning_math",
@@ -183,6 +405,22 @@ def build_cases(max_context=4096):
                 if re.search(rf"(?<!\d){re.escape(expected)}(?!\d)", text)
                 else (False, f"passkey {expected} not found in reply")
             ),
+        })
+    if run_code:
+        nonce = FIXED_CASES_META["coding_merge_intervals"]["nonce"]
+        cases.append({
+            "id": "coding_merge_intervals",
+            "nonce": nonce,
+            "prompt": (
+                f"[case {nonce}] "
+                "Write a Python function `merge_intervals(intervals)` that takes a list of "
+                "`[start, end]` integer intervals (possibly unsorted, overlapping, or touching) "
+                "and returns a new list of merged `[start, end]` integer lists sorted by start. "
+                "Use only plain Python built-ins with no imports, no print statements, and no example usage. "
+                "Reply with ONLY the function inside a single ```python code block."
+            ),
+            "max_tokens": 256,
+            "verify": verify_coding_merge_intervals,
         })
     return cases
 
@@ -320,6 +558,15 @@ def main(argv=None):
                         help="server context window (default 4096; >=10240 adds 8K recall, >=20480 adds 16K recall)")
     parser.add_argument("--seed", type=int, default=0, help="deterministic seed for greedy decoding")
     parser.add_argument("--checks", default="", help="comma-separated subset of checks to run")
+    parser.add_argument(
+        "--run-code",
+        action="store_true",
+        help=(
+            "opt-in: add coding_merge_intervals and execute model-written Python with python -I "
+            "in an empty temporary folder, cleaned environment, and CPU/memory/time limits "
+            "(best-effort isolation only; NOT a security sandbox)"
+        ),
+    )
     parser.add_argument("--reference-url", default=None,
                         help="optional baseline OpenAI-compatible server URL (e.g. llama.cpp on same model)")
     parser.add_argument("--reference-model", default="reference",
@@ -346,12 +593,14 @@ def main(argv=None):
     if not engine or not os.path.isfile(engine):
         parser.error("bloodengine executable not found")
 
-    cases = build_cases(args.max_context)
+    cases = build_cases(args.max_context, run_code=args.run_code)
     valid_ids = tuple(c["id"] for c in cases)
     if args.checks:
         wanted = [c.strip() for c in args.checks.split(",") if c.strip()]
         if not wanted:
             parser.error("--checks must name at least one check")
+        if "coding_merge_intervals" in wanted and not args.run_code:
+            parser.error("coding_merge_intervals executes model-written code and requires --run-code")
         unknown = [c for c in wanted if c not in valid_ids]
         if unknown:
             parser.error(f"unknown check(s) for max-context={args.max_context}: {', '.join(unknown)}; valid: {', '.join(valid_ids)}")
@@ -388,6 +637,7 @@ def main(argv=None):
         "backend": args.backend,
         "kv_cache": args.kv_cache,
         "max_context": args.max_context,
+        "run_code": bool(args.run_code),
         "seed": args.seed,
         "reference_mode": ref_mode,
         "cases": [],

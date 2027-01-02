@@ -541,6 +541,33 @@ priv fn run_selftest() -> u8 needs {
     0u8
 }
 
+/// Why one GGUF file (or one part of a split model) isn't all there, or `.None`.
+priv fn gguf_part_problem(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .Some("Missing part '${path}'")
+    }
+    let extent = bloodengine.formats.read_gguf_file_extent(path) catch {
+        bloodengine.formats.FormatError.TruncatedHeader => {
+            return .Some("Incomplete file '${path}': it stops before the end of its tensor list. Download it again.")
+        },
+        bloodengine.formats.FormatError.InvalidMagic => {
+            return .Some("'${path}' isn't a GGUF v2 or v3 file")
+        },
+        bloodengine.formats.FormatError.InvalidJson { msg } => {
+            return .Some("Failed to parse GGUF metadata in '${path}': ${msg}")
+        },
+        bloodengine.formats.FormatError.InvalidTensorOffset { name } => {
+            return .Some("Failed to parse GGUF tensor list in '${path}': invalid size or offset for ${name}")
+        },
+        err => { return .Some("I/O error reading GGUF file '${path}': ${err}") },
+    }
+    let .Some(needed) = extent.needed else { return .None }
+    if extent.actual >= needed {
+        return .None
+    }
+    .Some("Incomplete file '${path}': ${needed - extent.actual} bytes are missing (it has ${extent.actual}, its last tensor ends at ${needed}). Download it again.")
+}
+
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path.ends_with(".json") {
         let detailed = bloodengine.formats.read_detailed_model_config_file(path) catch {
@@ -586,7 +613,14 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
             },
         }
         write_line("GGUF v${g.version}: ${g.tensor_count} tensors, ${g.kv_count} metadata KVs")?
-        return 0u8
+        let bad = false
+        for part in bloodengine.formats.gguf_split_part_paths(path) {
+            if gguf_part_problem(part) is .Some(problem) {
+                write_line(problem)?
+                bad = true
+            }
+        }
+        return if bad { 1u8 } else { 0u8 }
     }
     let st = bloodengine.formats.read_safetensors_file(path) catch {
         bloodengine.formats.FormatError.TruncatedHeader => {
@@ -1382,7 +1416,19 @@ const CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2: u32 = 256u32
 
 /// Format resolved cross-backend CLI settings for logging or diagnostics.
 pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
-    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead},la_depth=${cfg.expert_lookahead_depth}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB,ssd_async=${cfg.ssd_async}) engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
+    format_run_config_summary_with_spec(cfg, cfg.spec)
+}
+
+pub fn format_run_config_summary_for_engine(cfg: CliRunConfig, engine_label: str) -> str {
+    let metal_runs_off = engine_label == "Metal V2"
+        && cfg.draft_dir.is_empty()
+        && build_metal_runtime_config(cfg).spec_mode == bloodengine.metal.BE_SPEC_MODE_AUTO
+    let spec = if metal_runs_off { "${cfg.spec}->off" } else { cfg.spec.clone() }
+    format_run_config_summary_with_spec(cfg, spec)
+}
+
+priv fn format_run_config_summary_with_spec(cfg: CliRunConfig, spec: str) -> str {
+    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead},la_depth=${cfg.expert_lookahead_depth}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB,ssd_async=${cfg.ssd_async}) engram=${cfg.engram} ple=${cfg.ple} spec=${spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
 }
 
 /// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
@@ -1832,7 +1878,7 @@ priv fn run_metal_v2_generate(
     handle.destroy()
     let nap_tok = bloodengine.metal.release_live_app_nap_lease(move nap)
 
-    write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary(cfg)}")?
+    write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary_for_engine(cfg, label)}")?
     write_line("BLOOD_METAL_V2_TELEMETRY backend=${label} app_nap_token=${nap_tok} phys_footprint_bytes=${fp_bytes} kv_bytes=${last_kv_bytes} ttft_us=${pf_stats.ttft_or_step_us} decode_us=${total_decode_us} specdec_accepted=${total_spec_acc} generated=${out_toks.len()} reset_ok=${reset_ok}")?
     let tok_line = "TOKENS="
     let ti: u64 = 0u64
@@ -1935,6 +1981,53 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts
 }
 
+pub fn is_subcommand_help_request(args: Vec<str>) -> bool {
+    if args.len() <= 1u64 {
+        return false
+    }
+    for i in 1u64..args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_serve_usage() -> str {
+    let lines: Vec<str> = [
+        "usage: bloodengine serve [--model <path>] [--host 127.0.0.1] [--port 8080] [flags]",
+        "",
+        "Starts the 5-door HTTP/1.1+SSE server (OpenAI /v1/chat/completions, /v1/responses, Anthropic /v1/messages, Ollama /api/chat).",
+        "",
+        "Server & Runtime Flags:",
+        "  --model <path>                     Model directory or .gguf file",
+        "  --host <addr>                      Bind host (default 127.0.0.1; use --allow-non-loopback for non-loopback)",
+        "  --port <N>                         HTTP listen port (default 8080)",
+        "  --api-key <key>                    Optional bearer API key",
+        "  --max-batch <N> (--batch)          Maximum concurrent sequences (default 16)",
+        "  --max-context <N> (--max-seq)      Maximum KV context window (default auto)",
+        "  --kv-cache <mode> (--kv)           auto|int8|fp8|bf16|int4|tq4|fp4",
+        "  --prefix-cache <mode>              auto|ram|ssd|pure-ssd|off",
+        "  --prefix-cache-dir <dir>           Bounded O(1) oldest-evicting SSD prefix cache directory",
+        "  --prefix-cache-gb <G>              SSD prefix cache quota in GiB",
+        "  --ssd-async <on|off>               Async background SSD prefix flush (default on)",
+        "  --spec <mode>                      auto|off|on|dflash2|dfly2|dspark|mtp|ngram|sam",
+        "  --tp <W> (--tp-world-size <W>)     Tensor-parallel world size (1..4)",
+        "  --rank <R> (--tp-rank <R>)         Tensor-parallel rank (0..W-1)",
+        "  --dcp <D>                          Decode context-parallel degree (1|2|4)",
+        "  --peer <list> (--peers <list>)     Comma-separated peer IPs / hostnames for multi-node RoCE",
+        "  --roce-port <N>                    Dedicated RoCE control/RDMA port (default 29520, separate from HTTP --port)",
+        "  --smoke                            Run self-contained HTTP smoke check and exit",
+        "  -h, --help                         Show this serve usage text and exit 0",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn format_run_usage() -> str {
+    "usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>] [--tp-world-size <W> --tp-rank <R> --peers <list> --roce-port <N>]"
+}
+
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1944,11 +2037,15 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     bloodengine.cuda.spark.SparkSys,
     bloodengine.vulkan.VulkanSys,
 } fails { std.sys.IoError } {
+    if is_subcommand_help_request(args) {
+        write_line(format_run_usage())?
+        return 0u8
+    }
     let cfg = match parse_run_config(args, false) {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
-            write_line("usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>]")?
+            write_line(format_run_usage())?
             return 2u8
         },
     }
@@ -3651,10 +3748,15 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
 } fails { std.sys.IoError } {
+    if is_subcommand_help_request(args) {
+        write_line(format_serve_usage())?
+        return 0u8
+    }
     let cfg = match parse_run_config(args, true) {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
+            write_line(format_serve_usage())?
             return 2u8
         },
     }
@@ -3879,7 +3981,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
                 if cfg.tp > 1u32 && cfg.rank > 0u32 {
-                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary(cfg)} phys_footprint=${fp})")
+                    let worker_banner = try write_line("BloodEngine Multi-Node Serve Worker (LIVE ${label}) rank=${cfg.rank}/${cfg.tp} peer=${cfg.peer} roce_port=${cfg.roce_port} (${format_run_config_summary_for_engine(cfg, label)} phys_footprint=${fp})")
                     if worker_banner is .Err(io_err) {
                         handle.destroy()
                         let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
@@ -3909,7 +4011,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                     state.set_max_context(served_ctx)
                 }
                 state.last_phys_footprint_bytes = fp
-                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
+                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary_for_engine(cfg, label)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
                 if banner_res is .Err(io_err) {
                     handle.destroy()
                     let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
@@ -4003,7 +4105,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?
     write_line("  --spec-parity                   Verify strict 0-ULP AR == SpecDec greedy parity")?
     write_line("  --max-batch <N> (--batch)       Maximum concurrent sequences (1 CLI / 16 serve)")?
-    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--roce-port/--port/--fabric")?
+    write_line("  --tp <W> (--tp-world-size <W>)  Multi-node tensor-parallel world size (with --dcp <D> --rank/--tp-rank <R>)")?
+    write_line("  --peer/--peers <list>           Multi-node RoCE peer addresses + --roce-port <N> (separate from HTTP --port) / --fabric")?
     write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?

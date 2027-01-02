@@ -1,0 +1,195 @@
+namespace bloodengine.serve
+
+/// A stand-in engine that writes `text`, one byte a step, and then token 200.
+priv fn writes_text(cmd: LiveEngineCmd, text: str, mut at: u64) -> LiveEngineReply {
+    let raw: [u8] = text
+    match cmd {
+        .IsAvailable { .. } => .Avail { ok: true },
+        .Prefill { .. } => {
+            at = 1u64
+            .Prefill { res: LivePrefillResult { ok: true, first_token: raw[0].to_i32(), stats: LiveStepTelemetry.zero() } }
+        },
+        .Decode { .. } => {
+            let b: u8 = if at < raw.len() { raw[at] } else { 200u8 }
+            at += 1u64
+            .Decode { res: LiveDecodeResult { ok: true, tokens: [b.to_i32()], stats: LiveStepTelemetry.zero() } }
+        },
+        .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+        .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+        .ResetSession { .. } => .Reset { code: 0i32 },
+        .PhysFootprint => .Footprint { bytes: 0u64 },
+        .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+        .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+    }
+}
+
+/// `words`: with a tokenizer that has one token per printable letter, its number in ASCII, and 200 as the end sign.
+priv fn thinking_model(words: bool) -> HttpServerState {
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3.5-4b",
+        model_arch: "qwen3_5",
+        prefix_cache_mode: "off",
+    })
+    st.attach_live_engine(2702u64)
+    if words {
+        provide { std.sys.MemFs } {
+            let vocab = ""
+            let b: u8 = 33u8
+            while b < 127u8 {
+                let one: Vec<u8> = [b]
+                if b > 33u8 { vocab.push(",") }
+                vocab.push("${std.json.encode(std.text.from_utf8_lossy(one))}:${b}")
+                b += 1u8
+            }
+            let file = "{\"model\":{\"type\":\"BPE\",\"vocab\":{${vocab}},\"merges\":[]},\"added_tokens\":[{\"id\":200,\"content\":\"<|im_end|>\",\"special\":true}]}"
+            let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str(file))
+            if load_tokenizer_json_file("tokenizer.json") is .Ok(tok) {
+                tok.eos_token_ids = [200i32]
+                st.attach_tokenizer(move tok)
+            }
+        }
+    }
+    st
+}
+
+/// The text of a reply to `path`, put together from its pieces when it is streamed. Quotes come as `'`, and an error as "ERROR".
+priv fn reply_text(path: str, body: str, written: str, streamed: bool, words: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let st = thinking_model(words)
+    let at: u64 = 0u64
+    let rx = ""
+    if streamed {
+        let wire = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+            e => { srv.close(); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        let buf = std.bytes.Bytes.with_capacity(8192u64)
+        let until = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < until {
+            let _ = srv.poll_and_step(mut st, |cmd| writes_text(cmd, written, mut at), |_| .Unavailable)
+            let _ = w21e_recv_nb(c, mut buf)
+            if std.text.from_utf8_lossy(buf.view_of()).contains("data: [DONE]") { break }
+        }
+        std.sys.Net.close_quiet(move c)
+        srv.close()
+        rx = std.text.from_utf8_lossy(buf.view_of())
+    } else {
+        rx = std.text.from_utf8_lossy(dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true), |cmd| writes_text(cmd, written, mut at)).body)
+    }
+    let out = ""
+    if rx.contains("\"error\":") { return "ERROR" }
+    let parts = rx.replace("\\\"", "'").split("\"text\":\"")
+    let i: u64 = 1u64
+    while i < parts.len() {
+        out.push(parts[i].split("\"")[0])
+        i += 1u64
+    }
+    out
+}
+
+test "a text completion keeps thinking and calls as the model wrote them" {
+    // The thinking used to be left out without a word: a model that thinks for all of max_tokens gave an empty text.
+    provide { std.sys.Net.Live } {
+        for written in ["<think>why not</think>Yes.", "<think>still thinking", "A <tool_call>x</tool_call> b", "plain words"] {
+            for streamed in [false, true] {
+                let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"Go on: \",\"max_tokens\":${written.len()},\"stream\":${streamed}}"
+                assert reply_text("/v1/completions", body, written, streamed, false)? == written
+            }
+        }
+    }
+}
+
+test "a text completion goes on behind Muse's thinking, also where <|eom|> is listed as an end sign" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1,\"b\":2,\"c\":3},\"merges\":[]},\"added_tokens\":[{\"id\":7,\"content\":\"<|eom|>\",\"special\":true},{\"id\":8,\"content\":\"<|eot|>\",\"special\":true}]}"))
+        let .Ok(tok) = load_tokenizer_json_file("tokenizer.json") else { assert false; return }
+        tok.eos_token_ids = [7i32, 8i32]
+        let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "muse_glimmer", prefix_cache_mode: "off" })
+        st.attach_tokenizer(move tok)
+        st.attach_live_engine(2703u64)
+        let at: u64 = 0u64
+        let req = make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"a\",\"max_tokens\":9}", [], true)
+        let res = dispatch_http_request_with(mut st, req, |cmd| {
+            // The thinking, its end, the answer, the end of the turn.
+            let ids: [i32] = [2i32, 7i32, 3i32, 8i32]
+            match cmd {
+                .Prefill { .. } => {
+                    at = 1u64
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: ids[0], stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => {
+                    let t = if at < ids.len() { ids[at] } else { 8i32 }
+                    at += 1u64
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [t], stats: LiveStepTelemetry.zero() } }
+                },
+                other => writes_text(other, "-", mut at),
+            }
+        })
+        let out = std.text.from_utf8_lossy(res.body)
+        assert res.status == 200u16
+        assert out.contains("\"text\":\"b") && out.split("\"text\":\"")[1].split("\"")[0].contains("c")
+    }
+}
+
+test "a text completion goes on behind gpt-oss's thinking, also where <|end|> is listed as an end sign" {
+    provide { std.sys.MemFs } {
+        let added = ""
+        let id: i32 = 7i32
+        for t in ["<|end|>", "<|return|>", "<|channel|>", "<|message|>", "<|start|>"] {
+            if id > 7i32 { added.push(",") }
+            added.push("{\"id\":${id},\"content\":\"${t}\",\"special\":true}")
+            id += 1i32
+        }
+        let _ = try std.sys.Fs.write("tokenizer.json", std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1,\"b\":2,\"c\":3},\"merges\":[]},\"added_tokens\":[${added}]}"))
+        for asked in [false, true] {
+            let .Ok(tok) = load_tokenizer_json_file("tokenizer.json") else { assert false; return }
+            tok.eos_token_ids = [7i32, 8i32]
+            let st = HttpServerState.new(HttpServerConfig { model_id: "gpt-oss-20b", model_arch: "gpt_oss", prefix_cache_mode: "off" })
+            st.attach_tokenizer(move tok)
+            st.attach_live_engine(2704u64)
+            let at: u64 = 0u64
+            let stop = if asked { ",\"stop\":[\"<|end|>\"]" } else { "" }
+            let req = make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"a\",\"max_tokens\":9${stop}}", [], true)
+            let res = dispatch_http_request_with(mut st, req, |cmd| {
+                let ids: [i32] = [2i32, 7i32, 3i32, 8i32]
+                match cmd {
+                    .Prefill { .. } => {
+                        at = 1u64
+                        .Prefill { res: LivePrefillResult { ok: true, first_token: ids[0], stats: LiveStepTelemetry.zero() } }
+                    },
+                    .Decode { .. } => {
+                        let t = if at < ids.len() { ids[at] } else { 8i32 }
+                        at += 1u64
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [t], stats: LiveStepTelemetry.zero() } }
+                    },
+                    other => writes_text(other, "-", mut at),
+                }
+            })
+            let out = std.text.from_utf8_lossy(res.body)
+            assert res.status == 200u16
+            // A stop word the client asked for still ends the text.
+            assert out.split("\"text\":\"")[1].split("\"")[0].contains("c") == !asked
+        }
+    }
+}
+
+test "a JSON schema for a text completion waits for the end of the thinking the prompt has opened" {
+    provide { std.sys.Net.Live } {
+        let schema = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"],\"additionalProperties\":false}}}"
+        let written = "why</think>{\"x\":1}"
+        // Cut off with the last brace, or ended by itself, one token or many before `max_tokens`.
+        for spare in [0u64, 1u64, 40u64] {
+            for streamed in [false, true] {
+                let body = "{\"model\":\"qwen3.5-4b\",\"prompt\":\"hi<think>\",\"max_tokens\":${written.len() + spare},\"stream\":${streamed},${schema}}"
+                assert reply_text("/v1/completions", body, written, streamed, true)? == "why</think>{'x':1}"
+            }
+        }
+    }
+    assert schema_part("a</think>{\"s\":\"</think>\"}", "</think>") == "{\"s\":\"</think>\"}"
+    assert schema_part("{}", "") == "{}" && schema_part("never closed", "</think>") == "never closed"
+}

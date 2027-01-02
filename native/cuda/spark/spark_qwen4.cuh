@@ -14732,6 +14732,79 @@ inline cudaError_t launch_q4_strata_weighted_reduce_pdl(
         exp_y, topk_ids, topk_w, out, M, H, top_k, ep_start, ep_end);
 }
 
+/* Load-time BF16 [N, K] -> JANG Affine gs=64 packer (opt-in via BE_QWEN4_DENSE_BITS).
+ * 1 warp per 64-element group (2 elements/lane), BF16-rounded (scale, bias), codes LSB-first across 2 * BITS u32. */
+template <uint32_t BITS>
+__global__ __launch_bounds__(256, 4) void k_q4_pack_bf16_to_affine_g64(
+    const __nv_bfloat16* __restrict__ src_bf16, /* [N, K] */
+    uint32_t* __restrict__ dst_w,               /* [N, K/32 * BITS] */
+    __nv_bfloat16* __restrict__ dst_s,          /* [N, K/64] */
+    __nv_bfloat16* __restrict__ dst_b,          /* [N, K/64] */
+    uint32_t N,
+    uint32_t K)
+{
+    constexpr float kMaxCode = static_cast<float>((1u << BITS) - 1u);
+    const uint32_t gpr = K >> 6u;
+    const uint64_t total_grps = static_cast<uint64_t>(N) * gpr;
+    const uint64_t wid = static_cast<uint64_t>(blockIdx.x) * 8ULL + static_cast<uint64_t>(threadIdx.x >> 5u);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (wid >= total_grps) return;
+    const size_t base = static_cast<size_t>(wid) * 64u + static_cast<size_t>(lane) * 2u;
+
+    float v0 = __bfloat162float(src_bf16[base]);
+    float v1 = __bfloat162float(src_bf16[base + 1u]);
+    if (!isfinite(v0)) v0 = 0.0f;
+    if (!isfinite(v1)) v1 = 0.0f;
+
+    float lo = fminf(v0, v1);
+    float hi = fmaxf(v0, v1);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lo = fminf(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, off));
+        hi = fmaxf(hi, __shfl_xor_sync(0xFFFFFFFFu, hi, off));
+    }
+
+    const __nv_bfloat16 b_bf16 = __float2bfloat16_rn(lo);
+    const float b_f = __bfloat162float(b_bf16);
+    const __nv_bfloat16 s_bf16 = __float2bfloat16_rn((hi > b_f) ? ((hi - b_f) * (1.0f / kMaxCode)) : 0.0f);
+    const float s_f = __bfloat162float(s_bf16);
+    const float inv_s = (s_f > 0.0f) ? (1.0f / s_f) : 0.0f;
+    const uint32_t q0 = static_cast<uint32_t>(fminf(fmaxf(rintf((v0 - b_f) * inv_s), 0.0f), kMaxCode));
+    const uint32_t q1 = static_cast<uint32_t>(fminf(fmaxf(rintf((v1 - b_f) * inv_s), 0.0f), kMaxCode));
+
+    /* This lane's two codes as one value at bit 2 * BITS * lane of the group. */
+    const uint32_t bit  = 2u * BITS * lane;
+    const uint64_t val  = static_cast<uint64_t>(q0 | (q1 << BITS)) << (bit & 31u);
+    const uint32_t word = bit >> 5u;
+    for (uint32_t w = 0u; w < 2u * BITS; ++w) {
+        uint32_t part = (w == word) ? static_cast<uint32_t>(val) : ((w == word + 1u) ? static_cast<uint32_t>(val >> 32u) : 0u);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) part |= __shfl_xor_sync(0xFFFFFFFFu, part, off);
+        if (lane == 0u) dst_w[static_cast<size_t>(wid) * 2u * BITS + w] = part;
+    }
+    if (lane == 0u) {
+        dst_s[wid] = s_bf16;
+        dst_b[wid] = b_bf16;
+    }
+}
+
+inline cudaError_t launch_q4_pack_bf16_to_affine_g64(
+    const __nv_bfloat16* src_bf16,
+    uint32_t* dst_w,
+    __nv_bfloat16* dst_s,
+    __nv_bfloat16* dst_b,
+    uint32_t N,
+    uint32_t K,
+    uint32_t bits,
+    cudaStream_t stream = nullptr)
+{
+    if (N == 0u || K == 0u || (K & 63u) != 0u || bits != 8u) return cudaErrorInvalidValue;
+    const uint64_t total_grps = static_cast<uint64_t>(N) * (K >> 6u);
+    const uint32_t grid = static_cast<uint32_t>((total_grps + 7ULL) >> 3u);
+    k_q4_pack_bf16_to_affine_g64<8u><<<grid, 256u, 0, stream>>>(src_bf16, dst_w, dst_s, dst_b, N, K);
+    return cudaGetLastError();
+}
+
 /* ============================================================================
  * 9. Wave 32A: GPU In-Graph EXL3 1D Row-Trellis Embed + Fused EXL3 Decode/Verify
  *    Kernels (bits2 = 8/10/12/16, 4-Warp K-Split 0-ULP Law-7) + Universal TP Helpers

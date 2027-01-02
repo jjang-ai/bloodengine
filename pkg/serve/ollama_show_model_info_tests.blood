@@ -1,0 +1,37 @@
+namespace bloodengine.serve
+
+test "ollama_show_includes_model_info_and_escapes_windows_paths_and_errors" {
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "C:\\models\\Qwen3-1.7B-Q8_0.gguf",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+    })
+
+    // 1. Valid /api/show must produce valid JSON containing required `model_info` (official ollama Python SDK ShowResponse)
+    let r_ok = dispatch_http_request(
+        mut state,
+        make_test_http_req(.Post, "/api/show", "{\"model\":\"C:\\\\models\\\\Qwen3-1.7B-Q8_0.gguf\"}", [], true),
+    )
+    assert r_ok.status == 200u16
+    let cur_ok = std.json.Cursor.new(r_ok.body)
+    let mf = cur_ok.str_or("modelfile", "<missing>") catch { std.json.Bad { .. } => "<bad-json>" }
+    assert mf == "FROM C:\\models\\Qwen3-1.7B-Q8_0.gguf"
+    let mi_opt = cur_ok.opt_field("model_info") catch { std.json.Bad { .. } => .None }
+    assert mi_opt is .Some(_)
+    if mi_opt is .Some(mi) {
+        let ga = mi.str_or("general.architecture", "<missing>") catch { std.json.Bad { .. } => "<bad-json>" }
+        assert ga == "qwen3"
+        let cl = mi.i64_or("qwen3.context_length", -1i64) catch { std.json.Bad { .. } => -1i64 }
+        assert cl == 4096i64
+    }
+
+    // 2. 404 for unknown model containing quotes must still be valid JSON
+    let r_404 = dispatch_http_request(
+        mut state,
+        make_test_http_req(.Post, "/api/show", "{\"model\":\"bad\\\"quote\"}", [], true),
+    )
+    assert r_404.status == 404u16
+    let cur_404 = std.json.Cursor.new(r_404.body)
+    let err_msg = cur_404.str_or("error", "<missing>") catch { std.json.Bad { .. } => "<bad-json>" }
+    assert err_msg.contains("bad\"quote")
+}

@@ -23,6 +23,8 @@ struct Test {
     bool graph_ready=false;
     int *decode_exec=nullptr, *decode_graph=nullptr;
 """ +body+ r"""
+    int *stream=nullptr;
+    struct {bool active() {return false;} bool tick(unsigned,int*) {return true;}} expert_cache; // models that fit on the card
     bool loaded=true;
     bool ensure_scratch(unsigned) {return true;}
     const unsigned* d_start_pos=nullptr;

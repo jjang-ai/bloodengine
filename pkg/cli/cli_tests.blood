@@ -1332,6 +1332,85 @@ test "inspect: other arguments are still read as files" {
     }
 }
 
+/// A GGUF with a 137-element F32 tensor and a 64-element Q4_0 tensor behind it, `cut` bytes short.
+priv fn inspect_test_gguf(cut: u64, second_type: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(2u64)
+    b.push_u64_le(1u64)
+    b.push_u64_le(17u64)
+    b.push_str("general.alignment")
+    b.push_u32_le(4u32)
+    b.push_u32_le(64u32)
+    for t in [("a", 137u64, 0u32, 0u64), ("b", 64u64, second_type, 576u64)] {
+        b.push_u64_le(1u64)
+        b.push_str(t.0)
+        b.push_u32_le(1u32)
+        b.push_u64_le(t.1)
+        b.push_u32_le(t.2)
+        b.push_u64_le(t.3)
+    }
+    while b.len() % 64u64 != 0u64 {
+        b.push_byte(0u8)
+    }
+    // b starts at 576 and holds two 18-byte Q4_0 blocks.
+    for _ in 0u64..612u64 {
+        b.push_byte(0u8)
+    }
+    let raw = b.into_vec()
+    raw[0u64..(raw.len() - cut)].to_vec()
+}
+
+test "inspect: a GGUF that stops early is reported with the missing byte count" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-inspect-size-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let whole = td.join("whole.gguf")?
+        std.sys.Fs.write(whole, inspect_test_gguf(0u64, 2u32))?
+        assert gguf_part_problem(whole) is .None
+        assert run_inspect(whole)? == 0u8
+
+        let cut_path = td.join("cut.gguf")?
+        for cut in [1u64, 37u64, 611u64] {
+            std.sys.Fs.write(cut_path, inspect_test_gguf(cut, 2u32))?
+            assert (gguf_part_problem(cut_path) ?? "").contains(": ${cut} bytes are missing")
+            assert run_inspect(cut_path)? == 1u8
+        }
+
+        // The 24-byte header is whole, the tensor list is not.
+        std.sys.Fs.write(cut_path, inspect_test_gguf(700u64, 2u32))?
+        assert (gguf_part_problem(cut_path) ?? "").contains("tensor list")
+        assert run_inspect(cut_path)? == 1u8
+
+        // A tensor type with no known size can't be checked, so the file isn't called incomplete.
+        std.sys.Fs.write(cut_path, inspect_test_gguf(1u64, 999u32))?
+        assert run_inspect(cut_path)? == 0u8
+    }
+}
+
+test "inspect: the first part of a split GGUF checks every part" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-inspect-split-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let p1 = td.join("m-00001-of-00003.gguf")?
+        let p2 = td.join("m-00002-of-00003.gguf")?
+        let p3 = td.join("m-00003-of-00003.gguf")?
+        std.sys.Fs.write(p1, inspect_test_gguf(0u64, 2u32))?
+        std.sys.Fs.write(p2, inspect_test_gguf(5u64, 2u32))?
+        assert bloodengine.formats.gguf_split_part_paths(p1).len() == 3u64
+        assert bloodengine.formats.gguf_split_part_paths(p2).len() == 1u64
+        assert run_inspect(p1)? == 1u8
+        assert run_inspect(p2)? == 1u8
+        std.sys.Fs.write(p2, inspect_test_gguf(0u64, 2u32))?
+        assert run_inspect(p2)? == 0u8
+        assert (gguf_part_problem(p3) ?? "").contains("Missing part")
+        assert run_inspect(p1)? == 1u8
+        std.sys.Fs.write(p3, inspect_test_gguf(0u64, 2u32))?
+        assert run_inspect(p1)? == 0u8
+    }
+}
+
 test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 bytes written into out.mp4" {
     provide { std.sys.Host } {
         // Valid 20-byte ISO BMFF ftyp box ("....ftypisom....isom")
@@ -1397,6 +1476,31 @@ test "video p0: is_valid_mp4_container and GenerateVideo reject raw float32 byte
                 assert message.contains("ftyp")
             },
             _ => { assert false },
+        }
+    }
+}
+
+test "the startup line shows spec off when the Metal engine turns auto off when no --draft-dir is given (#277)" {
+    provide { std.sys.Host } {
+        let cases: Vec<(Vec<str>, bool, str, str)> = [
+            (["serve", "--model", "/models/qwen4"], true, "Metal V2", "spec=auto->off(k=0)"),
+            (["serve", "--model", "/models/qwen4", "--spec", "auto"], true, "Metal V2", "spec=auto->off(k=0)"),
+            (["serve", "--model", "/models/qwen4", "--spec", "1"], true, "Metal V2", "spec=on->off(k=0)"),
+            (["serve", "--model", "/models/qwen4", "--spec", "turbo"], true, "Metal V2", "spec=turbo->off(k=0)"),
+            (["run", "--model", "/models/qwen4"], false, "Metal V2", "spec=auto->off(k=0)"),
+            (["serve", "--model", "/models/qwen4", "--draft-dir", "/models/qwen4/dflash2"], true, "Metal V2", "spec=auto(k=0)"),
+            (["serve", "--model", "/models/qwen4", "--spec", "mtp", "--draft-k", "2"], true, "Metal V2", "spec=mtp(k=2)"),
+            (["serve", "--model", "/models/qwen4", "--spec", "off"], true, "Metal V2", "spec=off(k=0)"),
+            (["serve", "--model", "/models/qwen4"], true, "CUDA Spark V2", "spec=auto(k=0)"),
+            (["serve", "--model", "/models/qwen4"], true, "Vulkan V2", "spec=auto(k=0)"),
+        ]
+        for sc in cases {
+            let parsed = parse_run_config(sc.0.clone(), sc.1)
+            assert parsed.is_ok()
+            if parsed is .Ok(cfg) {
+                assert format_run_config_summary_for_engine(cfg, sc.2.clone()).contains(" ${sc.3} ")
+                assert format_run_config_summary(cfg).contains(" spec=${cfg.spec}(k=${cfg.draft_k}) ")
+            }
         }
     }
 }

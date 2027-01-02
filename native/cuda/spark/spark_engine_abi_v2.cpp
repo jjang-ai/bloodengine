@@ -535,6 +535,169 @@ constexpr uint32_t kSparkKnownStepFlags =
 constexpr uint32_t kSparkCfgFlagSsdSyncFlush      = (1u << 7);
 constexpr uint32_t kSparkCfgFlagExpertLookaheadL2 = (1u << 8);
 
+/* Canonical Multi-Node RoCE Control Protocol ("SRV2") for Rank 0 -> Rank 1..W-1 lockstep. */
+constexpr uint32_t kSrv2Magic = 0x53525632u;
+
+enum Srv2Op : uint32_t {
+    SRV2_OP_PREFILL              = 1u,  /* be_engine_v2_prefill_ids / be_engine_v2_prefill_sampled */
+    SRV2_OP_DECODE               = 2u,  /* be_engine_v2_decode_next / be_engine_v2_decode_sampled / be_engine_v2_decode_next_logprobs */
+    SRV2_OP_EVAL_LOGITS          = 3u,  /* be_engine_v2_eval_logits */
+    SRV2_OP_DECODE_BATCH         = 4u,  /* be_engine_v2_decode_batch_v2 */
+    SRV2_OP_DECODE_BATCH_SAMPLED = 5u,  /* be_engine_v2_decode_batch_sampled_v2 */
+    SRV2_OP_RESET_SESSION        = 6u,  /* be_engine_v2_reset_session */
+    SRV2_OP_STEP_BATCH           = 7u,  /* be_engine_v2_step_batch */
+    SRV2_OP_SHUTDOWN             = 8u,  /* be_engine_v2_destroy */
+    SRV2_OP_MATCH_RESTORE_PREFIX = 9u,  /* be_engine_v2_match_and_restore_prefix */
+    SRV2_OP_SAVE_PREFIX_SSD      = 10u, /* be_engine_v2_save_prefix_ssd */
+    SRV2_OP_SAVE_PREFIX_TOKENS   = 11u, /* be_engine_v2_save_prefix_tokens_ssd */
+    SRV2_OP_LOAD_PREFIX_SSD      = 12u, /* be_engine_v2_load_prefix_ssd */
+    SRV2_OP_SET_SESSION_SAMPLING = 13u, /* be_engine_v2_set_session_sampling */
+    SRV2_OP_SUBMIT_STEP          = 14u, /* be_engine_v2_submit_step (GPU multi-slot ragged step) */
+};
+
+static bool roce_worker_dummy_cancel_cb(void *) noexcept {
+    return false;
+}
+
+struct ScopedRoceOpGuard {
+    bool &flag;
+    bool prev;
+    explicit ScopedRoceOpGuard(bool &f) noexcept : flag(f), prev(f) { flag = true; }
+    ~ScopedRoceOpGuard() { flag = prev; }
+};
+
+struct Srv2SubmitSlotHdr {
+    uint64_t session_id;
+    uint32_t start_pos;
+    uint32_t token_count;
+    uint32_t use_rng_override;
+    uint32_t has_bound_sampling;
+    uint64_t rng_seed_override;
+};
+static_assert(sizeof(Srv2SubmitSlotHdr) == 32u, "Srv2SubmitSlotHdr must be 32 B");
+
+struct UnpackedSampling {
+    be_sampling_desc_v2_t desc{};
+    std::vector<be_logit_bias_entry_v2_t> biases;
+    std::vector<uint32_t> fsm;
+    std::vector<int32_t> gen_hist;
+};
+
+static inline void wire_append_raw(std::vector<uint8_t> &buf, const void *src, size_t n) {
+    if (n == 0u) return;
+    const size_t off = buf.size();
+    buf.resize(off + n);
+    std::memcpy(buf.data() + off, src, n);
+}
+
+static inline bool wire_read_raw(const uint8_t *&p, const uint8_t *end, void *dst, size_t n) noexcept {
+    if (n == 0u) return true;
+    if (static_cast<size_t>(end - p) < n) return false;
+    std::memcpy(dst, p, n);
+    p += n;
+    return true;
+}
+
+static inline be_sampling_desc_v2_t sanitize_sampling_for_wire(const be_sampling_desc_v2_t &src) noexcept {
+    be_sampling_desc_v2_t w = src;
+    if (w.logit_bias_ptr == 0ULL) w.logit_bias_len = 0u;
+    w.logit_bias_ptr = 0ULL;
+    if (w.fsm_bitmask_ptr == 0ULL) w.fsm_bitmask_words = 0u;
+    w.fsm_bitmask_ptr = 0ULL;
+    if (w.gen_history_ptr == 0ULL) w.gen_history_len = 0u;
+    w.gen_history_ptr = 0ULL;
+    w.out_sampled_logprobs_ptr = 0ULL;
+    w.out_top_logprobs_ptr = 0ULL;
+    w.cancel_cb_ptr = (src.cancel_cb_ptr != 0ULL) ? 1ULL : 0ULL;
+    w.cancel_ctx_ptr = 0ULL;
+    return w;
+}
+
+static inline size_t sampling_extra_wire_bytes(const be_sampling_desc_v2_t &s) noexcept {
+    size_t extra = 0u;
+    if (s.logit_bias_ptr != 0ULL && s.logit_bias_len > 0u) {
+        extra += static_cast<size_t>(s.logit_bias_len) * sizeof(be_logit_bias_entry_v2_t);
+    }
+    if (s.fsm_bitmask_ptr != 0ULL && s.fsm_bitmask_words > 0u) {
+        extra += static_cast<size_t>(s.fsm_bitmask_words) * sizeof(uint32_t);
+    }
+    if (s.gen_history_ptr != 0ULL && s.gen_history_len > 0u) {
+        extra += static_cast<size_t>(s.gen_history_len) * sizeof(int32_t);
+    }
+    return extra;
+}
+
+static void pack_sampling_wire(const be_sampling_desc_v2_t &src, std::vector<uint8_t> &buf) {
+    const be_sampling_desc_v2_t w = sanitize_sampling_for_wire(src);
+    wire_append_raw(buf, &w, sizeof(w));
+    if (src.logit_bias_ptr != 0ULL && src.logit_bias_len > 0u) {
+        const auto *p = reinterpret_cast<const be_logit_bias_entry_v2_t *>(
+            static_cast<uintptr_t>(src.logit_bias_ptr));
+        wire_append_raw(buf, p, static_cast<size_t>(src.logit_bias_len) * sizeof(be_logit_bias_entry_v2_t));
+    }
+    if (src.fsm_bitmask_ptr != 0ULL && src.fsm_bitmask_words > 0u) {
+        const auto *p = reinterpret_cast<const uint32_t *>(
+            static_cast<uintptr_t>(src.fsm_bitmask_ptr));
+        wire_append_raw(buf, p, static_cast<size_t>(src.fsm_bitmask_words) * sizeof(uint32_t));
+    }
+    if (src.gen_history_ptr != 0ULL && src.gen_history_len > 0u) {
+        const auto *p = reinterpret_cast<const int32_t *>(
+            static_cast<uintptr_t>(src.gen_history_ptr));
+        wire_append_raw(buf, p, static_cast<size_t>(src.gen_history_len) * sizeof(int32_t));
+    }
+}
+
+static bool unpack_sampling_wire(const uint8_t *&p, const uint8_t *end, UnpackedSampling &out) {
+    if (!wire_read_raw(p, end, &out.desc, sizeof(out.desc))) return false;
+    const uint32_t blen = out.desc.logit_bias_len;
+    const uint32_t flen = out.desc.fsm_bitmask_words;
+    const uint32_t glen = out.desc.gen_history_len;
+    if (blen > 1048576u || flen > 1048576u || glen > 1048576u) return false;
+    const size_t need =
+        static_cast<size_t>(blen) * sizeof(be_logit_bias_entry_v2_t) +
+        static_cast<size_t>(flen) * sizeof(uint32_t) +
+        static_cast<size_t>(glen) * sizeof(int32_t);
+    if (static_cast<size_t>(end - p) < need) return false;
+
+    out.biases.resize(blen);
+    if (blen > 0u) {
+        if (!wire_read_raw(p, end, out.biases.data(), static_cast<size_t>(blen) * sizeof(be_logit_bias_entry_v2_t))) {
+            return false;
+        }
+        out.desc.logit_bias_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out.biases.data()));
+    } else {
+        out.desc.logit_bias_ptr = 0ULL;
+    }
+
+    out.fsm.resize(flen);
+    if (flen > 0u) {
+        if (!wire_read_raw(p, end, out.fsm.data(), static_cast<size_t>(flen) * sizeof(uint32_t))) {
+            return false;
+        }
+        out.desc.fsm_bitmask_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out.fsm.data()));
+    } else {
+        out.desc.fsm_bitmask_ptr = 0ULL;
+    }
+
+    out.gen_hist.resize(glen);
+    if (glen > 0u) {
+        if (!wire_read_raw(p, end, out.gen_hist.data(), static_cast<size_t>(glen) * sizeof(int32_t))) {
+            return false;
+        }
+        out.desc.gen_history_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out.gen_hist.data()));
+    } else {
+        out.desc.gen_history_ptr = 0ULL;
+    }
+
+    out.desc.out_sampled_logprobs_ptr = 0ULL;
+    out.desc.out_top_logprobs_ptr = 0ULL;
+    out.desc.cancel_cb_ptr = (out.desc.cancel_cb_ptr != 0ULL)
+        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&roce_worker_dummy_cancel_cb))
+        : 0ULL;
+    out.desc.cancel_ctx_ptr = 0ULL;
+    return true;
+}
+
 struct InFlightSlotCommit {
     uint64_t session_id = 0ULL;
     uint32_t slot_idx   = 0u;
@@ -802,6 +965,12 @@ struct be_engine_v2_s {
     uint64_t req_media_digest = 0ULL;
     uint32_t bypass_cache_read = 0u;
     bool worker_loop_active = false;
+    bool roce_op_active = false;
+    std::vector<uint8_t> roce_wire_buf;
+
+    bool should_bcast_roce_op() const noexcept {
+        return tp_world_size > 1u && tp_rank == 0u && !worker_loop_active && !roce_op_active;
+    }
 
     uint64_t lru_clock = 1ULL;
     std::array<uint64_t, kSparkMaxBatchV2> slot_owners{};
@@ -918,6 +1087,26 @@ struct be_engine_v2_s {
     }
 };
 
+static int32_t roce_sync_tokens_locked(be_engine_v2_t *engine, int32_t *tokens, uint32_t count) {
+    if (!engine || engine->tp_world_size <= 1u || count == 0u) return BE_OK;
+    if (!tokens) return BE_ERR_INVALID_ARG;
+    if (count <= 16u) {
+        int32_t msg[16]{};
+        if (engine->tp_rank == 0u) {
+            std::memcpy(msg, tokens, static_cast<size_t>(count) * sizeof(int32_t));
+        }
+        const int32_t rc = be_engine_roce_bcast_ctrl(engine->eng, msg);
+        if (rc != BE_OK) return BE_ERR_COMM_FAILED;
+        if (engine->tp_rank != 0u) {
+            std::memcpy(tokens, msg, static_cast<size_t>(count) * sizeof(int32_t));
+        }
+        return BE_OK;
+    }
+    const int32_t rc = be_engine_roce_bcast_host_bytes(
+        engine->eng, tokens, static_cast<size_t>(count) * sizeof(int32_t), 0u);
+    return (rc == BE_OK) ? BE_OK : BE_ERR_COMM_FAILED;
+}
+
 static std::string make_prefix_ssd_path(const be_engine_v2_s &st, const char *cache_key_hex) {
     const std::string base = st.prefix_cache_dir.empty() ? std::string("/tmp") : st.prefix_cache_dir;
     std::string out = base;
@@ -1003,38 +1192,31 @@ static int32_t prefill_session_locked(
         return svrc;
     }
 
-    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+    if (engine->should_bcast_roce_op()) {
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, prompt_ids, static_cast<size_t>(prompt_len) * sizeof(int32_t));
+        if (explicit_sampling) {
+            pack_sampling_wire(*explicit_sampling, engine->roce_wire_buf);
+        }
         uint64_t ctrl[8]{};
-        ctrl[0] = (0x53525632ULL) | (1ULL << 32u); /* magic="SRV2", op=OP_PREFILL */
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_PREFILL) << 32u);
         ctrl[1] = session_id;
         ctrl[2] = static_cast<uint64_t>(prompt_len) |
                   ((explicit_sampling ? 1ULL : 0ULL) << 32u);
         ctrl[3] = engine->req_media_digest;
         ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        ctrl[5] = static_cast<uint64_t>(engine->roce_wire_buf.size());
         if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
             if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
             return BE_ERR_COMM_FAILED;
         }
-        std::vector<int32_t> bcast_toks(prompt_ids, prompt_ids + prompt_len);
-        if (be_engine_roce_bcast_host_bytes(engine->eng, bcast_toks.data(),
-                                            bcast_toks.size() * sizeof(int32_t), 0u) != BE_OK) {
+        if (be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
             if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
             return BE_ERR_COMM_FAILED;
         }
-        if (explicit_sampling) {
-            be_sampling_desc_v2_t wire_s = *explicit_sampling;
-            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
-            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
-            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
-            wire_s.out_sampled_logprobs_ptr = 0ULL;
-            wire_s.out_top_logprobs_ptr = 0ULL;
-            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
-            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
-                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
-                return BE_ERR_COMM_FAILED;
-            }
-        }
     }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
 
     const uint64_t req_media_digest = engine->req_media_digest;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1126,6 +1308,9 @@ static int32_t prefill_session_locked(
                 if (out_stats) out_stats->status_code = rrc;
                 return rrc;
             }
+            (void)be_engine_set_slot_media_digest(
+                engine->eng, rec.slot_idx, req_media_digest,
+                (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
             uint32_t got = 0u;
             if (prompt_len >= 2u) {
                 double lms = 0.0;
@@ -1136,6 +1321,21 @@ static int32_t prefill_session_locked(
                 if (mrc != BE_OK) {
                     if (out_stats) out_stats->status_code = mrc;
                     return mrc;
+                }
+                /* If an explicit post-reply alias key held > prompt_len tokens (e.g. exact repeat
+                 * prompt after a post-reply checkpoint), fall back to token-verified longest-prefix scan
+                 * so the exact auto-saved (prompt_len - 1) prefix hits in lockstep across all TP ranks. */
+                if (got == 0u && !pending_key.empty() && saved_pos > prompt_len &&
+                    engine->prefix_cache_enabled && engine->bypass_cache_read == 0u) {
+                    uint64_t fb_read = 0ULL;
+                    const int32_t fb_rc = be_engine_match_and_restore_prefix_slot(
+                        engine->eng, rec.slot_idx, prompt_ids, prompt_len,
+                        nullptr, &got, &fb_read, &lms);
+                    if (fb_rc != BE_OK) {
+                        if (out_stats) out_stats->status_code = fb_rc;
+                        return fb_rc;
+                    }
+                    step_ssd_read += fb_read;
                 }
             }
             engine->total_ssd_read_bytes += step_ssd_read;
@@ -1337,32 +1537,6 @@ static int32_t decode_session_locked(
         return svrc;
     }
 
-    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
-        uint64_t ctrl[8]{};
-        ctrl[0] = (0x53525632ULL) | (2ULL << 32u); /* OP_DECODE */
-        ctrl[1] = session_id;
-        ctrl[2] = static_cast<uint64_t>(static_cast<uint32_t>(last_token)) |
-                  (static_cast<uint64_t>(max_out_tokens) << 32u);
-        ctrl[3] = eff_samp ? 1ULL : 0ULL;
-        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
-            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
-            return BE_ERR_COMM_FAILED;
-        }
-        if (eff_samp) {
-            be_sampling_desc_v2_t wire_s = *eff_samp;
-            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
-            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
-            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
-            wire_s.out_sampled_logprobs_ptr = 0ULL;
-            wire_s.out_top_logprobs_ptr = 0ULL;
-            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
-            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
-                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
-                return BE_ERR_COMM_FAILED;
-            }
-        }
-    }
-
     const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
     auto sit = engine->sessions.find(norm_sid);
     if (static_cast<uint32_t>(last_token) >= engine->info.vocab_size ||
@@ -1372,6 +1546,46 @@ static int32_t decode_session_locked(
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
+
+    if (eff_samp != nullptr &&
+        bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp)) {
+        eff_samp = nullptr;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        const bool need_wire_samp = (eff_samp != nullptr);
+        const size_t extra_bytes = need_wire_samp ? sampling_extra_wire_bytes(*eff_samp) : 0u;
+        const size_t samp_bytes  = need_wire_samp ? (sizeof(be_sampling_desc_v2_t) + extra_bytes) : 0u;
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_DECODE) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(static_cast<uint32_t>(last_token)) |
+                  (static_cast<uint64_t>(max_out_tokens) << 32u);
+        ctrl[3] = need_wire_samp ? 1ULL : 0ULL;
+        ctrl[4] = static_cast<uint64_t>(samp_bytes);
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (need_wire_samp) {
+            if (extra_bytes == 0u) {
+                be_sampling_desc_v2_t wire_s = sanitize_sampling_for_wire(*eff_samp);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                    if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                    return BE_ERR_COMM_FAILED;
+                }
+            } else {
+                engine->roce_wire_buf.clear();
+                pack_sampling_wire(*eff_samp, engine->roce_wire_buf);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                                    engine->roce_wire_buf.size(), 0u) != BE_OK) {
+                    if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                    return BE_ERR_COMM_FAILED;
+                }
+            }
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
 
     SessionRecord &rec = sit->second;
     rec.lru_tick = ++engine->lru_clock;
@@ -1654,6 +1868,1421 @@ static int32_t decode_session_locked(
         out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
         out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
         out_stats->total_tokens_in_ctx = rec.emitted_pos;
+    }
+    return BE_OK;
+}
+
+static int32_t set_session_sampling_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const be_sampling_desc_v2_t *sampling)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    if (!engine->eng) return BE_ERR_UNAVAILABLE;
+
+    const int32_t vrc = validate_sampling_desc(sampling, engine->info.vocab_size);
+    if (vrc != BE_OK) return vrc;
+
+    if (engine->should_bcast_roce_op()) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_SET_SESSION_SAMPLING) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = sampling ? 1ULL : 0ULL;
+        if (sampling) {
+            engine->roce_wire_buf.clear();
+            pack_sampling_wire(*sampling, engine->roce_wire_buf);
+            ctrl[3] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        }
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            return BE_ERR_COMM_FAILED;
+        }
+        if (sampling && !engine->roce_wire_buf.empty()) {
+            if (be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                                engine->roce_wire_buf.size(), 0u) != BE_OK) {
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    SessionRecord *rec = nullptr;
+    bool fresh = false;
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
+    if (arc != BE_OK || !rec) return (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
+    (void)fresh;
+
+    copy_sampling_into_record(*rec, sampling);
+    return BE_OK;
+}
+
+static int32_t match_and_restore_prefix_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+
+    if (!engine || !prompt_ids || !out_restored_tokens || prompt_len <= 1u) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    const bool has_key = (cache_key_hex && cache_key_hex[0] != '\0');
+    if (has_key && !is_valid_cache_key(cache_key_hex)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng || prompt_len > engine->max_seq_len) {
+        const int32_t err = (!engine->eng) ? BE_ERR_UNAVAILABLE : BE_ERR_INVALID_ARG;
+        if (out_stats) out_stats->status_code = err;
+        return err;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        const uint32_t key_len = has_key ? static_cast<uint32_t>(std::strlen(cache_key_hex)) : 0u;
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, prompt_ids, static_cast<size_t>(prompt_len) * sizeof(int32_t));
+        if (key_len > 0u) {
+            wire_append_raw(engine->roce_wire_buf, cache_key_hex, key_len);
+        }
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_MATCH_RESTORE_PREFIX) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(prompt_len) | (static_cast<uint64_t>(key_len) << 32u);
+        ctrl[3] = engine->req_media_digest;
+        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        ctrl[5] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    SessionRecord *rec = nullptr;
+    bool fresh = false;
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
+    if (arc != BE_OK || !rec) {
+        const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
+        if (out_stats) out_stats->status_code = err;
+        return err;
+    }
+    if (!fresh) {
+        const int32_t rrc = (engine->num_batch_slots <= 1u)
+            ? be_engine_reset_state(engine->eng)
+            : be_engine_reset_slot_state(engine->eng, rec->slot_idx);
+        if (rrc != BE_OK) {
+            if (out_stats) out_stats->status_code = rrc;
+            return rrc;
+        }
+    }
+    rec->reset_inference_state();
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, engine->req_media_digest,
+        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+
+    uint32_t restored = 0u;
+    uint64_t read_bytes = 0ULL;
+    double load_ms = 0.0;
+    const int32_t rc = be_engine_match_and_restore_prefix_slot(
+        engine->eng,
+        rec->slot_idx,
+        prompt_ids,
+        prompt_len,
+        has_key ? cache_key_hex : nullptr,
+        &restored,
+        &read_bytes,
+        &load_ms);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+
+    /* Hard mathematical invariant (P0-1): restored_tokens MUST NEVER be >= prompt_len! */
+    if (restored >= prompt_len) {
+        restored = prompt_len - 1u;
+    }
+
+    engine->total_ssd_read_bytes += read_bytes;
+    rec->emitted_pos = restored;
+    rec->kv_pos = restored;
+    rec->prefix_hit_tokens = restored;
+    rec->media_digest = engine->req_media_digest;
+    rec->kv_tokens.assign(prompt_ids, prompt_ids + restored);
+    rec->restored_prefix_pending = (restored > 0u);
+    rec->restored_verified_on_gpu = (restored > 0u);
+    rec->lru_tick = ++engine->lru_clock;
+
+    *out_restored_tokens = restored;
+    if (out_stats) {
+        out_stats->emitted_count = 0u;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = restored;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = load_ms * 1000.0;
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = restored;
+    }
+    return BE_OK;
+}
+
+static int32_t save_prefix_tokens_ssd_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t token_count,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || !prompt_ids || token_count == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    const bool has_key = (cache_key_hex && cache_key_hex[0] != '\0');
+    if (has_key && !is_valid_cache_key(cache_key_hex)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
+    auto sit = engine->sessions.find(norm_sid);
+    if (sit == engine->sessions.end() || sit->second.emitted_pos == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    SessionRecord &rec = sit->second;
+    if (engine->is_qwen4 && token_count != rec.emitted_pos) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        const uint32_t key_len = has_key ? static_cast<uint32_t>(std::strlen(cache_key_hex)) : 0u;
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, prompt_ids, static_cast<size_t>(token_count) * sizeof(int32_t));
+        if (key_len > 0u) {
+            wire_append_raw(engine->roce_wire_buf, cache_key_hex, key_len);
+        }
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_SAVE_PREFIX_TOKENS) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(token_count) | (static_cast<uint64_t>(key_len) << 32u);
+        ctrl[3] = engine->req_media_digest;
+        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        ctrl[5] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    const uint32_t save_pos = std::min<uint32_t>(token_count, rec.emitted_pos);
+    const uint32_t base_hit = (rec.prefix_hit_tokens < save_pos) ? rec.prefix_hit_tokens : 0u;
+
+    uint64_t written = 0ULL;
+    double save_ms = 0.0;
+    const int32_t rc = be_engine_save_prefix_verified_slot(
+        engine->eng,
+        rec.slot_idx,
+        prompt_ids,
+        save_pos,
+        base_hit,
+        has_key ? cache_key_hex : nullptr,
+        &written,
+        &save_ms);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+
+    if (has_key) {
+        engine->remember_key_tokens(cache_key_hex, prompt_ids, save_pos);
+    }
+    rec.prefix_hit_tokens = save_pos;
+    engine->total_ssd_write_bytes += written;
+
+    if (out_stats) {
+        out_stats->emitted_count = 0u;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = save_ms * 1000.0;
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = written;
+        out_stats->total_tokens_in_ctx = save_pos;
+    }
+    return BE_OK;
+}
+
+static int32_t save_prefix_ssd_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || !is_valid_cache_key(cache_key_hex)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
+    auto sit = engine->sessions.find(norm_sid);
+    if (sit == engine->sessions.end() || sit->second.emitted_pos == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        const uint32_t key_len = static_cast<uint32_t>(std::strlen(cache_key_hex));
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, cache_key_hex, key_len);
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_SAVE_PREFIX_SSD) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(key_len);
+        ctrl[3] = engine->req_media_digest;
+        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read);
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    SessionRecord &rec = sit->second;
+    /* Always save at emitted_pos (never kv_pos), excluding any unconsumed SpecDec lookahead tokens. */
+    const uint32_t save_pos = rec.emitted_pos;
+    uint64_t written = 0ULL;
+    double save_ms = 0.0;
+    int32_t rc = BE_OK;
+
+    if (engine->has_verified_pool && rec.kv_tokens.size() >= save_pos) {
+        const uint32_t base_hit = (rec.prefix_hit_tokens < save_pos) ? rec.prefix_hit_tokens : 0u;
+        rc = be_engine_save_prefix_verified_slot(
+            engine->eng,
+            rec.slot_idx,
+            rec.kv_tokens.data(),
+            save_pos,
+            base_hit,
+            cache_key_hex,
+            &written,
+            &save_ms);
+    } else {
+        const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
+        rc = be_engine_save_kv_ssd(engine->eng, path.c_str(), save_pos, &save_ms);
+        if (rc == BE_OK) {
+            written = query_file_size_bytes(path);
+        }
+    }
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+
+    if (rec.kv_tokens.size() >= save_pos) {
+        engine->remember_key_tokens(cache_key_hex, rec.kv_tokens.data(), save_pos);
+    }
+    rec.prefix_hit_tokens = save_pos;
+    engine->total_ssd_write_bytes += written;
+
+    if (out_stats) {
+        out_stats->emitted_count = 0u;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = save_ms * 1000.0;
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = written;
+        out_stats->total_tokens_in_ctx = save_pos;
+    }
+    return BE_OK;
+}
+
+static int32_t load_prefix_ssd_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats,
+    bool use_prepeeked,
+    int32_t prepeeked_prc,
+    uint32_t prepeeked_restored,
+    double prepeeked_ms)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+
+    if (!engine || !out_restored_tokens || !is_valid_cache_key(cache_key_hex)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        int32_t peek_prc = BE_OK;
+        uint32_t peek_restored = 0u;
+        double peek_ms = 0.0;
+        if (engine->has_verified_pool) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            peek_prc = be_engine_peek_prefix_key_tokens(engine->eng, cache_key_hex, &peek_restored);
+            peek_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            use_prepeeked = true;
+            prepeeked_prc = peek_prc;
+            prepeeked_restored = peek_restored;
+            prepeeked_ms = peek_ms;
+        }
+        const uint32_t key_len = static_cast<uint32_t>(std::strlen(cache_key_hex));
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, cache_key_hex, key_len);
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_LOAD_PREFIX_SSD) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(key_len) | (static_cast<uint64_t>(peek_restored) << 32u);
+        ctrl[3] = engine->req_media_digest;
+        ctrl[4] = static_cast<uint64_t>(engine->bypass_cache_read) |
+                  (static_cast<uint64_t>(static_cast<uint32_t>(peek_prc)) << 32u);
+        ctrl[5] = engine->has_verified_pool ? 1ULL : 0ULL;
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    SessionRecord *rec = nullptr;
+    bool fresh = false;
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
+    if (arc != BE_OK || !rec) {
+        const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
+        if (out_stats) out_stats->status_code = err;
+        return err;
+    }
+    if (!fresh) {
+        const int32_t rrc = (engine->num_batch_slots <= 1u)
+            ? be_engine_reset_state(engine->eng)
+            : be_engine_reset_slot_state(engine->eng, rec->slot_idx);
+        if (rrc != BE_OK) {
+            if (out_stats) out_stats->status_code = rrc;
+            return rrc;
+        }
+    }
+    /* A caller may ask for several keys before it sends its prompt: the longest one counts. */
+    const std::string earlier_key = rec->pending_restore_key;
+    const uint32_t earlier_len =
+        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
+    rec->reset_inference_state();
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, engine->req_media_digest,
+        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+
+    uint32_t restored = 0u;
+    uint32_t found = 0u;
+    uint64_t read_bytes = 0ULL;
+    double load_ms = 0.0;
+
+    if (engine->has_verified_pool) {
+        /* Probe verified pool entry count; defer actual GPU KV upload until `prefill_ids` /
+         * `prefill_sampled` supplies `prompt_ids` so 128-bit token hash AND `restored < prompt_len`
+         * clamping are strictly enforced before touching GPU KV! */
+        int32_t prc = BE_OK;
+        if (use_prepeeked) {
+            prc = prepeeked_prc;
+            restored = prepeeked_restored;
+            load_ms = prepeeked_ms;
+        } else {
+            const auto tp0 = std::chrono::steady_clock::now();
+            prc = be_engine_peek_prefix_key_tokens(engine->eng, cache_key_hex, &restored);
+            load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        }
+        const bool keep_earlier = earlier_len > 0u && (prc != BE_OK || restored <= earlier_len);
+        const uint32_t pending_len = keep_earlier ? earlier_len : (prc == BE_OK ? restored : 0u);
+        rec->restored_prefix_pending = (pending_len > 0u);
+        rec->restored_verified_on_gpu = false;
+        rec->pending_restore_len = pending_len;
+        rec->pending_restore_key = keep_earlier ? earlier_key : std::string(cache_key_hex);
+        rec->emitted_pos = pending_len;
+        rec->kv_pos = pending_len;
+        rec->burst_base_pos = pending_len;
+        if (prc != BE_OK) {
+            if (out_stats) out_stats->status_code = prc;
+            return prc;
+        }
+        found = restored;
+        restored = 0u;
+    } else {
+        const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
+        const int32_t rc = be_engine_load_kv_ssd(engine->eng, path.c_str(), &restored, &load_ms);
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
+        }
+        read_bytes = query_file_size_bytes(path);
+        engine->total_ssd_read_bytes += read_bytes;
+        rec->restored_prefix_pending = (restored > 0u);
+        rec->restored_verified_on_gpu = false;
+        rec->pending_restore_len = restored;
+        rec->pending_restore_key = cache_key_hex;
+        rec->emitted_pos = restored;
+        rec->kv_pos = restored;
+        rec->burst_base_pos = restored;
+        found = restored;
+    }
+
+    *out_restored_tokens = restored;
+    if (out_stats) {
+        out_stats->emitted_count = 0u;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = found;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = load_ms * 1000.0;
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = restored;
+    }
+    return BE_OK;
+}
+
+static int32_t reset_session_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    if (!engine->eng) return BE_ERR_UNAVAILABLE;
+
+    if (engine->should_bcast_roce_op()) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_RESET_SESSION) << 32u);
+        ctrl[1] = session_id;
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    if (session_id == 0ULL) {
+        engine->sessions.clear();
+        engine->slot_occupied.fill(false);
+        engine->slot_owners.fill(0ULL);
+        engine->last_emitted_token = -1;
+        return be_engine_reset_state(engine->eng);
+    }
+
+    auto it = engine->sessions.find(session_id);
+    if (it != engine->sessions.end()) {
+        const uint32_t hw_slot = it->second.slot_idx;
+        engine->sessions.erase(it);
+        if (hw_slot < engine->num_batch_slots) {
+            engine->slot_occupied[hw_slot] = false;
+            engine->slot_owners[hw_slot] = 0ULL;
+            const int32_t rc = (engine->num_batch_slots <= 1u)
+                ? be_engine_reset_state(engine->eng)
+                : be_engine_reset_slot_state(engine->eng, hw_slot);
+            return rc;
+        }
+    }
+    return BE_OK;
+}
+
+static int32_t eval_logits_locked(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || !out_logits_f32 || vocab_cap == 0u || !out_vocab_len || token_id < 0) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng || engine->info.vocab_size == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    if (static_cast<uint32_t>(token_id) >= engine->info.vocab_size) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
+    auto pre_sit = engine->sessions.find(norm_sid);
+    if (pre_sit != engine->sessions.end()) {
+        const SessionRecord &pre_rec = pre_sit->second;
+        if (pre_rec.append_blocked) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const bool pre_reeval =
+            pre_rec.just_prefilled &&
+            (pre_rec.emitted_pos >= 1u) &&
+            !pre_rec.kv_tokens.empty() &&
+            (pre_rec.kv_tokens.back() == token_id);
+        if (!pre_reeval &&
+            !(pre_rec.kv_pos > pre_rec.emitted_pos && engine->is_recurrent_arch) &&
+            pre_rec.emitted_pos >= engine->max_seq_len) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_EVAL_LOGITS) << 32u);
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(static_cast<uint32_t>(token_id)) |
+                  (static_cast<uint64_t>(vocab_cap) << 32u);
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    SessionRecord *rec_ptr = nullptr;
+    auto sit = engine->sessions.find(norm_sid);
+    if (sit == engine->sessions.end()) {
+        bool evicted = false;
+        const int32_t arc = engine->acquire_session_slot(norm_sid, SlotMask128{}, &rec_ptr, &evicted);
+        if (arc != BE_OK || !rec_ptr) {
+            const int32_t err = (arc != BE_OK) ? arc : BE_ERR_UNAVAILABLE;
+            if (out_stats) out_stats->status_code = err;
+            return err;
+        }
+        const int32_t rrc = (engine->num_batch_slots <= 1u)
+            ? be_engine_reset_state(engine->eng)
+            : be_engine_reset_slot_state(engine->eng, rec_ptr->slot_idx);
+        if (rrc != BE_OK) {
+            if (out_stats) out_stats->status_code = rrc;
+            return rrc;
+        }
+    } else {
+        rec_ptr = &sit->second;
+    }
+
+    SessionRecord &rec = *rec_ptr;
+    if (rec.append_blocked) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    rec.lru_tick = ++engine->lru_clock;
+
+    /* Discard any unconsumed SpecDec lookahead burst before step-by-step raw logits evaluation. */
+    if (rec.kv_pos > rec.emitted_pos) {
+        if (engine->is_recurrent_arch) {
+            rec.append_blocked = true;
+            rec.clear_burst();
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        rec.clear_burst();
+        rec.kv_pos = rec.emitted_pos;
+        rec.greedy_session_ready = false;
+    } else {
+        rec.clear_burst();
+    }
+
+    const bool was_just_prefilled = rec.just_prefilled;
+    const bool reeval_prefill_tail =
+        was_just_prefilled &&
+        (rec.emitted_pos >= 1u) &&
+        !rec.kv_tokens.empty() &&
+        (rec.kv_tokens.back() == token_id);
+    rec.just_prefilled = false;
+
+    int32_t rc = BE_OK;
+    if (reeval_prefill_tail) {
+        /* Immediate post-prefill Token-#0 logits hook (`seed_tok == prompt_ids[prompt_len - 1]`):
+         * Evaluate at exact RoPE position `emitted_pos - 1` without duplicating `seed_tok`! */
+        rc = be_engine_prefill_logits(engine->eng, rec.slot_idx, rec.emitted_pos,
+                                      out_logits_f32, vocab_cap, out_vocab_len);
+        if (rc == BE_OK) {
+            /* nothing to run */
+        } else if (engine->is_recurrent_arch) {
+            const int32_t rrc = (engine->num_batch_slots <= 1u)
+                ? be_engine_reset_state(engine->eng)
+                : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
+            if (rrc != BE_OK) {
+                if (out_stats) out_stats->status_code = rrc;
+                return rrc;
+            }
+            rc = be_engine_forward_logits_slot(
+                engine->eng, rec.slot_idx, rec.kv_tokens.data(),
+                static_cast<uint32_t>(rec.kv_tokens.size()), 0u,
+                out_logits_f32, vocab_cap, out_vocab_len);
+        } else {
+            rc = be_engine_forward_logits_slot(
+                engine->eng, rec.slot_idx, &token_id, 1u, rec.emitted_pos - 1u,
+                out_logits_f32, vocab_cap, out_vocab_len);
+        }
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
+        }
+        rec.gen_only_tokens.clear();
+    } else {
+        if (rec.emitted_pos >= engine->max_seq_len) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        rc = be_engine_forward_logits_slot(
+            engine->eng, rec.slot_idx, &token_id, 1u, rec.emitted_pos,
+            out_logits_f32, vocab_cap, out_vocab_len);
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
+        }
+        if (rec.kv_tokens.size() > rec.emitted_pos) {
+            rec.kv_tokens.resize(rec.emitted_pos);
+        }
+        rec.kv_tokens.push_back(token_id);
+        if (was_just_prefilled) {
+            rec.gen_only_tokens.assign(1u, token_id);
+        } else if (rec.emitted_pos > 0u) {
+            rec.gen_only_tokens.push_back(token_id);
+        }
+        rec.emitted_pos += 1u;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = token_id;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_stats) {
+        out_stats->emitted_count = 1u;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = rec.emitted_pos;
+    }
+    return BE_OK;
+}
+
+static int32_t decode_batch_v2_locked(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || slot_count == 0u || slot_count > kSparkMaxBatchV2 ||
+        !session_ids || !last_tokens || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!engine->eng || engine->info.vocab_size == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    if (slot_count > engine->num_batch_slots) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    SessionRecord *recs[kSparkMaxBatchV2]{};
+    SlotMask128 seen_slots;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const int32_t lt = last_tokens[b];
+        if (lt < 0 || static_cast<uint32_t>(lt) >= engine->info.vocab_size) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const uint64_t norm_sid = (session_ids[b] == 0ULL) ? 1ULL : session_ids[b];
+        auto sit = engine->sessions.find(norm_sid);
+        if (sit == engine->sessions.end()) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        SessionRecord &rec = sit->second;
+        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (seen_slots.test(rec.slot_idx)) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        seen_slots.set(rec.slot_idx);
+        recs[b] = &rec;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, session_ids, static_cast<size_t>(slot_count) * sizeof(uint64_t));
+        wire_append_raw(engine->roce_wire_buf, last_tokens, static_cast<size_t>(slot_count) * sizeof(int32_t));
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_DECODE_BATCH) << 32u);
+        ctrl[1] = static_cast<uint64_t>(slot_count);
+        ctrl[2] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        SessionRecord &rec = *recs[b];
+        if (rec.kv_pos > rec.emitted_pos) {
+            if (engine->is_recurrent_arch) {
+                rec.append_blocked = true;
+                rec.clear_burst();
+                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                return BE_ERR_INVALID_ARG;
+            }
+            rec.clear_burst();
+            rec.kv_pos = rec.emitted_pos;
+            rec.greedy_session_ready = false;
+        } else {
+            rec.clear_burst();
+        }
+        rec.just_prefilled = false;
+        rec.lru_tick = ++engine->lru_clock;
+
+        be_spark_batch_slot_req_t &rq = reqs[b];
+        rq.slot_idx = rec.slot_idx;
+        rq.start_pos = rec.emitted_pos;
+        rq.token_count = 1u;
+        rq.tokens = &last_tokens[b];
+        rq.gen_hist = rec.gen_only_tokens.empty() ? nullptr : rec.gen_only_tokens.data();
+        rq.gen_hist_len = static_cast<uint32_t>(rec.gen_only_tokens.size());
+        rq.sampling = rec.has_sampling_cfg ? &rec.sampling_cfg : nullptr;
+        rq.rng_seed_override = 0ULL;
+        rq.use_rng_override = 0u;
+    }
+
+    const int32_t rc = be_engine_step_multi_slot_async(
+        engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+    const int32_t trc = roce_sync_tokens_locked(engine, out_tokens, slot_count);
+    if (trc != BE_OK) {
+        if (out_stats) out_stats->status_code = trc;
+        return trc;
+    }
+
+    uint64_t total_ctx = 0ULL;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        SessionRecord &rec = *recs[b];
+        if (rec.kv_tokens.size() > rec.emitted_pos) {
+            rec.kv_tokens.resize(rec.emitted_pos);
+        }
+        rec.kv_tokens.push_back(last_tokens[b]);
+        rec.gen_only_tokens.push_back(out_tokens[b]);
+        rec.emitted_pos += 1u;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = out_tokens[b];
+        engine->last_emitted_token = out_tokens[b];
+        total_ctx += rec.emitted_pos;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_stats) {
+        out_stats->emitted_count = slot_count;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = total_ctx;
+    }
+    return BE_OK;
+}
+
+static int32_t decode_batch_sampled_v2_locked(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || slot_count == 0u || slot_count > kSparkMaxBatchV2 ||
+        !session_ids || !last_tokens || !slot_params || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    float eff_top_ps[kSparkMaxBatchV2]{};
+    float eff_reps[kSparkMaxBatchV2]{};
+    bool need_pen_or_fsm = false;
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver  = 0u;
+        const auto *raw = reinterpret_cast<const uint8_t *>(&sp);
+        std::memcpy(&hdr_size, raw, sizeof(hdr_size));
+        std::memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != static_cast<uint32_t>(sizeof(BeSampleParams)) ||
+             hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+        if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const float eff_top_p = (sp.top_p == 0.0f) ? 1.0f : sp.top_p;
+        if (!std::isfinite(eff_top_p) || eff_top_p <= 0.0f || eff_top_p > 1.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(sp.min_p) || sp.min_p < 0.0f || sp.min_p > 1.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const float eff_rep = (sp.repetition_penalty == 0.0f) ? 1.0f : sp.repetition_penalty;
+        if (!std::isfinite(eff_rep) || eff_rep < 0.0f ||
+            !std::isfinite(sp.frequency_penalty) || !std::isfinite(sp.presence_penalty)) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr == 0ULL) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        eff_top_ps[b] = eff_top_p;
+        eff_reps[b]   = eff_rep;
+        if (eff_rep != 1.0f || sp.frequency_penalty != 0.0f || sp.presence_penalty != 0.0f ||
+            sp.fsm_bitmask_words > 0u) {
+            need_pen_or_fsm = true;
+        }
+    }
+
+    if (!engine->eng || engine->info.vocab_size == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    const bool seats_share = be_engine_slots_share_pass(engine->eng) != 0u;
+    bool refused = slot_count > engine->num_batch_slots;
+    for (uint32_t b = 0u; seats_share && b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        refused |= (sp.temperature <= 0.0f || sp.top_k == 1u) && eff_reps[b] == 1.0f && sp.frequency_penalty == 0.0f &&
+                   sp.presence_penalty == 0.0f && sp.fsm_bitmask_words == 0u;
+    }
+    if (refused) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+    need_pen_or_fsm |= seats_share;
+
+    const uint32_t max_fsm_words = ((engine->info.vocab_size + 31u) >> 5u) + 64u;
+    SessionRecord *recs[kSparkMaxBatchV2]{};
+    SlotMask128 seen_slots;
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        if (sp.fsm_bitmask_words > max_fsm_words) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const int32_t lt = last_tokens[b];
+        if (lt < 0 || static_cast<uint32_t>(lt) >= engine->info.vocab_size) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        uint64_t norm_sid = session_ids[b];
+        if (norm_sid == 0ULL) norm_sid = (sp.session_id != 0ULL) ? sp.session_id : 1ULL;
+        auto sit = engine->sessions.find(norm_sid);
+        if (sit == engine->sessions.end()) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        SessionRecord &rec = sit->second;
+        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (seen_slots.test(rec.slot_idx)) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        seen_slots.set(rec.slot_idx);
+        recs[b] = &rec;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, session_ids, static_cast<size_t>(slot_count) * sizeof(uint64_t));
+        wire_append_raw(engine->roce_wire_buf, last_tokens, static_cast<size_t>(slot_count) * sizeof(int32_t));
+        for (uint32_t b = 0u; b < slot_count; ++b) {
+            BeSampleParams wp = slot_params[b];
+            if (wp.fsm_bitmask_ptr == 0ULL) wp.fsm_bitmask_words = 0u;
+            wp.fsm_bitmask_ptr = 0ULL;
+            wire_append_raw(engine->roce_wire_buf, &wp, sizeof(wp));
+        }
+        for (uint32_t b = 0u; b < slot_count; ++b) {
+            const BeSampleParams &sp = slot_params[b];
+            if (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr != 0ULL) {
+                const auto *fp = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(sp.fsm_bitmask_ptr));
+                wire_append_raw(engine->roce_wire_buf, fp, static_cast<size_t>(sp.fsm_bitmask_words) * sizeof(uint32_t));
+            }
+        }
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_DECODE_BATCH_SAMPLED) << 32u);
+        ctrl[1] = static_cast<uint64_t>(slot_count);
+        ctrl[2] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    be_spark_batch_sampled_slot_t slots[kSparkMaxBatchV2]{};
+    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
+    be_sampling_desc_v2_t sdescs[kSparkMaxBatchV2]{};
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        const int32_t lt = last_tokens[b];
+        SessionRecord &rec = *recs[b];
+
+        if (rec.kv_pos > rec.emitted_pos) {
+            if (engine->is_recurrent_arch) {
+                rec.append_blocked = true;
+                rec.clear_burst();
+                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                return BE_ERR_INVALID_ARG;
+            }
+            rec.clear_burst();
+            rec.kv_pos = rec.emitted_pos;
+            rec.greedy_session_ready = false;
+        } else {
+            rec.clear_burst();
+        }
+        rec.just_prefilled = false;
+        rec.lru_tick = ++engine->lru_clock;
+
+        if (!need_pen_or_fsm) {
+            be_spark_batch_sampled_slot_t &sl = slots[b];
+            sl.slot_idx    = rec.slot_idx;
+            sl.start_pos   = rec.emitted_pos;
+            sl.token_id    = lt;
+            sl.top_k       = sp.top_k;
+            sl.temperature = sp.temperature;
+            sl.top_p       = eff_top_ps[b];
+            sl.min_p       = sp.min_p;
+            sl.reserved0   = 0u;
+            sl.session_id  = 0ULL;
+            sl.seed        = sp.rng_seed;
+        } else {
+            be_sampling_desc_v2_t &sd = sdescs[b];
+            sd.abi_version        = BLOODENGINE_ABI_V2;
+            sd.temperature        = sp.temperature;
+            sd.top_p              = eff_top_ps[b];
+            sd.top_k              = sp.top_k;
+            sd.min_p              = sp.min_p;
+            sd.repetition_penalty = eff_reps[b];
+            sd.frequency_penalty  = sp.frequency_penalty;
+            sd.presence_penalty   = sp.presence_penalty;
+            sd.fsm_bitmask_words  = sp.fsm_bitmask_words;
+            sd.fsm_bitmask_ptr    = sp.fsm_bitmask_ptr;
+            sd.rng_seed           = sp.rng_seed;
+
+            be_spark_batch_slot_req_t &rq = reqs[b];
+            rq.slot_idx          = rec.slot_idx;
+            rq.start_pos         = rec.emitted_pos;
+            rq.token_count       = 1u;
+            rq.tokens            = &last_tokens[b];
+            rq.gen_hist          = rec.gen_only_tokens.empty() ? nullptr : rec.gen_only_tokens.data();
+            rq.gen_hist_len      = static_cast<uint32_t>(rec.gen_only_tokens.size());
+            rq.sampling          = &sd;
+            rq.rng_seed_override = sp.rng_seed;
+            rq.use_rng_override  = 1u;
+        }
+    }
+
+    const int32_t rc = !need_pen_or_fsm
+        ? be_engine_step_multi_slot_sampled(engine->eng, slots, slot_count, out_tokens)
+        : be_engine_step_multi_slot_async(engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+    const int32_t trc = roce_sync_tokens_locked(engine, out_tokens, slot_count);
+    if (trc != BE_OK) {
+        if (out_stats) out_stats->status_code = trc;
+        return trc;
+    }
+
+    uint64_t total_ctx = 0ULL;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        SessionRecord &rec = *recs[b];
+        if (rec.kv_tokens.size() > rec.emitted_pos) {
+            rec.kv_tokens.resize(rec.emitted_pos);
+        }
+        rec.kv_tokens.push_back(last_tokens[b]);
+        rec.gen_only_tokens.push_back(out_tokens[b]);
+        rec.emitted_pos += 1u;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = out_tokens[b];
+        engine->last_emitted_token = out_tokens[b];
+        total_ctx += rec.emitted_pos;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_stats) {
+        out_stats->emitted_count = slot_count;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = total_ctx;
+    }
+    return BE_OK;
+}
+
+static int32_t step_batch_locked(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    const auto fail = [&](int32_t rc) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    };
+    const bool want_logits = (vocab_cap > 0u);
+    if (!engine || slot_count == 0u || slot_count > BE_STEP_BATCH_MAX_SLOTS || !session_ids || !last_tokens) {
+        return fail(BE_ERR_INVALID_ARG);
+    }
+    if (want_logits ? (!out_logits_f32 || !out_vocab_len) : (!max_out || !out_tokens || !out_counts)) {
+        return fail(BE_ERR_INVALID_ARG);
+    }
+    if (!engine->eng || engine->info.vocab_size == 0u) return fail(BE_ERR_UNAVAILABLE);
+    if (slot_count > engine->num_batch_slots || be_engine_slots_share_pass(engine->eng) == 0u) {
+        return fail(BE_ERR_UNSUPPORTED);
+    }
+
+    /* Look at every chat before any of them moves. */
+    const auto t0 = std::chrono::steady_clock::now();
+    SessionRecord *recs[BE_STEP_BATCH_MAX_SLOTS]{};
+    SlotMask128 seen;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        if (last_tokens[b] < 0 || static_cast<uint32_t>(last_tokens[b]) >= engine->info.vocab_size ||
+            (!want_logits && max_out[b] == 0u)) {
+            return fail(BE_ERR_INVALID_ARG);
+        }
+        auto sit = engine->sessions.find((session_ids[b] == 0ULL) ? 1ULL : session_ids[b]);
+        if (sit == engine->sessions.end()) return fail(BE_ERR_INVALID_ARG);
+        SessionRecord &rec = sit->second;
+        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots ||
+            seen.test(rec.slot_idx)) {
+            return fail(BE_ERR_INVALID_ARG);
+        }
+        if (rec.burst_available() > 0u && (want_logits || last_tokens[b] != rec.last_token)) {
+            return fail(want_logits ? BE_ERR_UNAVAILABLE : BE_ERR_UNSUPPORTED);
+        }
+        if (!want_logits && rec.has_sampling_cfg &&
+            !bloodengine::spark::sampling::sampling_is_unconstrained_greedy(&rec.sampling_cfg)) {
+            return fail(BE_ERR_UNSUPPORTED);
+        }
+        seen.set(rec.slot_idx);
+        recs[b] = &rec;
+    }
+
+    if (engine->should_bcast_roce_op()) {
+        engine->roce_wire_buf.clear();
+        wire_append_raw(engine->roce_wire_buf, session_ids, static_cast<size_t>(slot_count) * sizeof(uint64_t));
+        wire_append_raw(engine->roce_wire_buf, last_tokens, static_cast<size_t>(slot_count) * sizeof(int32_t));
+        if (!want_logits) {
+            wire_append_raw(engine->roce_wire_buf, max_out, static_cast<size_t>(slot_count) * sizeof(uint32_t));
+        }
+        uint64_t ctrl[8]{};
+        ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_STEP_BATCH) << 32u);
+        ctrl[1] = static_cast<uint64_t>(slot_count);
+        ctrl[2] = want_logits ? static_cast<uint64_t>(vocab_cap) : 0ULL;
+        ctrl[3] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+            be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                            engine->roce_wire_buf.size(), 0u) != BE_OK) {
+            return fail(BE_ERR_COMM_FAILED);
+        }
+    }
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
+    be_spark_seat_step_t steps[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t who[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t n_run = 0u;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        if (!want_logits && recs[b]->burst_available() > 0u) continue;
+        be_spark_seat_step_t &st = steps[n_run];
+        st.slot_idx  = recs[b]->slot_idx;
+        st.pos       = recs[b]->emitted_pos;
+        st.cur_token = last_tokens[b];
+        st.max_emit  = want_logits ? 1u : std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
+        who[n_run++] = b;
+    }
+
+    int32_t  toks[BE_STEP_BATCH_MAX_SLOTS * BE_STEP_BATCH_MAX_TOKENS]{};
+    uint32_t cnts[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t drf[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t acc[BE_STEP_BATCH_MAX_SLOTS]{};
+    if (n_run > 0u) {
+        const int32_t rc = want_logits
+            ? be_engine_logits_multi_slot(engine->eng, steps, n_run, out_logits_f32, vocab_cap, out_vocab_len)
+            : be_engine_decode_multi_slot_greedy(engine->eng, steps, n_run, engine->spec_enabled ? 1u : 0u,
+                                                 toks, cnts, drf, acc);
+        if (rc != BE_OK) return fail(rc == BE_ERR_UNAVAILABLE ? BE_ERR_UNSUPPORTED : rc);
+    }
+
+    uint64_t total_ctx = 0ULL;
+    uint32_t total_out = 0u;
+    uint32_t total_acc = 0u;
+    for (uint32_t r = 0u; r < n_run; ++r) {
+        const uint32_t b = who[r];
+        SessionRecord &rec = *recs[b];
+        rec.clear_burst();
+        rec.just_prefilled = false;
+        rec.kv_tokens.resize(rec.emitted_pos);
+        rec.kv_tokens.push_back(last_tokens[b]);
+        if (want_logits) {
+            rec.gen_only_tokens.push_back(last_tokens[b]);
+            rec.last_token = last_tokens[b];
+            rec.emitted_pos += 1u;
+            total_out += 1u;
+        } else {
+            const uint32_t n = cnts[r];
+            const int32_t *t = toks + static_cast<size_t>(r) * BE_STEP_BATCH_MAX_TOKENS;
+            for (uint32_t k = 0u; k < n; ++k) {
+                out_tokens[b * BE_STEP_BATCH_MAX_TOKENS + k] = t[k];
+                rec.gen_only_tokens.push_back(t[k]);
+                if (k + 1u < n) rec.kv_tokens.push_back(t[k]);
+            }
+            out_counts[b] = n;
+            rec.last_token = t[n - 1u];
+            rec.emitted_pos += n;
+            rec.spec_drafted += drf[r];
+            rec.spec_accepted += acc[r];
+            engine->total_spec_drafted += drf[r];
+            engine->total_spec_accepted += acc[r];
+            total_out += n;
+            total_acc += acc[r];
+        }
+        rec.kv_pos = rec.emitted_pos;
+        rec.lru_tick = ++engine->lru_clock;
+        engine->last_emitted_token = rec.last_token;
+    }
+    if (!want_logits) {
+        for (uint32_t b = 0u; b < slot_count; ++b) {
+            SessionRecord &rec = *recs[b];
+            if (rec.burst_available() == 0u) continue;
+            be_session_step_out_v2_t one{};
+            uint32_t want = std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
+            want = std::min<uint32_t>(want, rec.burst_available());
+            const int32_t rc = decode_session_locked(engine, (session_ids[b] == 0ULL) ? 1ULL : session_ids[b],
+                                                     last_tokens[b], nullptr,
+                                                     out_tokens + b * BE_STEP_BATCH_MAX_TOKENS, want, &one);
+            if (rc != BE_OK) return fail(rc);
+            out_counts[b] = one.emitted_count;
+            total_out += one.emitted_count;
+        }
+    }
+    for (uint32_t b = 0u; b < slot_count; ++b) total_ctx += recs[b]->emitted_pos;
+
+    if (out_stats) {
+        out_stats->emitted_count = total_out;
+        out_stats->specdec_accepted = total_acc;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = total_ctx;
+    }
+    return BE_OK;
+}
+
+static int32_t execute_submit_step_worker_locked(
+    be_engine_v2_t *engine,
+    uint32_t active_slots,
+    uint32_t total_tokens,
+    const uint8_t *payload,
+    size_t payload_bytes,
+    std::vector<UnpackedSampling> &samp_scratch,
+    std::vector<int32_t> &tok_scratch,
+    std::vector<int32_t> &out_tok_scratch)
+{
+    if (!engine || !engine->eng || active_slots == 0u || active_slots > kSparkMaxBatchV2 ||
+        active_slots > engine->num_batch_slots || total_tokens == 0u) {
+        return BE_ERR_INVALID_ARG;
+    }
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_bytes;
+
+    std::array<Srv2SubmitSlotHdr, kSparkMaxBatchV2> hdrs{};
+    if (!wire_read_raw(p, end, hdrs.data(), static_cast<size_t>(active_slots) * sizeof(Srv2SubmitSlotHdr))) {
+        return BE_ERR_COMM_FAILED;
+    }
+    tok_scratch.resize(total_tokens);
+    if (!wire_read_raw(p, end, tok_scratch.data(), static_cast<size_t>(total_tokens) * sizeof(int32_t))) {
+        return BE_ERR_COMM_FAILED;
+    }
+    if (samp_scratch.size() < active_slots) samp_scratch.resize(active_slots);
+    for (uint32_t b = 0u; b < active_slots; ++b) {
+        if (hdrs[b].has_bound_sampling != 0u) {
+            if (!unpack_sampling_wire(p, end, samp_scratch[b])) return BE_ERR_COMM_FAILED;
+        }
+    }
+
+    ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+    SlotMask128 pinned_mask{};
+    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
+    SessionRecord *recs[kSparkMaxBatchV2]{};
+    uint32_t tok_cursor = 0u;
+
+    for (uint32_t b = 0u; b < active_slots; ++b) {
+        const Srv2SubmitSlotHdr &h = hdrs[b];
+        if (h.token_count == 0u || tok_cursor + h.token_count > total_tokens) return BE_ERR_INVALID_ARG;
+
+        SessionRecord *rec = nullptr;
+        bool fresh = false;
+        const int32_t arc = engine->acquire_session_slot(h.session_id, pinned_mask, &rec, &fresh);
+        if (arc != BE_OK || !rec) return (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
+        pinned_mask.set(rec->slot_idx);
+        recs[b] = rec;
+
+        if (h.start_pos == 0u && !fresh && rec->emitted_pos > 0u) {
+            const int32_t rrc = (engine->num_batch_slots <= 1u)
+                ? be_engine_reset_state(engine->eng)
+                : be_engine_reset_slot_state(engine->eng, rec->slot_idx);
+            if (rrc != BE_OK) return rrc;
+            rec->reset_inference_state();
+        }
+
+        const be_sampling_desc_v2_t *slot_samp = nullptr;
+        if (h.has_bound_sampling != 0u) {
+            slot_samp = &samp_scratch[b].desc;
+        } else if (rec->has_sampling_cfg) {
+            slot_samp = &rec->sampling_cfg;
+        }
+
+        rec->just_prefilled = false;
+        be_spark_batch_slot_req_t &sr = reqs[b];
+        std::memset(&sr, 0, sizeof(sr));
+        sr.slot_idx     = rec->slot_idx;
+        sr.start_pos    = h.start_pos;
+        sr.token_count  = h.token_count;
+        sr.tokens       = tok_scratch.data() + tok_cursor;
+        sr.gen_hist     = (h.start_pos == 0u || rec->gen_only_tokens.empty())
+                          ? nullptr : rec->gen_only_tokens.data();
+        sr.gen_hist_len = (h.start_pos == 0u)
+                          ? 0u : static_cast<uint32_t>(rec->gen_only_tokens.size());
+        sr.sampling     = slot_samp;
+        if (h.use_rng_override != 0u) {
+            sr.rng_seed_override = h.rng_seed_override;
+            sr.use_rng_override  = 1u;
+        }
+        tok_cursor += h.token_count;
+    }
+
+    if (out_tok_scratch.size() < active_slots) out_tok_scratch.resize(active_slots, -1);
+    const int32_t xrc = be_engine_step_multi_slot_async(
+        engine->eng, reqs, active_slots, nullptr, out_tok_scratch.data(), nullptr);
+    if (xrc != BE_OK) return xrc;
+
+    const int32_t trc = roce_sync_tokens_locked(engine, out_tok_scratch.data(), active_slots);
+    if (trc != BE_OK) return trc;
+
+    tok_cursor = 0u;
+    for (uint32_t b = 0u; b < active_slots; ++b) {
+        const Srv2SubmitSlotHdr &h = hdrs[b];
+        SessionRecord &rec = *recs[b];
+        const int32_t emitted_tok = out_tok_scratch[b];
+        engine->last_emitted_token = emitted_tok;
+        if (rec.kv_tokens.size() > h.start_pos) {
+            rec.kv_tokens.resize(h.start_pos);
+        } else if (rec.kv_tokens.size() < h.start_pos) {
+            rec.kv_tokens.resize(h.start_pos, 0);
+        }
+        rec.kv_tokens.insert(rec.kv_tokens.end(),
+                             tok_scratch.data() + tok_cursor,
+                             tok_scratch.data() + tok_cursor + h.token_count);
+        if (h.start_pos == 0u) rec.gen_only_tokens.clear();
+        rec.gen_only_tokens.push_back(emitted_tok);
+        rec.emitted_pos = h.start_pos + h.token_count;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = emitted_tok;
+        rec.clear_burst();
+        rec.greedy_session_ready = false;
+        rec.lru_tick = ++engine->lru_clock;
+        tok_cursor += h.token_count;
     }
     return BE_OK;
 }
@@ -1964,9 +3593,9 @@ void be_engine_v2_destroy(be_engine_v2_t *engine) {
             rs.in_flight = false;
         }
         if (engine->eng) {
-            if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+            if (engine->should_bcast_roce_op()) {
                 uint64_t ctrl[8]{};
-                ctrl[0] = (0x53525632ULL) | (8ULL << 32u); /* OP_SHUTDOWN */
+                ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_SHUTDOWN) << 32u);
                 (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
             }
             be_engine_drain_prefix_flusher(engine->eng);
@@ -2156,24 +3785,84 @@ int32_t be_engine_v2_submit_step(
             return BE_ERR_INVALID_ARG;
         }
 
+        /* Pre-validate all batch slots, unique sessions, start_pos, and token bounds BEFORE mutating state or RoCE! */
+        uint64_t seen_sids[kSparkMaxBatchV2]{};
+        uint32_t resolved_start_pos[kSparkMaxBatchV2]{};
+        {
+            uint32_t probe_cursor = 0u;
+            for (uint32_t b = 0u; b < desc->active_slots; ++b) {
+                const uint64_t raw_sid = req_ids ? req_ids[b] : static_cast<uint64_t>(b + 1u);
+                const uint64_t sid = (raw_sid == 0ULL) ? static_cast<uint64_t>(b + 1u) : raw_sid;
+                for (uint32_t prev = 0u; prev < b; ++prev) {
+                    if (seen_sids[prev] == sid) {
+                        slot.bound_io = BoundRingSlotIo{};
+                        return BE_ERR_INVALID_ARG;
+                    }
+                }
+                seen_sids[b] = sid;
+                auto sit = engine->sessions.find(sid);
+                const uint32_t start_pos = explicit_pos
+                    ? explicit_pos[b]
+                    : ((sit != engine->sessions.end()) ? sit->second.emitted_pos : 0u);
+                const uint32_t cnt = slot_tok_counts[b];
+                if (start_pos >= engine->max_seq_len || cnt > engine->max_seq_len - start_pos) {
+                    slot.bound_io = BoundRingSlotIo{};
+                    return BE_ERR_INVALID_ARG;
+                }
+                for (uint32_t t = 0u; t < cnt; ++t) {
+                    const int32_t tok = flat_tokens[probe_cursor + t];
+                    if (tok < 0 || static_cast<uint32_t>(tok) >= engine->info.vocab_size) {
+                        slot.bound_io = BoundRingSlotIo{};
+                        return BE_ERR_INVALID_ARG;
+                    }
+                }
+                resolved_start_pos[b] = start_pos;
+                probe_cursor += cnt;
+            }
+        }
+
+        if (engine->should_bcast_roce_op()) {
+            engine->roce_wire_buf.clear();
+            for (uint32_t b = 0u; b < desc->active_slots; ++b) {
+                Srv2SubmitSlotHdr hdr{};
+                hdr.session_id = seen_sids[b];
+                hdr.start_pos = resolved_start_pos[b];
+                hdr.token_count = slot_tok_counts[b];
+                hdr.use_rng_override = (rng_states != nullptr) ? 1u : 0u;
+                hdr.has_bound_sampling = (slot.bound_io.bound && b < slot.bound_io.sampling_descs.size()) ? 1u : 0u;
+                hdr.rng_seed_override = (rng_states != nullptr) ? rng_states[b] : 0ULL;
+                wire_append_raw(engine->roce_wire_buf, &hdr, sizeof(hdr));
+            }
+            wire_append_raw(engine->roce_wire_buf, flat_tokens,
+                            static_cast<size_t>(want_total_tokens) * sizeof(int32_t));
+            for (uint32_t b = 0u; b < desc->active_slots; ++b) {
+                if (slot.bound_io.bound && b < slot.bound_io.sampling_descs.size()) {
+                    pack_sampling_wire(slot.bound_io.sampling_descs[b], engine->roce_wire_buf);
+                }
+            }
+            uint64_t ctrl[8]{};
+            ctrl[0] = static_cast<uint64_t>(kSrv2Magic) | (static_cast<uint64_t>(SRV2_OP_SUBMIT_STEP) << 32u);
+            ctrl[1] = static_cast<uint64_t>(desc->active_slots) |
+                      (static_cast<uint64_t>(want_total_tokens) << 32u);
+            ctrl[2] = static_cast<uint64_t>(engine->roce_wire_buf.size());
+            ctrl[3] = static_cast<uint64_t>(desc->flags);
+            if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK ||
+                be_engine_roce_bcast_host_bytes(engine->eng, engine->roce_wire_buf.data(),
+                                                engine->roce_wire_buf.size(), 0u) != BE_OK) {
+                slot.bound_io = BoundRingSlotIo{};
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+        ScopedRoceOpGuard roce_guard(engine->roce_op_active);
+
         /* Ensure every slot in the batch has a distinct `session_id` and distinct hardware `slot_idx`. */
         SlotMask128 pinned_mask{};
-        uint64_t seen_sids[kSparkMaxBatchV2]{};
         std::vector<be_spark_batch_slot_req_t> reqs(desc->active_slots);
         slot.commits.resize(desc->active_slots);
 
         uint32_t tok_cursor = 0u;
         for (uint32_t b = 0u; b < desc->active_slots; ++b) {
-            const uint64_t raw_sid = req_ids ? req_ids[b] : static_cast<uint64_t>(b + 1u);
-            const uint64_t sid = (raw_sid == 0ULL) ? static_cast<uint64_t>(b + 1u) : raw_sid;
-            for (uint32_t prev = 0u; prev < b; ++prev) {
-                if (seen_sids[prev] == sid) {
-                    slot.commits.clear();
-                    slot.bound_io = BoundRingSlotIo{};
-                    return BE_ERR_INVALID_ARG;
-                }
-            }
-            seen_sids[b] = sid;
+            const uint64_t sid = seen_sids[b];
 
             SessionRecord *rec = nullptr;
             bool fresh = false;
@@ -2185,13 +3874,8 @@ int32_t be_engine_v2_submit_step(
             }
             pinned_mask.set(rec->slot_idx);
 
-            const uint32_t start_pos = explicit_pos ? explicit_pos[b] : rec->emitted_pos;
+            const uint32_t start_pos = resolved_start_pos[b];
             const uint32_t cnt = slot_tok_counts[b];
-            if (start_pos >= engine->max_seq_len || cnt > engine->max_seq_len - start_pos) {
-                slot.commits.clear();
-                slot.bound_io = BoundRingSlotIo{};
-                return BE_ERR_INVALID_ARG;
-            }
 
             /* Starting a fresh prefill at `start_pos == 0` on an existing session resets its recurrent state! */
             if (start_pos == 0u && !fresh && rec->emitted_pos > 0u) {
@@ -2252,6 +3936,20 @@ int32_t be_engine_v2_submit_step(
             slot.commits.clear();
             slot.bound_io = BoundRingSlotIo{};
             return xrc;
+        }
+        if (engine->tp_world_size > 1u) {
+            const int32_t src = be_spark_ring_event_sync(slot.start_ev, slot.done_ev, nullptr);
+            if (src != BE_OK) {
+                slot.commits.clear();
+                slot.bound_io = BoundRingSlotIo{};
+                return src;
+            }
+            const int32_t trc = roce_sync_tokens_locked(engine, slot.out_tokens_pin, desc->active_slots);
+            if (trc != BE_OK) {
+                slot.commits.clear();
+                slot.bound_io = BoundRingSlotIo{};
+                return trc;
+            }
         }
         slot.executed_gpu = true;
     }
@@ -2470,21 +4168,8 @@ int32_t be_engine_v2_set_session_sampling(
     const be_sampling_desc_v2_t *sampling)
 {
     if (!engine) return BE_ERR_INVALID_ARG;
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng) return BE_ERR_UNAVAILABLE;
-
-    const int32_t vrc = validate_sampling_desc(sampling, engine->info.vocab_size);
-    if (vrc != BE_OK) return vrc;
-
-    SessionRecord *rec = nullptr;
-    bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
-    if (arc != BE_OK || !rec) return (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
-    (void)fresh;
-
-    copy_sampling_into_record(*rec, sampling);
-    return BE_OK;
+    return set_session_sampling_locked(engine, session_id, sampling);
 }
 
 int32_t be_engine_v2_prefill_ids(
@@ -2736,93 +4421,17 @@ int32_t be_engine_v2_match_and_restore_prefix(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (out_restored_tokens) *out_restored_tokens = 0u;
-
-    if (!engine || !prompt_ids || !out_restored_tokens || prompt_len <= 1u) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-    if (cache_key_hex && cache_key_hex[0] != '\0' && !is_valid_cache_key(cache_key_hex)) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
-    std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng || prompt_len > engine->max_seq_len) {
-        const int32_t err = (!engine->eng) ? BE_ERR_UNAVAILABLE : BE_ERR_INVALID_ARG;
-        if (out_stats) out_stats->status_code = err;
-        return err;
-    }
-
-    SessionRecord *rec = nullptr;
-    bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
-    if (arc != BE_OK || !rec) {
-        const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
-        if (out_stats) out_stats->status_code = err;
-        return err;
-    }
-    if (!fresh) {
-        const int32_t rrc = (engine->num_batch_slots <= 1u)
-            ? be_engine_reset_state(engine->eng)
-            : be_engine_reset_slot_state(engine->eng, rec->slot_idx);
-        if (rrc != BE_OK) {
-            if (out_stats) out_stats->status_code = rrc;
-            return rrc;
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
         }
+        if (out_restored_tokens) *out_restored_tokens = 0u;
+        return BE_ERR_INVALID_ARG;
     }
-    rec->reset_inference_state();
-    (void)be_engine_set_slot_media_digest(
-        engine->eng, rec->slot_idx, engine->req_media_digest,
-        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
-
-    uint32_t restored = 0u;
-    uint64_t read_bytes = 0ULL;
-    double load_ms = 0.0;
-    const int32_t rc = be_engine_match_and_restore_prefix_slot(
-        engine->eng,
-        rec->slot_idx,
-        prompt_ids,
-        prompt_len,
-        (cache_key_hex && cache_key_hex[0] != '\0') ? cache_key_hex : nullptr,
-        &restored,
-        &read_bytes,
-        &load_ms);
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    }
-
-    /* Hard mathematical invariant (P0-1): restored_tokens MUST NEVER be >= prompt_len! */
-    if (restored >= prompt_len) {
-        restored = prompt_len - 1u;
-    }
-
-    engine->total_ssd_read_bytes += read_bytes;
-    rec->emitted_pos = restored;
-    rec->kv_pos = restored;
-    rec->prefix_hit_tokens = restored;
-    rec->media_digest = engine->req_media_digest;
-    rec->kv_tokens.assign(prompt_ids, prompt_ids + restored);
-    rec->restored_prefix_pending = (restored > 0u);
-    rec->restored_verified_on_gpu = (restored > 0u);
-    rec->lru_tick = ++engine->lru_clock;
-
-    *out_restored_tokens = restored;
-    if (out_stats) {
-        out_stats->emitted_count = 0u;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = restored;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = load_ms * 1000.0;
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = restored;
-    }
-    return BE_OK;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return match_and_restore_prefix_locked(
+        engine, session_id, prompt_ids, prompt_len, cache_key_hex, out_restored_tokens, out_stats);
 }
 
 int32_t be_engine_v2_save_prefix_tokens_ssd(
@@ -2833,71 +4442,16 @@ int32_t be_engine_v2_save_prefix_tokens_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (!engine || !prompt_ids || token_count == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
         return BE_ERR_INVALID_ARG;
     }
-    if (cache_key_hex && cache_key_hex[0] != '\0' && !is_valid_cache_key(cache_key_hex)) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
-    auto sit = engine->sessions.find(norm_sid);
-    if (sit == engine->sessions.end() || sit->second.emitted_pos == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
-    SessionRecord &rec = sit->second;
-    if (engine->is_qwen4 && token_count != rec.emitted_pos) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-    const uint32_t save_pos = std::min<uint32_t>(token_count, rec.emitted_pos);
-    const uint32_t base_hit = (rec.prefix_hit_tokens < save_pos) ? rec.prefix_hit_tokens : 0u;
-
-    uint64_t written = 0ULL;
-    double save_ms = 0.0;
-    const int32_t rc = be_engine_save_prefix_verified_slot(
-        engine->eng,
-        rec.slot_idx,
-        prompt_ids,
-        save_pos,
-        base_hit,
-        (cache_key_hex && cache_key_hex[0] != '\0') ? cache_key_hex : nullptr,
-        &written,
-        &save_ms);
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    }
-
-    if (cache_key_hex && cache_key_hex[0] != '\0') {
-        engine->remember_key_tokens(cache_key_hex, prompt_ids, save_pos);
-    }
-    rec.prefix_hit_tokens = save_pos;
-    engine->total_ssd_write_bytes += written;
-
-    if (out_stats) {
-        out_stats->emitted_count = 0u;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = 0u;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = save_ms * 1000.0;
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = written;
-        out_stats->total_tokens_in_ctx = save_pos;
-    }
-    return BE_OK;
+    return save_prefix_tokens_ssd_locked(
+        engine, session_id, prompt_ids, token_count, cache_key_hex, out_stats);
 }
 
 int32_t be_engine_v2_save_prefix_ssd(
@@ -2906,73 +4460,15 @@ int32_t be_engine_v2_save_prefix_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (!engine || !is_valid_cache_key(cache_key_hex)) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
-    std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
-    auto sit = engine->sessions.find(norm_sid);
-    if (sit == engine->sessions.end() || sit->second.emitted_pos == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
-    SessionRecord &rec = sit->second;
-    /* Always save at emitted_pos (never kv_pos), excluding any unconsumed SpecDec lookahead tokens. */
-    const uint32_t save_pos = rec.emitted_pos;
-    uint64_t written = 0ULL;
-    double save_ms = 0.0;
-    int32_t rc = BE_OK;
-
-    if (engine->has_verified_pool && rec.kv_tokens.size() >= save_pos) {
-        const uint32_t base_hit = (rec.prefix_hit_tokens < save_pos) ? rec.prefix_hit_tokens : 0u;
-        rc = be_engine_save_prefix_verified_slot(
-            engine->eng,
-            rec.slot_idx,
-            rec.kv_tokens.data(),
-            save_pos,
-            base_hit,
-            cache_key_hex,
-            &written,
-            &save_ms);
-    } else {
-        const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
-        rc = be_engine_save_kv_ssd(engine->eng, path.c_str(), save_pos, &save_ms);
-        if (rc == BE_OK) {
-            written = query_file_size_bytes(path);
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
         }
+        return BE_ERR_INVALID_ARG;
     }
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    }
-
-    if (rec.kv_tokens.size() >= save_pos) {
-        engine->remember_key_tokens(cache_key_hex, rec.kv_tokens.data(), save_pos);
-    }
-    rec.prefix_hit_tokens = save_pos;
-    engine->total_ssd_write_bytes += written;
-
-    if (out_stats) {
-        out_stats->emitted_count = 0u;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = 0u;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = save_ms * 1000.0;
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = written;
-        out_stats->total_tokens_in_ctx = save_pos;
-    }
-    return BE_OK;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return save_prefix_ssd_locked(engine, session_id, cache_key_hex, out_stats);
 }
 
 int32_t be_engine_v2_load_prefix_ssd(
@@ -2982,109 +4478,17 @@ int32_t be_engine_v2_load_prefix_ssd(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (out_restored_tokens) *out_restored_tokens = 0u;
-
-    if (!engine || !out_restored_tokens || !is_valid_cache_key(cache_key_hex)) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
+        if (out_restored_tokens) *out_restored_tokens = 0u;
         return BE_ERR_INVALID_ARG;
     }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-
-    SessionRecord *rec = nullptr;
-    bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
-    if (arc != BE_OK || !rec) {
-        const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
-        if (out_stats) out_stats->status_code = err;
-        return err;
-    }
-    if (!fresh) {
-        const int32_t rrc = (engine->num_batch_slots <= 1u)
-            ? be_engine_reset_state(engine->eng)
-            : be_engine_reset_slot_state(engine->eng, rec->slot_idx);
-        if (rrc != BE_OK) {
-            if (out_stats) out_stats->status_code = rrc;
-            return rrc;
-        }
-    }
-    /* A caller may ask for several keys before it sends its prompt: the longest one counts. */
-    const std::string earlier_key = rec->pending_restore_key;
-    const uint32_t earlier_len =
-        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
-    rec->reset_inference_state();
-    (void)be_engine_set_slot_media_digest(
-        engine->eng, rec->slot_idx, engine->req_media_digest,
-        (engine->req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
-
-    uint32_t restored = 0u;
-    uint32_t found = 0u;
-    uint64_t read_bytes = 0ULL;
-    double load_ms = 0.0;
-
-    if (engine->has_verified_pool) {
-        /* Probe verified pool entry count; defer actual GPU KV upload until `prefill_ids` /
-         * `prefill_sampled` supplies `prompt_ids` so 128-bit token hash AND `restored < prompt_len`
-         * clamping are strictly enforced before touching GPU KV! */
-        const auto tp0 = std::chrono::steady_clock::now();
-        const int32_t prc = be_engine_peek_prefix_key_tokens(engine->eng, cache_key_hex, &restored);
-        load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        const bool keep_earlier = earlier_len > 0u && (prc != BE_OK || restored <= earlier_len);
-        const uint32_t pending_len = keep_earlier ? earlier_len : (prc == BE_OK ? restored : 0u);
-        rec->restored_prefix_pending = (pending_len > 0u);
-        rec->restored_verified_on_gpu = false;
-        rec->pending_restore_len = pending_len;
-        rec->pending_restore_key = keep_earlier ? earlier_key : std::string(cache_key_hex);
-        rec->emitted_pos = pending_len;
-        rec->kv_pos = pending_len;
-        rec->burst_base_pos = pending_len;
-        if (prc != BE_OK) {
-            if (out_stats) out_stats->status_code = prc;
-            return prc;
-        }
-        /* Nothing is restored yet, and the next prompt alone can't show whether it holds everything or only what follows
-         * the saved tokens: the same question asked twice looks like both. Report 0, so the caller sends everything;
-         * `prefill_ids` reports how much was reused, and `prefix_hit_tokens` here tells that the key was found. */
-        found = restored;
-        restored = 0u;
-    } else {
-        const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
-        const int32_t rc = be_engine_load_kv_ssd(engine->eng, path.c_str(), &restored, &load_ms);
-        if (rc != BE_OK) {
-            if (out_stats) out_stats->status_code = rc;
-            return rc;
-        }
-        read_bytes = query_file_size_bytes(path);
-        engine->total_ssd_read_bytes += read_bytes;
-        rec->restored_prefix_pending = (restored > 0u);
-        rec->restored_verified_on_gpu = false;
-        rec->pending_restore_len = restored;
-        rec->pending_restore_key = cache_key_hex;
-        rec->emitted_pos = restored;
-        rec->kv_pos = restored;
-        rec->burst_base_pos = restored;
-        found = restored;
-    }
-
-    *out_restored_tokens = restored;
-    if (out_stats) {
-        out_stats->emitted_count = 0u;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = found;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = load_ms * 1000.0;
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = restored;
-    }
-    return BE_OK;
+    return load_prefix_ssd_locked(
+        engine, session_id, cache_key_hex, out_restored_tokens, out_stats, false, BE_OK, 0u, 0.0);
 }
 
 int32_t be_engine_v2_reset_session(
@@ -3092,39 +4496,8 @@ int32_t be_engine_v2_reset_session(
     uint64_t session_id)
 {
     if (!engine) return BE_ERR_INVALID_ARG;
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng) return BE_ERR_UNAVAILABLE;
-
-    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
-        uint64_t ctrl[8]{};
-        ctrl[0] = (0x53525632ULL) | (6ULL << 32u); /* OP_RESET_SESSION */
-        ctrl[1] = session_id;
-        (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
-    }
-
-    if (session_id == 0ULL) {
-        engine->sessions.clear();
-        engine->slot_occupied.fill(false);
-        engine->slot_owners.fill(0ULL);
-        engine->last_emitted_token = -1;
-        return be_engine_reset_state(engine->eng);
-    }
-
-    auto it = engine->sessions.find(session_id);
-    if (it != engine->sessions.end()) {
-        const uint32_t hw_slot = it->second.slot_idx;
-        engine->sessions.erase(it);
-        if (hw_slot < engine->num_batch_slots) {
-            engine->slot_occupied[hw_slot] = false;
-            engine->slot_owners[hw_slot] = 0ULL;
-            const int32_t rc = (engine->num_batch_slots <= 1u)
-                ? be_engine_reset_state(engine->eng)
-                : be_engine_reset_slot_state(engine->eng, hw_slot);
-            return rc;
-        }
-    }
-    return BE_OK;
+    return reset_session_locked(engine, session_id);
 }
 
 int32_t be_engine_v2_eval_logits(
@@ -3136,148 +4509,17 @@ int32_t be_engine_v2_eval_logits(
     uint32_t *out_vocab_len,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_vocab_len) *out_vocab_len = 0u;
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (!engine || !out_logits_f32 || vocab_cap == 0u || !out_vocab_len || token_id < 0) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+    if (!engine) {
+        if (out_vocab_len) *out_vocab_len = 0u;
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
         return BE_ERR_INVALID_ARG;
     }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng || engine->info.vocab_size == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-    if (static_cast<uint32_t>(token_id) >= engine->info.vocab_size) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
-    SessionRecord *rec_ptr = nullptr;
-    auto sit = engine->sessions.find(norm_sid);
-    if (sit == engine->sessions.end()) {
-        bool evicted = false;
-        const int32_t arc = engine->acquire_session_slot(norm_sid, SlotMask128{}, &rec_ptr, &evicted);
-        if (arc != BE_OK || !rec_ptr) {
-            const int32_t err = (arc != BE_OK) ? arc : BE_ERR_UNAVAILABLE;
-            if (out_stats) out_stats->status_code = err;
-            return err;
-        }
-        const int32_t rrc = (engine->num_batch_slots <= 1u)
-            ? be_engine_reset_state(engine->eng)
-            : be_engine_reset_slot_state(engine->eng, rec_ptr->slot_idx);
-        if (rrc != BE_OK) {
-            if (out_stats) out_stats->status_code = rrc;
-            return rrc;
-        }
-    } else {
-        rec_ptr = &sit->second;
-    }
-
-    SessionRecord &rec = *rec_ptr;
-    if (rec.append_blocked) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-        return BE_ERR_INVALID_ARG;
-    }
-    rec.lru_tick = ++engine->lru_clock;
-
-    /* Discard any unconsumed SpecDec lookahead burst before step-by-step raw logits evaluation. */
-    if (rec.kv_pos > rec.emitted_pos) {
-        if (engine->is_recurrent_arch) {
-            rec.append_blocked = true;
-            rec.clear_burst();
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        rec.clear_burst();
-        rec.kv_pos = rec.emitted_pos;
-        rec.greedy_session_ready = false;
-    } else {
-        rec.clear_burst();
-    }
-
-    const bool was_just_prefilled = rec.just_prefilled;
-    const bool reeval_prefill_tail =
-        was_just_prefilled &&
-        (rec.emitted_pos >= 1u) &&
-        !rec.kv_tokens.empty() &&
-        (rec.kv_tokens.back() == token_id);
-    rec.just_prefilled = false;
-
-    int32_t rc = BE_OK;
-    if (reeval_prefill_tail) {
-        /* Immediate post-prefill Token-#0 logits hook (`seed_tok == prompt_ids[prompt_len - 1]`):
-         * Evaluate at exact RoPE position `emitted_pos - 1` without duplicating `seed_tok`! */
-        /* Reading the last token a second time moves any state that steps forward with each token, so take
-         * the scores the reading already made where the engine kept them. */
-        rc = be_engine_prefill_logits(engine->eng, rec.slot_idx, rec.emitted_pos,
-                                      out_logits_f32, vocab_cap, out_vocab_len);
-        if (rc == BE_OK) {
-            /* nothing to run */
-        } else if (engine->is_recurrent_arch) {
-            const int32_t rrc = (engine->num_batch_slots <= 1u)
-                ? be_engine_reset_state(engine->eng)
-                : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
-            if (rrc != BE_OK) {
-                if (out_stats) out_stats->status_code = rrc;
-                return rrc;
-            }
-            rc = be_engine_forward_logits_slot(
-                engine->eng, rec.slot_idx, rec.kv_tokens.data(),
-                static_cast<uint32_t>(rec.kv_tokens.size()), 0u,
-                out_logits_f32, vocab_cap, out_vocab_len);
-        } else {
-            rc = be_engine_forward_logits_slot(
-                engine->eng, rec.slot_idx, &token_id, 1u, rec.emitted_pos - 1u,
-                out_logits_f32, vocab_cap, out_vocab_len);
-        }
-        if (rc != BE_OK) {
-            if (out_stats) out_stats->status_code = rc;
-            return rc;
-        }
-        rec.gen_only_tokens.clear();
-    } else {
-        if (rec.emitted_pos >= engine->max_seq_len) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        rc = be_engine_forward_logits_slot(
-            engine->eng, rec.slot_idx, &token_id, 1u, rec.emitted_pos,
-            out_logits_f32, vocab_cap, out_vocab_len);
-        if (rc != BE_OK) {
-            if (out_stats) out_stats->status_code = rc;
-            return rc;
-        }
-        if (rec.kv_tokens.size() > rec.emitted_pos) {
-            rec.kv_tokens.resize(rec.emitted_pos);
-        }
-        rec.kv_tokens.push_back(token_id);
-        if (was_just_prefilled) {
-            rec.gen_only_tokens.assign(1u, token_id);
-        } else if (rec.emitted_pos > 0u) {
-            rec.gen_only_tokens.push_back(token_id);
-        }
-        rec.emitted_pos += 1u;
-        rec.kv_pos = rec.emitted_pos;
-        rec.last_token = token_id;
-    }
-
-    const auto t1 = std::chrono::steady_clock::now();
-    if (out_stats) {
-        out_stats->emitted_count = 1u;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = 0u;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = rec.emitted_pos;
-    }
-    return BE_OK;
+    return eval_logits_locked(
+        engine, session_id, token_id, out_logits_f32, vocab_cap, out_vocab_len, out_stats);
 }
 
 uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine) {
@@ -3300,116 +4542,15 @@ int32_t be_engine_v2_decode_batch_v2(
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (!engine || slot_count == 0u || slot_count > kSparkMaxBatchV2 ||
-        !session_ids || !last_tokens || !out_tokens) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
         return BE_ERR_INVALID_ARG;
     }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng || engine->info.vocab_size == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-    if (slot_count > engine->num_batch_slots) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
-        return BE_ERR_UNSUPPORTED;
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    SessionRecord *recs[kSparkMaxBatchV2]{};
-    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
-    SlotMask128 seen_slots;
-
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        const int32_t lt = last_tokens[b];
-        if (lt < 0 || static_cast<uint32_t>(lt) >= engine->info.vocab_size) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        const uint64_t norm_sid = (session_ids[b] == 0ULL) ? 1ULL : session_ids[b];
-        auto sit = engine->sessions.find(norm_sid);
-        if (sit == engine->sessions.end()) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        SessionRecord &rec = sit->second;
-        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        if (seen_slots.test(rec.slot_idx)) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        seen_slots.set(rec.slot_idx);
-
-        if (rec.kv_pos > rec.emitted_pos) {
-            if (engine->is_recurrent_arch) {
-                rec.append_blocked = true;
-                rec.clear_burst();
-                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-                return BE_ERR_INVALID_ARG;
-            }
-            rec.clear_burst();
-            rec.kv_pos = rec.emitted_pos;
-            rec.greedy_session_ready = false;
-        } else {
-            rec.clear_burst();
-        }
-        rec.just_prefilled = false;
-        rec.lru_tick = ++engine->lru_clock;
-        recs[b] = &rec;
-
-        be_spark_batch_slot_req_t &rq = reqs[b];
-        rq.slot_idx = rec.slot_idx;
-        rq.start_pos = rec.emitted_pos;
-        rq.token_count = 1u;
-        rq.tokens = &last_tokens[b];
-        rq.gen_hist = rec.gen_only_tokens.empty() ? nullptr : rec.gen_only_tokens.data();
-        rq.gen_hist_len = static_cast<uint32_t>(rec.gen_only_tokens.size());
-        rq.sampling = rec.has_sampling_cfg ? &rec.sampling_cfg : nullptr;
-        rq.rng_seed_override = 0ULL;
-        rq.use_rng_override = 0u;
-    }
-
-    const int32_t rc = be_engine_step_multi_slot_async(
-        engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    }
-
-    uint64_t total_ctx = 0ULL;
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        SessionRecord &rec = *recs[b];
-        if (rec.kv_tokens.size() > rec.emitted_pos) {
-            rec.kv_tokens.resize(rec.emitted_pos);
-        }
-        rec.kv_tokens.push_back(last_tokens[b]);
-        rec.gen_only_tokens.push_back(out_tokens[b]);
-        rec.emitted_pos += 1u;
-        rec.kv_pos = rec.emitted_pos;
-        rec.last_token = out_tokens[b];
-        engine->last_emitted_token = out_tokens[b];
-        total_ctx += rec.emitted_pos;
-    }
-
-    const auto t1 = std::chrono::steady_clock::now();
-    if (out_stats) {
-        out_stats->emitted_count = slot_count;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = 0u;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = total_ctx;
-    }
-    return BE_OK;
+    return decode_batch_v2_locked(engine, slot_count, session_ids, last_tokens, out_tokens, out_stats);
 }
 
 int32_t be_engine_v2_decode_batch_sampled_v2(
@@ -3421,214 +4562,16 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (!engine || slot_count == 0u || slot_count > kSparkMaxBatchV2 ||
-        !session_ids || !last_tokens || !slot_params || !out_tokens) {
-        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
         return BE_ERR_INVALID_ARG;
     }
-
-    float eff_top_ps[kSparkMaxBatchV2]{};
-    float eff_reps[kSparkMaxBatchV2]{};
-    bool need_pen_or_fsm = false;
-
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        const BeSampleParams &sp = slot_params[b];
-        uint32_t hdr_size = 0u;
-        uint32_t hdr_ver  = 0u;
-        const auto *raw = reinterpret_cast<const uint8_t *>(&sp);
-        std::memcpy(&hdr_size, raw, sizeof(hdr_size));
-        std::memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
-        if ((hdr_size != 0u || hdr_ver != 0u) &&
-            (hdr_size != static_cast<uint32_t>(sizeof(BeSampleParams)) ||
-             hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
-            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
-            return BE_ERR_ABI_MISMATCH;
-        }
-        if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        const float eff_top_p = (sp.top_p == 0.0f) ? 1.0f : sp.top_p;
-        if (!std::isfinite(eff_top_p) || eff_top_p <= 0.0f || eff_top_p > 1.0f) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        if (!std::isfinite(sp.min_p) || sp.min_p < 0.0f || sp.min_p > 1.0f) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        const float eff_rep = (sp.repetition_penalty == 0.0f) ? 1.0f : sp.repetition_penalty;
-        if (!std::isfinite(eff_rep) || eff_rep < 0.0f ||
-            !std::isfinite(sp.frequency_penalty) || !std::isfinite(sp.presence_penalty)) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        if (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr == 0ULL) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        eff_top_ps[b] = eff_top_p;
-        eff_reps[b]   = eff_rep;
-        if (eff_rep != 1.0f || sp.frequency_penalty != 0.0f || sp.presence_penalty != 0.0f ||
-            sp.fsm_bitmask_words > 0u) {
-            need_pen_or_fsm = true;
-        }
-    }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng || engine->info.vocab_size == 0u) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
-        return BE_ERR_UNAVAILABLE;
-    }
-    const bool seats_share = be_engine_slots_share_pass(engine->eng) != 0u;
-    bool refused = slot_count > engine->num_batch_slots;
-    for (uint32_t b = 0u; seats_share && b < slot_count; ++b) {
-        /* Plain greedy chats take be_engine_v2_step_batch, which checks guesses ahead. Said before any chat loses
-         * tokens checked ahead. */
-        const BeSampleParams &sp = slot_params[b];
-        refused |= (sp.temperature <= 0.0f || sp.top_k == 1u) && eff_reps[b] == 1.0f && sp.frequency_penalty == 0.0f &&
-                   sp.presence_penalty == 0.0f && sp.fsm_bitmask_words == 0u;
-    }
-    if (refused) {
-        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
-        return BE_ERR_UNSUPPORTED;
-    }
-    /* The step for several requests draws like a chat alone: same seed and position, same word. */
-    need_pen_or_fsm |= seats_share;
-
-    const uint32_t max_fsm_words = ((engine->info.vocab_size + 31u) >> 5u) + 64u;
-    const auto t0 = std::chrono::steady_clock::now();
-    SessionRecord *recs[kSparkMaxBatchV2]{};
-    be_spark_batch_sampled_slot_t slots[kSparkMaxBatchV2]{};
-    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
-    be_sampling_desc_v2_t sdescs[kSparkMaxBatchV2]{};
-    SlotMask128 seen_slots;
-
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        const BeSampleParams &sp = slot_params[b];
-        if (sp.fsm_bitmask_words > max_fsm_words) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        const int32_t lt = last_tokens[b];
-        if (lt < 0 || static_cast<uint32_t>(lt) >= engine->info.vocab_size) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        uint64_t norm_sid = session_ids[b];
-        if (norm_sid == 0ULL) norm_sid = (sp.session_id != 0ULL) ? sp.session_id : 1ULL;
-        auto sit = engine->sessions.find(norm_sid);
-        if (sit == engine->sessions.end()) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        SessionRecord &rec = sit->second;
-        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        if (seen_slots.test(rec.slot_idx)) {
-            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-            return BE_ERR_INVALID_ARG;
-        }
-        seen_slots.set(rec.slot_idx);
-
-        if (rec.kv_pos > rec.emitted_pos) {
-            if (engine->is_recurrent_arch) {
-                rec.append_blocked = true;
-                rec.clear_burst();
-                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-                return BE_ERR_INVALID_ARG;
-            }
-            rec.clear_burst();
-            rec.kv_pos = rec.emitted_pos;
-            rec.greedy_session_ready = false;
-        } else {
-            rec.clear_burst();
-        }
-        rec.just_prefilled = false;
-        rec.lru_tick = ++engine->lru_clock;
-        recs[b] = &rec;
-
-        if (!need_pen_or_fsm) {
-            be_spark_batch_sampled_slot_t &sl = slots[b];
-            sl.slot_idx    = rec.slot_idx;
-            sl.start_pos   = rec.emitted_pos;
-            sl.token_id    = lt;
-            sl.top_k       = sp.top_k;
-            sl.temperature = sp.temperature;
-            sl.top_p       = eff_top_ps[b];
-            sl.min_p       = sp.min_p;
-            sl.reserved0   = 0u;
-            /* Not the session: a request gets a new one each time, so a named seed would never repeat.
-             * With 0 the draw is also the one a lone chat gets (spark_enqueue_gpu_sample). */
-            sl.session_id  = 0ULL;
-            sl.seed        = sp.rng_seed;
-        } else {
-            be_sampling_desc_v2_t &sd = sdescs[b];
-            sd.abi_version        = BLOODENGINE_ABI_V2;
-            sd.temperature        = sp.temperature;
-            sd.top_p              = eff_top_ps[b];
-            sd.top_k              = sp.top_k;
-            sd.min_p              = sp.min_p;
-            sd.repetition_penalty = eff_reps[b];
-            sd.frequency_penalty  = sp.frequency_penalty;
-            sd.presence_penalty   = sp.presence_penalty;
-            sd.fsm_bitmask_words  = sp.fsm_bitmask_words;
-            sd.fsm_bitmask_ptr    = sp.fsm_bitmask_ptr;
-            sd.rng_seed           = sp.rng_seed;
-
-            be_spark_batch_slot_req_t &rq = reqs[b];
-            rq.slot_idx          = rec.slot_idx;
-            rq.start_pos         = rec.emitted_pos;
-            rq.token_count       = 1u;
-            rq.tokens            = &last_tokens[b];
-            rq.gen_hist          = rec.gen_only_tokens.empty() ? nullptr : rec.gen_only_tokens.data();
-            rq.gen_hist_len      = static_cast<uint32_t>(rec.gen_only_tokens.size());
-            rq.sampling          = &sd;
-            rq.rng_seed_override = sp.rng_seed;
-            rq.use_rng_override  = 1u;
-        }
-    }
-
-    const int32_t rc = !need_pen_or_fsm
-        ? be_engine_step_multi_slot_sampled(engine->eng, slots, slot_count, out_tokens)
-        : be_engine_step_multi_slot_async(engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    }
-
-    uint64_t total_ctx = 0ULL;
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        SessionRecord &rec = *recs[b];
-        if (rec.kv_tokens.size() > rec.emitted_pos) {
-            rec.kv_tokens.resize(rec.emitted_pos);
-        }
-        rec.kv_tokens.push_back(last_tokens[b]);
-        rec.gen_only_tokens.push_back(out_tokens[b]);
-        rec.emitted_pos += 1u;
-        rec.kv_pos = rec.emitted_pos;
-        rec.last_token = out_tokens[b];
-        engine->last_emitted_token = out_tokens[b];
-        total_ctx += rec.emitted_pos;
-    }
-
-    const auto t1 = std::chrono::steady_clock::now();
-    if (out_stats) {
-        out_stats->emitted_count = slot_count;
-        out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = 0u;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = total_ctx;
-    }
-    return BE_OK;
+    return decode_batch_sampled_v2_locked(
+        engine, slot_count, session_ids, last_tokens, slot_params, out_tokens, out_stats);
 }
 
 int32_t be_engine_v2_step_batch(
@@ -3644,146 +4587,18 @@ int32_t be_engine_v2_step_batch(
     uint32_t *out_vocab_len,
     be_session_step_out_v2_t *out_stats)
 {
-    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
-    if (out_vocab_len) *out_vocab_len = 0u;
-    const auto fail = [&](int32_t rc) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
-    };
-    const bool want_logits = (vocab_cap > 0u);
-    if (!engine || slot_count == 0u || slot_count > BE_STEP_BATCH_MAX_SLOTS || !session_ids || !last_tokens) {
-        return fail(BE_ERR_INVALID_ARG);
+    if (!engine) {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->status_code = BE_ERR_INVALID_ARG;
+        }
+        if (out_vocab_len) *out_vocab_len = 0u;
+        return BE_ERR_INVALID_ARG;
     }
-    if (want_logits ? (!out_logits_f32 || !out_vocab_len) : (!max_out || !out_tokens || !out_counts)) {
-        return fail(BE_ERR_INVALID_ARG);
-    }
-
     std::lock_guard<std::mutex> lock(engine->mu);
-    if (!engine->eng || engine->info.vocab_size == 0u) return fail(BE_ERR_UNAVAILABLE);
-    if (slot_count > engine->num_batch_slots || be_engine_slots_share_pass(engine->eng) == 0u) {
-        return fail(BE_ERR_UNSUPPORTED);
-    }
-
-    /* Look at every chat before any of them moves. */
-    const auto t0 = std::chrono::steady_clock::now();
-    SessionRecord *recs[BE_STEP_BATCH_MAX_SLOTS]{};
-    SlotMask128 seen;
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        if (last_tokens[b] < 0 || static_cast<uint32_t>(last_tokens[b]) >= engine->info.vocab_size ||
-            (!want_logits && max_out[b] == 0u)) {
-            return fail(BE_ERR_INVALID_ARG);
-        }
-        auto sit = engine->sessions.find((session_ids[b] == 0ULL) ? 1ULL : session_ids[b]);
-        if (sit == engine->sessions.end()) return fail(BE_ERR_INVALID_ARG);
-        SessionRecord &rec = sit->second;
-        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots ||
-            seen.test(rec.slot_idx)) {
-            return fail(BE_ERR_INVALID_ARG);
-        }
-        /* Tokens checked ahead are handed out first, so scores can't be asked for while some are left. */
-        if (rec.burst_available() > 0u && (want_logits || last_tokens[b] != rec.last_token)) {
-            return fail(want_logits ? BE_ERR_UNAVAILABLE : BE_ERR_UNSUPPORTED);
-        }
-        if (!want_logits && rec.has_sampling_cfg &&
-            !bloodengine::spark::sampling::sampling_is_unconstrained_greedy(&rec.sampling_cfg)) {
-            return fail(BE_ERR_UNSUPPORTED);
-        }
-        seen.set(rec.slot_idx);
-        recs[b] = &rec;
-    }
-
-    be_spark_seat_step_t steps[BE_STEP_BATCH_MAX_SLOTS]{};
-    uint32_t who[BE_STEP_BATCH_MAX_SLOTS]{};
-    uint32_t n_run = 0u;
-    for (uint32_t b = 0u; b < slot_count; ++b) {
-        if (!want_logits && recs[b]->burst_available() > 0u) continue;
-        be_spark_seat_step_t &st = steps[n_run];
-        st.slot_idx  = recs[b]->slot_idx;
-        st.pos       = recs[b]->emitted_pos;
-        st.cur_token = last_tokens[b];
-        st.max_emit  = want_logits ? 1u : std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
-        who[n_run++] = b;
-    }
-
-    int32_t  toks[BE_STEP_BATCH_MAX_SLOTS * BE_STEP_BATCH_MAX_TOKENS]{};
-    uint32_t cnts[BE_STEP_BATCH_MAX_SLOTS]{};
-    uint32_t drf[BE_STEP_BATCH_MAX_SLOTS]{};
-    uint32_t acc[BE_STEP_BATCH_MAX_SLOTS]{};
-    if (n_run > 0u) {
-        const int32_t rc = want_logits
-            ? be_engine_logits_multi_slot(engine->eng, steps, n_run, out_logits_f32, vocab_cap, out_vocab_len)
-            : be_engine_decode_multi_slot_greedy(engine->eng, steps, n_run, engine->spec_enabled ? 1u : 0u,
-                                                 toks, cnts, drf, acc);
-        if (rc != BE_OK) return fail(rc == BE_ERR_UNAVAILABLE ? BE_ERR_UNSUPPORTED : rc);
-    }
-
-    uint64_t total_ctx = 0ULL;
-    uint32_t total_out = 0u;
-    uint32_t total_acc = 0u;
-    for (uint32_t r = 0u; r < n_run; ++r) {
-        const uint32_t b = who[r];
-        SessionRecord &rec = *recs[b];
-        rec.clear_burst();
-        rec.just_prefilled = false;
-        rec.kv_tokens.resize(rec.emitted_pos);
-        rec.kv_tokens.push_back(last_tokens[b]);
-        if (want_logits) {
-            rec.gen_only_tokens.push_back(last_tokens[b]);
-            rec.last_token = last_tokens[b];
-            rec.emitted_pos += 1u;
-            total_out += 1u;
-        } else {
-            const uint32_t n = cnts[r];
-            const int32_t *t = toks + static_cast<size_t>(r) * BE_STEP_BATCH_MAX_TOKENS;
-            for (uint32_t k = 0u; k < n; ++k) {
-                out_tokens[b * BE_STEP_BATCH_MAX_TOKENS + k] = t[k];
-                rec.gen_only_tokens.push_back(t[k]);
-                if (k + 1u < n) rec.kv_tokens.push_back(t[k]);
-            }
-            out_counts[b] = n;
-            rec.last_token = t[n - 1u];
-            rec.emitted_pos += n;
-            rec.spec_drafted += drf[r];
-            rec.spec_accepted += acc[r];
-            engine->total_spec_drafted += drf[r];
-            engine->total_spec_accepted += acc[r];
-            total_out += n;
-            total_acc += acc[r];
-        }
-        rec.kv_pos = rec.emitted_pos;
-        rec.lru_tick = ++engine->lru_clock;
-        engine->last_emitted_token = rec.last_token;
-    }
-    if (!want_logits) {
-        for (uint32_t b = 0u; b < slot_count; ++b) {
-            SessionRecord &rec = *recs[b];
-            if (rec.burst_available() == 0u) continue;
-            be_session_step_out_v2_t one{};
-            uint32_t want = std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
-            want = std::min<uint32_t>(want, rec.burst_available());
-            const int32_t rc = decode_session_locked(engine, (session_ids[b] == 0ULL) ? 1ULL : session_ids[b],
-                                                     last_tokens[b], nullptr,
-                                                     out_tokens + b * BE_STEP_BATCH_MAX_TOKENS, want, &one);
-            if (rc != BE_OK) return fail(rc);
-            out_counts[b] = one.emitted_count;
-            total_out += one.emitted_count;
-        }
-    }
-    for (uint32_t b = 0u; b < slot_count; ++b) total_ctx += recs[b]->emitted_pos;
-
-    if (out_stats) {
-        out_stats->emitted_count = total_out;
-        out_stats->specdec_accepted = total_acc;
-        out_stats->status_code = BE_OK;
-        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - t0).count();
-        out_stats->phys_footprint_bytes = query_process_rss_bytes();
-        out_stats->kv_bytes_resident = engine->info.kv_bytes;
-        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
-        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = total_ctx;
-    }
-    return BE_OK;
+    return step_batch_locked(
+        engine, slot_count, session_ids, last_tokens, max_out,
+        out_tokens, out_counts, out_logits_f32, vocab_cap, out_vocab_len, out_stats);
 }
 
 int32_t be_engine_v2_set_prefix_controls(
@@ -3810,8 +4625,25 @@ int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
         ~WorkerGuard() { flag = false; }
     } wg{ engine->worker_loop_active };
 
-    std::vector<int32_t> prompt_buf;
-    std::vector<int32_t> out_tok_buf(kSparkMaxSpecBurst, -1);
+    /* Persistent worker scratch buffers: reused across all steps (zero per-step alloc / cudaMalloc). */
+    std::vector<uint8_t>  wire_buf;
+    std::vector<int32_t>  prompt_buf;
+    std::vector<int32_t>  out_tok_buf(kSparkMaxSpecBurst, -1);
+    std::vector<float>    logits_scratch;
+    std::vector<uint64_t> batch_sids;
+    std::vector<int32_t>  batch_last_toks;
+    std::vector<uint32_t> batch_max_out;
+    std::vector<int32_t>  batch_out_toks(kSparkMaxBatchV2, -1);
+    std::vector<int32_t>  step_toks_scratch;
+    std::vector<uint32_t> step_counts_scratch;
+    std::vector<BeSampleParams> batch_params;
+    std::vector<uint32_t> batch_fsm_scratch;
+    std::vector<UnpackedSampling> submit_samps;
+    std::vector<int32_t>  submit_toks;
+    std::vector<int32_t>  submit_out_toks(kSparkMaxBatchV2, -1);
+    UnpackedSampling unpacked_samp{};
+    std::string key_buf;
+
     for (;;) {
         uint64_t ctrl[8]{};
         if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
@@ -3819,68 +4651,386 @@ int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
         }
         const uint32_t magic = static_cast<uint32_t>(ctrl[0] & 0xFFFFFFFFULL);
         const uint32_t op    = static_cast<uint32_t>((ctrl[0] >> 32u) & 0xFFFFFFFFULL);
-        if (magic != 0x53525632u) return BE_ERR_COMM_FAILED;
+        if (magic != kSrv2Magic) return BE_ERR_COMM_FAILED;
 
         const uint64_t sid = ctrl[1];
-        if (op == 8u) { /* OP_SHUTDOWN */
-            return BE_OK;
-        } else if (op == 1u) { /* OP_PREFILL */
-            const uint32_t plen = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
-            const bool has_samp = ((ctrl[2] >> 32u) != 0ULL);
-            engine->req_media_digest  = ctrl[3];
-            engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
-            if (plen == 0u || plen > engine->max_seq_len) return BE_ERR_INVALID_ARG;
-            prompt_buf.resize(plen);
-            if (be_engine_roce_bcast_host_bytes(engine->eng, prompt_buf.data(),
-                                                prompt_buf.size() * sizeof(int32_t), 0u) != BE_OK) {
-                return BE_ERR_COMM_FAILED;
-            }
-            be_sampling_desc_v2_t wire_s{};
-            if (has_samp) {
-                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+        switch (op) {
+            case SRV2_OP_SHUTDOWN:
+                return BE_OK;
+
+            case SRV2_OP_PREFILL: {
+                const uint32_t plen = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                const bool has_samp = ((ctrl[2] >> 32u) != 0ULL);
+                engine->req_media_digest  = ctrl[3];
+                engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+                const size_t wire_bytes = static_cast<size_t>(ctrl[5]);
+                if (plen == 0u || plen > engine->max_seq_len ||
+                    wire_bytes < static_cast<size_t>(plen) * sizeof(int32_t)) {
                     return BE_ERR_COMM_FAILED;
                 }
-            }
-            int32_t first_tok = -1;
-            be_session_step_out_v2_t stats{};
-            (void)prefill_session_locked(
-                engine, sid, prompt_buf.data(), plen,
-                has_samp ? &wire_s : nullptr, &first_tok, &stats);
-        } else if (op == 2u) { /* OP_DECODE */
-            const int32_t last_tok = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));
-            const uint32_t max_out = std::max<uint32_t>(1u, static_cast<uint32_t>(ctrl[2] >> 32u));
-            const bool has_samp    = (ctrl[3] != 0ULL);
-            be_sampling_desc_v2_t wire_s{};
-            if (has_samp) {
-                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
                     return BE_ERR_COMM_FAILED;
                 }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                prompt_buf.resize(plen);
+                if (!wire_read_raw(p, end, prompt_buf.data(), static_cast<size_t>(plen) * sizeof(int32_t))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const be_sampling_desc_v2_t *samp_ptr = nullptr;
+                if (has_samp) {
+                    if (!unpack_sampling_wire(p, end, unpacked_samp)) return BE_ERR_COMM_FAILED;
+                    samp_ptr = &unpacked_samp.desc;
+                }
+                int32_t first_tok = -1;
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = prefill_session_locked(
+                    engine, sid, prompt_buf.data(), plen, samp_ptr, &first_tok, &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
             }
-            if (out_tok_buf.size() < max_out) out_tok_buf.resize(max_out, -1);
-            be_session_step_out_v2_t stats{};
-            (void)decode_session_locked(
-                engine, sid, last_tok, has_samp ? &wire_s : nullptr,
-                out_tok_buf.data(), max_out, &stats);
-        } else if (op == 6u) { /* OP_RESET_SESSION */
-            if (sid == 0ULL) {
-                engine->sessions.clear();
-                engine->slot_occupied.fill(false);
-                engine->slot_owners.fill(0ULL);
-                engine->last_emitted_token = -1;
-                (void)be_engine_reset_state(engine->eng);
-            } else {
-                auto it = engine->sessions.find(sid);
-                if (it != engine->sessions.end()) {
-                    const uint32_t hw_slot = it->second.slot_idx;
-                    engine->sessions.erase(it);
-                    if (hw_slot < engine->num_batch_slots) {
-                        engine->slot_occupied[hw_slot] = false;
-                        engine->slot_owners[hw_slot] = 0ULL;
-                        if (engine->num_batch_slots <= 1u) (void)be_engine_reset_state(engine->eng);
-                        else (void)be_engine_reset_slot_state(engine->eng, hw_slot);
+
+            case SRV2_OP_DECODE: {
+                const int32_t last_tok = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));
+                const uint32_t max_out = std::max<uint32_t>(1u, static_cast<uint32_t>(ctrl[2] >> 32u));
+                const bool has_samp    = (ctrl[3] != 0ULL);
+                const size_t samp_bytes = static_cast<size_t>(ctrl[4]);
+                be_sampling_desc_v2_t inline_samp{};
+                const be_sampling_desc_v2_t *samp_ptr = nullptr;
+                if (has_samp) {
+                    if (samp_bytes == sizeof(be_sampling_desc_v2_t)) {
+                        if (be_engine_roce_bcast_host_bytes(engine->eng, &inline_samp, sizeof(inline_samp), 0u) != BE_OK) {
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        inline_samp.logit_bias_ptr = 0ULL;
+                        inline_samp.logit_bias_len = 0u;
+                        inline_samp.fsm_bitmask_ptr = 0ULL;
+                        inline_samp.fsm_bitmask_words = 0u;
+                        inline_samp.gen_history_ptr = 0ULL;
+                        inline_samp.gen_history_len = 0u;
+                        inline_samp.out_sampled_logprobs_ptr = 0ULL;
+                        inline_samp.out_top_logprobs_ptr = 0ULL;
+                        inline_samp.cancel_cb_ptr = (inline_samp.cancel_cb_ptr != 0ULL)
+                            ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&roce_worker_dummy_cancel_cb))
+                            : 0ULL;
+                        inline_samp.cancel_ctx_ptr = 0ULL;
+                        samp_ptr = &inline_samp;
+                    } else {
+                        if (samp_bytes < sizeof(be_sampling_desc_v2_t)) return BE_ERR_COMM_FAILED;
+                        wire_buf.resize(samp_bytes);
+                        if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), samp_bytes, 0u) != BE_OK) {
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        const uint8_t *p = wire_buf.data();
+                        const uint8_t *end = p + samp_bytes;
+                        if (!unpack_sampling_wire(p, end, unpacked_samp)) return BE_ERR_COMM_FAILED;
+                        samp_ptr = &unpacked_samp.desc;
                     }
                 }
+                if (out_tok_buf.size() < max_out) out_tok_buf.resize(max_out, -1);
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = decode_session_locked(
+                    engine, sid, last_tok, samp_ptr, out_tok_buf.data(), max_out, &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
             }
+
+            case SRV2_OP_EVAL_LOGITS: {
+                const int32_t tok_id    = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));
+                const uint32_t req_vcap = static_cast<uint32_t>(ctrl[2] >> 32u);
+                const uint32_t vocab_sz = (engine->info.vocab_size > 0u) ? engine->info.vocab_size : 1u;
+                const uint32_t eff_vcap = std::max<uint32_t>(1u, std::min<uint32_t>(req_vcap, vocab_sz));
+                if (logits_scratch.size() < eff_vcap) {
+                    logits_scratch.resize(eff_vcap, 0.0f);
+                }
+                uint32_t out_vlen = 0u;
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = eval_logits_locked(
+                    engine, sid, tok_id, logits_scratch.data(), eff_vcap, &out_vlen, &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_DECODE_BATCH: {
+                const uint32_t slot_count = static_cast<uint32_t>(ctrl[1] & 0xFFFFFFFFULL);
+                const size_t wire_bytes   = static_cast<size_t>(ctrl[2]);
+                if (slot_count == 0u || slot_count > kSparkMaxBatchV2) return BE_ERR_COMM_FAILED;
+                const size_t need = static_cast<size_t>(slot_count) * (sizeof(uint64_t) + sizeof(int32_t));
+                if (wire_bytes < need) return BE_ERR_COMM_FAILED;
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                batch_sids.resize(slot_count);
+                batch_last_toks.resize(slot_count);
+                if (!wire_read_raw(p, end, batch_sids.data(), static_cast<size_t>(slot_count) * sizeof(uint64_t)) ||
+                    !wire_read_raw(p, end, batch_last_toks.data(), static_cast<size_t>(slot_count) * sizeof(int32_t))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                if (batch_out_toks.size() < slot_count) batch_out_toks.resize(slot_count, -1);
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = decode_batch_v2_locked(
+                    engine, slot_count, batch_sids.data(), batch_last_toks.data(),
+                    batch_out_toks.data(), &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_DECODE_BATCH_SAMPLED: {
+                const uint32_t slot_count = static_cast<uint32_t>(ctrl[1] & 0xFFFFFFFFULL);
+                const size_t wire_bytes   = static_cast<size_t>(ctrl[2]);
+                if (slot_count == 0u || slot_count > kSparkMaxBatchV2) return BE_ERR_COMM_FAILED;
+                const size_t hdr_need = static_cast<size_t>(slot_count) *
+                    (sizeof(uint64_t) + sizeof(int32_t) + sizeof(BeSampleParams));
+                if (wire_bytes < hdr_need) return BE_ERR_COMM_FAILED;
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                batch_sids.resize(slot_count);
+                batch_last_toks.resize(slot_count);
+                batch_params.resize(slot_count);
+                if (!wire_read_raw(p, end, batch_sids.data(), static_cast<size_t>(slot_count) * sizeof(uint64_t)) ||
+                    !wire_read_raw(p, end, batch_last_toks.data(), static_cast<size_t>(slot_count) * sizeof(int32_t)) ||
+                    !wire_read_raw(p, end, batch_params.data(), static_cast<size_t>(slot_count) * sizeof(BeSampleParams))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                size_t total_fsm_words = 0u;
+                for (uint32_t b = 0u; b < slot_count; ++b) {
+                    total_fsm_words += batch_params[b].fsm_bitmask_words;
+                }
+                if (static_cast<size_t>(end - p) < total_fsm_words * sizeof(uint32_t)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                batch_fsm_scratch.resize(total_fsm_words);
+                if (total_fsm_words > 0u) {
+                    if (!wire_read_raw(p, end, batch_fsm_scratch.data(), total_fsm_words * sizeof(uint32_t))) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    size_t off = 0u;
+                    for (uint32_t b = 0u; b < slot_count; ++b) {
+                        if (batch_params[b].fsm_bitmask_words > 0u) {
+                            batch_params[b].fsm_bitmask_ptr = static_cast<uint64_t>(
+                                reinterpret_cast<uintptr_t>(batch_fsm_scratch.data() + off));
+                            off += batch_params[b].fsm_bitmask_words;
+                        } else {
+                            batch_params[b].fsm_bitmask_ptr = 0ULL;
+                        }
+                    }
+                } else {
+                    for (uint32_t b = 0u; b < slot_count; ++b) {
+                        batch_params[b].fsm_bitmask_ptr = 0ULL;
+                    }
+                }
+                if (batch_out_toks.size() < slot_count) batch_out_toks.resize(slot_count, -1);
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = decode_batch_sampled_v2_locked(
+                    engine, slot_count, batch_sids.data(), batch_last_toks.data(),
+                    batch_params.data(), batch_out_toks.data(), &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_RESET_SESSION: {
+                const int32_t rc = reset_session_locked(engine, sid);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_STEP_BATCH: {
+                const uint32_t slot_count = static_cast<uint32_t>(ctrl[1] & 0xFFFFFFFFULL);
+                const uint32_t req_vcap   = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                const size_t wire_bytes   = static_cast<size_t>(ctrl[3]);
+                const bool want_logits    = (req_vcap > 0u);
+                if (slot_count == 0u || slot_count > BE_STEP_BATCH_MAX_SLOTS) return BE_ERR_COMM_FAILED;
+                const size_t need = static_cast<size_t>(slot_count) *
+                    (sizeof(uint64_t) + sizeof(int32_t) + (want_logits ? 0u : sizeof(uint32_t)));
+                if (wire_bytes < need) return BE_ERR_COMM_FAILED;
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                batch_sids.resize(slot_count);
+                batch_last_toks.resize(slot_count);
+                if (!wire_read_raw(p, end, batch_sids.data(), static_cast<size_t>(slot_count) * sizeof(uint64_t)) ||
+                    !wire_read_raw(p, end, batch_last_toks.data(), static_cast<size_t>(slot_count) * sizeof(int32_t))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                be_session_step_out_v2_t stats{};
+                int32_t rc = BE_OK;
+                if (want_logits) {
+                    const uint32_t vocab_sz = (engine->info.vocab_size > 0u) ? engine->info.vocab_size : 1u;
+                    const uint32_t eff_vcap = std::max<uint32_t>(1u, std::min<uint32_t>(req_vcap, vocab_sz));
+                    const size_t total_floats = static_cast<size_t>(slot_count) * eff_vcap;
+                    if (logits_scratch.size() < total_floats) logits_scratch.resize(total_floats, 0.0f);
+                    uint32_t out_vlen = 0u;
+                    rc = step_batch_locked(
+                        engine, slot_count, batch_sids.data(), batch_last_toks.data(),
+                        nullptr, nullptr, nullptr,
+                        logits_scratch.data(), eff_vcap, &out_vlen, &stats);
+                } else {
+                    batch_max_out.resize(slot_count);
+                    if (!wire_read_raw(p, end, batch_max_out.data(), static_cast<size_t>(slot_count) * sizeof(uint32_t))) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    const size_t tok_cap = static_cast<size_t>(slot_count) * BE_STEP_BATCH_MAX_TOKENS;
+                    if (step_toks_scratch.size() < tok_cap) step_toks_scratch.resize(tok_cap, -1);
+                    if (step_counts_scratch.size() < slot_count) step_counts_scratch.resize(slot_count, 0u);
+                    rc = step_batch_locked(
+                        engine, slot_count, batch_sids.data(), batch_last_toks.data(),
+                        batch_max_out.data(), step_toks_scratch.data(), step_counts_scratch.data(),
+                        nullptr, 0u, nullptr, &stats);
+                }
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_MATCH_RESTORE_PREFIX: {
+                const uint32_t plen    = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                const uint32_t key_len = static_cast<uint32_t>(ctrl[2] >> 32u);
+                engine->req_media_digest  = ctrl[3];
+                engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+                const size_t wire_bytes = static_cast<size_t>(ctrl[5]);
+                if (plen <= 1u || plen > engine->max_seq_len || key_len > 128u) return BE_ERR_COMM_FAILED;
+                const size_t need = static_cast<size_t>(plen) * sizeof(int32_t) + key_len;
+                if (wire_bytes < need) return BE_ERR_COMM_FAILED;
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                prompt_buf.resize(plen);
+                if (!wire_read_raw(p, end, prompt_buf.data(), static_cast<size_t>(plen) * sizeof(int32_t))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                key_buf.resize(key_len);
+                if (key_len > 0u && !wire_read_raw(p, end, &key_buf[0], key_len)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                uint32_t restored = 0u;
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = match_and_restore_prefix_locked(
+                    engine, sid, prompt_buf.data(), plen,
+                    (key_len > 0u) ? key_buf.c_str() : nullptr, &restored, &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_SAVE_PREFIX_SSD: {
+                const uint32_t key_len = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                engine->req_media_digest  = ctrl[3];
+                engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+                if (key_len == 0u || key_len > 128u) return BE_ERR_COMM_FAILED;
+                key_buf.resize(key_len);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &key_buf[0], key_len, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = save_prefix_ssd_locked(engine, sid, key_buf.c_str(), &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_SAVE_PREFIX_TOKENS: {
+                const uint32_t tok_cnt = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                const uint32_t key_len = static_cast<uint32_t>(ctrl[2] >> 32u);
+                engine->req_media_digest  = ctrl[3];
+                engine->bypass_cache_read = static_cast<uint32_t>(ctrl[4]);
+                const size_t wire_bytes = static_cast<size_t>(ctrl[5]);
+                if (tok_cnt == 0u || tok_cnt > engine->max_seq_len || key_len > 128u) return BE_ERR_COMM_FAILED;
+                const size_t need = static_cast<size_t>(tok_cnt) * sizeof(int32_t) + key_len;
+                if (wire_bytes < need) return BE_ERR_COMM_FAILED;
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const uint8_t *p = wire_buf.data();
+                const uint8_t *end = p + wire_bytes;
+                prompt_buf.resize(tok_cnt);
+                if (!wire_read_raw(p, end, prompt_buf.data(), static_cast<size_t>(tok_cnt) * sizeof(int32_t))) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                key_buf.resize(key_len);
+                if (key_len > 0u && !wire_read_raw(p, end, &key_buf[0], key_len)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = save_prefix_tokens_ssd_locked(
+                    engine, sid, prompt_buf.data(), tok_cnt,
+                    (key_len > 0u) ? key_buf.c_str() : nullptr, &stats);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_LOAD_PREFIX_SSD: {
+                const uint32_t key_len       = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+                const uint32_t peek_restored = static_cast<uint32_t>(ctrl[2] >> 32u);
+                engine->req_media_digest     = ctrl[3];
+                engine->bypass_cache_read    = static_cast<uint32_t>(ctrl[4] & 0xFFFFFFFFULL);
+                const int32_t peek_prc       = static_cast<int32_t>(static_cast<uint32_t>(ctrl[4] >> 32u));
+                const bool use_prepeeked     = (ctrl[5] != 0ULL);
+                if (key_len == 0u || key_len > 128u) return BE_ERR_COMM_FAILED;
+                key_buf.resize(key_len);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &key_buf[0], key_len, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                uint32_t restored = 0u;
+                be_session_step_out_v2_t stats{};
+                const int32_t rc = load_prefix_ssd_locked(
+                    engine, sid, key_buf.c_str(), &restored, &stats,
+                    use_prepeeked, peek_prc, peek_restored, 0.0);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_SET_SESSION_SAMPLING: {
+                const bool has_samp     = (ctrl[2] != 0ULL);
+                const size_t wire_bytes = static_cast<size_t>(ctrl[3]);
+                const be_sampling_desc_v2_t *samp_ptr = nullptr;
+                if (has_samp) {
+                    if (wire_bytes < sizeof(be_sampling_desc_v2_t)) return BE_ERR_COMM_FAILED;
+                    wire_buf.resize(wire_bytes);
+                    if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    const uint8_t *p = wire_buf.data();
+                    const uint8_t *end = p + wire_bytes;
+                    if (!unpack_sampling_wire(p, end, unpacked_samp)) return BE_ERR_COMM_FAILED;
+                    samp_ptr = &unpacked_samp.desc;
+                }
+                const int32_t rc = set_session_sampling_locked(engine, sid, samp_ptr);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            case SRV2_OP_SUBMIT_STEP: {
+                const uint32_t active_slots = static_cast<uint32_t>(ctrl[1] & 0xFFFFFFFFULL);
+                const uint32_t total_tokens = static_cast<uint32_t>(ctrl[1] >> 32u);
+                const size_t wire_bytes     = static_cast<size_t>(ctrl[2]);
+                if (active_slots == 0u || active_slots > kSparkMaxBatchV2 || total_tokens == 0u || wire_bytes == 0u) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                wire_buf.resize(wire_bytes);
+                if (be_engine_roce_bcast_host_bytes(engine->eng, wire_buf.data(), wire_bytes, 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                const int32_t rc = execute_submit_step_worker_locked(
+                    engine, active_slots, total_tokens, wire_buf.data(), wire_bytes,
+                    submit_samps, submit_toks, submit_out_toks);
+                if (rc == BE_ERR_COMM_FAILED) return BE_ERR_COMM_FAILED;
+                break;
+            }
+
+            default:
+                return BE_ERR_COMM_FAILED;
         }
     }
 }

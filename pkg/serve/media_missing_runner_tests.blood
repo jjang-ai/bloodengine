@@ -1,0 +1,48 @@
+namespace bloodengine.serve
+
+/// `named`: the options name a runner, but it isn't there.
+priv fn no_runner_state(smoke: bool, named: bool) -> HttpServerState {
+    HttpServerState.new(HttpServerConfig {
+        model_id: "local", allow_stub_placeholders: smoke,
+        has_audio: named, has_tts: named, has_image_gen: named, has_video_gen: named, has_decisions: named,
+    })
+}
+
+/// Status and error code of one request to a server that has a chat model alone.
+priv fn media_answer(path: str, body: str, smoke: bool, named: bool) -> str {
+    let st = no_runner_state(smoke, named)
+    let r = dispatch_http_request(mut st, make_test_http_req(.Post, path, body, [], true))
+    let t = std.text.from_utf8_lossy(r.body)
+    if r.status == 501u16 && t.contains("_runner_unavailable") { "501 runner" } else { "${r.status}" }
+}
+
+test "a media route without its runner says so" {
+    // Each of these answered 200 with made-up content: a transcript, a tone, a picture of one dot, an empty film, labels.
+    let cases: Vec<(str, str)> = [
+        ("/v1/audio/transcriptions", "{\"file\":\"UklGRiQAAABXQVZF\"}"),
+        ("/v1/audio/speech", "{\"input\":\"Hello\"}"),
+        ("/v1/images/generations", "{\"prompt\":\"a cat\"}"),
+        ("/v1/images/edits", "{\"prompt\":\"a cat\",\"image\":\"iVBORw0KGgo=\"}"),
+        ("/v1/video/generations", "{\"prompt\":\"a cat\"}"),
+        ("/v1/decisions", "{\"input\":\"I love it\",\"labels\":[\"good\",\"bad\"]}"),
+    ]
+    let now = ""
+    let smoke = ""
+    let gone = ""
+    for c in cases {
+        now.push("${c.0} ${media_answer(c.0, c.1, false, false)}\n")
+        gone.push("${c.0} ${media_answer(c.0, c.1, false, true)}\n")
+        smoke.push("${c.0} ${media_answer(c.0, c.1, true, false)}\n")
+    }
+    assert now == "/v1/audio/transcriptions 501 runner\n/v1/audio/speech 501 runner\n/v1/images/generations 501 runner\n/v1/images/edits 501 runner\n/v1/video/generations 501 runner\n/v1/decisions 501 runner\n"
+    assert gone == now
+    // `--smoke` keeps its fixed answers.
+    assert smoke == "/v1/audio/transcriptions 200\n/v1/audio/speech 200\n/v1/images/generations 200\n/v1/images/edits 200\n/v1/video/generations 200\n/v1/decisions 200\n"
+}
+
+test "a voice turn hands on the error of its chat" {
+    // No chat model is loaded: this was 200 with the text "ok".
+    let st = no_runner_state(false, false)
+    let r = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/audio/voice/turn", "{\"transcript\":\"Hello\"}", [], true))
+    assert r.status >= 500u16
+}

@@ -1231,9 +1231,9 @@ priv fn deepseek41_effort(effort: ReasoningEffort) -> u32 {
 }
 
 /// Takes the system text at the start of a chat out of `turns` where it shares one turn with the tools and the
-/// effort (Hy4.1, Ling, DeepSeek-V4.1), so it's part of the preamble.
+/// effort (Qwen3, Hy4.1, Ling, DeepSeek-V4.1), so it's part of the preamble.
 priv fn take_lead_system(family: ChatTemplateFamily, mut turns: Vec<ChatMessage>) -> str {
-    if family != .Hy41 && family != .Ling33 && family != .DeepSeekV41 && family != .MuseGlimmer { return "" }
+    if family != .Hy41 && family != .Ling33 && family != .DeepSeekV41 && family != .MuseGlimmer && family != .ChatMlQwen { return "" }
     if turns.is_empty() || turns[0].role != "system" { return "" }
     let rest: Vec<ChatMessage> = Vec.with_capacity(turns.len())
     let i: u64 = 1u64
@@ -1497,8 +1497,10 @@ priv fn render_preamble(
             }
         },
         .ChatMlQwen => {
-            if !tools_json.is_empty() || !dir.is_empty() {
+            if !tools_json.is_empty() || !dir.is_empty() || !lead_system.is_empty() {
                 out.push("<|im_start|>system\n")
+                out.push(lead_system)
+                if !lead_system.is_empty() && !tools_json.is_empty() { out.push("\n\n") }
                 if !tools_json.is_empty() {
                     out.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
                     out.push(tools_json)
@@ -2358,6 +2360,8 @@ priv fn render_single_turn(
                     out.push("<|channel|>analysis<|message|>")
                     out.push(think_text)
                     out.push("<|end|><|start|>assistant<|channel|>final<|message|>")
+                } else if msg.role == "assistant" {
+                    out.push("<|channel|>final<|message|>")
                 } else {
                     out.push("<|message|>")
                 }

@@ -1,0 +1,42 @@
+namespace bloodengine.cli
+
+test "w33e serve and run --help usage flags and multi-node tp aliases" {
+    assert is_subcommand_help_request(["serve", "--help"])
+    assert is_subcommand_help_request(["serve", "-h"])
+    assert is_subcommand_help_request(["serve", "--model", "/tmp/m", "--help"])
+    assert is_subcommand_help_request(["run", "--help"])
+    assert is_subcommand_help_request(["run", "-h"])
+    assert !is_subcommand_help_request(["serve"])
+    assert !is_subcommand_help_request(["serve", "--smoke"])
+    assert !is_subcommand_help_request(["run", "--model", "/tmp/m"])
+
+    let serve_usage = format_serve_usage()
+    assert serve_usage.contains("usage: bloodengine serve")
+    assert serve_usage.contains("--tp-world-size")
+    assert serve_usage.contains("--tp-rank")
+    assert serve_usage.contains("--peers")
+    assert serve_usage.contains("--roce-port")
+    assert serve_usage.contains("--port")
+    assert serve_usage.contains("--max-batch")
+
+    let run_usage = format_run_usage()
+    assert run_usage.contains("usage: bloodengine run")
+    assert run_usage.contains("--tp-world-size")
+    assert run_usage.contains("--tp-rank")
+    assert run_usage.contains("--peers")
+    assert run_usage.contains("--roce-port")
+
+    provide {
+        std.sys.Host,
+        bloodengine.metal.MetalSys,
+        bloodengine.metal.MetalV2Sys,
+        bloodengine.cuda.spark.SparkSys,
+        bloodengine.cuda.blackwell.BlackwellSys,
+        bloodengine.vulkan.VulkanSys,
+    } {
+        assert run_serve_command(["serve", "--help"])? == 0u8
+        assert run_serve_command(["serve", "-h"])? == 0u8
+        assert run_native_generate(["run", "--help"])? == 0u8
+        assert run_native_generate(["run", "-h"])? == 0u8
+    }
+}

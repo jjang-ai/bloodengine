@@ -1,14 +1,13 @@
 """Run Spark's four expert routers on the CPU and compare their choice with DeepSeek's group rule."""
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from host_loader import build_loader, dense, load, shard
+from host_loader import build_loader, cuda_include_dir, dense, load, shard
 
 spark = Path(__file__).resolve().parents[1] / "spark"
 shared, engine, prefill = ((spark / name).read_text() for name in
@@ -154,7 +153,7 @@ assert changed >= 3  # the groups matter in these inputs
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
     (tmp / "route.cpp").write_text(source)
-    include = Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"
+    include = cuda_include_dir()
     subprocess.run(["c++", "-std=c++17", "-O1", "-pthread", f"-I{include}", tmp / "route.cpp", "-o", tmp / "route"], check=True)
     output = subprocess.run([tmp / "route"], input=text, capture_output=True, text=True, check=True).stdout.splitlines()
     assert len(output) == len(answers)
