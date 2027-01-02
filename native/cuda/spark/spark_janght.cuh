@@ -20,6 +20,39 @@
 
 namespace bloodengine::spark::ds41 {
 
+/* Non-volatile streaming L1::no_allocate weight loads (enables ptxas multi-load hoisting on sm_100+/sm_121a) */
+static __device__ __forceinline__ uint32_t janght_ld_stream_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint32_t out;
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
+    return out;
+#else
+    return __ldg(reinterpret_cast<const uint32_t*>(p));
+#endif
+}
+
+static __device__ __forceinline__ uint2 janght_ld_stream_u2(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint2 out;
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+        : "=r"(out.x), "=r"(out.y) : "l"(p));
+    return out;
+#else
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+
+static __device__ __forceinline__ uint4 janght_ld_stream_u4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint4 out;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w) : "l"(p));
+    return out;
+#else
+    return __ldg(reinterpret_cast<const uint4*>(p));
+#endif
+}
+
 /* ============================================================================
  * 1. Register-Only 1-Instruction `lop3.b32(0xEA)` Trellis Decode + FP16x2 Prep
  * ============================================================================ */
@@ -482,8 +515,8 @@ void k_ds41_jangt_pair_swiglu_grouped_v2(
                 const int total_u4 = W >> 1; /* 2*W uint32s / 4 = W/2 uint4s */
                 #pragma unroll 4
                 for (int u = lane; u < total_u4; u += 32) {
-                    reinterpret_cast<uint4*>(sg)[u] = ds41_ld_stream_u4(g4 + u);
-                    reinterpret_cast<uint4*>(su)[u] = ds41_ld_stream_u4(u4 + u);
+                    reinterpret_cast<uint4*>(sg)[u] = janght_ld_stream_u4(g4 + u);
+                    reinterpret_cast<uint4*>(su)[u] = janght_ld_stream_u4(u4 + u);
                 }
                 __syncwarp();
             }
@@ -578,8 +611,8 @@ void k_ds41_jangt_pair_swiglu_grouped_v2(
                                     const int wi = it * 32 + lane;
                                     if (wi < CHUNK_W + 1) {
                                         const int idx = w_chunk + wi;
-                                        sg[wi] = (idx < W) ? (keep_l2 ? __ldg(gp + idx) : ds41_ld_stream_u32(gp + idx)) : 0u;
-                                        su[wi] = (idx < W) ? (keep_l2 ? __ldg(up + idx) : ds41_ld_stream_u32(up + idx)) : 0u;
+                                        sg[wi] = (idx < W) ? (keep_l2 ? __ldg(gp + idx) : janght_ld_stream_u32(gp + idx)) : 0u;
+                                        su[wi] = (idx < W) ? (keep_l2 ? __ldg(up + idx) : janght_ld_stream_u32(up + idx)) : 0u;
                                     }
                                 }
                                 __syncwarp();
@@ -761,7 +794,7 @@ void k_ds41_jangt_down_grouped_v2(
                 const int total_u4 = 2 * W;
                 #pragma unroll 4
                 for (int u = lane; u < total_u4; u += 32) {
-                    reinterpret_cast<uint4*>(sw)[u] = ds41_ld_stream_u4(t4 + u);
+                    reinterpret_cast<uint4*>(sw)[u] = janght_ld_stream_u4(t4 + u);
                 }
                 __syncwarp();
             }
@@ -865,7 +898,7 @@ void k_ds41_jangt_down_grouped_v2(
                                     const int wi = it * 16 + slane;
                                     if (wi < lim_w) {
                                         const int idx = w_chunk + wi;
-                                        s_w_sub[sub][wi] = (idx < W) ? (keep_l2 ? __ldg(dp + idx) : ds41_ld_stream_u32(dp + idx)) : 0u;
+                                        s_w_sub[sub][wi] = (idx < W) ? (keep_l2 ? __ldg(dp + idx) : janght_ld_stream_u32(dp + idx)) : 0u;
                                     }
                                 }
                                 __syncwarp();
@@ -1010,7 +1043,7 @@ __global__ __launch_bounds__(64, M1_ONLY ? 16 : 10) void k_ds41_jangh_down_group
                 uint4* sp4 = reinterpret_cast<uint4*>(sw_w);
                 const int total_u4 = (ROWS_WARP * row_words) >> 2;
                 #pragma unroll 4
-                for (int u = lane; u < total_u4; u += 32) sp4[u] = ds41_ld_stream_u4(wp4 + u);
+                for (int u = lane; u < total_u4; u += 32) sp4[u] = janght_ld_stream_u4(wp4 + u);
                 __syncwarp();
             }
 
@@ -1025,7 +1058,7 @@ __global__ __launch_bounds__(64, M1_ONLY ? 16 : 10) void k_ds41_jangh_down_group
                             uint4* dp4 = reinterpret_cast<uint4*>(sw_w + r * STAGE_W);
                             #pragma unroll
                             for (int u = lane; u < ROW_U4; u += 32) {
-                                dp4[u] = keep_l2 ? __ldg(rp4 + u) : ds41_ld_stream_u4(rp4 + u);
+                                dp4[u] = keep_l2 ? __ldg(rp4 + u) : janght_ld_stream_u4(rp4 + u);
                             }
                         }
                         __syncwarp();
@@ -1188,7 +1221,7 @@ __device__ __forceinline__ float ds41_proxy2_exact_row_dot_warp(
             const float4* x4 = reinterpret_cast<const float4*>(xr);
             const uint32_t n8 = K >> 3u;
             for (uint32_t i8 = lane; i8 < n8; i8 += 32u) {
-                const uint4 q = ds41_ld_stream_u4(w4 + i8);
+                const uint4 q = janght_ld_stream_u4(w4 + i8);
                 const float4 a0 = __ldg(x4 + (i8 << 1u) + 0u);
                 const float4 a1 = __ldg(x4 + (i8 << 1u) + 1u);
                 acc = fmaf(__uint_as_float(q.x << 16), a0.x, acc);
@@ -1211,7 +1244,7 @@ __device__ __forceinline__ float ds41_proxy2_exact_row_dot_warp(
         for (uint32_t k0 = 0u; k0 < K; k0 += 512u) {
             const uint32_t kc = k0 + lane * 16u;
             if (kc < K) {
-                const uint4 wv = ds41_ld_stream_u4(wr + kc);
+                const uint4 wv = janght_ld_stream_u4(wr + kc);
                 const float sc = ds41_ue8m0_to_f32(__ldg(sr + (kc >> 5u)));
                 const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
                 const float4* xp = reinterpret_cast<const float4*>(xr + kc);
@@ -1242,9 +1275,9 @@ __device__ __forceinline__ float ds41_proxy2_exact_row_dot_warp(
             const float4* xp  = reinterpret_cast<const float4*>(xr + (ig << 4u));
             if (bits == 6u) {
                 const uint32_t o  = ig * 3u;
-                const uint32_t w0 = ds41_ld_stream_u32(wr + o + 0u);
-                const uint32_t w1 = ds41_ld_stream_u32(wr + o + 1u);
-                const uint32_t w2 = ds41_ld_stream_u32(wr + o + 2u);
+                const uint32_t w0 = janght_ld_stream_u32(wr + o + 0u);
+                const uint32_t w1 = janght_ld_stream_u32(wr + o + 1u);
+                const uint32_t w2 = janght_ld_stream_u32(wr + o + 2u);
                 const float4 x0 = __ldg(xp + 0), x1 = __ldg(xp + 1), x2 = __ldg(xp + 2), x3 = __ldg(xp + 3);
                 acc = fmaf(fmaf(static_cast<float>( w0         & 63u), sc0, bi0), x0.x, acc);
                 acc = fmaf(fmaf(static_cast<float>((w0 >>  6u) & 63u), sc0, bi0), x0.y, acc);
@@ -1263,7 +1296,7 @@ __device__ __forceinline__ float ds41_proxy2_exact_row_dot_warp(
                 acc = fmaf(fmaf(static_cast<float>((w2 >> 20u) & 63u), sc0, bi0), x3.z, acc);
                 acc = fmaf(fmaf(static_cast<float>((w2 >> 26u) & 63u), sc0, bi0), x3.w, acc);
             } else if (bits == 4u) {
-                const uint2 wv = ds41_ld_stream_u2(reinterpret_cast<const uint2*>(wr) + ig);
+                const uint2 wv = janght_ld_stream_u2(reinterpret_cast<const uint2*>(wr) + ig);
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     const uint32_t h16 = (s == 0) ? (wv.x & 0xFFFFu) : (s == 1) ? (wv.x >> 16u) : (s == 2) ? (wv.y & 0xFFFFu) : (wv.y >> 16u);
@@ -1274,7 +1307,7 @@ __device__ __forceinline__ float ds41_proxy2_exact_row_dot_warp(
                     acc = fmaf(fmaf(static_cast<float>((h16 >> 12u) & 15u), sc0, bi0), xv.w, acc);
                 }
             } else { /* bits == 8u */
-                const uint4 wv = ds41_ld_stream_u4(reinterpret_cast<const uint4*>(wr) + ig);
+                const uint4 wv = janght_ld_stream_u4(reinterpret_cast<const uint4*>(wr) + ig);
                 const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
@@ -1495,7 +1528,7 @@ __global__ __launch_bounds__(256, (MAX_M == 1) ? 4 : 3) void k_ds41_proxy2_scan_
                 const __nv_bfloat16* ws_r = d_w_sc + static_cast<size_t>(row) * n_g;
 
                 for (uint32_t g = l16; g < n_g; g += 16u) {
-                    const uint4 qw  = ds41_ld_stream_u4(wq_r + g);
+                    const uint4 qw  = janght_ld_stream_u4(wq_r + g);
                     const float wsc = __bfloat162float(__ldg(ws_r + g));
                     const uint32_t xb = g << 4u;
 
@@ -1958,8 +1991,8 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 6 : 4) void k_ds41_affine6_g64_
 
         for (int k0 = 0; k0 < K; k0 += 1024) {
             const int u4_base = (k0 >> 10) * 48;
-            reinterpret_cast<uint4*>(sw)[lane] = ds41_ld_stream_u4(w4 + u4_base + lane);
-            if (lane < 16) reinterpret_cast<uint4*>(sw)[32 + lane] = ds41_ld_stream_u4(w4 + u4_base + 32 + lane);
+            reinterpret_cast<uint4*>(sw)[lane] = janght_ld_stream_u4(w4 + u4_base + lane);
+            if (lane < 16) reinterpret_cast<uint4*>(sw)[32 + lane] = janght_ld_stream_u4(w4 + u4_base + 32 + lane);
             __syncwarp();
 
             #pragma unroll 1

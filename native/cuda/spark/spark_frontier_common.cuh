@@ -127,6 +127,23 @@ static inline bool frontier_ensure_moe3d_scratch(
     return true;
 }
 
+static inline bool frontier_ensure_moe3d_top_ids(
+    Moe3DScratch& sc, size_t& cap_ids, size_t need_mk)
+{
+    if (need_mk <= cap_ids && sc.d_top_ids && sc.d_top_w) return true;
+    if (sc.d_top_ids) { cudaFree(sc.d_top_ids); sc.d_top_ids = nullptr; }
+    if (sc.d_top_w)   { cudaFree(sc.d_top_w);   sc.d_top_w   = nullptr; }
+    if (cudaMalloc(&sc.d_top_ids, need_mk * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&sc.d_top_w,   need_mk * sizeof(float))   != cudaSuccess) {
+        if (sc.d_top_ids) { cudaFree(sc.d_top_ids); sc.d_top_ids = nullptr; }
+        if (sc.d_top_w)   { cudaFree(sc.d_top_w);   sc.d_top_w   = nullptr; }
+        cap_ids = 0u;
+        return false;
+    }
+    cap_ids = need_mk;
+    return true;
+}
+
 static inline void frontier_free_moe3d_scratch(Moe3DScratch& sc) {
     if (sc.d_top_ids) { cudaFree(sc.d_top_ids); sc.d_top_ids = nullptr; }
     if (sc.d_top_w)   { cudaFree(sc.d_top_w);   sc.d_top_w   = nullptr; }
@@ -613,13 +630,9 @@ static void run_moe3d_forward(
     const bool need_ar = (down.kind == bloodengine::spark::moe3d::MOE3D_JANGT || down.kind == bloodengine::spark::moe3d::MOE3D_JANGH2);
     const bool need_ut = (gate.kind != up.kind);
 
-    /* Ensure router logits buffer has at least max(M, alloc_m_rows) * E_global */
+    /* Ensure router logits buffer has at least max(M, alloc_m_rows) * E_global (persistent scratch) */
     const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E_global;
-    if (need_lg > e->moe_grp_logits_cap) {
-        if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-        cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-        e->moe_grp_logits_cap = need_lg;
-    }
+    if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
     run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
 
     if (M <= 16u) {
@@ -639,13 +652,7 @@ static void run_moe3d_forward(
     const uint32_t E_loc = (eff_ep_end > ep_start) ? (eff_ep_end - ep_start) : 0u;
     const size_t need_mk = static_cast<size_t>(M) * top_k;
     if (E_loc <= 1024u) {
-        if (need_mk > cap_ids) {
-            if (sc.d_top_ids) cudaFree(sc.d_top_ids);
-            if (sc.d_top_w)   cudaFree(sc.d_top_w);
-            cudaMalloc(&sc.d_top_ids, need_mk * sizeof(int32_t));
-            cudaMalloc(&sc.d_top_w,   need_mk * sizeof(float));
-            cap_ids = need_mk;
-        }
+        if (!frontier_ensure_moe3d_top_ids(sc, cap_ids, need_mk)) return;
         uint32_t pf_launches = 0u;
         if (bloodengine::spark::moe3d::launch_moe3d_prefill_tc(
                 gate, up, down, d_x_in, e->d_moe_grp_logits, d_router_bias, d_y_out, sc,
@@ -660,22 +667,7 @@ static void run_moe3d_forward(
 
     /* Defensive fallback ONLY if E_loc > 1024 */
     const size_t need_x  = static_cast<size_t>(M) * std::max(K_in, H_out);
-    if (need_x > e->moe_grp_x_cap) {
-        if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
-        cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
-        e->moe_grp_x_cap = need_x;
-    }
-    if (need_mk > e->moe_grp_mk_cap) {
-        if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
-        if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
-        if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
-        if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
-        cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
-        cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
-        cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
-        cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
-        e->moe_grp_mk_cap = need_mk;
-    }
+    if (!spark_ensure_moe_grp_scratch(e, need_x, need_lg, need_mk)) return;
     bloodengine::spark::moe3d::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
         e->d_moe_grp_logits, d_router_bias, e->d_moe_grp_ids, e->d_moe_grp_wts,
         M, E_global, top_k, route_kind, n_group, topk_group, route_scale);
@@ -683,9 +675,9 @@ static void run_moe3d_forward(
 
     std::vector<int32_t> h_ids(need_mk);
     std::vector<float>   h_wts(need_mk);
+    cudaMemcpyAsync(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+    cudaMemcpyAsync(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
     cudaStreamSynchronize(e->stream);
-    cudaMemcpy(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost);
 
     std::vector<uint32_t> counts(E_loc, 0u);
     for (size_t i = 0; i < need_mk; ++i) {

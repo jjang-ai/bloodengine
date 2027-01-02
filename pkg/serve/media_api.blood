@@ -219,7 +219,8 @@ priv fn extract_disposition_param(header_val: str, param_name: str) -> str {
         let ok_prefix = if found == 0u64 {
             true
         } else {
-            let prev = lower.byte(found - 1u64)
+            let lb: [u8] = lower
+            let prev = lb[found - 1u64]
             prev == 59u8 || prev == 32u8 || prev == 9u8
         }
         if ok_prefix {

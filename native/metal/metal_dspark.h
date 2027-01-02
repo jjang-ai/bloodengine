@@ -530,21 +530,6 @@ kernel void be_m_dspark_markov_conf_select(
     if (tid == 0u) out_eff_k[0] = max(1u, min(s_eff_k, p.depth));
 }
 
-/* 7. Target-tap average fallback for non-FC DSpark checkpoints */
-struct DSparkFuseTapP { uint M; uint H; uint n_taps; float inv_n; };
-kernel void be_m_dspark_avg_taps(
-    device const float *taps [[buffer(0)]],
-    device float *out [[buffer(1)]],
-    constant DSparkFuseTapP &p [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint h = gid.x, m = gid.y;
-    if (h >= p.H || m >= p.M) return;
-    float s = 0.0f;
-    for (uint t = 0u; t < p.n_taps; ++t) s += taps[(ulong(t) * p.M + m) * p.H + h];
-    out[ulong(m) * p.H + h] = s * p.inv_n;
-}
-
 /* 8. Exact Full-Vocab DSpark VanillaMarkov Coalesced Argmax (1 SG per vocab row, 0 top-K truncation!)
  *    Eliminates top-16/top-256 truncation loss (Markov delta spans [-22, +14] across full V!). */
 struct DSparkFullMkP {
@@ -1542,7 +1527,6 @@ struct BeMetalDSpark {
     id<MTLComputePipelineState> p_top16_part        = nil;
     id<MTLComputePipelineState> p_top16_mrg         = nil;
     id<MTLComputePipelineState> p_mk_conf           = nil;
-    id<MTLComputePipelineState> p_avg_taps          = nil;
     id<MTLComputePipelineState> p_full_mk_p         = nil;
     id<MTLComputePipelineState> p_full_mk_r         = nil;
     id<MTLComputePipelineState> p_seed_argmax       = nil;
@@ -1634,7 +1618,6 @@ struct BeMetalDSpark {
         p_top16_part        = mk_pso("be_m_dspark_top16_part");
         p_top16_mrg         = mk_pso("be_m_dspark_top16_merge");
         p_mk_conf           = mk_pso("be_m_dspark_markov_conf_select");
-        p_avg_taps          = mk_pso("be_m_dspark_avg_taps");
         p_full_mk_p         = mk_pso("be_m_dspark_full_markov_part");
         p_full_mk_r         = mk_pso("be_m_dspark_full_markov_reduce");
         p_seed_argmax       = mk_pso("be_m_dspark_seed_argmax");
@@ -1646,7 +1629,7 @@ struct BeMetalDSpark {
         b_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 64);
         return (p_cap_tap && p_add_rms && p_qkr_kv && p_attn && p_top16_part && p_top16_mrg &&
-                p_mk_conf && p_avg_taps && p_full_mk_p && p_full_mk_r &&
+                p_mk_conf && p_full_mk_p && p_full_mk_r &&
                 p_seed_argmax && p_full_mk_pruned_s1 && p_full_mk_pruned_s2 &&
                 p_markov_bf16_fused && p_proxy2_logits && p_proxy2_rescore);
     }

@@ -2722,7 +2722,7 @@ void k_k31_ragged_jangt_w2_slots(
 /* 4H1. 1-CTA GPU Local-Expert Grouper (M_slots <= 256 -> groups of up to G=4 slots per local expert).
  *      Filters ep_start <= gid < ep_end and packs matching local experts into G<=4 groups.
  *      Grid: 1 block, Block: 256 threads. Zero host sync, 100% CUDA-Graph safe, PDL-clean! */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_k31_group_local_slots_m16(
     const int32_t* __restrict__ topk_ids,    /* [M_slots] (M_slots <= 256) */
     int32_t*       __restrict__ grp_le,      /* [M_slots] local expert id (gid - ep_start) */
@@ -3621,7 +3621,7 @@ void k_k31_df2_merge_top32_tp(
     BE_PDL_TAIL();
 }
 
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_k31_df2_markov_select(
     const K31TopKCand*   __restrict__ top32,      /* [depth, 32] */
     const float*         __restrict__ sel_h,      /* nullable: [depth, rank] FP32 */

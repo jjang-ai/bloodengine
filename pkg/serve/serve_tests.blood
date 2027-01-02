@@ -4007,6 +4007,61 @@ test "wave14i2-p1b: live UTF-8 CJK+emoji TCP SSE streaming, stream_options.inclu
     }
 }
 
+test "responses rich side records follow bounded FIFO retention" {
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "retention-test",
+        allow_stub_placeholders: true,
+    })
+    state.response_store = ResponseRingStore.new(3u64)
+    let ids: Vec<str> = []
+    for i in [0u64, 1u64, 2u64] {
+        let body = "{\"input\":\"synthetic ${i}\",\"store\":true}"
+        let response = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", body, [], true))
+        assert response.status == 200u16
+        let id = json_str_or_empty(std.json.Cursor.new(response.body), "id")
+        assert !id.is_empty()
+        assert state.response_extras.lookup(id).is_some()
+        ids.push(id)
+    }
+    assert state.response_store.entries.len() == 3u64
+    assert state.response_extras.len() == 3u64
+
+    // An unstored response must not evict any existing record.
+    let unstored = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"unstored\",\"store\":false}", [], true))
+    assert unstored.status == 200u16
+    let unstored_id = json_str_or_empty(std.json.Cursor.new(unstored.body), "id")
+    assert state.response_store.get(unstored_id).is_none()
+    assert state.response_extras.lookup(unstored_id).is_none()
+    assert state.response_extras.len() == 3u64
+
+    // Updating an existing ID at capacity is not a FIFO eviction.
+    let .Some(replacement) = state.response_store.get(ids[1]) else { assert false; return }
+    store_rich_response_record(mut state, move replacement, "updated reasoning", [], [], "")
+    assert state.response_store.get(ids[0]).is_some()
+    assert state.response_extras.lookup(ids[0]).is_some()
+    assert state.response_extras.len() == 3u64
+    let .Some(updated) = state.response_extras.lookup(ids[1]) else { assert false; return }
+    assert updated.reasoning_text == "updated reasoning"
+
+    // A new stored ID evicts both the oldest base record and its rich side record.
+    let next = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"next\",\"store\":true}", [], true))
+    assert next.status == 200u16
+    let next_id = json_str_or_empty(std.json.Cursor.new(next.body), "id")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${ids[0]}", "", [], true)).status == 404u16
+    assert state.response_extras.lookup(ids[0]).is_none()
+    assert state.response_store.entries.len() == 3u64
+    assert state.response_extras.len() == 3u64
+    for id in [ids[1].clone(), ids[2].clone(), next_id] {
+        assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${id}", "", [], true)).status == 200u16
+        assert state.response_extras.lookup(id).is_some()
+        assert dispatch_http_request(mut state, make_test_http_req(.Delete, "/v1/responses/${id}", "", [], true)).status == 200u16
+        assert state.response_store.get(id).is_none()
+        assert state.response_extras.lookup(id).is_none()
+    }
+    assert state.response_store.entries.len() == 0u64
+    assert state.response_extras.len() == 0u64
+}
+
 test "wave14i2-p2: exhaustive params, /v1/completions, /v1/responses CRUD+chaining+compact, Anthropic thinking+count_tokens, Ollama full parity & tokenizer" {
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\" \":4,\"w\":5,\"o\":6,\"r\":7,\"l\":8,\"d\":9},\"merges\":[\"h i\"]},\"added_tokens\":[{\"id\":100,\"content\":\"<|bos|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
@@ -5474,6 +5529,66 @@ priv fn build_w18c_minimal_gguf_v3() -> Vec<u8> {
     b.push_u32_le(14u32)
 
     b.into_vec()
+}
+
+/// Synthetic GPT-2 BPE vocab with merges that cross GPT-2 regex boundaries but
+/// not Qwen2 boundaries, and a digit merge that Qwen2 must prevent.
+priv fn build_qwen2_pretokenizer_gguf(pre: str) -> Vec<u8> {
+    let toks: Vec<str> = ["(", "a", "(a", ")", "Ċ", ")Ċ", "2", "0", "20", "Ġ", "Ġa", "ĉ", "ĉa"]
+    let merges: Vec<str> = ["( a", ") Ċ", "2 0", "Ġ a", "ĉ a"]
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(if pre.is_empty() { 4u64 } else { 5u64 })
+    push_w18c_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_w18c_gguf_str(mut b, "qwen2")
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.model")
+    b.push_u32_le(8u32)
+    push_w18c_gguf_str(mut b, "gpt2")
+    if !pre.is_empty() {
+        push_w18c_gguf_str(mut b, "tokenizer.ggml.pre")
+        b.push_u32_le(8u32)
+        push_w18c_gguf_str(mut b, pre)
+    }
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(toks.len())
+    for token in toks { push_w18c_gguf_str(mut b, token) }
+    push_w18c_gguf_str(mut b, "tokenizer.ggml.merges")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(merges.len())
+    for merge in merges { push_w18c_gguf_str(mut b, merge) }
+    b.into_vec()
+}
+
+test "qwen2 GGUF embedded tokenizer preserves code and whitespace boundaries" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "synthetic-qwen2-gguf",
+        model_arch: "generic",
+        prefix_cache_mode: "off",
+    })
+    assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf("qwen2")) == .Ok(())
+    assert st.tokenizers[0].encode("(a)\n20") == [2i32, 5i32, 6i32, 7i32]
+    assert st.tokenizers[0].encode("\ta") == [12i32]
+    assert st.tokenizers[0].encode(" a") == [10i32]
+    let resp = dispatch_http_request(mut st, make_test_http_req(
+        .Post, "/tokenize", "{\"content\":\"(a)\\n20\",\"add_special_tokens\":false}", [], true))
+    assert resp.status == 200u16
+    assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,6,7]")
+
+    // An architecture name alone must not force Qwen2 splitting: preserve the
+    // legacy ByteLevel behavior for absent or other GGUF pre-tokenizer tags.
+    for pre in ["", "gpt2"] {
+        let fallback = HttpServerState.new(HttpServerConfig {
+            model_id: "synthetic-gpt2-gguf", model_arch: "generic", prefix_cache_mode: "off",
+        })
+        assert fallback.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf(pre)) == .Ok(())
+        assert fallback.tokenizers[0].encode("(a)\n20") == [0i32, 1i32, 3i32, 4i32, 8i32]
+    }
 }
 
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
@@ -9655,4 +9770,246 @@ test "wave27a_g12_api_inputs_choice_probe_rerank_embeddings_and_media" {
         |_| { embed_dispatches += 1u32; .OkJson { json: "{\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.5]}]}" } },
     )
     assert r_eok.status == 200u16 && embed_dispatches == 1u32
+}
+
+// ============================================================================
+// Wave 29C: Pre-<think> Qwen3 Turn-2 (<4096) SSD Hit + Linear Async Overlap Ring
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn bench_async_overlap_ring_zero_alloc_step(mut ring: LiveDecodeOverlapRing, step: u64) -> u64 {
+    let .Some(tkt) = ring.acquire_ticket(step + 1u64, step.to_i32(), 1u32) else { return 0u64 }
+    let (eng_tkt, in_t, cap_t) = release_live_decode_overlap_ticket(move tkt, mut ring)
+    eng_tkt + in_t.to_u64() + cap_t.to_u64()
+}
+
+test "wave 29c qwen3 pre-think cutoff turn-2 short-prompt ssd hit and linear overlap ring" {
+    // 1. Verify zero-alloc `LiveDecodeOverlapRing` + `linear struct LiveDecodeOverlapTicket`
+    //    across 3-slot saturation, release, and re-acquire (`@budget(0, 0)` enforced!).
+    let ring = LiveDecodeOverlapRing.new()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        acc += bench_async_overlap_ring_zero_alloc_step(mut ring, i)
+        i += 1u64
+    }
+    assert acc > 0u64 && ring.busy_mask == 0u8 && ring.total_submitted == 128u64 && ring.total_awaited == 128u64
+
+    // Fill all 3 slots simultaneously, verify 4th returns .None, then release all 3 linearly.
+    let .Some(t0) = ring.acquire_ticket(101u64, 10i32, 1u32) else { assert false; return }
+    let .Some(t1) = ring.acquire_ticket(102u64, 11i32, 2u32) else { assert false; return }
+    let .Some(t2) = ring.acquire_ticket(103u64, 12i32, 4u32) else { assert false; return }
+    assert ring.busy_mask == 7u8
+    let full_probe = ring.acquire_ticket(104u64, 13i32, 1u32)
+    let was_full = match move full_probe {
+        .Some(leak_t) => {
+            let _ = release_live_decode_overlap_ticket(move leak_t, mut ring)
+            false
+        }
+        .None => true,
+    }
+    assert was_full
+    let (e0, _, _) = release_live_decode_overlap_ticket(move t0, mut ring)
+    let (e1, _, _) = release_live_decode_overlap_ticket(move t1, mut ring)
+    let (e2, _, _) = release_live_decode_overlap_ticket(move t2, mut ring)
+    assert e0 == 101u64 && e1 == 102u64 && e2 == 103u64 && ring.busy_mask == 0u8
+
+    // 2. Wave 28A fix: Qwen3 Turn-1 (<4096 tokens ending in `<think>\n`) MUST pass
+    //    `prefix_save_cutoff_tokens < prompt_ids.len()`, save the pre-`<think>` checkpoint,
+    //    and Turn-2 (with Turn-1 `<think>` stripped) MUST hit SSD immediately!
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+        prefix_cache_mode: "pure-ssd",
+        pure_ssd_zero_ram: true,
+        ssd_cache_mb: 512u32,
+    })
+    st.attach_live_engine(2901u64)
+
+    let saved_store: Map<str, u32> = Map.new()
+    let staged_save_tokens: u32 = 0u32
+    let seen_cutoff_turn1: u32 = 0u32
+    let seen_prompt_len_turn1: u32 = 0u32
+    let decode_n: u32 = 0u32
+    // Turn 1 emits: `<think>plan</think>Hi` byte-by-byte via fallback ASCII tokenizer.
+    let reply_bytes: [u8] = "<think>plan</think>Hi"
+
+    let r1 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}],\"max_tokens\":32,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if saved_store.lookup(cache_key_hex) is .Some(n) {
+                    .LoadPrefix {
+                        res: LivePrefixLoadResult {
+                            hit: true,
+                            restored_tokens: n,
+                            stats: LiveStepTelemetry {
+                                emitted_count: 0u32,
+                                specdec_accepted: 0u32,
+                                prefix_hit_tokens: n,
+                                status_code: 0i32,
+                                ttft_or_step_us: 120.0,
+                                phys_footprint_bytes: 0u64,
+                                kv_bytes_resident: 0u64,
+                                ssd_read_bytes: 65_536u64,
+                                ssd_write_bytes: 0u64,
+                                total_tokens_in_ctx: n.to_u64(),
+                            },
+                        },
+                    }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { prompt_ids, prefix_save_cutoff_tokens, .. } => {
+                seen_prompt_len_turn1 = prompt_ids.len().to_u32()
+                seen_cutoff_turn1 = prefix_save_cutoff_tokens
+                staged_save_tokens = if prefix_save_cutoff_tokens > 0u32 && prefix_save_cutoff_tokens < seen_prompt_len_turn1 {
+                    prefix_save_cutoff_tokens
+                } else if seen_prompt_len_turn1 > 1u32 {
+                    seen_prompt_len_turn1 - 1u32
+                } else {
+                    seen_prompt_len_turn1
+                }
+                decode_n = 1u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: reply_bytes[0u64].to_i32(), stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                if decode_n.to_u64() < reply_bytes.len() {
+                    let t = reply_bytes[decode_n.to_u64()].to_i32()
+                    decode_n += 1u32
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [t], stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .SavePrefixSsd { cache_key_hex, .. } => {
+                saved_store.insert(cache_key_hex.clone(), staged_save_tokens)
+                .SavePrefix {
+                    stats: LiveStepTelemetry {
+                        emitted_count: 0u32,
+                        specdec_accepted: 0u32,
+                        prefix_hit_tokens: 0u32,
+                        status_code: 0i32,
+                        ttft_or_step_us: 80.0,
+                        phys_footprint_bytes: 0u64,
+                        kv_bytes_resident: 0u64,
+                        ssd_read_bytes: 0u64,
+                        ssd_write_bytes: 65_536u64,
+                        total_tokens_in_ctx: staged_save_tokens.to_u64(),
+                    },
+                }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r1.status == 200u16
+    // Pre-<think> cutoff MUST be strictly positive and strictly smaller than full Turn-1 prompt!
+    assert seen_cutoff_turn1 > 0u32 && seen_cutoff_turn1 < seen_prompt_len_turn1
+    assert st.ssd_prefix_saves >= 2u64
+
+    // Turn 2: conversation history includes Turn 1 assistant visible reply `"Hi"` (thinking stripped!)
+    // plus a new user follow-up — MUST hit the pre-`<think>` SSD checkpoint immediately!
+    let turn2_hit_loads_before = st.ssd_prefix_loads
+    let r2 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"},{\"role\":\"assistant\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"follow up\"}],\"max_tokens\":8,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if saved_store.lookup(cache_key_hex) is .Some(n) {
+                    .LoadPrefix {
+                        res: LivePrefixLoadResult {
+                            hit: true,
+                            restored_tokens: n,
+                            stats: LiveStepTelemetry {
+                                emitted_count: 0u32,
+                                specdec_accepted: 0u32,
+                                prefix_hit_tokens: n,
+                                status_code: 0i32,
+                                ttft_or_step_us: 90.0,
+                                phys_footprint_bytes: 0u64,
+                                kv_bytes_resident: 0u64,
+                                ssd_read_bytes: 65_536u64,
+                                ssd_write_bytes: 0u64,
+                                total_tokens_in_ctx: n.to_u64(),
+                            },
+                        },
+                    }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { cache_key_hex, .. } => {
+                saved_store.insert(cache_key_hex.clone(), seen_cutoff_turn1)
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r2.status == 200u16
+    assert st.ssd_prefix_loads == turn2_hit_loads_before + 1u64
+    let r2_s = std.text.from_utf8_lossy(r2.body)
+    assert r2_s.contains("\"cached_tokens\":${seen_cutoff_turn1}")
+}
+
+// Compound JSON equality is not implemented by the schema FSM. Reject these
+// schemas instead of treating their literals as unconstrained object/array types.
+test "compound const and enum schema literals fail closed" {
+    let cases: Vec<str> = [
+        "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"object\",\"const\":{\"x\":1}}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"array\",\"enum\":[[1,2],[3,4]]}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        "{\"const\":[1,2]}",
+        "{\"enum\":[{\"x\":1},{\"x\":2}]}",
+        "{\"enum\":[\"scalar\",{\"x\":1}]}",
+        "{\"const\":\"scalar\",\"enum\":[\"scalar\",[1]]}",
+        "{\"type\":\"array\",\"items\":{\"const\":{\"x\":1}}}",
+    ]
+    for doc in cases {
+        let .Err(msg) = CompiledJsonSchema.compile(doc) else { assert false; return }
+        assert msg.contains("compound") && (msg.contains("const") || msg.contains("enum"))
+    }
+}
+
+test "compound schema rejection preserves scalar enum and const semantics" {
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"n\":{\"enum\":[1,3]},\"s\":{\"const\":\"yes\"},\"b\":{\"const\":true},\"z\":{\"const\":null}},\"required\":[\"n\",\"s\",\"b\",\"z\"],\"additionalProperties\":false}") else { assert false; return }
+    assert zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert zero_alloc_compiled_schema_validate(schema, "{\"n\":3,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":9,\"s\":\"yes\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"no\",\"b\":true,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":false,\"z\":null}")
+    assert !zero_alloc_compiled_schema_validate(schema, "{\"n\":1,\"s\":\"yes\",\"b\":true,\"z\":0}")
+}
+
+test "compound schema literals return explicit invalid request before generation" {
+    let state = HttpServerState.new(HttpServerConfig { model_id: "compound-schema", max_context: 1024u32, allow_stub_placeholders: true })
+    let chat = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"object\",\"const\":{\"x\":1}}},\"required\":[\"v\"],\"additionalProperties\":false}}}}"
+    let r_chat = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", chat, [], true))
+    assert r_chat.status == 400u16
+    assert std.text.from_utf8_lossy(r_chat.body).contains("compound")
+    let responses = "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"array\",\"enum\":[[1,2],[3,4]]}},\"required\":[\"v\"],\"additionalProperties\":false}}}}"
+    let r_responses = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", responses, [], true))
+    assert r_responses.status == 400u16
+    assert std.text.from_utf8_lossy(r_responses.body).contains("compound")
 }

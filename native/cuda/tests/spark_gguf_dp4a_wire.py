@@ -1,4 +1,4 @@
-"""CPU host test proving all 14 GGUF DP4A codecs (including the 7 from ec769f7) are dispatched by run/serve."""
+"""CPU host test proving all 19 GGUF DP4A codecs are dispatched by run/serve."""
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -76,12 +76,17 @@ DECL_5(q4_1)
 DECL_4(q5_0)
 DECL_5(q5_1)
 DECL_4(q8_0)
+DECL_4(q8_1)
 DECL_4(iq4_nl)
 DECL_5(q2_k)
 DECL_4(q3_k)
 DECL_4(iq3_s)
 DECL_4(iq4_xs)
+DECL_4(iq1_mx)
+DECL_4(tq1_0)
+DECL_4(tq2_0)
 DECL_4(mxfp4)
+DECL_4(q1_0)
 }}}
 
 __OK_FN__
@@ -132,9 +137,14 @@ int main() {
         {MAT_GGUF_Q4_K,   0u,  256u, "q4_k"},
         {MAT_GGUF_Q5_K,   0u,  256u, "q5_k"},
         {MAT_GGUF_Q6_K,   0u,  256u, "q6_k"},
+        {MAT_GGUF_EXT,    9u,  32u,  "q8_1"},
         {MAT_GGUF_EXT,    21u, 256u, "iq3_s"},
         {MAT_GGUF_EXT,    23u, 256u, "iq4_xs"},
+        {MAT_GGUF_EXT,    29u, 256u, "iq1_mx"},
+        {MAT_GGUF_EXT,    34u, 256u, "tq1_0"},
+        {MAT_GGUF_EXT,    35u, 256u, "tq2_0"},
         {MAT_GGUF_EXT,    39u, 32u,  "mxfp4"},
+        {MAT_GGUF_EXT,    41u, 128u, "q1_0"},
     };
     int misses = 0;
     for (const auto& c : cases) {
@@ -162,10 +172,10 @@ int main() {
         assert(!gguf_dp4a_ok(bad4));
     }
     if (misses > 0) {
-        std::printf("FAIL: %d of 14 GGUF DP4A codecs were NOT dispatched!\n", misses);
+        std::printf("FAIL: %d of 19 GGUF DP4A codecs were NOT dispatched!\n", misses);
         return 1;
     }
-    std::printf("PASS: all 14/14 GGUF DP4A codecs dispatched cleanly (+ 4 negative controls)\n");
+    std::printf("PASS: all 19/19 GGUF DP4A codecs dispatched cleanly (+ 4 negative controls)\n");
     return 0;
 }
 """

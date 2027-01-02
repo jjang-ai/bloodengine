@@ -50,6 +50,7 @@ pub struct PagedKvBlockPool {
     pub evictions: u64,
     pub prefix_hits: u64,
     pub prefix_misses: u64,
+    pub orphan_count: u32 = 0u32,
 }
 
 pub fn PagedKvBlockPool.new(capacity: u32) -> PagedKvBlockPool {
@@ -118,7 +119,10 @@ priv fn kv_demote_children_to_orphans(mut pool: PagedKvBlockPool, evicted_slot: 
             && (pool.blocks.parent_slot[i] == evicted_slot
                 || (evicted_hash != 0u64 && pool.blocks.parent_hash[i] == evicted_hash))
         {
-            pool.blocks.rooted[i] = 0u8
+            if pool.blocks.rooted[i] != 0u8 {
+                pool.blocks.rooted[i] = 0u8
+                pool.orphan_count += 1u32
+            }
             pool.blocks.parent_slot[i] = KV_NULL_IDX
         }
         i += 1u64
@@ -292,7 +296,10 @@ pub fn PagedKvBlockPool.mark_unrooted(mut pool: PagedKvBlockPool, block_hash: u6
     if slot == KV_NULL_IDX {
         return false
     }
-    pool.blocks.rooted[slot.to_u64()] = 0u8
+    if pool.blocks.rooted[slot.to_u64()] != 0u8 {
+        pool.blocks.rooted[slot.to_u64()] = 0u8
+        pool.orphan_count += 1u32
+    }
     kv_demote_children_to_orphans(mut pool, slot, block_hash)
     true
 }
@@ -315,6 +322,15 @@ pub fn PagedKvBlockPool.acquire_or_evict_in_group(
         pool.free_head = pool.blocks.next_free[chosen.to_u64()]
         pool.used_blocks += 1
     } else {
+        // O(1) early-exit lower bound: when `orphan_count == 0`, rank 2 (`is_leaf && same_wg`) or
+        // rank 3 (`is_leaf` for ungrouped) is globally optimal, avoiding O(N) LRU tail scans!
+        let min_possible_rank: u8 = if pool.orphan_count > 0u32 {
+            if workload_group_hash != 0u64 { 0u8 } else { 1u8 }
+        } else if workload_group_hash != 0u64 {
+            2u8
+        } else {
+            3u8
+        }
         let cur = pool.lru_tail
         let best_rank: u8 = 255u8
         while cur != KV_NULL_IDX {
@@ -339,7 +355,7 @@ pub fn PagedKvBlockPool.acquire_or_evict_in_group(
                 if rank < best_rank {
                     best_rank = rank
                     chosen = cur
-                    if rank == 0u8 {
+                    if rank <= min_possible_rank {
                         break
                     }
                 }
@@ -354,6 +370,9 @@ pub fn PagedKvBlockPool.acquire_or_evict_in_group(
         let old_parent_slot = pool.blocks.parent_slot[chu]
         let old_block_hash = pool.blocks.block_hash[chu]
         let had_children = pool.blocks.child_count[chu] > 0u16
+        if pool.blocks.rooted[chu] == 0u8 && pool.orphan_count > 0u32 {
+            pool.orphan_count -= 1u32
+        }
         if old_parent_slot != KV_NULL_IDX {
             let opu = old_parent_slot.to_u64()
             if opu < pool.capacity.to_u64() && pool.blocks.active[opu] && pool.blocks.child_count[opu] > 0u16 {
@@ -399,6 +418,9 @@ pub fn PagedKvBlockPool.acquire_or_evict_in_group(
     pool.blocks.parent_slot[ch] = resolved_parent_slot
     pool.blocks.child_count[ch] = 0u16
     pool.blocks.rooted[ch] = resolved_rooted
+    if resolved_rooted == 0u8 {
+        pool.orphan_count += 1u32
+    }
     pool.blocks.lookahead_pin_mask[ch] = 0u8
     pool.pinned_blocks += 1
     kv_push_newest(mut pool, chosen)

@@ -695,6 +695,21 @@ public:
             }
         }
 
+        /* 1b. RAII RestorePinGuard: protect active restore chain (parent + child slots + 4K blocks)
+         *     from concurrent quota eviction across the entire off-lock NVMe restore window! */
+        RestorePinGuard pin_guard(cache_);
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (tail_iovs && n_tail_iovs > 0u && key_hash != 0ULL) {
+                (void)pin_guard.pin_chain(key_hash);
+            }
+        }
+        if (blocks && n_blocks > 0u) {
+            for (size_t b = 0u; b < n_blocks; ++b) {
+                (void)pin_guard.pin_block(blocks[b].block_hash);
+            }
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t total_read_bytes = 0ULL;
         uint64_t blk_reads = 0ULL;
@@ -1154,7 +1169,11 @@ private:
         uint64_t seq = tmp_seq_.fetch_add(1ULL, std::memory_order_relaxed);
         snprintf(tpath, sizeof(tpath), "%s.%llu.tmp", bpath, (unsigned long long)seq);
 
-        int fd = be_ssd_open_direct(tpath, 1, static_cast<int>(cache_->use_direct_io));
+        const uint64_t blk_est_bytes = sizeof(be_ssd_blk_hdr_t) + payload_bytes;
+        if (be_ssd_should_use_nocache_write(static_cast<int>(cache_->use_direct_io), blk_est_bytes)) {
+            __atomic_fetch_add(&cache_->nocache_write_opens, 1ULL, __ATOMIC_RELAXED);
+        }
+        int fd = be_ssd_open_direct_sized(tpath, 1, static_cast<int>(cache_->use_direct_io), blk_est_bytes);
         if (fd < 0) return -5;
 
         uint64_t sum_lo = 0ULL, sum_hi = 0ULL, written_aligned = 0ULL;
@@ -1290,7 +1309,11 @@ private:
         hdr.token_count   = job.token_count;
         hdr.reserved      = job.ssd_flags;
 
-        int fd = be_ssd_open_direct(tpath, 1, static_cast<int>(cache_->use_direct_io));
+        const uint64_t tail_est_bytes = sizeof(be_ssd_entry_hdr_t) + payload_bytes;
+        if (be_ssd_should_use_nocache_write(static_cast<int>(cache_->use_direct_io), tail_est_bytes)) {
+            __atomic_fetch_add(&cache_->nocache_write_opens, 1ULL, __ATOMIC_RELAXED);
+        }
+        int fd = be_ssd_open_direct_sized(tpath, 1, static_cast<int>(cache_->use_direct_io), tail_est_bytes);
         if (fd < 0) {
             std::lock_guard<std::mutex> clk(cache_mu_);
             be_ssd_return_slot_free(cache_, slot_idx);
@@ -1572,7 +1595,7 @@ private:
         close(fd);
         if (out_phys_read) *out_phys_read = phys;
         if (rc == -4) {
-            (void)unlink(bpath);
+            (void)be_ssd_stage_unlink(cache_, bpath);
             known_block_remove_(block_hash);
             {
                 std::lock_guard<std::mutex> clk(cache_mu_);
@@ -1595,7 +1618,7 @@ private:
              chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi);
         if (blk_corrupt || (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag)) {
             if (blk_corrupt) {
-                (void)unlink(bpath);
+                (void)be_ssd_stage_unlink(cache_, bpath);
                 known_block_remove_(block_hash);
             }
             {
@@ -4175,10 +4198,20 @@ static inline int be_mflash_elz2_pack_parallel(
     }
     if (actual_stripes == 0u) return 0;
 
-    std::vector<std::vector<uint8_t>> tmp_bufs(actual_stripes);
+    /* Wave 29C: use BeHostBytes (`be_host_bytes_t`: mmap/munmap >= 1 MiB) so parallel ELZ2
+     * compression stripes never pollute macOS 26 libmalloc `Malloc Large (empty)`! */
+    struct BeMFlashStripeGuard {
+        be_host_bytes_t bufs[8];
+        uint32_t count = 0u;
+        BeMFlashStripeGuard() { memset(bufs, 0, sizeof(bufs)); }
+        ~BeMFlashStripeGuard() {
+            for (uint32_t i = 0u; i < count; ++i) be_host_bytes_free(&bufs[i]);
+        }
+    } tmp_guard;
+    tmp_guard.count = actual_stripes;
     for (uint32_t s = 0u; s < actual_stripes; ++s) {
         s_cap[s] = be_ssd_elz2_max_packed_bytes(s_raw[s]);
-        tmp_bufs[s].resize(s_cap[s]);
+        if (be_host_bytes_resize(&tmp_guard.bufs[s], s_cap[s]) != 0) return 0;
     }
 
     auto run_stripe = [&](uint32_t s) {
@@ -4186,7 +4219,7 @@ static inline int be_mflash_elz2_pack_parallel(
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
         s_ok[s] = be_ssd_elz2_pack_impl(
-            src + s_off[s], s_raw[s], elz2_mode, tmp_bufs[s].data(), s_cap[s], &s_out[s]);
+            src + s_off[s], s_raw[s], elz2_mode, tmp_guard.bufs[s].ptr, s_cap[s], &s_out[s]);
     };
 
     if (actual_stripes == 1u) {
@@ -4221,7 +4254,7 @@ static inline int be_mflash_elz2_pack_parallel(
         uint64_t pl = static_cast<uint64_t>(s_out[s]);
         memcpy(meta + s * 16u + 0u, &rl, 8u);
         memcpy(meta + s * 16u + 8u, &pl, 8u);
-        memcpy(outp, tmp_bufs[s].data(), s_out[s]);
+        memcpy(outp, tmp_guard.bufs[s].ptr, s_out[s]);
         outp += s_out[s];
     }
     *out_bytes = hdr_total + body_total;

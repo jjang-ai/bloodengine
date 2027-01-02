@@ -3340,7 +3340,9 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
             sl.top_p       = eff_top_ps[b];
             sl.min_p       = sp.min_p;
             sl.reserved0   = 0u;
-            sl.session_id  = norm_sid;
+            /* Not the session: a request gets a new one each time, so a named seed would never repeat.
+             * With 0 the draw is also the one a lone chat gets (spark_enqueue_gpu_sample). */
+            sl.session_id  = 0ULL;
             sl.seed        = sp.rng_seed;
         } else {
             be_sampling_desc_v2_t &sd = sdescs[b];

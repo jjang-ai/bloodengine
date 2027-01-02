@@ -178,12 +178,25 @@ struct BeHy41EngramGateAddParams {
     int32_t  excl_id2 = -1;
 };
 
+/* Fused Hy4.1 Engram HeadRMSNorm + [V, K0..K3] projection (1 dispatch replaces 6 dispatches + 0 e_norm DRAM round-trip!). */
+struct BeHy41EngramFusedVkParams {
+    uint32_t M = 1u;
+    uint32_t H = 3072u;
+    uint32_t hc_count = 4u;       /* Total outputs N_tot = (1 + hc_count) * H */
+    uint32_t n_heads = 16u;       /* <= 32 */
+    uint32_t head_dim = 96u;      /* K = n_heads * head_dim */
+    uint32_t w_dt = BE_PLE_DT_BF16; /* 0=F32, 1=BF16, 2=FP16 */
+    float    eps = 1.1920929e-7f;
+    uint32_t pad0 = 0u;
+};
+
 /* ============================================================================
  * Embedded Metal MSL Shaders (Valid Metal 3.2 & Metal 4.0, 0 Alloca, 0 BC, GOLD)
  * ============================================================================ */
 
 static const char *kMetalPleEngramMSL = R"MSL(
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 static inline __attribute__((always_inline)) float ple_bf16_to_f32(uint16_t u) {
@@ -963,10 +976,20 @@ kernel void be_m_hy41_engram_gate_add_4stream(
     threadgroup float sm_out[4]; /* 112 B total TG SRAM -> GOLD! */
 
     ulong vbase = ulong(m) * ulong(p.H);
+    const bool use_vec4 = ((p.H & 3u) == 0u);
+    const uint h4 = p.H >> 2u;
     float sv = 0.0f;
-    for (uint i = tid; i < p.H; i += 256u) {
-        float x = val[vbase + ulong(i)];
-        sv = fma(x, x, sv);
+    if (use_vec4) {
+        device const float4 *val4 = (device const float4 *)(val + vbase);
+        for (uint i4 = tid; i4 < h4; i4 += 256u) {
+            float4 xv = val4[i4];
+            sv += dot(xv, xv);
+        }
+    } else {
+        for (uint i = tid; i < p.H; i += 256u) {
+            float x = val[vbase + ulong(i)];
+            sv = fma(x, x, sv);
+        }
     }
     sv = simd_sum(sv);
     if (lane == 0u) sm_a[sg] = sv;
@@ -985,11 +1008,22 @@ kernel void be_m_hy41_engram_gate_add_4stream(
         ulong woff = ulong(s) * ulong(p.H);
 
         float sk = 0.0f, sq = 0.0f;
-        for (uint i = tid; i < p.H; i += 256u) {
-            float kv = keys[kbase + ulong(i)];
-            float qv = hc[hbase + ulong(i)];
-            sk = fma(kv, kv, sk);
-            sq = fma(qv, qv, sq);
+        if (use_vec4) {
+            device const float4 *k4 = (device const float4 *)(keys + kbase);
+            device const float4 *q4 = (device const float4 *)(hc + hbase);
+            for (uint i4 = tid; i4 < h4; i4 += 256u) {
+                float4 kv = k4[i4];
+                float4 qv = q4[i4];
+                sk += dot(kv, kv);
+                sq += dot(qv, qv);
+            }
+        } else {
+            for (uint i = tid; i < p.H; i += 256u) {
+                float kv = keys[kbase + ulong(i)];
+                float qv = hc[hbase + ulong(i)];
+                sk = fma(kv, kv, sk);
+                sq = fma(qv, qv, sq);
+            }
         }
         sk = simd_sum(sk);
         sq = simd_sum(sq);
@@ -1011,10 +1045,24 @@ kernel void be_m_hy41_engram_gate_add_4stream(
         float inv_k = sm_out[1];
         float inv_q = sm_out[2];
         float dp = 0.0f;
-        for (uint i = tid; i < p.H; i += 256u) {
-            float kn = keys[kbase + ulong(i)] * inv_k * norm_key[woff + ulong(i)];
-            float qn = hc[hbase + ulong(i)] * inv_q * norm_query[woff + ulong(i)];
-            dp = fma(kn, qn, dp);
+        if (use_vec4) {
+            device const float4 *k4  = (device const float4 *)(keys + kbase);
+            device const float4 *q4  = (device const float4 *)(hc + hbase);
+            device const float4 *nk4 = (device const float4 *)(norm_key + woff);
+            device const float4 *nq4 = (device const float4 *)(norm_query + woff);
+            float inv_kq = inv_k * inv_q;
+            for (uint i4 = tid; i4 < h4; i4 += 256u) {
+                float4 kn = k4[i4] * nk4[i4];
+                float4 qn = q4[i4] * nq4[i4];
+                dp += dot(kn, qn);
+            }
+            dp *= inv_kq;
+        } else {
+            for (uint i = tid; i < p.H; i += 256u) {
+                float kn = keys[kbase + ulong(i)] * inv_k * norm_key[woff + ulong(i)];
+                float qn = hc[hbase + ulong(i)] * inv_q * norm_query[woff + ulong(i)];
+                dp = fma(kn, qn, dp);
+            }
         }
         dp = simd_sum(dp);
         if (lane == 0u) sm_c[sg] = dp;
@@ -1032,12 +1080,248 @@ kernel void be_m_hy41_engram_gate_add_4stream(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float gate = sm_out[3];
-        for (uint i = tid; i < p.H; i += 256u) {
-            float mv = val[vbase + ulong(i)] * inv_v * pre_gamma[i];
-            float sc = gate + per_hc_sc[woff + ulong(i)];
-            hc[hbase + ulong(i)] = fma(sc, mv, hc[hbase + ulong(i)]);
+        if (use_vec4) {
+            device float4       *h4p = (device float4 *)(hc + hbase);
+            device const float4 *v4p = (device const float4 *)(val + vbase);
+            device const float4 *pg4 = (device const float4 *)pre_gamma;
+            device const float4 *sc4 = (device const float4 *)(per_hc_sc + woff);
+            float4 v_inv = float4(inv_v);
+            float4 v_gate = float4(gate);
+            for (uint i4 = tid; i4 < h4; i4 += 256u) {
+                float4 mv = v4p[i4] * v_inv * pg4[i4];
+                float4 sc = v_gate + sc4[i4];
+                h4p[i4] = fma(sc, mv, h4p[i4]);
+            }
+        } else {
+            for (uint i = tid; i < p.H; i += 256u) {
+                float mv = val[vbase + ulong(i)] * inv_v * pre_gamma[i];
+                float sc = gate + per_hc_sc[woff + ulong(i)];
+                hc[hbase + ulong(i)] = fma(sc, mv, hc[hbase + ulong(i)]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* ============================================================================
+ * Kernel 7: Fused Hy4.1 Engram HeadRMSNorm + [V, K0..K3] Decode GEMV (M <= 4)
+ *   Eliminates `e_norm` DRAM round-trip and merges 5 projections [V, K0..K3] into 1!
+ *   Grid = [ceil(N_tot / 4), M, 1], Threads = [128, 1, 1] (4 SGs = 4 output rows/TG)
+ *   TG SRAM = 128 B (0 BC), Private Alloca = 0 B, Occupancy = GOLD (Apple7-10)
+ * ============================================================================ */
+struct Hy41EngramFusedVkP {
+    uint  M;
+    uint  H;
+    uint  hc_count;
+    uint  n_heads;
+    uint  head_dim;
+    uint  w_dt; /* 0=F32, 1=BF16, 2=FP16 */
+    float eps;
+    uint  pad0;
+};
+
+kernel void be_m_hy41_engram_headnorm_vk_gemv(
+    device const float   *e_raw      [[buffer(0)]], /* [M, K] where K = n_heads * head_dim */
+    device const float   *head_norms [[buffer(1)]], /* [K] */
+    device const uint8_t *w_vk       [[buffer(2)]], /* [(1 + hc_count) * H, K] in F32/BF16/FP16 */
+    device float         *out_val    [[buffer(3)]], /* [M, H] */
+    device float         *out_keys   [[buffer(4)]], /* [hc_count, M, H] */
+    constant Hy41EngramFusedVkP &p   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint m = tgid.y;
+    const uint n_tot = (1u + p.hc_count) * p.H;
+    const uint row = tgid.x * 4u + sg;
+    if (m >= p.M) return;
+
+    const uint K = p.n_heads * p.head_dim;
+    const ulong ebase = ulong(m) * ulong(K);
+
+    threadgroup float s_inv_rms[32]; /* 128 B GOLD, 0 BC */
+    const uint nh = min(p.n_heads, 32u);
+    for (uint h = sg; h < nh; h += 4u) {
+        ulong hb = ebase + ulong(h) * ulong(p.head_dim);
+        float ss = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            float v = e_raw[hb + ulong(d)];
+            ss = fma(v, v, ss);
+        }
+        float inv = rsqrt(simd_sum(ss) / float(p.head_dim) + p.eps);
+        if (lane == 0u) s_inv_rms[h] = inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row >= n_tot) return;
+
+    const ulong wbase = ulong(row) * ulong(K);
+    float acc = 0.0f;
+    for (uint h = 0u; h < nh; ++h) {
+        float inv = s_inv_rms[h];
+        uint k_off = h * p.head_dim;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            uint k = k_off + d;
+            float xn = e_raw[ebase + ulong(k)] * inv * head_norms[k];
+            float wv = ple_rd_elem(w_vk, p.w_dt, wbase + ulong(k));
+            acc = fma(xn, wv, acc);
+        }
+    }
+    float out_v = simd_sum(acc);
+    if (lane == 0u) {
+        if (row < p.H) {
+            out_val[ulong(m) * ulong(p.H) + ulong(row)] = out_v;
+        } else {
+            uint rem = row - p.H;
+            uint s = rem / p.H;
+            uint c = rem - s * p.H;
+            out_keys[(ulong(s) * ulong(p.M) + ulong(m)) * ulong(p.H) + ulong(c)] = out_v;
+        }
+    }
+}
+
+/* ============================================================================
+ * Kernel 8: Fused Hy4.1 Engram HeadRMSNorm + [V, K0..K3] Prefill GEMM (Metal 3.2)
+ *   BM = 16, BN = 64, BK = 32, 4 SGs = 128 threads (each SG owns 16x16 output).
+ *   Grid = [ceil(N_tot / 64), ceil(M / 16), 1], Threads = [128, 1, 1]
+ *   TG SRAM: Xs[16*32] (1 KiB) + Ws[64*32] (4 KiB) + s_inv[16*32] (2 KiB) = 7.00 KiB GOLD!
+ *   0 B Private Alloca, 0 Bank Conflicts, Reuses Ws (4 KiB) for 16x64 float epilogue!
+ * ============================================================================ */
+kernel void be_m_hy41_engram_headnorm_vk_m3(
+    device const float   *e_raw      [[buffer(0)]],
+    device const float   *head_norms [[buffer(1)]],
+    device const uint8_t *w_vk       [[buffer(2)]],
+    device float         *out_val    [[buffer(3)]],
+    device float         *out_keys   [[buffer(4)]],
+    constant Hy41EngramFusedVkP &p   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint n0 = tgid.x * 64u;
+    const uint m0 = tgid.y * 16u;
+    const uint n_tot = (1u + p.hc_count) * p.H;
+    if (n0 >= n_tot || m0 >= p.M) return;
+
+    const uint K = p.n_heads * p.head_dim;
+    const uint nh = min(p.n_heads, 32u);
+
+    alignas(16) threadgroup half  Xs[16 * 32];
+    alignas(16) threadgroup half  Ws[64 * 32];
+    alignas(16) threadgroup float s_inv[16 * 32]; /* 7,168 B = 7.00 KiB GOLD! */
+
+    /* Precompute per-(row, head) inv_rms across 16 rows x nh heads using all 4 SGs */
+    const uint m_valid = min(16u, p.M - m0);
+    const uint n_pairs = m_valid * nh;
+    for (uint idx = sg; idx < n_pairs; idx += 4u) {
+        uint lr = idx / nh;
+        uint h  = idx - lr * nh;
+        ulong hb = ulong(m0 + lr) * ulong(K) + ulong(h) * ulong(p.head_dim);
+        float ss = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            float v = e_raw[hb + ulong(d)];
+            ss = fma(v, v, ss);
+        }
+        float inv = rsqrt(simd_sum(ss) / float(p.head_dim) + p.eps);
+        if (lane == 0u) s_inv[lr * 32u + h] = inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_n = sg * 16u;
+    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        /* Load 16x32 HeadRMSNorm-fused X into Xs */
+        uint kp = tid & 15u;
+        uint r0 = tid >> 4u;
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint lr = r0 + pass * 8u;
+            uint gk0 = k0 + kp * 2u;
+            half2 xh = half2(0.0h);
+            if (lr < m_valid) {
+                ulong row_off = ulong(m0 + lr) * ulong(K);
+                float v0 = 0.0f, v1 = 0.0f;
+                if (gk0 < K) {
+                    uint h0 = gk0 / p.head_dim;
+                    v0 = e_raw[row_off + ulong(gk0)] * s_inv[lr * 32u + h0] * head_norms[gk0];
+                }
+                if (gk0 + 1u < K) {
+                    uint h1 = (gk0 + 1u) / p.head_dim;
+                    v1 = e_raw[row_off + ulong(gk0 + 1u)] * s_inv[lr * 32u + h1] * head_norms[gk0 + 1u];
+                }
+                xh = half2(half(v0), half(v1));
+            }
+            *(threadgroup half2 *)(Xs + lr * 32u + kp * 2u) = xh;
+        }
+
+        /* Load 64x32 weights from w_vk into Ws */
+        uint wp = tid & 15u;
+        uint nr0 = tid >> 4u;
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint nr = nr0 + pass * 8u;
+            uint gn = n0 + nr;
+            uint gk0 = k0 + wp * 2u;
+            half2 wh = half2(0.0h);
+            if (gn < n_tot) {
+                ulong wb = ulong(gn) * ulong(K);
+                float w0 = (gk0 < K) ? ple_rd_elem(w_vk, p.w_dt, wb + ulong(gk0)) : 0.0f;
+                float w1 = (gk0 + 1u < K) ? ple_rd_elem(w_vk, p.w_dt, wb + ulong(gk0 + 1u)) : 0.0f;
+                wh = half2(half(w0), half(w1));
+            }
+            *(threadgroup half2 *)(Ws + nr * 32u + wp * 2u) = wh;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, Xs + 0u * 32u + ks, 32);
+            simdgroup_load(a1, Xs + 8u * 32u + ks, 32);
+            simdgroup_load(b0, Ws + (sg_n + 0u) * 32u + ks, 32, ulong2(0, 0), true);
+            simdgroup_load(b1, Ws + (sg_n + 8u) * 32u + ks, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Reuse Ws (4,096 B = 16x64 floats) for coalesced [V, K0..K3] split epilogue */
+    threadgroup float *Est = (threadgroup float *)Ws;
+    simdgroup_store(c00, Est + 0u * 64u + sg_n + 0u, 64);
+    simdgroup_store(c01, Est + 0u * 64u + sg_n + 8u, 64);
+    simdgroup_store(c10, Est + 8u * 64u + sg_n + 0u, 64);
+    simdgroup_store(c11, Est + 8u * 64u + sg_n + 8u, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint col0 = tid & 31u;
+    uint r0 = tid >> 5u;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint lr = r0 + pass * 4u;
+        if (lr < m_valid) {
+            uint gm = m0 + lr;
+            #pragma clang loop unroll(full)
+            for (uint ch = 0u; ch < 2u; ++ch) {
+                uint col = col0 + ch * 32u;
+                uint gn = n0 + col;
+                if (gn < n_tot) {
+                    float v = Est[lr * 64u + col];
+                    if (gn < p.H) {
+                        out_val[ulong(gm) * ulong(p.H) + ulong(gn)] = v;
+                    } else {
+                        uint rem = gn - p.H;
+                        uint s = rem / p.H;
+                        uint c = rem - s * p.H;
+                        out_keys[(ulong(s) * ulong(p.M) + ulong(gm)) * ulong(p.H) + ulong(c)] = v;
+                    }
+                }
+            }
+        }
     }
 }
 )MSL";
@@ -1058,11 +1342,30 @@ public:
     BeMetalPleUmaRing& operator=(const BeMetalPleUmaRing&) = delete;
 
     int init(id<MTLDevice> dev, size_t bytes_per_slot) {
+        return init_slots(dev, bytes_per_slot, BeEngramStageRing::kNumSlots);
+    }
+
+    /*
+     * Double-buffered UMA ring for cross-chunk Engram read-ahead (`engram_raw[2][layers_per_bank]`).
+     * For Hy4.1 (4 Engram layers), allocates 8 zero-copy shared MTLBuffers (2 banks x 4 layers)
+     * so chunk N+1 can read ahead into the inactive bank while the GPU executes chunk N.
+     */
+    int init_double_buffered(id<MTLDevice> dev, size_t bytes_per_slot, uint32_t layers_per_bank = 4u) {
+        const uint32_t want = std::min<uint32_t>(
+            BeEngramStageRing::kMaxSlots,
+            std::max<uint32_t>(BeEngramStageRing::kNumSlots, layers_per_bank * 2u));
+        return init_slots(dev, bytes_per_slot, want);
+    }
+
+    int init_slots(id<MTLDevice> dev, size_t bytes_per_slot, uint32_t num_slots) {
         destroy();
         if (!dev || bytes_per_slot == 0u) return -EINVAL;
+        const uint32_t n = std::min<uint32_t>(
+            BeEngramStageRing::kMaxSlots,
+            std::max<uint32_t>(1u, num_slots));
         const size_t aligned = (bytes_per_slot + 4095u) & ~size_t(4095u);
-        uint8_t* ptrs[3] = {nullptr, nullptr, nullptr};
-        for (uint32_t i = 0u; i < BeEngramStageRing::kNumSlots; ++i) {
+        uint8_t* ptrs[BeEngramStageRing::kMaxSlots] = {};
+        for (uint32_t i = 0u; i < n; ++i) {
             slot_bufs_[i] = [dev newBufferWithLength:aligned options:MTLResourceStorageModeShared];
             if (!slot_bufs_[i]) {
                 destroy();
@@ -1071,14 +1374,36 @@ public:
             memset([slot_bufs_[i] contents], 0, aligned);
             ptrs[i] = static_cast<uint8_t*>([slot_bufs_[i] contents]);
         }
-        return ring_.init(aligned, ptrs);
+        num_slots_ = n;
+        int rc = ring_.init_slots(n, aligned, ptrs);
+        if (rc != 0) {
+            destroy();
+            return rc;
+        }
+        return 0;
     }
 
     void destroy() {
         ring_.destroy();
-        for (uint32_t i = 0u; i < BeEngramStageRing::kNumSlots; ++i) {
+        for (uint32_t i = 0u; i < BeEngramStageRing::kMaxSlots; ++i) {
             slot_bufs_[i] = nil;
         }
+        num_slots_ = 0u;
+    }
+
+    /*
+     * Early command-buffer submission helper: commits work encoded BEFORE an Engram layer
+     * BEFORE awaiting SSD pread completion, returning a fresh command buffer for post-wait
+     * encoding so GPU execution overlaps 100% with Engram NVMe I/O!
+     */
+    static id<MTLCommandBuffer> commit_pre_engram_cb(
+        id<MTLCommandBuffer> pre_cb,
+        id<MTLCommandQueue> queue)
+    {
+        if (pre_cb) {
+            [pre_cb commit];
+        }
+        return queue ? [queue commandBuffer] : nil;
     }
 
     /*
@@ -1098,14 +1423,17 @@ public:
     }
 
     id<MTLBuffer> slot_buffer(uint32_t slot_idx) const {
-        return (slot_idx < BeEngramStageRing::kNumSlots) ? slot_bufs_[slot_idx] : nil;
+        return (slot_idx < num_slots_) ? slot_bufs_[slot_idx] : nil;
     }
+
+    uint32_t num_slots() const { return num_slots_; }
 
     BeEngramStageRing& ring() { return ring_; }
     const BeEngramStageRing& ring() const { return ring_; }
 
 private:
-    id<MTLBuffer> slot_bufs_[BeEngramStageRing::kNumSlots] = {nil, nil, nil};
+    id<MTLBuffer> slot_bufs_[BeEngramStageRing::kMaxSlots] = {};
+    uint32_t num_slots_ = 0u;
     BeEngramStageRing ring_;
     std::atomic<uint64_t> next_fence_{0ULL};
 };
@@ -1122,6 +1450,8 @@ public:
     id<MTLComputePipelineState> p_gate_conv_inject = nil;
     id<MTLComputePipelineState> p_hy41_headnorm = nil;
     id<MTLComputePipelineState> p_hy41_gate_add = nil;
+    id<MTLComputePipelineState> p_hy41_fused_vk_gemv = nil;
+    id<MTLComputePipelineState> p_hy41_fused_vk_m3 = nil;
     id<MTLBuffer> b_dummy = nil;
     bool using_metal4 = false;
     bool ready = false;
@@ -1173,13 +1503,17 @@ public:
         p_gate_conv_inject     = mk("be_m_ple_engram_gate_conv_inject");
         p_hy41_headnorm        = mk("be_m_hy41_engram_headnorm");
         p_hy41_gate_add        = mk("be_m_hy41_engram_gate_add_4stream");
+        p_hy41_fused_vk_gemv   = mk("be_m_hy41_engram_headnorm_vk_gemv");
+        p_hy41_fused_vk_m3     = mk("be_m_hy41_engram_headnorm_vk_m3");
 
         ready = (p_vram_hash_gather_m != nil &&
                  p_engram_vram_gather_m != nil &&
                  p_ssd_dequant_scatter != nil &&
                  p_gate_conv_inject != nil &&
                  p_hy41_headnorm != nil &&
-                 p_hy41_gate_add != nil);
+                 p_hy41_gate_add != nil &&
+                 p_hy41_fused_vk_gemv != nil &&
+                 p_hy41_fused_vk_m3 != nil);
         return ready;
     }
 
@@ -1373,6 +1707,56 @@ public:
         [enc setBytes:&params length:sizeof(params) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(params.M, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
+
+    /*
+     * Encode Fused Hy4.1 Engram HeadRMSNorm + [V, K0..K3] Projection.
+     *   - Automatically routes M <= 4 to decode GEMV and M > 4 to Metal 3.2 simdgroup GEMM
+     *     (or optional M5 NAX `p_nax_override` when passed for large M >= 16!).
+     */
+    void enc_hy41_fused_vk(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_e_raw,
+        id<MTLBuffer> b_head_norms,
+        id<MTLBuffer> b_w_vk,
+        id<MTLBuffer> b_out_val,
+        id<MTLBuffer> b_out_keys,
+        const BeHy41EngramFusedVkParams& params,
+        id<MTLComputePipelineState> p_nax_override = nil
+    ) const {
+        if (!ready || !enc || params.M == 0u || params.H == 0u || params.n_heads == 0u) return;
+        const uint32_t n_tot = (1u + params.hc_count) * params.H;
+        if (params.M <= 4u && p_hy41_fused_vk_gemv) {
+            [enc setComputePipelineState:p_hy41_fused_vk_gemv];
+            [enc setBuffer:b_e_raw offset:0 atIndex:0];
+            [enc setBuffer:b_head_norms offset:0 atIndex:1];
+            [enc setBuffer:b_w_vk offset:0 atIndex:2];
+            [enc setBuffer:b_out_val offset:0 atIndex:3];
+            [enc setBuffer:b_out_keys offset:0 atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((n_tot + 3u) / 4u, params.M, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (p_nax_override && params.M >= 16u && params.n_heads <= 16u) {
+            [enc setComputePipelineState:p_nax_override];
+            [enc setBuffer:b_e_raw offset:0 atIndex:0];
+            [enc setBuffer:b_head_norms offset:0 atIndex:1];
+            [enc setBuffer:b_w_vk offset:0 atIndex:2];
+            [enc setBuffer:b_out_val offset:0 atIndex:3];
+            [enc setBuffer:b_out_keys offset:0 atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((n_tot + 63u) / 64u, (params.M + 63u) / 64u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (p_hy41_fused_vk_m3) {
+            [enc setComputePipelineState:p_hy41_fused_vk_m3];
+            [enc setBuffer:b_e_raw offset:0 atIndex:0];
+            [enc setBuffer:b_head_norms offset:0 atIndex:1];
+            [enc setBuffer:b_w_vk offset:0 atIndex:2];
+            [enc setBuffer:b_out_val offset:0 atIndex:3];
+            [enc setBuffer:b_out_keys offset:0 atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((n_tot + 63u) / 64u, (params.M + 15u) / 16u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     }
 
 private:

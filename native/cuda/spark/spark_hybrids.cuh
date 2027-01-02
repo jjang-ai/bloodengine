@@ -219,7 +219,7 @@ __device__ __forceinline__ void ozaki_mma_m16n8k16_bf16_3pass(
 /* 1-Launch PDL Super-Megakernel for M = 1..16 Decode & Speculative Verify:
  *   Fuses Conv1d(k=4, SiLU) + L2 Q/K Norm + safe_gate decay + 64 KiB SMEM [128,128] FP32
  *   SSM recurrence + FusedRMSNormGated(sigmoid) + optional Zero-Journal state commit! */
-__global__ __launch_bounds__(256, 1) void k_hybrid_kda_step_smem_megakernel(
+__global__ __launch_bounds__(256, 2) void k_hybrid_kda_step_smem_megakernel(
     const __nv_bfloat16* __restrict__ qkvfgb,    /* [M, 5*dim_loc + h_loc] */
     const __nv_bfloat16* __restrict__ q_conv_w,  /* [dim_loc, 4] */
     const __nv_bfloat16* __restrict__ k_conv_w,  /* [dim_loc, 4] */

@@ -2604,6 +2604,144 @@ static bool write_wav_24k_pcm16(const std::string& path, const std::vector<float
     return true;
 }
 
+/* Clean-Room RIFF/WAVE Reference Audio Decoder for TTS Voice Conditioning (--ref-audio <wav>):
+ * Supports PCM 8/16/24/32 + IEEE Float32/64 + WAVE_FORMAT_EXTENSIBLE (0xFFFE), arbitrary RIFF chunks,
+ * mono/stereo output, arbitrary sample-rate resampling (default 24 kHz), and peak ceiling guard. */
+struct BeTtsRefAudio {
+    uint32_t sample_rate = 0u;
+    uint32_t channels    = 0u;
+    uint32_t src_rate    = 0u;
+    uint16_t src_bits    = 0u;
+    uint16_t src_fmt     = 0u;
+    std::vector<float> pcm;
+};
+
+static bool be_tts_decode_riff_wave_bytes(
+    const uint8_t* buf, size_t len, uint32_t target_sr, bool want_stereo, BeTtsRefAudio& out)
+{
+    out = BeTtsRefAudio{};
+    if (!buf || len < 44u) return false;
+    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) return false;
+    uint16_t audio_fmt = 0u, channels = 0u, bits_per_sample = 0u;
+    uint32_t sr = 0u;
+    bool got_fmt = false;
+    const uint8_t* data_ptr = nullptr;
+    size_t data_bytes = 0u;
+    size_t pos = 12u;
+    while (pos + 8u <= len) {
+        uint32_t csz = 0u;
+        memcpy(&csz, buf + pos + 4u, 4);
+        const uint8_t* cid = buf + pos;
+        pos += 8u;
+        size_t avail = std::min<size_t>(csz, len - pos);
+        if (memcmp(cid, "fmt ", 4) == 0 && avail >= 16u) {
+            memcpy(&audio_fmt, buf + pos, 2);
+            memcpy(&channels, buf + pos + 2u, 2);
+            memcpy(&sr, buf + pos + 4u, 4);
+            memcpy(&bits_per_sample, buf + pos + 14u, 2);
+            if (audio_fmt == 0xFFFEu && avail >= 40u) {
+                uint16_t sub_fmt = 0u;
+                memcpy(&sub_fmt, buf + pos + 24u, 2);
+                audio_fmt = sub_fmt;
+            }
+            got_fmt = true;
+        } else if (memcmp(cid, "data", 4) == 0) {
+            data_ptr = buf + pos;
+            data_bytes = avail;
+            break;
+        }
+        size_t adv = (size_t)csz + ((size_t)csz & 1u);
+        if (adv > len - pos) break;
+        pos += adv;
+    }
+    if (!got_fmt || !data_ptr || data_bytes == 0u || channels == 0u || channels > 16u || sr == 0u || sr > 384000u) return false;
+    if (bits_per_sample == 0u || (bits_per_sample & 7u) != 0u) return false;
+    const uint32_t bps = bits_per_sample / 8u;
+    const size_t frame_bytes = (size_t)bps * (size_t)channels;
+    const size_t frames = data_bytes / frame_bytes;
+    if (frames == 0u || frames > (1ULL << 28)) return false;
+
+    auto rd = [&](const uint8_t* p, float& v) -> bool {
+        if (audio_fmt == 1u && bits_per_sample == 8u)  { v = ((float)p[0] - 128.0f) * (1.0f / 128.0f); return true; }
+        if (audio_fmt == 1u && bits_per_sample == 16u) { int16_t s = 0; memcpy(&s, p, 2); v = (float)s * (1.0f / 32768.0f); return true; }
+        if (audio_fmt == 1u && bits_per_sample == 24u) {
+            int32_t s = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u));
+            if (s & 0x00800000) s |= (int32_t)0xFF000000u;
+            v = (float)((double)s * (1.0 / 8388608.0)); return true;
+        }
+        if (audio_fmt == 1u && bits_per_sample == 32u) { int32_t s = 0; memcpy(&s, p, 4); v = (float)((double)s * (1.0 / 2147483648.0)); return true; }
+        if (audio_fmt == 3u && bits_per_sample == 32u) { float s = 0.0f; memcpy(&s, p, 4); v = std::isfinite(s) ? s : 0.0f; return true; }
+        if (audio_fmt == 3u && bits_per_sample == 64u) { double s = 0.0; memcpy(&s, p, 8); v = std::isfinite(s) ? (float)s : 0.0f; return true; }
+        return false;
+    };
+    float probe = 0.0f;
+    if (!rd(data_ptr, probe)) return false;
+
+    const uint32_t out_ch = want_stereo ? 2u : 1u;
+    std::vector<float> dec(frames * out_ch, 0.0f);
+    for (size_t i = 0; i < frames; ++i) {
+        const uint8_t* fp = data_ptr + i * frame_bytes;
+        if (!want_stereo) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < channels; ++c) { float s = 0.0f; (void)rd(fp + (size_t)c * bps, s); acc += s; }
+            dec[i] = (float)(acc / (double)channels);
+        } else if (channels == 1u) {
+            float s = 0.0f; (void)rd(fp, s); dec[i * 2u] = s; dec[i * 2u + 1u] = s;
+        } else if (channels == 2u) {
+            float l = 0.0f, r = 0.0f; (void)rd(fp, l); (void)rd(fp + bps, r); dec[i * 2u] = l; dec[i * 2u + 1u] = r;
+        } else {
+            double al = 0.0, ar = 0.0; uint32_t nl = 0u, nr = 0u;
+            for (uint32_t c = 0; c < channels; ++c) {
+                float s = 0.0f; (void)rd(fp + (size_t)c * bps, s);
+                if ((c & 1u) == 0u) { al += s; ++nl; } else { ar += s; ++nr; }
+            }
+            dec[i * 2u] = nl ? (float)(al / nl) : 0.0f;
+            dec[i * 2u + 1u] = nr ? (float)(ar / nr) : dec[i * 2u];
+        }
+    }
+    const uint32_t eff_sr = (target_sr > 0u) ? target_sr : sr;
+    if (eff_sr != sr && frames > 1u) {
+        double ratio = (double)eff_sr / (double)sr;
+        size_t n_out = std::max<size_t>(1u, (size_t)llround((double)frames * ratio));
+        std::vector<float> res(n_out * out_ch, 0.0f);
+        for (size_t i = 0; i < n_out; ++i) {
+            double src = (double)i / ratio;
+            size_t i0 = std::min<size_t>((size_t)src, frames - 1u);
+            size_t i1 = std::min<size_t>(i0 + 1u, frames - 1u);
+            double f = src - (double)i0;
+            for (uint32_t c = 0; c < out_ch; ++c)
+                res[i * out_ch + c] = (float)(dec[i0 * out_ch + c] * (1.0 - f) + dec[i1 * out_ch + c] * f);
+        }
+        dec.swap(res);
+    }
+    float peak = 0.0f;
+    for (float v : dec) peak = std::max(peak, fabsf(v));
+    if (peak > 1.0f) {
+        float inv = 0.99f / peak;
+        for (float& v : dec) v *= inv;
+    }
+    out.sample_rate = eff_sr;
+    out.channels = out_ch;
+    out.src_rate = sr;
+    out.src_bits = bits_per_sample;
+    out.src_fmt = audio_fmt;
+    out.pcm.swap(dec);
+    return !out.pcm.empty();
+}
+
+static bool be_tts_load_ref_audio_wav(const std::string& path, uint32_t target_sr, bool want_stereo, BeTtsRefAudio& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 44 || sz > (256L << 20)) { fclose(f); return false; }
+    std::vector<uint8_t> buf((size_t)sz);
+    bool rd = (fread(buf.data(), 1, buf.size(), f) == buf.size());
+    fclose(f);
+    return rd && be_tts_decode_riff_wave_bytes(buf.data(), buf.size(), target_sr, want_stereo, out);
+}
+
 static std::string find_kokoro_weights(const std::string& dir) {
     for (const char* f : { "kokoro-v1_0.safetensors", "model.safetensors" }) {
         std::string p = dir + "/" + f;
@@ -3327,9 +3465,9 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
 int main(int argc, char** argv) {
     be_tts_install_process_guards();
     @autoreleasepool {
-        std::string model_dir, text = "Hello world. BloodEngine delivers native Apple Silicon neural speech synthesis.", voice = "af_heart", lang = "en", out_wav;
+        std::string model_dir, text = "Hello world. BloodEngine delivers native Apple Silicon neural speech synthesis.", voice = "af_heart", lang = "en", out_wav, ref_audio;
         float speed = 1.0f;
-        bool selftest = false, profile_ms = false, stream_frames = false, metal_aot_on = true;
+        bool selftest = false, profile_ms = false, stream_frames = false, metal_aot_on = true, turbo_mode = false;
         auto parse_bool_str = [](const std::string& v) -> bool {
             return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
         };
@@ -3350,6 +3488,9 @@ int main(int argc, char** argv) {
             else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
             else if (a == "--speed" && i + 1 < argc) speed = (float)atof(argv[++i]);
             else if (a == "--out" && i + 1 < argc) out_wav = argv[++i];
+            else if (a == "--ref-audio" && i + 1 < argc) ref_audio = argv[++i];
+            else if (a == "--turbo" || a == "--minimax-h3-turbo") turbo_mode = true;
+            else if (a.rfind("--turbo=", 0) == 0) turbo_mode = parse_bool_str(a.substr(8));
             else if (a == "--metal-aot" && i + 1 < argc) metal_aot_on = parse_bool_str(argv[++i]);
             else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
             else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
@@ -3839,26 +3980,73 @@ int main(int argc, char** argv) {
                 if (!(istft_err < 1e-4) || !(istft_cos > 0.99999) || !(istft_abba_x > 2.0)) istft_ok = false;
             }
 
+            /* Verify RIFF/WAVE Reference Audio Decoder (PCM 8/16/24/32 + IEEE F32/F64 + 0xFFFE + 48k->24k resample) */
+            bool ref_wav_ok = true;
+            {
+                auto mk_wav = [](uint16_t fmt, uint16_t ch, uint16_t bps, uint32_t sr, const std::vector<uint8_t>& raw, bool ext) {
+                    std::vector<uint8_t> w;
+                    auto p4 = [&](uint32_t v) { uint8_t b[4]; memcpy(b, &v, 4); w.insert(w.end(), b, b + 4); };
+                    auto p2 = [&](uint16_t v) { uint8_t b[2]; memcpy(b, &v, 2); w.insert(w.end(), b, b + 2); };
+                    auto ps = [&](const char* s) { w.insert(w.end(), (const uint8_t*)s, (const uint8_t*)s + 4); };
+                    uint32_t fsz = ext ? 40u : 16u, dsz = (uint32_t)raw.size();
+                    ps("RIFF"); p4(4u + 8u + fsz + 8u + 4u + 8u + dsz); ps("WAVE");
+                    ps("JUNK"); p4(4u); p4(0u); /* verify arbitrary subchunk skipping */
+                    ps("fmt "); p4(fsz); p2(ext ? (uint16_t)0xFFFEu : fmt); p2(ch); p4(sr);
+                    p4(sr * ch * (bps / 8u)); p2(ch * (bps / 8u)); p2(bps);
+                    if (ext) { p2(22u); p2(bps); p4(0u); p2(fmt); for (int k = 0; k < 14; ++k) w.push_back(0u); }
+                    ps("data"); p4(dsz); w.insert(w.end(), raw.begin(), raw.end());
+                    return w;
+                };
+                std::vector<uint8_t> r24(120u * 2u * 3u);
+                for (uint32_t i = 0; i < 120u; ++i) {
+                    int32_t ql = (int32_t)llround(0.4 * 8388608.0), qr = (int32_t)llround(-0.2 * 8388608.0);
+                    uint8_t* p = &r24[i * 6u];
+                    p[0] = (uint8_t)(ql & 0xFF); p[1] = (uint8_t)((ql >> 8) & 0xFF); p[2] = (uint8_t)((ql >> 16) & 0xFF);
+                    p[3] = (uint8_t)(qr & 0xFF); p[4] = (uint8_t)((qr >> 8) & 0xFF); p[5] = (uint8_t)((qr >> 16) & 0xFF);
+                }
+                auto w24 = mk_wav(1u, 2u, 24u, 48000u, r24, true);
+                BeTtsRefAudio mono_out, st_out;
+                if (!be_tts_decode_riff_wave_bytes(w24.data(), w24.size(), 24000u, false, mono_out) ||
+                    mono_out.sample_rate != 24000u || mono_out.channels != 1u || mono_out.pcm.size() != 60u ||
+                    fabsf(mono_out.pcm[10] - 0.1f) > 1e-4f) ref_wav_ok = false;
+                if (!be_tts_decode_riff_wave_bytes(w24.data(), w24.size(), 24000u, true, st_out) ||
+                    st_out.channels != 2u || st_out.pcm.size() != 120u ||
+                    fabsf(st_out.pcm[20] - 0.4f) > 1e-4f || fabsf(st_out.pcm[21] + 0.2f) > 1e-4f) ref_wav_ok = false;
+                std::vector<uint8_t> r8 = { 64u, 192u, 128u, 255u };
+                auto w8 = mk_wav(1u, 1u, 8u, 24000u, r8, false);
+                BeTtsRefAudio o8;
+                if (!be_tts_decode_riff_wave_bytes(w8.data(), w8.size(), 24000u, false, o8) ||
+                    o8.pcm.size() != 4u || fabsf(o8.pcm[0] + 0.5f) > 1e-5f || fabsf(o8.pcm[1] - 0.5f) > 1e-5f) ref_wav_ok = false;
+            }
+
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
                            !ipa_ja.empty() && ko_ok && g2p_c_ok && !ipa_es.empty() && !ipa_fr.empty() && lang7_ok);
 
             bool ok = (cb_ok && adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
                        xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
                        chunk_ok && subchunk_ok && voice_ok && vblend_ok && cfg_ok &&
-                       g2p_ok && g2p_c_ok && lang7_ok && istft_ok);
+                       g2p_ok && g2p_c_ok && lang7_ok && istft_ok && ref_wav_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
                    "xfade_energy_err=%.3e gpu_xf_err=%.3e istft_err=%.3e istft_cos=%.6f "
-                   "istft_cpu_ms=%.3f istft_gpu_ms=%.3f istft_abba_x=%.2fx istft_ok=%d "
+                   "istft_cpu_ms=%.3f istft_gpu_ms=%.3f istft_abba_x=%.2fx istft_ok=%d ref_wav_ok=%d "
                    "clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d subchunk510_ok=%d ko_ok=%d "
                    "voice_ok=%d vblend_ok=%d cfg_ok=%d g2p_ok=%d g2p_c_ok=%d lang7_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
                    xfade_energy_err, gpu_xf_max_err, istft_err, istft_cos,
-                   istft_cpu_ms, istft_gpu_ms, istft_abba_x, istft_ok ? 1 : 0,
+                   istft_cpu_ms, istft_gpu_ms, istft_abba_x, istft_ok ? 1 : 0, ref_wav_ok ? 1 : 0,
                    w0_clause, w0_nopunct, stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
                    subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, vblend_ok ? 1 : 0,
                    cfg_ok ? 1 : 0, g2p_ok ? 1 : 0, g2p_c_ok ? 1 : 0, lang7_ok ? 1 : 0,
                    warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
+        }
+        (void)turbo_mode;
+        if (!ref_audio.empty()) {
+            BeTtsRefAudio rwav;
+            if (!be_tts_load_ref_audio_wav(ref_audio, 24000u, false, rwav)) {
+                fprintf(stderr, "Failed to decode --ref-audio WAV '%s'\n", ref_audio.c_str());
+                return 2;
+            }
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }
         BeTtsLatencyGuard latency_guard;

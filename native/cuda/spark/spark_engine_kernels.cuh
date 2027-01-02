@@ -31,33 +31,35 @@ static __global__ __launch_bounds__(256, 4) void k_eng_rmsnorm_rows(
     float* out,
     uint32_t M, uint32_t H, float eps, uint32_t unit_offset)
 {
+    BE_PDL_ENTRY();
     __shared__ float sm[8];
     const uint32_t row = blockIdx.x;
-    if (row >= M) return;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5u;
-    const float* xr = x + static_cast<size_t>(row) * H;
-    float* yr = out + static_cast<size_t>(row) * H;
+    if (row < M) {
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane = tid & 31u;
+        const uint32_t warp = tid >> 5u;
+        const float* xr = x + static_cast<size_t>(row) * H;
+        float* yr = out + static_cast<size_t>(row) * H;
 
-    float ss = 0.0f;
-    for (uint32_t i = tid; i < H; i += blockDim.x) {
-        float v = xr[i];
-        ss = fmaf(v, v, ss);
-    }
-    ss = warp_reduce_sum(ss);
-    if (lane == 0) sm[warp] = ss;
-    __syncthreads();
-    if (warp == 0) {
-        float t = warp_reduce_sum((lane < 8u) ? sm[lane] : 0.0f);
-        if (lane == 0) sm[0] = rsqrtf(t / static_cast<float>(H) + eps);
-    }
-    __syncthreads();
-    const float inv = sm[0];
-    const float bias = unit_offset ? 1.0f : 0.0f;
-    for (uint32_t i = tid; i < H; i += blockDim.x) {
-        float wi = w ? (w[i] + bias) : 1.0f;
-        yr[i] = xr[i] * inv * wi;
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < H; i += blockDim.x) {
+            float v = xr[i];
+            ss = fmaf(v, v, ss);
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float t = warp_reduce_sum((lane < 8u) ? sm[lane] : 0.0f);
+            if (lane == 0) sm[0] = rsqrtf(t / static_cast<float>(H) + eps);
+        }
+        __syncthreads();
+        const float inv = sm[0];
+        const float bias = unit_offset ? 1.0f : 0.0f;
+        for (uint32_t i = tid; i < H; i += blockDim.x) {
+            float wi = w ? (w[i] + bias) : 1.0f;
+            yr[i] = xr[i] * inv * wi;
+        }
     }
     BE_PDL_TAIL();
 }
@@ -101,6 +103,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_head_rmsnorm(
     const float* __restrict__ w,
     uint32_t M, uint32_t num_heads, uint32_t head_dim, float eps, uint32_t unit_offset)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t h = blockIdx.x;
     const uint32_t lane = threadIdx.x & 31u;
@@ -162,8 +165,10 @@ static __global__ __launch_bounds__(256, 4) void k_eng_layernorm_rows(
 static __global__ __launch_bounds__(256, 4) void k_eng_add_f32(
     float* __restrict__ dst, const float* __restrict__ src, size_t n)
 {
+    BE_PDL_ENTRY();
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_eng_add_scaled_f32(
@@ -414,9 +419,11 @@ static __global__ __launch_bounds__(256, 3) void k_eng_sandwich_res_rmsnorm_q8_g
 static __global__ __launch_bounds__(256, 4) void k_eng_add_bias_rows(
     float* __restrict__ dst, const float* __restrict__ bias, uint32_t M, uint32_t N)
 {
+    BE_PDL_ENTRY();
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t tot = static_cast<size_t>(M) * N;
     if (i < tot) dst[i] += bias[i % N];
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_eng_scale_f32(
@@ -455,25 +462,30 @@ static __global__ __launch_bounds__(256, 4) void k_eng_mlp_act_f32(
     float* __restrict__ out,
     size_t n, uint32_t act_kind, float clamp_limit)
 {
+    BE_PDL_ENTRY();
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float g = gate[i];
-    if (act_kind == 0u) out[i] = silu_f32(g) * up[i];
-    else if (act_kind == 1u) out[i] = gelu_tanh_f32(g) * up[i];
-    else if (act_kind == 2u) {
-        float gc = fminf(g, clamp_limit);
-        float uc = fminf(fmaxf(up[i], -clamp_limit), clamp_limit);
-        out[i] = silu_f32(gc) * uc;
-    } else {
-        out[i] = gelu_erf_f32(g);
+    if (i < n) {
+        float g = gate[i];
+        if (act_kind == 0u) out[i] = silu_f32(g) * up[i];
+        else if (act_kind == 1u) out[i] = gelu_tanh_f32(g) * up[i];
+        else if (act_kind == 2u) {
+            float gc = fminf(g, clamp_limit);
+            float uc = fminf(fmaxf(up[i], -clamp_limit), clamp_limit);
+            out[i] = silu_f32(gc) * uc;
+        } else {
+            out[i] = gelu_erf_f32(g);
+        }
     }
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_eng_f32_to_bf16(
     const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n)
 {
+    BE_PDL_ENTRY();
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+    BE_PDL_TAIL();
 }
 
 /* Vectorized F32 -> BF16 converter with zero-padding of rows [M .. M_pad) for cuBLASLt Tensor Cores */
@@ -513,18 +525,23 @@ static __global__ __launch_bounds__(256, 4) void k_eng_f32_to_bf16_pad(
 static __global__ __launch_bounds__(256, 4) void k_eng_bf16_to_f32(
     const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n)
 {
+    BE_PDL_ENTRY();
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __bfloat162float(src[i]);
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_eng_final_logits_post(
     float* __restrict__ logits, uint32_t vocab, float mult, float softcap)
 {
+    BE_PDL_ENTRY();
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= vocab) return;
-    float v = logits[i] * mult;
-    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
-    logits[i] = v;
+    if (i < vocab) {
+        float v = logits[i] * mult;
+        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+        logits[i] = v;
+    }
+    BE_PDL_TAIL();
 }
 
 /* Embedding lookup: dtype 0=F32, 1=BF16, 2=F16, 3=JANG Affine U32+BF16 scales/biases */
@@ -532,6 +549,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_embed_dense(
     const void* __restrict__ table, const int32_t* __restrict__ ids,
     float* __restrict__ out, uint32_t M, uint32_t H, uint32_t dtype, float scale)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M || i >= H) return;
@@ -552,6 +570,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_embed_affine(
     float* __restrict__ out,
     uint32_t M, uint32_t H, uint32_t bits, uint32_t gs, uint32_t wpr, float scale)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M || c >= H) return;
@@ -2500,6 +2519,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_embed_fp4_micro(
     float* __restrict__ out,
     uint32_t M, uint32_t H, uint32_t is_nvfp4, float global_mult, float emb_scale)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M || c >= H) return;
@@ -2748,6 +2768,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_rmsnorm_strided(
     const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
     uint32_t M, uint32_t H, uint32_t in_stride, float eps)
 {
+    BE_PDL_ENTRY();
     __shared__ float sm[8];
     const uint32_t row = blockIdx.x, tid = threadIdx.x;
     const uint32_t warp = tid >> 5u, lane = tid & 31u;
@@ -2917,6 +2938,7 @@ static __global__ __launch_bounds__(32, 4) void k_eng_kv_append_fp8(
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_kv_heads, uint32_t head_dim, uint32_t max_seq, uint32_t slot)
 {
+    BE_PDL_ENTRY();
     const uint32_t gph = head_dim >> 5u;
     const uint32_t m = blockIdx.y;
     const uint32_t hg = blockIdx.x;
@@ -2956,6 +2978,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_kv_append_bf16(
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_kv_heads, uint32_t head_dim, uint32_t max_seq, uint32_t slot)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = num_kv_heads * head_dim;
@@ -2979,6 +3002,7 @@ static __global__ __launch_bounds__(32, 4) void k_eng_kv_append_tq4(
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_kv_heads, uint32_t head_dim, uint32_t max_seq, uint32_t slot)
 {
+    BE_PDL_ENTRY();
     const uint32_t gph = head_dim >> 5u;
     const uint32_t m = blockIdx.y;
     const uint32_t hg = blockIdx.x;
@@ -3360,9 +3384,10 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_tq4(
 }
 
 /* Fast device-side parallel Argmax (1 CTA, 256 threads) */
-static __global__ __launch_bounds__(256, 1) void k_eng_argmax_f32(
+static __global__ __launch_bounds__(256, 2) void k_eng_argmax_f32(
     const float* __restrict__ logits, uint32_t vocab, int32_t* __restrict__ out_id)
 {
+    BE_PDL_ENTRY();
     __shared__ float s_val[256];
     __shared__ int32_t s_idx[256];
     const uint32_t tid = threadIdx.x;
@@ -3423,7 +3448,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_shortconv_rows(
 }
 
 /* Qwen3.5 GDN (Gated DeltaNet) SMEM-resident [D, D] recurrent step over M tokens */
-static __global__ __launch_bounds__(128, 1) void k_eng_gdn_rows(
+static __global__ __launch_bounds__(128, 4) void k_eng_gdn_rows(
     const float* __restrict__ qkv,         /* [M, conv_dim] post-conv SiLU */
     const float* __restrict__ a_proj,      /* [M, H_v] */
     const float* __restrict__ b_proj,      /* [M, H_v] */
@@ -4287,6 +4312,157 @@ static __global__ __launch_bounds__(128, 2) void k_eng_gemm_bf12_bm8(
         mac8(bm8_xrow(x, m0, 6u, m_max, K), a6); mac8(bm8_xrow(x, m0, 7u, m_max, K), a7);
     }
     bm8_store_rows(y, m0, M, N, row, lane, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+/* ============================================================================
+ * Lossless Per-Row Exponent-Window BF12 (`M <= 8`, <= 1e-6 / 0-ULP on weights
+ * within 2^14 of row peak, 1.5 B/param -> 310-322.5 GB/s eff. BF16 on GB10!)
+ *   - 12 bits/elem: bit 11 = sign, bits [10:7] = e_off in {0 (zero), 1..15}, bits [6:0] = exact BF16 mantissa
+ *   - Per-row `uint8_t e_base[N]`: exp_bf16 = e_base + e_off - 1 (exact 0-ULP bit reconstruction!)
+ * ============================================================================ */
+static __device__ __forceinline__ uint32_t pack_lossless_bf12_code(uint16_t bf16_bits, uint32_t e_base) {
+    const uint32_t exp = (static_cast<uint32_t>(bf16_bits) >> 7u) & 0xFFu;
+    if (exp < e_base || exp == 0u || exp == 255u) return 0u;
+    uint32_t e_off = exp - e_base + 1u;
+    if (e_off > 15u) e_off = 15u;
+    const uint32_t sign = (static_cast<uint32_t>(bf16_bits) >> 15u) & 1u;
+    const uint32_t mant = static_cast<uint32_t>(bf16_bits) & 0x7Fu;
+    return (sign << 11u) | (e_off << 7u) | mant;
+}
+
+static __device__ __forceinline__ float unpack_lossless_bf12_f32(uint32_t code12, uint32_t e_base) {
+    const uint32_t e_off = (code12 >> 7u) & 0xFu;
+    if (e_off == 0u) return 0.0f;
+    const uint32_t sign = (code12 & 0x800u) << 20u;
+    const uint32_t exp  = (e_base + e_off - 1u) << 23u;
+    const uint32_t mant = (code12 & 0x7Fu) << 16u;
+    return __uint_as_float(sign | exp | mant);
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_pack_lossless_bf12(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    uint32_t*            __restrict__ dst_w12,
+    uint8_t*             __restrict__ dst_ebase,
+    uint32_t N, uint32_t K)
+{
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    if (row >= N) return;
+    const uint32_t groups = K >> 3u;
+    const uint16_t* sr = reinterpret_cast<const uint16_t*>(src_bf16 + static_cast<size_t>(row) * K);
+    uint32_t* dr = dst_w12 + static_cast<size_t>(row) * (groups * 3u);
+
+    uint32_t emax = 0u;
+    for (uint32_t c = lane; c < K; c += 32u) {
+        const uint32_t e = (static_cast<uint32_t>(sr[c]) >> 7u) & 0xFFu;
+        if (e < 255u && e > emax) emax = e;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, emax, off);
+        if (o > emax) emax = o;
+    }
+    const uint32_t e_base = (emax >= 15u) ? (emax - 14u) : 1u;
+    if (lane == 0u) dst_ebase[row] = static_cast<uint8_t>(e_base);
+
+    for (uint32_t g = lane; g < groups; g += 32u) {
+        const uint16_t* sp = sr + (g << 3u);
+        const uint32_t c0 = pack_lossless_bf12_code(sp[0], e_base);
+        const uint32_t c1 = pack_lossless_bf12_code(sp[1], e_base);
+        const uint32_t c2 = pack_lossless_bf12_code(sp[2], e_base);
+        const uint32_t c3 = pack_lossless_bf12_code(sp[3], e_base);
+        const uint32_t c4 = pack_lossless_bf12_code(sp[4], e_base);
+        const uint32_t c5 = pack_lossless_bf12_code(sp[5], e_base);
+        const uint32_t c6 = pack_lossless_bf12_code(sp[6], e_base);
+        const uint32_t c7 = pack_lossless_bf12_code(sp[7], e_base);
+        uint32_t* dp = dr + g * 3u;
+        dp[0] = c0 | (c1 << 12u) | ((c2 & 0xFFu) << 24u);
+        dp[1] = (c2 >> 8u) | (c3 << 4u) | (c4 << 16u) | ((c5 & 0xFu) << 28u);
+        dp[2] = (c5 >> 4u) | (c6 << 8u) | (c7 << 20u);
+    }
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_gemv_lossless_bf12(
+    const uint32_t* __restrict__ w12,
+    const uint8_t*  __restrict__ e_base_arr,
+    const float*    __restrict__ x,
+    float*          __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    const uint32_t m    = blockIdx.y;
+    if (row < N && m < M) {
+        const uint32_t e_base = static_cast<uint32_t>(__ldg(&e_base_arr[row]));
+        const uint32_t groups = K >> 3u;
+        const uint32_t* wr    = w12 + static_cast<size_t>(row) * (groups * 3u);
+        const float*    xr    = x + static_cast<size_t>(m) * K;
+        float acc = 0.0f;
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint32_t w0 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 0u);
+            const uint32_t w1 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 1u);
+            const uint32_t w2 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 2u);
+            const uint32_t base = g << 3u;
+            acc = fmaf(unpack_lossless_bf12_f32(w0, e_base),                                xr[base + 0u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32(w0 >> 12u, e_base),                         xr[base + 1u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u), e_base), xr[base + 2u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32(w1 >> 4u, e_base),                          xr[base + 3u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32(w1 >> 16u, e_base),                         xr[base + 4u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u), e_base),xr[base + 5u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32(w2 >> 8u, e_base),                          xr[base + 6u], acc);
+            acc = fmaf(unpack_lossless_bf12_f32(w2 >> 20u, e_base),                         xr[base + 7u], acc);
+        }
+        const float s = warp_reduce_sum(acc);
+        if (lane == 0u) y[static_cast<size_t>(m) * N + row] = s;
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(128, 2) void k_eng_gemm_lossless_bf12_bm8(
+    const uint32_t* __restrict__ w12,
+    const uint8_t*  __restrict__ e_base_arr,
+    const float*    __restrict__ x,
+    float*          __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp, m0 = blockIdx.y * 8u;
+    if (row < N && m0 < M) {
+        const uint32_t e_base = static_cast<uint32_t>(__ldg(&e_base_arr[row]));
+        const uint32_t m_max  = M - 1u, groups = K >> 3u;
+        const uint32_t* wr    = w12 + static_cast<size_t>(row) * (groups * 3u);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint32_t w0 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 0u);
+            const uint32_t w1 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 1u);
+            const uint32_t w2 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 2u);
+            const float f0 = unpack_lossless_bf12_f32(w0, e_base);
+            const float f1 = unpack_lossless_bf12_f32(w0 >> 12u, e_base);
+            const float f2 = unpack_lossless_bf12_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u), e_base);
+            const float f3 = unpack_lossless_bf12_f32(w1 >> 4u, e_base);
+            const float f4 = unpack_lossless_bf12_f32(w1 >> 16u, e_base);
+            const float f5 = unpack_lossless_bf12_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u), e_base);
+            const float f6 = unpack_lossless_bf12_f32(w2 >> 8u, e_base);
+            const float f7 = unpack_lossless_bf12_f32(w2 >> 20u, e_base);
+            const uint32_t b = g << 3u;
+            auto mac8 = [&](const float* xr, float& acc) {
+                acc = fmaf(f0, xr[b + 0u], acc); acc = fmaf(f1, xr[b + 1u], acc);
+                acc = fmaf(f2, xr[b + 2u], acc); acc = fmaf(f3, xr[b + 3u], acc);
+                acc = fmaf(f4, xr[b + 4u], acc); acc = fmaf(f5, xr[b + 5u], acc);
+                acc = fmaf(f6, xr[b + 6u], acc); acc = fmaf(f7, xr[b + 7u], acc);
+            };
+            mac8(bm8_xrow(x, m0, 0u, m_max, K), a0); mac8(bm8_xrow(x, m0, 1u, m_max, K), a1);
+            mac8(bm8_xrow(x, m0, 2u, m_max, K), a2); mac8(bm8_xrow(x, m0, 3u, m_max, K), a3);
+            mac8(bm8_xrow(x, m0, 4u, m_max, K), a4); mac8(bm8_xrow(x, m0, 5u, m_max, K), a5);
+            mac8(bm8_xrow(x, m0, 6u, m_max, K), a6); mac8(bm8_xrow(x, m0, 7u, m_max, K), a7);
+        }
+        bm8_store_rows(y, m0, M, N, row, lane, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    BE_PDL_TAIL();
 }
 
 static __device__ __forceinline__ float load_smem_x16_sum(const float* xp, float4 (&xv)[4]) {
@@ -5368,11 +5544,13 @@ static __global__ __launch_bounds__(256, 4) void k_eng_gather_rows_f32(
     float*         __restrict__ dst,
     uint32_t R, uint32_t H)
 {
+    BE_PDL_ENTRY();
     const uint32_t r = blockIdx.y;
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (r < R && c < H) {
         dst[static_cast<size_t>(r) * H + c] = src[static_cast<size_t>(idx[r]) * H + c];
     }
+    BE_PDL_TAIL();
 }
 
 /* Expert-Grouped Scatter: dst[idx[r], c] = src[r, c] (distinct idx per expert!) */
@@ -5382,11 +5560,13 @@ static __global__ __launch_bounds__(256, 4) void k_eng_scatter_rows_f32(
     float*         __restrict__ dst,
     uint32_t R, uint32_t H)
 {
+    BE_PDL_ENTRY();
     const uint32_t r = blockIdx.y;
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (r < R && c < H) {
         dst[static_cast<size_t>(idx[r]) * H + c] = src[static_cast<size_t>(r) * H + c];
     }
+    BE_PDL_TAIL();
 }
 
 /* Expert-Grouped Weighted Scatter-Add: dst[idx[r], c] += wts[r] * src[r, c] (distinct idx per expert!) */

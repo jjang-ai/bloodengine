@@ -1910,7 +1910,7 @@ static __global__ __launch_bounds__(256, 4) void k_moe3d_quant_q8_g64(
  *    Strict Law-7 0-ULP Parity across M=1 vs M=2, 5, 8, 16!
  * ============================================================================ */
 
-static __global__ __launch_bounds__(256, 1) void k_moe3d_dedup_m16(
+static __global__ __launch_bounds__(256, 2) void k_moe3d_dedup_m16(
     const int32_t*  __restrict__ top_ids,  /* [M * top_k] */
     Moe3DUniqueExp* __restrict__ out_uniq, /* [M * top_k] */
     uint32_t*       __restrict__ out_n,    /* [1] */
@@ -5037,7 +5037,7 @@ static __host__ __device__ inline bool moe3d_short_only(uint32_t M, uint32_t pai
 /* Launch 2: keep the slot prefix unchanged. In mixed mode compact the last
  * tile of each expert with 1..32 rows after the BM96 descriptors. */
 template <bool MIXED = false>
-static __global__ __launch_bounds__(256, 1) void k_moe3d_build_tiles_bm96(
+static __global__ __launch_bounds__(256, 2) void k_moe3d_build_tiles_bm96(
     const int32_t* __restrict__ top_ids,       /* [M * top_k] */
     const float*   __restrict__ top_w,         /* [M * top_k] */
     int32_t*       __restrict__ out_slot_tok,  /* [total_loc] */

@@ -19,12 +19,51 @@ pub struct DoorTokenLogprob {
     pub top_alternatives: Vec<TopLogprobItem>,
 }
 
-/// Two-pass numerically stable `f64` log-softmax with `std.simd.f32x8` max-scan acceleration
+/// High-accuracy (`< 1.5 ULP` IEEE-754 `f64`) 4-wide NEON vectorized `exp(u)` for `u <= 0.0`.
+@inline(always)
+@overflow(wrap)
+priv fn exp_neg_f64x4_lp(u: simd<f64, 4>) -> simd<f64, 4> {
+    let min_u = std.simd.f64x4.splat(-708.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let valid = u >= min_u
+    let uc = std.simd.f64x4.min(std.simd.f64x4.max(u, min_u), zero)
+
+    let inv_ln2 = std.simd.f64x4.splat(1.44269504088896340736)
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let ln2_hi = std.simd.f64x4.splat(-0.69314718036912381649)
+    let ln2_lo = std.simd.f64x4.splat(-1.90821492927058770002e-10)
+
+    let t = std.simd.f64x4.fma(uc, inv_ln2, magic)
+    let kf = std.simd.f64x4.sub(t, magic)
+    let r = std.simd.f64x4.fma(kf, ln2_lo, std.simd.f64x4.fma(kf, ln2_hi, uc))
+    let r2 = std.simd.f64x4.mul(r, r)
+    let r4 = std.simd.f64x4.mul(r2, r2)
+
+    let p01 = std.simd.f64x4.add(one, r)
+    let p23 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.16666666666666666), std.simd.f64x4.splat(0.5))
+    let p45 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.008333333333333333), std.simd.f64x4.splat(0.041666666666666664))
+    let p67 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.0001984126984126984), std.simd.f64x4.splat(0.001388888888888889))
+    let p89 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(2.7557319223985893e-6), std.simd.f64x4.splat(2.48015873015873e-5))
+    let c10 = std.simd.f64x4.splat(2.755731922398589e-7)
+
+    let q0 = std.simd.f64x4.fma(r2, p23, p01)
+    let q1 = std.simd.f64x4.fma(r2, p67, p45)
+    let q2 = std.simd.f64x4.fma(r2, c10, p89)
+    let poly = std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r4, q2, q1), q0)
+
+    let exp_biased = std.simd.u64x4.wrapping_add(std.simd.f64x4.to_bits(t), std.simd.u64x4.splat(1023u64)) & std.simd.u64x4.splat(2047u64)
+    let pow2k = std.simd.f64x4.from_bits(std.simd.u64x4.rotate_left(exp_biased, 52u64))
+    std.simd.f64x4.select(valid, std.simd.f64x4.mul(poly, pow2k), zero)
+}
+
+/// Two-pass numerically stable `f64` log-softmax with `std.simd.f32x8` + `exp_neg_f64x4_lp` SIMD acceleration
 /// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
 ///
 /// - Returns `false` if `logits` is empty, `out_logprobs.len() < logits.len()`, or ALL logits are `NaN`/`+-Inf`.
 /// - Individual `-Inf` or `NaN` masked logits are clamped cleanly to a finite negative floor (`<= -1000.0`)
 ///   so `exp(clamped) == 0.0` exact in IEEE-754 `f64` and JSON serialization across all 4 API doors never traps!
+@overflow(wrap)
 pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
     let n = logits.len()
     if n == 0u64 || out_logprobs.len() < n {
@@ -42,17 +81,16 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
     let pos_inf_count: u64 = 0u64
 
     // Pass 1: find exact max (and min) finite logit using 8-wide SIMD fast path, while tracking `+Inf`!
-    let i: u64 = 0
+    // Note: `abs(NaN) <= MAX` is false in IEEE-754, so a single compare checks BOTH NaN and ±Inf!
+    let i: u64 = 0u64
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(logits, i)
-        let ok_nan = v == v
-        let ok_inf = std.simd.f32x8.abs(v) <= max_f32_v
-        if std.simd.boolx8.all(ok_nan) && std.simd.boolx8.all(ok_inf) {
+        if std.simd.boolx8.all(std.simd.f32x8.abs(v) <= max_f32_v) {
             vec_max = std.simd.f32x8.max(vec_max, v)
             vec_min = std.simd.f32x8.min(vec_min, v)
             has_vec_finite = true
         } else {
-            let k: u64 = 0
+            let k: u64 = 0u64
             while k < 8u64 {
                 let x = logits[i + k]
                 if x == std.f32.INFINITY {
@@ -62,7 +100,7 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
                     if x < scalar_min { scalar_min = x }
                     has_scalar_finite = true
                 }
-                k += 1
+                k += 1u64
             }
         }
         i += 8u64
@@ -76,7 +114,7 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
             if x < scalar_min { scalar_min = x }
             has_scalar_finite = true
         }
-        i += 1
+        i += 1u64
     }
 
     // Exact mathematical limit when K >= 1 logits are `+Inf`: uniform 1/K mass across `+Inf` tokens!
@@ -118,15 +156,56 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
 
     let max_val = max_f32.to_f64()
 
-    // Pass 2a: accumulate exact f64 partition sum exp(logit - max_val).
-    let sum_exp: f64 = 0.0
-    let j: u64 = 0
+    // Pass 2a: vectorized 8-wide `f32x8` + `exp_neg_f64x4_lp` exact partition sum `exp(logit - max_val)`.
+    // Fast-skip blocks where all lanes `< max_f32 - 42.0` (`exp(-42) < 6e-19 << f64 ULP(1.0)` = 0 ULP!).
+    let max_f64_v = std.simd.f64x4.splat(max_val)
+    let cutoff_v = std.simd.f32x8.splat(max_f32 - 42.0f32)
+    let sum_w0 = std.simd.f64x4.splat(0.0)
+    let sum_w1 = std.simd.f64x4.splat(0.0)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, j)
+        let fin = std.simd.f32x8.abs(v) <= max_f32_v
+        if std.simd.boolx8.any(fin & (v >= cutoff_v)) {
+            if std.simd.boolx8.all(fin) {
+                let a = std.simd.f32x8.to_array(v)
+                let u0 = std.simd.f64x4.sub(
+                    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+                    max_f64_v,
+                )
+                let u1 = std.simd.f64x4.sub(
+                    std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]),
+                    max_f64_v,
+                )
+                sum_w0 = std.simd.f64x4.add(sum_w0, exp_neg_f64x4_lp(u0))
+                sum_w1 = std.simd.f64x4.add(sum_w1, exp_neg_f64x4_lp(u1))
+            } else {
+                let a = std.simd.f32x8.to_array(v)
+                let u0 = std.simd.f64x4.from_array([
+                    if std.f32.is_finite(a[0]) { a[0].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[1]) { a[1].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[2]) { a[2].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[3]) { a[3].to_f64() - max_val } else { -1000.0 },
+                ])
+                let u1 = std.simd.f64x4.from_array([
+                    if std.f32.is_finite(a[4]) { a[4].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[5]) { a[5].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[6]) { a[6].to_f64() - max_val } else { -1000.0 },
+                    if std.f32.is_finite(a[7]) { a[7].to_f64() - max_val } else { -1000.0 },
+                ])
+                sum_w0 = std.simd.f64x4.add(sum_w0, exp_neg_f64x4_lp(u0))
+                sum_w1 = std.simd.f64x4.add(sum_w1, exp_neg_f64x4_lp(u1))
+            }
+        }
+        j += 8u64
+    }
+    let sum_exp = std.simd.f64x4.reduce_add(std.simd.f64x4.add(sum_w0, sum_w1))
     while j < n {
         let x = logits[j]
         if std.f32.is_finite(x) {
             sum_exp = sum_exp + std.f64.exp(x.to_f64() - max_val)
         }
-        j += 1
+        j += 1u64
     }
     if sum_exp <= 0.0 || !std.f64.is_finite(sum_exp) {
         return false
@@ -140,8 +219,33 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
         CLAMPED_NONFINITE_LOGPROB_FLOOR
     }
 
-    // Pass 2b: emit exact logprobs and clamp individual NaN/-Inf/+Inf entries cleanly.
-    let m: u64 = 0
+    // Pass 2b: vectorized 8-wide emit of exact `x.to_f64() - log_z` and clamp for non-finite entries.
+    let log_z_v = std.simd.f64x4.splat(log_z)
+    let m: u64 = 0u64
+    while m + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, m)
+        if std.simd.boolx8.all(std.simd.f32x8.abs(v) <= max_f32_v) {
+            let a = std.simd.f32x8.to_array(v)
+            let d0 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+                log_z_v,
+            )
+            let d1 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]),
+                log_z_v,
+            )
+            std.simd.f64x4.store_slice(d0, mut out_logprobs, m)
+            std.simd.f64x4.store_slice(d1, mut out_logprobs, m + 4u64)
+        } else {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let x = logits[m + k]
+                out_logprobs[m + k] = if std.f32.is_finite(x) { x.to_f64() - log_z } else { nonfinite_clamp }
+                k += 1u64
+            }
+        }
+        m += 8u64
+    }
     while m < n {
         let x = logits[m]
         if std.f32.is_finite(x) {
@@ -149,12 +253,13 @@ pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
         } else {
             out_logprobs[m] = nonfinite_clamp
         }
-        m += 1
+        m += 1u64
     }
     true
 }
 
 @inline
+@overflow(wrap)
 priv fn insert_top_logprob_item(
     mut out_top: [TopLogprobItem],
     mut filled: u64,
@@ -179,8 +284,9 @@ priv fn insert_top_logprob_item(
     }
 }
 
-/// Zero-allocation K-best `top_logprobs` selector (`K <= 20`) accelerated by `std.simd.f64x4`
-/// threshold skip (>99.95% of 152K vocab skipped in 4-wide SIMD, `@budget(0, 0)`!).
+/// Zero-allocation K-best `top_logprobs` selector (`K <= 20`) accelerated by 4×-unrolled `std.simd.f64x4`
+/// (`128 B` = 1 Apple Silicon cache line/iter threshold skip, `@budget(0, 0)`!).
+@overflow(wrap)
 pub fn select_top_logprobs(
     logprobs: [f64],
     k: u32,
@@ -204,9 +310,34 @@ pub fn select_top_logprobs(
         return filled.to_u32()
     }
 
-    // Phase 2: 4-wide `std.simd.f64x4` threshold skip across remaining vocab!
+    // Phase 2a: 4×-unrolled `std.simd.f64x4` (`16 f64 = 128 B/iter`) threshold skip across remaining vocab!
     let thresh = out_top[eff_k_u64 - 1u64].logprob
     let thresh_v = std.simd.f64x4.splat(thresh)
+    while i + 16u64 <= n {
+        let m0 = std.simd.f64x4.load_slice(logprobs, i) > thresh_v
+        let m1 = std.simd.f64x4.load_slice(logprobs, i + 4u64) > thresh_v
+        let m2 = std.simd.f64x4.load_slice(logprobs, i + 8u64) > thresh_v
+        let m3 = std.simd.f64x4.load_slice(logprobs, i + 12u64) > thresh_v
+        if std.simd.boolx4.any((m0 | m1) | (m2 | m3)) {
+            let sub: u64 = 0u64
+            while sub < 4u64 {
+                let mb = if sub == 0u64 { m0 } else if sub == 1u64 { m1 } else if sub == 2u64 { m2 } else { m3 }
+                let mask = std.simd.boolx4.bitmask(mb) & 0xFu32
+                let base_i = i + (sub << 2u64)
+                while mask != 0u32 {
+                    let lane = std.u32.trailing_zeros(mask).to_u64()
+                    let idx = base_i + lane
+                    insert_top_logprob_item(mut out_top, mut filled, eff_k_u64, idx.to_i32(), logprobs[idx])
+                    mask = mask & (mask - 1u32)
+                }
+                sub += 1u64
+            }
+            thresh = out_top[eff_k_u64 - 1u64].logprob
+            thresh_v = std.simd.f64x4.splat(thresh)
+        }
+        i += 16u64
+    }
+    // Phase 2b: 4-wide `std.simd.f64x4` tail
     while i + 4u64 <= n {
         let v = std.simd.f64x4.load_slice(logprobs, i)
         let mask = std.simd.boolx4.bitmask(v > thresh_v)

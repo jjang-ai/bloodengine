@@ -606,6 +606,69 @@ int32_t be_metal_v2_set_prefix_controls(
 
 int32_t be_metal_v2_unload(uint64_t handle);
 
+/*
+ * Lock-Free SPSC Async Pipelined Decode Token-Mirror (Wave 29C):
+ *   - `be_engine_v2_submit_decode_async` enqueues decode step `t+1` non-blockingly over
+ *     an `alignas(128)` lock-free SPSC ring (~110 ns host crossing!) so Metal GPU starts
+ *     encoding & executing `t+1` immediately while Blood detokenizer + reasoning/tool parser
+ *     + JSON-FSM + SSE framer emits step `t` in parallel (0.0 ms inter-token host bubble!).
+ *   - `be_engine_v2_await_decode_async` awaits `ticket` and fills `out_tokens` / `out_stats`.
+ *   - `be_engine_v2_set_prefix_save_cutoff` stages a pre-`<think>` KV/recurrent checkpoint at
+ *     `save_token_count` during the next `BE_V2_OP_PREFILL` so Turn-2 `< 4096` hits SSD immediately.
+ * All three symbols are backwards-compatible optional `dlsym` extensions (`BE_ERR_UNSUPPORTED` on older dylibs).
+ */
+int32_t be_engine_v2_submit_decode_async(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t last_token,
+    float temperature,
+    float top_p,
+    uint32_t top_k,
+    uint64_t rng_seed,
+    uint32_t max_out_tokens,
+    be_flight_ticket_v2_t *out_ticket
+);
+
+int32_t be_engine_v2_await_decode_async(
+    be_engine_v2_t *engine,
+    be_flight_ticket_v2_t ticket,
+    int32_t *out_tokens,
+    uint32_t max_out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_set_prefix_save_cutoff(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    uint32_t save_token_count
+);
+
+int32_t be_metal_v2_submit_decode_async(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint32_t max_out,
+    uint64_t *out_ticket
+);
+
+int32_t be_metal_v2_await_decode_async(
+    uint64_t handle,
+    uint64_t ticket,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_metal_v2_set_prefix_save_cutoff(
+    uint64_t handle,
+    uint64_t session_id,
+    uint32_t save_token_count
+);
+
 #ifdef __cplusplus
 }
 #endif

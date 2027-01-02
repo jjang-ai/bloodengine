@@ -2749,3 +2749,71 @@ test "blood-0.0.30 control-plane zero-alloc regression covers prefix cache, ssd 
     assert sam_out == [50i32, 60i32, 70i32, 80i32, 999i32]
     assert branch_out == [0u32, 4u32, 8u32, 12u32, 15u32]
 }
+
+// ============================================================================
+// Wave 29C: @align(128) Hot Telemetry + CachePadded + O(1) Orphan-Count DAG Eviction
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_wave29c_runtime_hot_step(
+    mut sched: BatchScheduler,
+    mut pfx: PrefixCachePool,
+    query: [i32],
+    mut ssd: SsdOldestCachePool,
+    mut kv: PagedKvBlockPool,
+    step: u64,
+) -> u64 {
+    let sp = sched.plan_next_step()
+    let st = sched.hot_telemetry()
+    let pm = pfx.lookup(1u64, 0u64, query, false)
+    let pt = pfx.hot_telemetry()
+    let _ = ssd.touch(1009u64)
+    let dt = ssd.hot_telemetry()
+    let ev_s = if kv.acquire_or_evict_in_group(1000u64 + step, 1u64, 64u32, 10u64 + (step & 1u64)) is .Some(slot) {
+        kv.release(slot)
+        slot.to_u64() + 1u64
+    } else {
+        0u64
+    }
+    sp.decode_slots.to_u64() + st.steps_planned + pm.matched_tokens.to_u64() + pt.hits + dt.hits + ev_s
+}
+
+test "wave 29c @align(128) hot telemetry, CachePadded, and O(1) orphan_count leaf-first DAG eviction" {
+    assert std.mem.align_of<BatchSchedulerHotTelemetry>() == 128u64
+    assert std.mem.align_of<PrefixCacheHotTelemetry>() == 128u64
+    assert std.mem.align_of<SsdOffloadHotTelemetry>() == 128u64
+
+    let sched = BatchScheduler.new(1024u32)
+    sched.admit_spec(BatchAdmitSpec { request_id: 1u64, prompt_tokens: 128u32, cached_tokens: 128u32, max_tokens: 64u32 })
+    let pfx = PrefixCachePool.new()
+    let seq: Vec<i32> = [10i32, 20i32, 30i32, 40i32]
+    let _ = pfx.park(1u64, 0u64, seq.view_of().to_vec(), .GpuRam, 4096u64)
+    let ssd = SsdOldestCachePool.new(1_048_576u64, 16u32)
+    let _ = ssd.insert_or_recycle(1009u64, 0u64, 4096u64, false)
+
+    // Verify `orphan_count` exact tracking:
+    let kv = PagedKvBlockPool.new(4u32)
+    let s0 = kv.acquire_or_evict_in_group(1u64, 0u64, 64u32, 10u64) ?? 0u32
+    kv.release(s0)
+    let s1 = kv.acquire_or_evict_in_group(2u64, 1u64, 64u32, 10u64) ?? 0u32
+    kv.release(s1)
+    let s2 = kv.acquire_or_evict_in_group(3u64, 1u64, 64u32, 11u64) ?? 0u32
+    kv.release(s2)
+    let s3 = kv.acquire_or_evict_in_group(4u64, 2u64, 64u32, 10u64) ?? 0u32
+    kv.release(s3)
+    assert kv.orphan_count == 0u32
+
+    // Mark block 3 unrooted -> orphan_count becomes 1, and next eviction MUST pick orphan block 3 first!
+    assert kv.mark_unrooted(3u64)
+    assert kv.orphan_count == 1u32
+    let ev = kv.acquire_or_evict_in_group(5u64, 1u64, 64u32, 10u64) ?? 99u32
+    assert ev == s2 && kv.orphan_count == 0u32
+    kv.release(ev)
+
+    // Zero-alloc hot control-plane gate across all 4 tables + CachePadded telemetry wrap:
+    let acc = zero_alloc_wave29c_runtime_hot_step(mut sched, mut pfx, seq, mut ssd, mut kv, 1u64)
+    assert acc > 0u64
+    let padded = std.sync.CachePadded.new(sched.hot_telemetry())
+    let inner = std.sync.CachePadded.into_inner(move padded)
+    assert inner.steps_planned == 1u64
+}

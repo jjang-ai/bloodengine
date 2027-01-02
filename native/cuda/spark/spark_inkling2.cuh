@@ -2340,7 +2340,7 @@ void k_ink2_moe_weighted_reduce_pdl(
 
 /* Zero-sync GPU histogram & BM=64 tile planner for M >= 17 expert-grouped TC prefill.
  * Grid = 1, Block = 256. */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_ink2_moe_group_plan_pdl(
     const int32_t* __restrict__ top_ids,      /* [M * top_k] */
     uint32_t*      __restrict__ exp_counts,   /* [E] */

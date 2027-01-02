@@ -2198,3 +2198,28 @@ pub fn respell_tokens_to_cached_prefix(
         shifted_media_lens: noop_lens,
     }
 }
+
+/// Apple Silicon 128-byte cache-line aligned (`@align(128)`) prefix-cache telemetry counters
+/// preventing false sharing between concurrent prefill lookup workers and metrics reporters.
+@align(128)
+@derive(Eq, Show)
+pub struct PrefixCacheHotTelemetry {
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub recycled_slots: u64,
+    pub poison_rejections: u64,
+}
+
+@inline
+pub fn PrefixCachePool.hot_telemetry(pool: PrefixCachePool) -> PrefixCacheHotTelemetry {
+    PrefixCacheHotTelemetry {
+        tick: pool.tick,
+        hits: pool.hits,
+        misses: pool.misses,
+        evictions: pool.evictions,
+        recycled_slots: pool.recycled_slots,
+        poison_rejections: pool.poison_rejections,
+    }
+}

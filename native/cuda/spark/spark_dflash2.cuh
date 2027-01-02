@@ -750,7 +750,7 @@ __global__ __launch_bounds__(64, 2) void k_df2_merge_top16_ranks(
 }
 
 /* Single-block GPU 256-rank Markov Chain Candidate Selector */
-__global__ __launch_bounds__(256, 1) void k_df2_markov_select_greedy(
+__global__ __launch_bounds__(256, 2) void k_df2_markov_select_greedy(
     const Df2TopKCand*   __restrict__ top16,   /* [depth, 16] */
     const float*         __restrict__ sel_h,   /* [depth, rank] nullable */
     const __nv_bfloat16* __restrict__ pred_cb, /* [vocab, rank] nullable */

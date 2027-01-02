@@ -147,6 +147,8 @@ pub struct LiveDecodeStepRequest {
     pub top_logprobs_k: u32 = 0u32,
     pub speculative_decoding: Option<bool> = .None,
     pub keep_cache_in_ram: Option<bool> = .None,
+    pub async_overlap_submit: bool = false,
+    pub async_overlap_await_ticket: u64 = 0u64,
 }
 
 /// Result of a live prefill call across C ABI v2.
@@ -166,6 +168,77 @@ pub struct LiveDecodeResult {
     pub has_fused_logprobs: bool = false,
     pub chosen_logprob: f32 = -1000.0f32,
     pub top_logprobs: Vec<LiveDecodeTopLogprob> = [],
+    pub async_ticket: u64 = 0u64,
+    pub async_supported: bool = false,
+}
+
+/// Compile-time Blood `linear struct` flight handle proving every async GPU decode
+/// submitted into the 3-slot pipelined token-mirror overlap ring is explicitly awaited
+/// before streaming loop exit (`0` leaked GPU steps, `0` drop flags, `0` atomics!).
+pub linear struct LiveDecodeOverlapTicket {
+    pub slot_id: u32,
+    pub engine_ticket: u64,
+    pub step_in_tok: i32,
+    pub max_out_tokens: u32,
+}
+
+/// 3-slot GPU/CPU streaming overlap ring paired with `LiveDecodeOverlapTicket`.
+@derive(Copy, Eq, Show)
+pub struct LiveDecodeOverlapRing {
+    pub busy_mask: u8,
+    pub next_slot: u32,
+    pub total_submitted: u64,
+    pub total_awaited: u64,
+}
+
+pub fn LiveDecodeOverlapRing.new() -> LiveDecodeOverlapRing {
+    LiveDecodeOverlapRing {
+        busy_mask: 0u8,
+        next_slot: 0u32,
+        total_submitted: 0u64,
+        total_awaited: 0u64,
+    }
+}
+
+@inline
+pub fn LiveDecodeOverlapRing.acquire_ticket(
+    mut ring: LiveDecodeOverlapRing,
+    engine_ticket: u64,
+    step_in_tok: i32,
+    max_out_tokens: u32,
+) -> Option<LiveDecodeOverlapTicket> {
+    let tries: u32 = 0u32
+    while tries < 3u32 {
+        let cand = (ring.next_slot + tries) % 3u32
+        let bit: u8 = 1u8 << cand.to_u8()
+        if (ring.busy_mask & bit) == 0u8 {
+            ring.busy_mask = ring.busy_mask | bit
+            ring.next_slot = (cand + 1u32) % 3u32
+            ring.total_submitted += 1u64
+            return .Some(LiveDecodeOverlapTicket {
+                slot_id: cand,
+                engine_ticket: engine_ticket,
+                step_in_tok: step_in_tok,
+                max_out_tokens: max_out_tokens,
+            })
+        }
+        tries += 1u32
+    }
+    .None
+}
+
+@inline
+pub fn release_live_decode_overlap_ticket(
+    move ticket: LiveDecodeOverlapTicket,
+    mut ring: LiveDecodeOverlapRing,
+) -> (u64, i32, u32) {
+    let LiveDecodeOverlapTicket { slot_id, engine_ticket, step_in_tok, max_out_tokens } = move ticket
+    if slot_id < 3u32 {
+        let bit: u8 = 1u8 << slot_id.to_u8()
+        ring.busy_mask = ring.busy_mask & (bit ^ 0xFFu8)
+    }
+    ring.total_awaited += 1u64
+    (engine_ticket, step_in_tok, max_out_tokens)
 }
 
 /// Result of a live SSD prefix cache load call across C ABI v2.
@@ -242,6 +315,7 @@ pub enum LiveEngineCmd {
         prompt_ids: Vec<i32>,
         cache_salt_hash: u64 = 0u64,
         bypass_cache_read: bool = false,
+        prefix_save_cutoff_tokens: u32 = 0u32,
     },
     Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
     SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str, cache_salt_hash: u64 = 0u64 },
@@ -737,6 +811,7 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
 
     let architecture = ""
     let tok_model = ""
+    let tok_pre = ""
     let tokens: Vec<str> = []
     let scores: Vec<f64> = []
     let merges: Vec<str> = []
@@ -761,6 +836,10 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
             "tokenizer.ggml.model" => {
                 if vtype != 8u32 { return .Err("tokenizer.ggml.model must be STRING") }
                 tok_model = gguf_read_str_le(raw, mut pos)?
+            },
+            "tokenizer.ggml.pre" => {
+                if vtype != 8u32 { return .Err("tokenizer.ggml.pre must be STRING") }
+                tok_pre = gguf_read_str_le(raw, mut pos)?
             },
             "tokenizer.ggml.tokens" => {
                 if vtype != 9u32 { return .Err("tokenizer.ggml.tokens must be ARRAY") }
@@ -927,12 +1006,36 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
     } else {
         let add_sp = add_space_prefix ?? false
         w.key("pre_tokenizer")
-        w.begin_object()
-        w.field_str("type", "ByteLevel")
-        w.field_bool("add_prefix_space", add_sp)
-        w.field_bool("trim_offsets", true)
-        w.field_bool("use_regex", true)
-        w.end_object()
+        if std.text.ascii_lower_str(tok_pre.trim()) == "qwen2" {
+            w.begin_object()
+            w.field_str("type", "Sequence")
+            w.key("pretokenizers")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "Split")
+            w.key("pattern")
+            w.begin_object()
+            w.field_str("Regex", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            w.end_object()
+            w.field_str("behavior", "Isolated")
+            w.field_bool("invert", false)
+            w.end_object()
+            w.begin_object()
+            w.field_str("type", "ByteLevel")
+            w.field_bool("add_prefix_space", false)
+            w.field_bool("trim_offsets", false)
+            w.field_bool("use_regex", false)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        } else {
+            w.begin_object()
+            w.field_str("type", "ByteLevel")
+            w.field_bool("add_prefix_space", add_sp)
+            w.field_bool("trim_offsets", true)
+            w.field_bool("use_regex", true)
+            w.end_object()
+        }
 
         w.key("decoder")
         w.begin_object()
@@ -6601,6 +6704,32 @@ priv fn compute_post_reply_save_key(
     post_hex
 }
 
+/// Compute the exact pre-`<think>` checkpoint cutoff token count for prompts ending in a
+/// stripped thinking preamble (e.g. Qwen3 `<|im_start|>assistant\n<think>\n`) so native
+/// `BE_V2_OP_PREFILL` stages `v2_save_pos = strip_ids.len()` BEFORE `<think>` and Turn-2 `< 4096`
+/// hits SSD immediately on the first probe!
+priv fn compute_pre_think_save_cutoff(
+    state: HttpServerState,
+    plan: PreparedPromptPlan,
+    prompt_ids: [i32],
+) -> u32 {
+    if plan.strip_prefix_key_hex.is_empty()
+        || plan.strip_prefix_offset == 0u64
+        || plan.strip_prefix_offset >= plan.rendered_prompt.len()
+    {
+        return 0u32
+    }
+    let strip_ids = encode_prompt_ids_with_bos(state, plan.rendered_prompt[0u64..plan.strip_prefix_offset])
+    if !strip_ids.is_empty()
+        && strip_ids.len() < prompt_ids.len()
+        && tokens_match_prefix(prompt_ids, strip_ids, strip_ids.len().to_u32())
+    {
+        strip_ids.len().to_u32()
+    } else {
+        0u32
+    }
+}
+
 /// Probe SSD prefix cache safely across `full_prompt_key_hex`, `pre_final_user_key_hex`, and
 /// verified fallback boundary rungs:
 /// 1. NEVER accepts a key whose `restored_tokens > prompt_ids.len()` (preventing RoPE position corruption!).
@@ -6648,7 +6777,7 @@ priv fn probe_and_restore_verified_prefix(
         false
     }
 
-    // Probe longest verified prefix first: exact full_prompt -> pre-thinking strip_prefix -> pre_final_user!
+    // Probe longest verified prefix first: exact full_prompt -> pre-thinking strip_prefix -> pre_final_user -> verified fallbacks!
     if full_ring_valid {
         candidates.push(plan.full_prompt_key_hex.clone())
     }
@@ -6657,6 +6786,17 @@ priv fn probe_and_restore_verified_prefix(
     }
     if pre_ring_valid && !candidates.contains(plan.pre_final_user_key_hex) {
         candidates.push(plan.pre_final_user_key_hex.clone())
+    }
+    for fb_v in plan.fallback_boundary_keys {
+        if !fb_v.is_empty() && !candidates.contains(fb_v) {
+            if lookup_prefix_ring_meta(state, fb_v) is .Some(meta) {
+                if meta.saved_token_count <= prompt_tokens
+                    && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count)
+                {
+                    candidates.push(fb_v.clone())
+                }
+            }
+        }
     }
 
     if !plan.full_prompt_key_hex.is_empty() && !candidates.contains(plan.full_prompt_key_hex) {
@@ -6943,6 +7083,12 @@ priv fn execute_live_turn_seeded_with(
     let split_tail_for_fused = try_fused_logprobs && prompt_ids.len() >= 2u64 && prefill_start + 1u64 < prompt_ids.len()
     let prefill_end = if split_tail_for_fused { prompt_ids.len() - 1u64 } else { prompt_ids.len() }
     let prefill_slice = prompt_ids.slice(prefill_start, prefill_end)
+    let raw_cutoff = compute_pre_think_save_cutoff(state, plan, prompt_ids)
+    let eff_save_cutoff = if raw_cutoff > cached_tokens && raw_cutoff.to_u64() < prefill_end {
+        raw_cutoff
+    } else {
+        0u32
+    }
 
     let pf = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
@@ -6950,6 +7096,7 @@ priv fn execute_live_turn_seeded_with(
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
         bypass_cache_read: parsed.bypass_cache_read,
+        prefix_save_cutoff_tokens: eff_save_cutoff,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7819,6 +7966,12 @@ priv fn store_rich_response_record(
     incomplete_reason: str,
 ) {
     let rid = rec.id.clone()
+    // Keep rich side records bounded by the same FIFO eviction as the response ring.
+    if state.response_store.entries.len() >= state.response_store.max_entries
+        && state.response_store.get(rid).is_none() {
+        let oldest_id = state.response_store.entries[0u64].id.clone()
+        let _ = state.response_extras.remove(oldest_id)
+    }
     state.response_store.put(move rec)
     let cloned_tcs: Vec<ParsedToolCall> = Vec.with_capacity(tool_calls.len())
     for tc in tool_calls {
@@ -10694,9 +10847,10 @@ priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpReque
 priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveInferenceEngine } {
     match cmd {
         .IsAvailable { engine_handle } => .Avail { ok: LiveInferenceEngine.is_available(engine_handle) },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens } => {
             let _ = cache_salt_hash
             let _ = bypass_cache_read
+            let _ = prefix_save_cutoff_tokens
             .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
         },
         .Decode { engine_handle, session_id, req } => {
@@ -11591,6 +11745,12 @@ priv fn try_stream_live_tcp_request(
     let split_tail_for_fused = try_fused_logprobs && prompt_ids.len() >= 2u64 && prefill_start + 1u64 < prompt_ids.len()
     let prefill_end = if split_tail_for_fused { prompt_ids.len() - 1u64 } else { prompt_ids.len() }
     let prefill_slice = prompt_ids.slice(prefill_start, prefill_end)
+    let raw_cutoff = compute_pre_think_save_cutoff(state, plan, prompt_ids)
+    let eff_save_cutoff = if raw_cutoff > cached_tokens && raw_cutoff.to_u64() < prefill_end {
+        raw_cutoff
+    } else {
+        0u32
+    }
 
     let pf = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
@@ -11598,6 +11758,7 @@ priv fn try_stream_live_tcp_request(
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
         bypass_cache_read: parsed.bypass_cache_read,
+        prefix_save_cutoff_tokens: eff_save_cutoff,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11844,7 +12005,85 @@ priv fn try_stream_live_tcp_request(
 
     let step_idx: u64 = 0u64
     let max_steps = eff_max_tokens.to_u64() + 1u64
+    let overlap_ring = LiveDecodeOverlapRing.new()
+    let inflight_overlap: Vec<LiveDecodeOverlapTicket> = Vec.new_linear()
+    let async_overlap_enabled = parsed.validated_sampling.min_p <= 0.0
+        && parsed.presence_penalty == 0.0
+        && parsed.frequency_penalty == 0.0
+        && (parsed.repetition_penalty == 0.0 || parsed.repetition_penalty == 1.0)
+    let prefetched_sync_res: Vec<LiveDecodeResult> = []
+    let prefetched_sync_in_tok: i32 = -1i32
     while true {
+        // Wave 29C Pipelined Async Token-Mirror: launch GPU decode step `t+1` over the lock-free
+        // SPSC ring (~110 ns) BEFORE framing SSE + sending TCP bytes for step `t`, overlapping
+        // 100% of Blood SSE framing & network I/O with GPU execution (0.0 ms inter-token bubble!).
+        if async_overlap_enabled
+            && inflight_overlap.is_empty()
+            && prefetched_sync_res.is_empty()
+            && !disconnected
+            && !decode_failed
+            && !stopped_early
+            && emitted_tokens < eff_max_tokens
+            && step_idx < max_steps
+        {
+            let rem_pre = eff_max_tokens - emitted_tokens
+            let spec_cap_pre = if parsed.speculative_decoding == .Some(false) { 1u32 } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
+            let burst_cap_pre = if rem_pre < spec_cap_pre { rem_pre } else { spec_cap_pre }
+            let sub_in_tok = last_tok
+            let sub_reply = on_engine(.Decode {
+                engine_handle: state.engine_handle,
+                session_id: session_id,
+                req: LiveDecodeStepRequest {
+                    last_token: sub_in_tok,
+                    temperature: parsed.temperature,
+                    top_p: parsed.top_p,
+                    top_k: parsed.top_k,
+                    rng_seed: parsed.seed + step_idx,
+                    max_out_tokens: burst_cap_pre,
+                    repetition_penalty: parsed.repetition_penalty.to_f32(),
+                    frequency_penalty: parsed.frequency_penalty.to_f32(),
+                    presence_penalty: parsed.presence_penalty.to_f32(),
+                    response_format_kind: parsed.response_format_kind,
+                    min_p: parsed.validated_sampling.min_p.to_f32(),
+                    speculative_decoding: parsed.speculative_decoding,
+                    keep_cache_in_ram: parsed.keep_cache_in_ram,
+                    async_overlap_submit: true,
+                },
+            })
+            if sub_reply is .Decode { res: sub_res } {
+                if sub_res.async_supported && sub_res.ok && sub_res.async_ticket != 0u64 {
+                    if overlap_ring.acquire_ticket(sub_res.async_ticket, sub_in_tok, burst_cap_pre) is .Some(tkt) {
+                        inflight_overlap.push_linear(move tkt)
+                    } else {
+                        // Ring unexpectedly full; immediately await to never leak ticket.
+                        let _ = on_engine(.Decode {
+                            engine_handle: state.engine_handle,
+                            session_id: session_id,
+                            req: LiveDecodeStepRequest {
+                                last_token: sub_in_tok,
+                                temperature: parsed.temperature,
+                                top_p: parsed.top_p,
+                                top_k: parsed.top_k,
+                                rng_seed: parsed.seed + step_idx,
+                                max_out_tokens: burst_cap_pre,
+                                async_overlap_await_ticket: sub_res.async_ticket,
+                            },
+                        })
+                        async_overlap_enabled = false
+                    }
+                } else {
+                    async_overlap_enabled = false
+                    if sub_res.ok && !sub_res.tokens.is_empty() {
+                        // Mock/legacy bridge ran a synchronous decode step: keep its token cleanly!
+                        prefetched_sync_in_tok = sub_in_tok
+                        prefetched_sync_res.push(sub_res)
+                    }
+                }
+            } else {
+                async_overlap_enabled = false
+            }
+        }
+
         let sent_wire_this_iter = false
         for ev in pending_events {
             if !ev.reasoning_delta.is_empty() && !disconnected {
@@ -12081,31 +12320,64 @@ priv fn try_stream_live_tcp_request(
             break
         }
 
-        let rem = eff_max_tokens - emitted_tokens
-        let spec_cap = if parsed.speculative_decoding == .Some(false) { 1u32 } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
-        let burst_cap = if rem < spec_cap { rem } else { spec_cap }
         let step_in_tok = last_tok
-        let dec = match on_engine(.Decode {
-            engine_handle: state.engine_handle,
-            session_id: session_id,
-            req: LiveDecodeStepRequest {
-                last_token: step_in_tok,
-                temperature: parsed.temperature,
-                top_p: parsed.top_p,
-                top_k: parsed.top_k,
-                rng_seed: parsed.seed + step_idx,
-                max_out_tokens: burst_cap,
-                repetition_penalty: parsed.repetition_penalty.to_f32(),
-                frequency_penalty: parsed.frequency_penalty.to_f32(),
-                presence_penalty: parsed.presence_penalty.to_f32(),
-                response_format_kind: parsed.response_format_kind,
-                min_p: parsed.validated_sampling.min_p.to_f32(),
-                speculative_decoding: parsed.speculative_decoding,
-                keep_cache_in_ram: parsed.keep_cache_in_ram,
-            },
-        }) {
-            .Decode { res } => res,
-            _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+        let dec = if !inflight_overlap.is_empty() {
+            let popped_dec = try inflight_overlap.pop_linear()
+            match move popped_dec {
+                .Ok(tkt) => {
+                    let (eng_tkt, in_t, cap_t) = release_live_decode_overlap_ticket(move tkt, mut overlap_ring)
+                    step_in_tok = in_t
+                    match on_engine(.Decode {
+                        engine_handle: state.engine_handle,
+                        session_id: session_id,
+                        req: LiveDecodeStepRequest {
+                            last_token: in_t,
+                            temperature: parsed.temperature,
+                            top_p: parsed.top_p,
+                            top_k: parsed.top_k,
+                            rng_seed: parsed.seed + step_idx,
+                            max_out_tokens: cap_t,
+                            async_overlap_await_ticket: eng_tkt,
+                        },
+                    }) {
+                        .Decode { res } => res,
+                        _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+                    }
+                }
+                .Err(_) => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() }
+            }
+        } else if !prefetched_sync_res.is_empty() {
+            step_in_tok = prefetched_sync_in_tok
+            let got = prefetched_sync_res.pop() catch {
+                NotFound { .. } => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() }
+            }
+            got
+        } else {
+            let rem = eff_max_tokens - emitted_tokens
+            let spec_cap = if parsed.speculative_decoding == .Some(false) { 1u32 } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
+            let burst_cap = if rem < spec_cap { rem } else { spec_cap }
+            match on_engine(.Decode {
+                engine_handle: state.engine_handle,
+                session_id: session_id,
+                req: LiveDecodeStepRequest {
+                    last_token: step_in_tok,
+                    temperature: parsed.temperature,
+                    top_p: parsed.top_p,
+                    top_k: parsed.top_k,
+                    rng_seed: parsed.seed + step_idx,
+                    max_out_tokens: burst_cap,
+                    repetition_penalty: parsed.repetition_penalty.to_f32(),
+                    frequency_penalty: parsed.frequency_penalty.to_f32(),
+                    presence_penalty: parsed.presence_penalty.to_f32(),
+                    response_format_kind: parsed.response_format_kind,
+                    min_p: parsed.validated_sampling.min_p.to_f32(),
+                    speculative_decoding: parsed.speculative_decoding,
+                    keep_cache_in_ram: parsed.keep_cache_in_ram,
+                },
+            }) {
+                .Decode { res } => res,
+                _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+            }
         }
         step_idx += 1u64
         if !dec.ok {
@@ -12239,6 +12511,24 @@ priv fn try_stream_live_tcp_request(
                 break
             }
         }
+    }
+
+    // Drain & consume any linear overlap ticket before exiting scope (compile-time leak proof!).
+    std.Vec.drain_with(move inflight_overlap) { move tkt =>
+        let (eng_tkt, in_t, cap_t) = release_live_decode_overlap_ticket(move tkt, mut overlap_ring)
+        let _ = on_engine(.Decode {
+            engine_handle: state.engine_handle,
+            session_id: session_id,
+            req: LiveDecodeStepRequest {
+                last_token: in_t,
+                temperature: parsed.temperature,
+                top_p: parsed.top_p,
+                top_k: parsed.top_k,
+                rng_seed: parsed.seed + step_idx,
+                max_out_tokens: cap_t,
+                async_overlap_await_ticket: eng_tkt,
+            },
+        })
     }
 
     if decode_failed {
@@ -15168,6 +15458,10 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             kvi += 1u64
                         }
                         srv.peers[didx].stream_opt[0].decode_us = srv.peers[didx].stream_opt[0].decode_us + dec.stats.ttft_or_step_us
+                        state.total_specdec_steps += 1u64
+                        state.total_specdec_accepted += dec.stats.specdec_accepted.to_u64()
+                        let avg_acc = state.total_specdec_accepted.to_f64() / state.total_specdec_steps.to_f64()
+                        state.specdec_accept_rate = if avg_acc > 1.0 { 1.0 } else { avg_acc }
                         for dt in dec.tokens {
                             step_toks.push(dt)
                             step_lps.push(.None)

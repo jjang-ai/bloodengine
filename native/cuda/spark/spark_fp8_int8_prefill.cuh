@@ -3919,7 +3919,7 @@ __global__ __launch_bounds__(256, 3) void k_fp8pf_moe_topk_batch(
 }
 
 /* 1-CTA Zero-Sync GPU Expert Grouping + 16-Pair Tile Worklist Builder */
-__global__ __launch_bounds__(256, 1) void k_fp8pf_moe_build_tiles(
+__global__ __launch_bounds__(256, 2) void k_fp8pf_moe_build_tiles(
     const int32_t*  __restrict__ route_ids,     /* [M * top_k] */
     int32_t*        __restrict__ sorted_pairs,  /* [M * top_k] */
     SparkMoeTile16* __restrict__ tiles,         /* [max_tiles] */

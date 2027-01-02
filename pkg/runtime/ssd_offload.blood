@@ -2226,3 +2226,30 @@ pub fn plan_midchain_fault_walkback(
         discarded_blocks: if bad_block > trunc_blk { bad_block - trunc_blk } else { 0u32 },
     }
 }
+
+/// Apple Silicon 128-byte cache-line aligned (`@align(128)`) SSD offload pool telemetry counters
+/// isolating hot eviction/hit accounting from background SSD reaper threads.
+@align(128)
+@derive(Eq, Show)
+pub struct SsdOffloadHotTelemetry {
+    pub used_bytes: u64,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub recycled_slabs: u64,
+    pub active_entries: u32,
+}
+
+@inline
+pub fn SsdOldestCachePool.hot_telemetry(pool: SsdOldestCachePool) -> SsdOffloadHotTelemetry {
+    SsdOffloadHotTelemetry {
+        used_bytes: pool.used_bytes,
+        tick: pool.tick,
+        hits: pool.hits,
+        misses: pool.misses,
+        evictions: pool.evictions,
+        recycled_slabs: pool.recycled_slabs,
+        active_entries: pool.active_entries,
+    }
+}

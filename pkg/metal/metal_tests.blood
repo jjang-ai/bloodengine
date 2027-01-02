@@ -603,3 +603,35 @@ test "w24b_decode_batch_sampled_v2_and_batch_slots_abi" {
         assert bad_temp_res is .Err(.InvalidArg)
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_soa_plan_patch_zero_alloc(mut plan: MetalCompiledLayerPlan, pos: u32) -> u32 {
+    plan.patch_step_pos(pos)
+}
+
+test "compiled soa metal layer plan patches 80 layers with zero heap allocations" {
+    let plan = MetalCompiledLayerPlan.compile_decode_layers(80u32, 4096u32, 512u32)
+    let audit = plan.audit()
+    assert audit.total_ops == 1200u32
+    assert audit.contiguous_batch_ops == 1200u32
+    assert audit.dynamic_patches == 240u32
+
+    let patched = run_soa_plan_patch_zero_alloc(mut plan, 137u32)
+    assert patched == 240u32
+    assert plan.active_pos == 137u32
+    // Verify dynamic pos bytes (137 == 0x00000089 little-endian) and dynamic KV offset
+    assert plan.bytes_blob[0] == 137u8
+    assert plan.bytes_blob[1] == 0u8
+    let dyn0 = plan.dynamic_bind_indices[0].to_u64()
+    assert plan.binds.offset[dyn0] == plan.binds.base_offset[dyn0] + (137u64 * 512u64)
+}
+
+@target(os: "macos")
+test "live metal imp cached soa plan matches objc dispatch across 1200 dispatches" {
+    provide { MetalV2Sys } {
+        let p = verify_metal_imp_soa(1200u32)?
+        assert p.status == 0i32
+        assert p.elements == 1200u32
+        assert p.max_abs_err == 0.0
+    }
+}

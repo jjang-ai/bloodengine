@@ -233,6 +233,11 @@ struct Hy41Runtime {
     template <class... A> bool load(A&&...) { return false; }
     void reset_state(be_engine*) {}
     void free_gpu() {}
+    bool loaded = true;
+    bool supports_multi_slot() const { return false; }
+    void reset_slot_state(uint32_t) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return false; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     bool has_native_spec() const { return true; }
 
     bool forward_rows(be_engine* e, const int32_t*, const int32_t*, uint32_t M,

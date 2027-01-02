@@ -1320,7 +1320,8 @@ pub fn tb5_parse_peers_csv(peers_csv: str, default_port: u32) -> Vec<Tb5PeerEndp
             let host = tok[1u64..rb].clone()
             let port: u32 = default_port
             if rb + 1u64 < tok.len() {
-                if tok.byte(rb + 1u64) != ':' {
+                let tok_b: [u8] = tok
+                if tok_b[rb + 1u64] != ':' {
                     return []
                 }
                 let p_str = tok[(rb + 2u64)..tok.len()]

@@ -503,21 +503,51 @@ kernel void be_vit_scatter_emb(
         b_x[ulong(m) * p.H + d] = vis_emb[ulong(vi) * p.H + d];
     }
 }
+
+/* 6. Gemma-4 GeGLU elementwise multiply (`y[i] = gelu_tanh(gate[i]) * up[i]`) & residual add */
+struct VitElemP { uint N; };
+kernel void be_vit_geglu_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant VitElemP &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.N) return;
+    out[gid] = vt_gelu_tanh(gate[gid]) * up[gid];
+}
+
+kernel void be_vit_add_residual(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant VitElemP &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.N) return;
+    dst[gid] += src[gid];
+}
 )MSL";
 
 struct MetalVitBlock {
     id<MTLBuffer> norm1_w = nil, norm1_b = nil;
+    id<MTLBuffer> post_attn_norm_w = nil, post_attn_norm_b = nil;
     id<MTLBuffer> qkv_w = nil,   qkv_b = nil;
     id<MTLBuffer> proj_w = nil,  proj_b = nil;
     id<MTLBuffer> norm2_w = nil, norm2_b = nil;
+    id<MTLBuffer> post_ffn_norm_w = nil, post_ffn_norm_b = nil;
     id<MTLBuffer> fc1_w = nil,   fc1_b = nil;
+    id<MTLBuffer> up_w = nil,    up_b = nil; /* Optional GeGLU up_proj (Gemma-4 vision) */
     id<MTLBuffer> fc2_w = nil,   fc2_b = nil;
     bool norm1_is_rms = false, norm2_is_rms = false;
+    bool post_attn_is_rms = true, post_ffn_is_rms = true;
+    bool is_geglu = false;
 };
 
 struct BeMetalVitEncoder {
     bool loaded = false;
     bool is_siglip = false;
+    bool is_gemma4_vit = false;
+    bool pos_table_is_factorized_2d = false;
     bool patch_is_chw = false;
     bool use_rope2d = true;
     bool merger_post_concat_norm = false;
@@ -527,7 +557,7 @@ struct BeMetalVitEncoder {
     bool has_two_layer_merger = true;
     uint32_t depth = 0, hidden = 0, inter = 0, num_heads = 0, head_dim = 0;
     uint32_t patch_size = 16, temp_patch = 2, merge_size = 2, out_hidden = 0;
-    uint32_t num_pos_emb = 2304, grid_side = 48;
+    uint32_t num_pos_emb = 2304, grid_side = 48, pos_table_dim = 0;
     float ln_eps = 1e-6f;
     float rms_eps = 1e-6f;
     int32_t image_token_id = 248056;
@@ -536,7 +566,7 @@ struct BeMetalVitEncoder {
     uint64_t cur_media_hash = 0;
 
     id<MTLBuffer> patch_w = nil, patch_b = nil;
-    std::vector<float> pos_embed_f32; /* [num_pos_emb, hidden] for fast CPU bilinear grid interp */
+    std::vector<float> pos_embed_f32; /* [num_pos_emb, hidden] or factorized [2, pos_table_dim, hidden] */
     std::vector<MetalVitBlock> blocks;
     id<MTLBuffer> post_ln_w = nil, post_ln_b = nil;
     id<MTLBuffer> merger_norm_w = nil, merger_norm_b = nil;
@@ -551,6 +581,8 @@ struct BeMetalVitEncoder {
     id<MTLComputePipelineState> p_attn_d64 = nil;
     id<MTLComputePipelineState> p_attn_gen = nil;
     id<MTLComputePipelineState> p_scatter = nil;
+    id<MTLComputePipelineState> p_geglu = nil;
+    id<MTLComputePipelineState> p_add_res = nil;
 
     static uint64_t fnv1a_mix(uint64_t h, const void* data, size_t len) {
         const uint8_t* p = (const uint8_t*)data;
@@ -578,7 +610,9 @@ struct BeMetalVitEncoder {
         p_attn_d64 = mk("be_vit_flash_attn_d64_h8x8");
         p_attn_gen = mk("be_vit_flash_attn_gen");
         p_scatter  = mk("be_vit_scatter_emb");
-        return (p_ln && p_rms && p_gemm && p_qkv_rope && p_attn_d64 && p_attn_gen && p_scatter);
+        p_geglu    = mk("be_vit_geglu_mul");
+        p_add_res  = mk("be_vit_add_residual");
+        return (p_ln && p_rms && p_gemm && p_qkv_rope && p_attn_d64 && p_attn_gen && p_scatter && p_geglu && p_add_res);
     }
 
     template <typename TensorMap, typename LoadBufFn, typename LoadVecFn, typename ElemFn>
@@ -593,13 +627,18 @@ struct BeMetalVitEncoder {
     {
         std::string vp;
         std::string patch_w_key;
+        std::string patch_b_key;
         bool siglip_arch = false;
+        bool gemma4_arch = false;
         const char* pfx_cands[] = {
             "vision_tower.vision_model",
             "vision_tower",
+            "model.vision_tower.vision_model",
+            "model.vision_tower",
             "vision_encoder",
             "vision_model",
             "visual",
+            "model.visual",
             "vpm"
         };
         for (const char* cand : pfx_cands) {
@@ -607,12 +646,26 @@ struct BeMetalVitEncoder {
             if (ts.count(c + ".patch_embed.proj.weight")) {
                 vp = c;
                 patch_w_key = c + ".patch_embed.proj.weight";
+                patch_b_key = c + ".patch_embed.proj.bias";
                 siglip_arch = false;
+                break;
+            }
+            if (ts.count(c + ".patch_embedder.input_proj.weight") ||
+                ts.count(c + ".patch_embedder.input_proj.linear.weight")) {
+                vp = c;
+                const bool clip_p = ts.count(c + ".patch_embedder.input_proj.linear.weight") != 0u;
+                patch_w_key = clip_p ? (c + ".patch_embedder.input_proj.linear.weight")
+                                     : (c + ".patch_embedder.input_proj.weight");
+                patch_b_key = clip_p ? (c + ".patch_embedder.input_proj.linear.bias")
+                                     : (c + ".patch_embedder.input_proj.bias");
+                siglip_arch = true;
+                gemma4_arch = true;
                 break;
             }
             if (ts.count(c + ".embeddings.patch_embedding.weight")) {
                 vp = c;
                 patch_w_key = c + ".embeddings.patch_embedding.weight";
+                patch_b_key = c + ".embeddings.patch_embedding.bias";
                 siglip_arch = true;
                 break;
             }
@@ -620,8 +673,26 @@ struct BeMetalVitEncoder {
         if (vp.empty() || v_depth == 0u || v_hidden == 0u || v_heads == 0u) return false;
         if (!init_pipelines(dev)) return false;
 
+        /* Resolve HF/MLX linear weights supporting both standard `*.weight` and Gemma-4 `ClippableLinear` (`*.linear.weight`). */
+        auto resolve_lin_w = [&](const std::string& base) -> id<MTLBuffer> {
+            if (ts.count(base + ".linear.weight")) return load_bf16_raw(base + ".linear.weight");
+            if (ts.count(base + ".weight"))        return load_bf16_raw(base + ".weight");
+            return nil;
+        };
+        auto resolve_lin_b = [&](const std::string& base) -> id<MTLBuffer> {
+            if (ts.count(base + ".linear.bias")) return load_f32_vec(base + ".linear.bias");
+            if (ts.count(base + ".bias"))        return load_f32_vec(base + ".bias");
+            return nil;
+        };
+        auto has_lin = [&](const std::string& base) -> bool {
+            return ts.count(base + ".linear.weight") != 0u || ts.count(base + ".weight") != 0u;
+        };
+
         is_siglip = siglip_arch;
-        use_rope2d = !is_siglip;
+        is_gemma4_vit = gemma4_arch;
+        pos_table_is_factorized_2d = false;
+        pos_table_dim = 0u;
+        use_rope2d = !is_siglip || is_gemma4_vit;
         ln_eps  = (v_ln_eps > 0.0f) ? v_ln_eps : (is_siglip ? 1e-5f : 1e-6f);
         rms_eps = (v_ln_eps > 0.0f) ? v_ln_eps : 1e-6f;
         depth = v_depth; hidden = v_hidden; inter = v_inter; num_heads = v_heads;
@@ -634,13 +705,13 @@ struct BeMetalVitEncoder {
         image_token_id = v_img_tok;
 
         /* Auto-detect CHW ([D, 3, ...]) vs HWC ([D, ..., 3]) and 2D vs 3D temp_patch directly from patch weight shape! */
-        patch_is_chw = is_siglip;
+        patch_is_chw = is_siglip && !is_gemma4_vit;
         auto pit = ts.find(patch_w_key);
         if (pit != ts.end()) {
             const auto& psh = pit->second.shape;
             if (psh.size() >= 3u && psh[1] == 3u) patch_is_chw = true;
             else if (!psh.empty() && psh.back() == 3u) patch_is_chw = false;
-            if (psh.size() == 4u) temp_patch = 1u;
+            if (psh.size() == 2u || psh.size() == 4u) temp_patch = 1u;
             else if (psh.size() == 5u) {
                 uint32_t det_tp = (uint32_t)(patch_is_chw ? psh[2] : psh[1]);
                 if (det_tp > 0u) temp_patch = det_tp;
@@ -648,16 +719,34 @@ struct BeMetalVitEncoder {
         }
 
         if (is_siglip) {
-            patch_w = load_bf16_raw(vp + ".embeddings.patch_embedding.weight");
-            patch_b = load_f32_vec(vp + ".embeddings.patch_embedding.bias");
+            patch_w = load_bf16_raw(patch_w_key);
+            patch_b = ts.count(patch_b_key) ? load_f32_vec(patch_b_key) : nil;
             if (!patch_w) return false;
-            if (ts.count(vp + ".embeddings.position_embedding.weight")) {
-                read_f32_host(vp + ".embeddings.position_embedding.weight", pos_embed_f32);
-                if (hidden > 0u && pos_embed_f32.size() >= hidden) {
-                    num_pos_emb = (uint32_t)(pos_embed_f32.size() / hidden);
-                }
+            std::string pos_key;
+            if (ts.count(vp + ".patch_embedder.position_embedding_table")) {
+                pos_key = vp + ".patch_embedder.position_embedding_table";
+            } else if (ts.count(vp + ".patch_embedder.position_embedding_table.weight")) {
+                pos_key = vp + ".patch_embedder.position_embedding_table.weight";
+            } else if (ts.count(vp + ".position_embedding_table")) {
+                pos_key = vp + ".position_embedding_table";
+            } else if (ts.count(vp + ".embeddings.position_embedding.weight")) {
+                pos_key = vp + ".embeddings.position_embedding.weight";
             }
-            grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
+            if (!pos_key.empty()) {
+                read_f32_host(pos_key, pos_embed_f32);
+                auto posit = ts.find(pos_key);
+                if (posit != ts.end() && posit->second.shape.size() == 3u && posit->second.shape[0] == 2u && hidden > 0u) {
+                    /* Gemma-4 factorized 2D position_embedding_table [2, max_pos_dim, hidden] */
+                    pos_table_is_factorized_2d = true;
+                    pos_table_dim = (uint32_t)posit->second.shape[1];
+                    grid_side = pos_table_dim;
+                } else if (hidden > 0u && pos_embed_f32.size() >= hidden) {
+                    num_pos_emb = (uint32_t)(pos_embed_f32.size() / hidden);
+                    grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
+                }
+            } else {
+                grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
+            }
             auto cat3_buf = [&](id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c) -> id<MTLBuffer> {
                 if (!a || !b || !c) return nil;
                 size_t la = [a length], lb = [b length], lc = [c length];
@@ -669,41 +758,96 @@ struct BeMetalVitEncoder {
                 memcpy(dst + la + lb, [c contents], lc);
                 return out;
             };
+            std::string layer_prefix = ts.count(vp + ".encoder.layers.0.self_attn.q_proj.linear.weight")
+                || ts.count(vp + ".encoder.layers.0.self_attn.q_proj.weight")
+                ? (vp + ".encoder.layers.") : (vp + ".layers.");
             blocks.resize(depth);
             for (uint32_t li = 0u; li < depth; ++li) {
-                std::string bp = vp + ".encoder.layers." + std::to_string(li);
+                std::string bp = layer_prefix + std::to_string(li);
                 auto& b = blocks[li];
-                bool rms1 = ts.count(bp + ".rms_norm1.weight") != 0u;
-                b.norm1_w = rms1 ? load_f32_vec(bp + ".rms_norm1.weight") : load_f32_vec(bp + ".layer_norm1.weight");
-                b.norm1_b = rms1 ? nil : load_f32_vec(bp + ".layer_norm1.bias");
-                b.norm1_is_rms = rms1 || (b.norm1_w != nil && b.norm1_b == nil);
-                id<MTLBuffer> qw = load_bf16_raw(bp + ".self_attn.q_proj.weight");
-                id<MTLBuffer> kw = load_bf16_raw(bp + ".self_attn.k_proj.weight");
-                id<MTLBuffer> vw = load_bf16_raw(bp + ".self_attn.v_proj.weight");
+                if (ts.count(bp + ".input_layernorm.weight")) {
+                    b.norm1_w = load_f32_vec(bp + ".input_layernorm.weight");
+                    b.norm1_b = load_f32_vec(bp + ".input_layernorm.bias");
+                    b.norm1_is_rms = (b.norm1_w != nil && b.norm1_b == nil);
+                } else {
+                    bool rms1 = ts.count(bp + ".rms_norm1.weight") != 0u;
+                    b.norm1_w = rms1 ? load_f32_vec(bp + ".rms_norm1.weight") : load_f32_vec(bp + ".layer_norm1.weight");
+                    b.norm1_b = rms1 ? nil : load_f32_vec(bp + ".layer_norm1.bias");
+                    b.norm1_is_rms = rms1 || (b.norm1_w != nil && b.norm1_b == nil);
+                }
+                if (ts.count(bp + ".post_attention_layernorm.weight")) {
+                    b.post_attn_norm_w = load_f32_vec(bp + ".post_attention_layernorm.weight");
+                    b.post_attn_norm_b = load_f32_vec(bp + ".post_attention_layernorm.bias");
+                    b.post_attn_is_rms = (b.post_attn_norm_b == nil);
+                }
+                id<MTLBuffer> qw = resolve_lin_w(bp + ".self_attn.q_proj");
+                id<MTLBuffer> kw = resolve_lin_w(bp + ".self_attn.k_proj");
+                id<MTLBuffer> vw = resolve_lin_w(bp + ".self_attn.v_proj");
                 b.qkv_w = cat3_buf(qw, kw, vw);
-                id<MTLBuffer> qb = load_f32_vec(bp + ".self_attn.q_proj.bias");
-                id<MTLBuffer> kb = load_f32_vec(bp + ".self_attn.k_proj.bias");
-                id<MTLBuffer> vb = load_f32_vec(bp + ".self_attn.v_proj.bias");
+                id<MTLBuffer> qb = resolve_lin_b(bp + ".self_attn.q_proj");
+                id<MTLBuffer> kb = resolve_lin_b(bp + ".self_attn.k_proj");
+                id<MTLBuffer> vb = resolve_lin_b(bp + ".self_attn.v_proj");
                 b.qkv_b = (qb && kb && vb) ? cat3_buf(qb, kb, vb) : nil;
-                b.proj_w  = load_bf16_raw(bp + ".self_attn.out_proj.weight");
-                b.proj_b  = load_f32_vec(bp + ".self_attn.out_proj.bias");
-                bool rms2 = ts.count(bp + ".rms_norm2.weight") != 0u;
-                b.norm2_w = rms2 ? load_f32_vec(bp + ".rms_norm2.weight") : load_f32_vec(bp + ".layer_norm2.weight");
-                b.norm2_b = rms2 ? nil : load_f32_vec(bp + ".layer_norm2.bias");
-                b.norm2_is_rms = rms2 || (b.norm2_w != nil && b.norm2_b == nil);
-                b.fc1_w   = load_bf16_raw(bp + ".mlp.fc1.weight");
-                b.fc1_b   = load_f32_vec(bp + ".mlp.fc1.bias");
-                b.fc2_w   = load_bf16_raw(bp + ".mlp.fc2.weight");
-                b.fc2_b   = load_f32_vec(bp + ".mlp.fc2.bias");
-                if (!b.norm1_w || !b.norm2_w || !b.qkv_w || !b.proj_w || !b.fc1_w || !b.fc2_w) return false;
+                std::string o_base = has_lin(bp + ".self_attn.o_proj") ? (bp + ".self_attn.o_proj") : (bp + ".self_attn.out_proj");
+                b.proj_w = resolve_lin_w(o_base);
+                b.proj_b = resolve_lin_b(o_base);
+                if (ts.count(bp + ".pre_feedforward_layernorm.weight")) {
+                    b.norm2_w = load_f32_vec(bp + ".pre_feedforward_layernorm.weight");
+                    b.norm2_b = load_f32_vec(bp + ".pre_feedforward_layernorm.bias");
+                    b.norm2_is_rms = (b.norm2_w != nil && b.norm2_b == nil);
+                } else {
+                    bool rms2 = ts.count(bp + ".rms_norm2.weight") != 0u;
+                    b.norm2_w = rms2 ? load_f32_vec(bp + ".rms_norm2.weight") : load_f32_vec(bp + ".layer_norm2.weight");
+                    b.norm2_b = rms2 ? nil : load_f32_vec(bp + ".layer_norm2.bias");
+                    b.norm2_is_rms = rms2 || (b.norm2_w != nil && b.norm2_b == nil);
+                }
+                if (ts.count(bp + ".post_feedforward_layernorm.weight")) {
+                    b.post_ffn_norm_w = load_f32_vec(bp + ".post_feedforward_layernorm.weight");
+                    b.post_ffn_norm_b = load_f32_vec(bp + ".post_feedforward_layernorm.bias");
+                    b.post_ffn_is_rms = (b.post_ffn_norm_b == nil);
+                }
+                if (has_lin(bp + ".mlp.gate_proj") && has_lin(bp + ".mlp.up_proj") && has_lin(bp + ".mlp.down_proj")) {
+                    b.is_geglu = true;
+                    b.fc1_w = resolve_lin_w(bp + ".mlp.gate_proj");
+                    b.fc1_b = resolve_lin_b(bp + ".mlp.gate_proj");
+                    b.up_w  = resolve_lin_w(bp + ".mlp.up_proj");
+                    b.up_b  = resolve_lin_b(bp + ".mlp.up_proj");
+                    b.fc2_w = resolve_lin_w(bp + ".mlp.down_proj");
+                    b.fc2_b = resolve_lin_b(bp + ".mlp.down_proj");
+                } else {
+                    b.is_geglu = false;
+                    b.fc1_w = resolve_lin_w(bp + ".mlp.fc1");
+                    b.fc1_b = resolve_lin_b(bp + ".mlp.fc1");
+                    b.fc2_w = resolve_lin_w(bp + ".mlp.fc2");
+                    b.fc2_b = resolve_lin_b(bp + ".mlp.fc2");
+                }
+                if (!b.norm1_w || !b.norm2_w || !b.qkv_w || !b.proj_w || !b.fc1_w || !b.fc2_w || (b.is_geglu && !b.up_w)) {
+                    return false;
+                }
             }
             if (ts.count(vp + ".post_layernorm.weight")) {
                 post_ln_w = load_f32_vec(vp + ".post_layernorm.weight");
                 post_ln_b = load_f32_vec(vp + ".post_layernorm.bias");
                 has_post_ln = (post_ln_w != nil);
                 post_ln_is_rms = (post_ln_w != nil && post_ln_b == nil);
+            } else if (ts.count(vp + ".std_bias") == 0u && ts.count(vp + ".norm.weight")) {
+                post_ln_w = load_f32_vec(vp + ".norm.weight");
+                post_ln_b = load_f32_vec(vp + ".norm.bias");
+                has_post_ln = (post_ln_w != nil);
+                post_ln_is_rms = (post_ln_w != nil && post_ln_b == nil);
             }
-            if (ts.count("merger.mlp.0.linear_1.weight") && ts.count("merger.mlp.0.linear_2.weight")) {
+            if (has_lin("embed_vision.embedding_projection") || has_lin("model.embed_vision.embedding_projection")) {
+                std::string ep = has_lin("embed_vision.embedding_projection") ? "embed_vision" : "model.embed_vision";
+                merger_post_concat_norm = false;
+                has_two_layer_merger = false;
+                merge_size = 1u;
+                merger_norm_w = load_f32_vec(ep + ".embedding_pre_projection_norm.weight");
+                merger_norm_b = load_f32_vec(ep + ".embedding_pre_projection_norm.bias");
+                merger_norm_is_rms = (merger_norm_w != nil && merger_norm_b == nil);
+                merger_fc1_w = resolve_lin_w(ep + ".embedding_projection");
+                merger_fc1_b = resolve_lin_b(ep + ".embedding_projection");
+                if (!merger_fc1_w) return false;
+            } else if (ts.count("merger.mlp.0.linear_1.weight") && ts.count("merger.mlp.0.linear_2.weight")) {
                 merger_post_concat_norm = true;
                 has_two_layer_merger = true;
                 merger_norm_w = load_f32_vec("merger.mlp.0.pre_norm.weight");
@@ -887,7 +1031,18 @@ struct BeMetalVitEncoder {
                                 sin_t[pi * half_d + quarter_d + i] = sinf(aw);
                             }
                         }
-                        if (pos_embed_f32.size() >= (size_t)grid_side * grid_side * hidden && grid_side > 1u) {
+                        if (pos_table_is_factorized_2d && pos_table_dim > 0u &&
+                            pos_embed_f32.size() >= (size_t)2u * pos_table_dim * hidden) {
+                            /* Gemma-4 factorized 2D position_embedding_table: table[0][col] + table[1][row] */
+                            const uint32_t ci = std::min(c, pos_table_dim - 1u);
+                            const uint32_t ri = std::min(r, pos_table_dim - 1u);
+                            const float* px_tbl = pos_embed_f32.data() + (size_t)ci * hidden;
+                            const float* py_tbl = pos_embed_f32.data() + ((size_t)pos_table_dim + ri) * hidden;
+                            float* dst = pos_add.data() + pi * hidden;
+                            for (uint32_t d = 0u; d < hidden; ++d) {
+                                dst[d] = px_tbl[d] + py_tbl[d];
+                            }
+                        } else if (pos_embed_f32.size() >= (size_t)grid_side * grid_side * hidden && grid_side > 1u) {
                             float hf = (gh > 1u) ? ((float)r * (float)(grid_side - 1u) / (float)(gh - 1u)) : 0.0f;
                             float wf = (gw > 1u) ? ((float)c * (float)(grid_side - 1u) / (float)(gw - 1u)) : 0.0f;
                             uint32_t h0 = (uint32_t)floorf(hf), h1 = std::min(grid_side - 1u, h0 + 1u);
@@ -921,6 +1076,7 @@ struct BeMetalVitEncoder {
         id<MTLBuffer> b_v     = [dev newBufferWithLength:(size_t)n_patches * hidden * 4 options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_ao    = [dev newBufferWithLength:(size_t)n_patches * hidden * 4 options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_mlp   = [dev newBufferWithLength:(size_t)n_patches * std::max(inter, merge_dim) * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_mlp2  = [dev newBufferWithLength:(size_t)n_patches * std::max(inter, merge_dim) * 4 options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_cos   = [dev newBufferWithBytes:cos_t.data() length:cos_t.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_sin   = [dev newBufferWithBytes:sin_t.data() length:sin_t.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_dum   = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
@@ -991,12 +1147,42 @@ struct BeMetalVitEncoder {
                 }
             }
 
-            enc_gemm(b_ao, blk.proj_w, blk.proj_b, b_x, n_patches, hidden, hidden, 3u);
+            if (blk.post_attn_norm_w) {
+                enc_gemm(b_ao, blk.proj_w, blk.proj_b, b_norm, n_patches, hidden, hidden, 0u);
+                enc_norm(b_norm, blk.post_attn_norm_w, blk.post_attn_norm_b, b_ao, n_patches, hidden, blk.post_attn_is_rms);
+                struct { uint32_t N; } ep = { n_patches * hidden };
+                [enc setComputePipelineState:p_add_res];
+                [enc setBuffer:b_ao offset:0 atIndex:0]; [enc setBuffer:b_x offset:0 atIndex:1];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(ep.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                enc_gemm(b_ao, blk.proj_w, blk.proj_b, b_x, n_patches, hidden, hidden, 3u);
+            }
 
             enc_norm(b_x, blk.norm2_w, blk.norm2_b, b_norm, n_patches, hidden, blk.norm2_is_rms);
 
-            enc_gemm(b_norm, blk.fc1_w, blk.fc1_b, b_mlp, n_patches, inter, hidden, 1u);
-            enc_gemm(b_mlp,  blk.fc2_w, blk.fc2_b, b_x,   n_patches, hidden, inter, 3u);
+            if (blk.is_geglu && blk.up_w) {
+                enc_gemm(b_norm, blk.fc1_w, blk.fc1_b, b_mlp,  n_patches, inter, hidden, 0u);
+                enc_gemm(b_norm, blk.up_w,  blk.up_b,  b_mlp2, n_patches, inter, hidden, 0u);
+                struct { uint32_t N; } gp_mul = { n_patches * inter };
+                [enc setComputePipelineState:p_geglu];
+                [enc setBuffer:b_mlp offset:0 atIndex:0]; [enc setBuffer:b_mlp2 offset:0 atIndex:1];
+                [enc setBuffer:b_mlp offset:0 atIndex:2]; [enc setBytes:&gp_mul length:sizeof(gp_mul) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(gp_mul.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                enc_gemm(b_norm, blk.fc1_w, blk.fc1_b, b_mlp, n_patches, inter, hidden, 1u);
+            }
+            if (blk.post_ffn_norm_w) {
+                enc_gemm(b_mlp, blk.fc2_w, blk.fc2_b, b_norm, n_patches, hidden, inter, 0u);
+                enc_norm(b_norm, blk.post_ffn_norm_w, blk.post_ffn_norm_b, b_ao, n_patches, hidden, blk.post_ffn_is_rms);
+                struct { uint32_t N; } ep = { n_patches * hidden };
+                [enc setComputePipelineState:p_add_res];
+                [enc setBuffer:b_ao offset:0 atIndex:0]; [enc setBuffer:b_x offset:0 atIndex:1];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(ep.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                enc_gemm(b_mlp, blk.fc2_w, blk.fc2_b, b_x, n_patches, hidden, inter, 3u);
+            }
         }
 
         /* Optional SigLIP post_layernorm before Merger */

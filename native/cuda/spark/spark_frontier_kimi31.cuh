@@ -3386,6 +3386,28 @@ struct Kimi31Runtime {
     /* Wave 20C Native MOE3D_EXL3 Prefill (M >= 17) for Kimi-K3.1:
      *   Hot experts (cnt >= 16, 128-aligned): L2-Tiled EXL3 -> BF16/MXFP8 TC (`launch_exl3_tiled_tc_prefill`) + exact SiTU-GLU
      *   Sparse experts (1 <= cnt < 16): Cooperative Law-7 0-ULP `launch_moe3d_forward_m1_16(..., pre_routed=true)` */
+    void ensure_k31_exl3_moe_scratch(
+        uint32_t tot_loc, uint32_t max_me, uint32_t K_in, uint32_t I_loc, uint32_t H_out)
+    {
+        auto grow_f = [](float*& p, size_t& cap, size_t need) {
+            if (need <= cap && p) return;
+            if (p) cudaFree(p);
+            cudaMalloc(&p, need * sizeof(float));
+            cap = need;
+        };
+        if (tot_loc > exl3_moe_tok_cap) {
+            if (d_exl3_moe_toks) cudaFree(d_exl3_moe_toks);
+            if (d_exl3_moe_wts)  cudaFree(d_exl3_moe_wts);
+            cudaMalloc(&d_exl3_moe_toks, tot_loc * sizeof(int32_t));
+            cudaMalloc(&d_exl3_moe_wts,  tot_loc * sizeof(float));
+            exl3_moe_tok_cap = tot_loc;
+        }
+        grow_f(d_exl3_moe_x, exl3_moe_x_cap, static_cast<size_t>(max_me) * K_in);
+        grow_f(d_exl3_moe_g, exl3_moe_g_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_u, exl3_moe_u_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_y, exl3_moe_y_cap, static_cast<size_t>(max_me) * H_out);
+    }
+
     void run_k31_exl3_moe_prefill(
         be_engine* e, const Layer& L,
         const float* d_router_in, const float* d_exp_in, float* d_exp_out, uint32_t M)
@@ -3400,23 +3422,21 @@ struct Kimi31Runtime {
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
             destroy_bb_graphs();
-            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-            cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-            e->moe_grp_logits_cap = need_lg;
+            spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
         }
         k31_rt_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
 
         const size_t n_mk = static_cast<size_t>(M) * moe_top_k;
         if (n_mk > moe_cap_ids) {
             destroy_bb_graphs();
-            if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
-            if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
-            cudaMalloc(&moe_sc.d_top_ids, n_mk * sizeof(int32_t));
-            cudaMalloc(&moe_sc.d_top_w,   n_mk * sizeof(float));
-            moe_cap_ids = n_mk;
+            frontier_ensure_moe3d_top_ids(moe_sc, moe_cap_ids, n_mk);
         }
-        k_k31_moe_router_sigmoid_bias<<<M, 256, 0, e->stream>>>(
-            e->d_moe_grp_logits, L.d_expert_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
+        bloodengine::cuda_math::be_launch_pdl(
+            e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+            k_k31_moe_router_sigmoid_bias,
+            static_cast<const float*>(e->d_moe_grp_logits),
+            static_cast<const float*>(L.d_expert_bias),
+            moe_sc.d_top_ids, moe_sc.d_top_w,
             M, moe_num_experts, moe_top_k, moe_route_scale, 1u);
         e->cur_launches++;
 
@@ -3461,23 +3481,7 @@ struct Kimi31Runtime {
             }
         }
 
-        auto grow_f = [](float*& p, size_t& cap, size_t need) {
-            if (need <= cap && p) return;
-            if (p) cudaFree(p);
-            cudaMalloc(&p, need * sizeof(float));
-            cap = need;
-        };
-        if (tot_loc > exl3_moe_tok_cap) {
-            if (d_exl3_moe_toks) cudaFree(d_exl3_moe_toks);
-            if (d_exl3_moe_wts)  cudaFree(d_exl3_moe_wts);
-            cudaMalloc(&d_exl3_moe_toks, tot_loc * sizeof(int32_t));
-            cudaMalloc(&d_exl3_moe_wts,  tot_loc * sizeof(float));
-            exl3_moe_tok_cap = tot_loc;
-        }
-        grow_f(d_exl3_moe_x, exl3_moe_x_cap, static_cast<size_t>(max_me) * K_in);
-        grow_f(d_exl3_moe_g, exl3_moe_g_cap, static_cast<size_t>(max_me) * I_loc);
-        grow_f(d_exl3_moe_u, exl3_moe_u_cap, static_cast<size_t>(max_me) * I_loc);
-        grow_f(d_exl3_moe_y, exl3_moe_y_cap, static_cast<size_t>(max_me) * H_out);
+        ensure_k31_exl3_moe_scratch(tot_loc, max_me, K_in, I_loc, H_out);
 
         cudaMemcpyAsync(d_exl3_moe_toks, h_toks.data(), tot_loc * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(d_exl3_moe_wts,  h_ewts.data(), tot_loc * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
@@ -4589,11 +4593,7 @@ struct Kimi31Runtime {
         const auto& rm = L.ragged_moe;
         if (!graph_mode) {
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
-            if (need_lg > e->moe_grp_logits_cap) {
-                if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                e->moe_grp_logits_cap = need_lg;
-            }
+            spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
         }
         k31_run_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
 
@@ -4632,8 +4632,12 @@ struct Kimi31Runtime {
             ensure_rj_grouped_scratch(total_slots))
         {
             /* 1. Route all M tokens in one launch & zero output latent accumulator */
-            k_k31_moe_router_sigmoid_bias<<<M, 256, 0, e->stream>>>(
-                e->d_moe_grp_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_k31_moe_router_sigmoid_bias,
+                static_cast<const float*>(e->d_moe_grp_logits),
+                static_cast<const float*>(L.d_expert_bias),
+                e->d_moe_ids, e->d_moe_w,
                 M, moe_num_experts, moe_top_k, moe_route_scale, 1u);
             e->cur_launches++;
             cudaMemsetAsync(d_lat_y, 0, static_cast<size_t>(M) * rm.K_lat * sizeof(float), e->stream);
@@ -5226,17 +5230,23 @@ struct Kimi31Runtime {
         const bool may_need_dsa = graph_mode || (d_start_pos != nullptr) || (start_pos + M >= dsa_sparse_thresh);
         if (!graph_mode && may_need_dsa && !ensure_dsa_scratch(M)) return false;
 
+        const bool use_pdl = frontier_pdl_enabled();
         const bool use_bf16_bank = has_attn_res && (M > 16u);
         auto run_attn_res_step = [&](const float* pa, const float* pb, float* pout,
                                      const float* cw, const float* out_nw, float* dst_out,
                                      uint32_t cur_nvb, uint32_t write_bank) {
             if (use_bf16_bank) {
-                k_k31_attn_res_step_bf16bank<<<M, 256, 0, e->stream>>>(
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                    k_k31_attn_res_step_bf16bank,
                     pa, pb, pout, d_res_bank_bf16, cw, out_nw, dst_out,
                     M, H, attn_res_max_banks, cur_nvb, write_bank, rms_eps, rms_eps);
             } else {
-                k_k31_attn_res_step_f32<<<M, 256, 0, e->stream>>>(
-                    pa, pb, pout, has_attn_res ? d_res_bank_f32 : nullptr, cw, out_nw, dst_out,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                    k_k31_attn_res_step_f32,
+                    pa, pb, pout, has_attn_res ? d_res_bank_f32 : static_cast<float*>(nullptr),
+                    cw, out_nw, dst_out,
                     M, H, attn_res_max_banks, cur_nvb, write_bank, rms_eps, rms_eps);
             }
             e->cur_launches++;
@@ -5273,9 +5283,14 @@ struct Kimi31Runtime {
                 /* Capture raw AttnRes mixed hidden state into e->d_o, pack DFlash2 tap, then RMSNorm -> e->d_norm */
                 run_attn_res_step(pa_in, pb_in, pout_in, L.d_attn_res_cw, nullptr, e->d_o, nvb, do_push ? 1u : 0u);
                 const size_t tot_h = static_cast<size_t>(M) * H;
-                k_k31_df2_capture_tap<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    e->d_o, d_df2_taps, M, H, static_cast<uint32_t>(tap_slot), df2_fc_c0, df2_fc_k_loc);
-                k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_o, L.d_in_norm, e->d_norm, M, H, rms_eps, 0u);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u, use_pdl,
+                    k_k31_df2_capture_tap,
+                    static_cast<const float*>(e->d_o), d_df2_taps, M, H, static_cast<uint32_t>(tap_slot), df2_fc_c0, df2_fc_k_loc);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                    k_eng_rmsnorm_rows,
+                    static_cast<const float*>(e->d_o), static_cast<const float*>(L.d_in_norm), e->d_norm, M, H, rms_eps, 0u);
                 e->cur_launches += 2u;
             } else {
                 run_attn_res_step(pa_in, pb_in, pout_in, L.d_attn_res_cw, L.d_in_norm, e->d_norm, nvb, do_push ? 1u : 0u);
@@ -5301,30 +5316,45 @@ struct Kimi31Runtime {
 
                 e->prof_mark(be_engine::PB_SSM_GDN);
                 const bool do_snap = record_step_snap && (M >= 2u) && (M <= kStepSnapMax + 1u) && (L.d_ssm_snap != nullptr);
-                k_k31_conv1d_silu_k4_qkv<<<dim3((dim_loc + 255u) / 256u, 3u), 256, 0, e->stream>>>(
-                    d_kda_q, L.d_q_conv_w, L.d_q_conv_st, L.d_q_conv_b,
-                    d_kda_k, L.d_k_conv_w, L.d_k_conv_st, L.d_k_conv_b,
-                    d_kda_v, L.d_v_conv_w, L.d_v_conv_st, L.d_v_conv_b,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((dim_loc + 255u) / 256u, 3u), dim3(256u), 0u, use_pdl,
+                    k_k31_conv1d_silu_k4_qkv,
+                    d_kda_q, static_cast<const float*>(L.d_q_conv_w), L.d_q_conv_st, static_cast<const float*>(L.d_q_conv_b),
+                    d_kda_k, static_cast<const float*>(L.d_k_conv_w), L.d_k_conv_st, static_cast<const float*>(L.d_k_conv_b),
+                    d_kda_v, static_cast<const float*>(L.d_v_conv_w), L.d_v_conv_st, static_cast<const float*>(L.d_v_conv_b),
                     M, dim_loc,
-                    do_snap ? L.d_q_conv_snap : nullptr,
-                    do_snap ? L.d_k_conv_snap : nullptr,
-                    do_snap ? L.d_v_conv_snap : nullptr);
+                    do_snap ? L.d_q_conv_snap : static_cast<float*>(nullptr),
+                    do_snap ? L.d_k_conv_snap : static_cast<float*>(nullptr),
+                    do_snap ? L.d_v_conv_snap : static_cast<float*>(nullptr));
                 e->cur_launches++;
 
                 if (M <= 16u) {
-                    k_k31_kda_decode_vsplit<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
-                        d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
-                        L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
-                        M, H_loc, kda_lower_bound, rms_eps, nullptr,
-                        do_snap ? L.d_ssm_snap : nullptr);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(4u, H_loc), dim3(128u), 0u, use_pdl,
+                        k_k31_kda_decode_vsplit,
+                        static_cast<const float*>(d_kda_q), static_cast<const float*>(d_kda_k),
+                        static_cast<const float*>(d_kda_v), static_cast<const float*>(d_kda_f),
+                        static_cast<const float*>(d_kda_b),
+                        static_cast<const float*>(L.d_a_log), static_cast<const float*>(L.d_dt_bias),
+                        L.d_ssm_st, d_kda_y,
+                        M, H_loc, kda_lower_bound, rms_eps, static_cast<float*>(nullptr),
+                        do_snap ? L.d_ssm_snap : static_cast<float*>(nullptr));
                 } else {
-                    k_k31_kda_chunked_wy16<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
-                        d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
-                        L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
-                        M, H_loc, kda_lower_bound, rms_eps, nullptr);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(4u, H_loc), dim3(128u), 0u, use_pdl,
+                        k_k31_kda_chunked_wy16,
+                        static_cast<const float*>(d_kda_q), static_cast<const float*>(d_kda_k),
+                        static_cast<const float*>(d_kda_v), static_cast<const float*>(d_kda_f),
+                        static_cast<const float*>(d_kda_b),
+                        static_cast<const float*>(L.d_a_log), static_cast<const float*>(L.d_dt_bias),
+                        L.d_ssm_st, d_kda_y,
+                        M, H_loc, kda_lower_bound, rms_eps, static_cast<float*>(nullptr));
                 }
-                k_k31_kda_gated_rmsnorm<<<dim3(H_loc, M), 128, 0, e->stream>>>(
-                    d_kda_y, d_kda_g, L.d_o_norm, d_kda_y, M, H_loc, rms_eps, L.o_norm_stride);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(H_loc, M), dim3(128u), 0u, use_pdl,
+                    k_k31_kda_gated_rmsnorm,
+                    static_cast<const float*>(d_kda_y), static_cast<const float*>(d_kda_g),
+                    static_cast<const float*>(L.d_o_norm), d_kda_y, M, H_loc, rms_eps, L.o_norm_stride);
                 e->cur_launches += 2u;
 
                 e->prof_mark(be_engine::PB_QKV);
@@ -5346,9 +5376,16 @@ struct Kimi31Runtime {
                     }
                 }
 
-                k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(d_mla_q_a, L.d_q_a_norm, d_mla_q_a, M, q_lora, rms_eps, 0u);
-                k_eng_rmsnorm_strided<<<M, 256, 0, e->stream>>>(
-                    d_mla_kv_a, L.d_kv_a_norm, d_mla_c_kv, M, kMlaKvLora, kMlaKvLora + kMlaQkRope, rms_eps);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                    k_eng_rmsnorm_rows,
+                    static_cast<const float*>(d_mla_q_a), static_cast<const float*>(L.d_q_a_norm),
+                    d_mla_q_a, M, q_lora, rms_eps, 0u);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                    k_eng_rmsnorm_strided,
+                    static_cast<const float*>(d_mla_kv_a), static_cast<const float*>(L.d_kv_a_norm),
+                    d_mla_c_kv, M, kMlaKvLora, kMlaKvLora + kMlaQkRope, rms_eps);
                 e->cur_launches += 2u;
 
                 k31_invalidate_fp8_x(e);
@@ -5360,37 +5397,53 @@ struct Kimi31Runtime {
                 /* NoPE MLA: NO RoPE applied to q_b or k_pe! Write latent KV cache + absorb Q */
                 e->prof_mark(be_engine::PB_ATTN_KV);
                 if (use_bf16_kv) {
-                    k_k31_mla_kv_write_bf16<<<dim3(1u, M), 256, 0, e->stream>>>(
-                        d_mla_c_kv, d_mla_kv_a + kMlaKvLora,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(1u, M), dim3(256u), 0u, use_pdl,
+                        k_k31_mla_kv_write_bf16,
+                        static_cast<const float*>(d_mla_c_kv), static_cast<const float*>(d_mla_kv_a + kMlaKvLora),
                         L.d_c_kv_bf16, L.d_k_pe_bf16,
                         M, start_pos, 0u, d_start_pos, kMlaKvLora, kMlaKvLora + kMlaQkRope);
                 } else {
-                    k_k31_mla_kv_write_fp8<<<dim3(18u, M), 32, 0, e->stream>>>(
-                        d_mla_c_kv, d_mla_kv_a + kMlaKvLora,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(18u, M), dim3(32u), 0u, use_pdl,
+                        k_k31_mla_kv_write_fp8,
+                        static_cast<const float*>(d_mla_c_kv), static_cast<const float*>(d_mla_kv_a + kMlaKvLora),
                         L.d_c_kv_fp8, L.d_c_kv_scale, L.d_k_pe_bf16,
                         M, start_pos, 0u, d_start_pos, kMlaKvLora, kMlaKvLora + kMlaQkRope);
                 }
-                k_k31_mla_q_absorb<<<dim3(4u, H_loc, (M + 3u) / 4u), 128, 0, e->stream>>>(
-                    d_mla_q_b, L.d_w_kc_bf16, d_mla_q_abs, M, H_loc, kMlaQkHead);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(4u, H_loc, (M + 3u) / 4u), dim3(128u), 0u, use_pdl,
+                    k_k31_mla_q_absorb,
+                    static_cast<const float*>(d_mla_q_b), static_cast<const __nv_bfloat16*>(L.d_w_kc_bf16),
+                    d_mla_q_abs, M, H_loc, kMlaQkHead);
                 e->cur_launches += 2u;
 
                 /* DSA Indexer Key LayerNorm Write + Optional Sparse Token-Level Top-2048 Selection */
                 const int32_t* topk_ptr = nullptr;
                 if (L.has_indexer) {
-                    k_k31_dsa_k_layernorm_write<<<M, 128, 0, e->stream>>>(
-                        d_dsa_wk, L.d_idx_k_norm_w, L.d_idx_k_norm_b,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(M), dim3(128u), 0u, use_pdl,
+                        k_k31_dsa_k_layernorm_write,
+                        static_cast<const float*>(d_dsa_wk),
+                        static_cast<const float*>(L.d_idx_k_norm_w), static_cast<const float*>(L.d_idx_k_norm_b),
                         L.d_idx_k_bf16, L.d_idx_k_fp8, L.d_idx_k_fp8_sc,
                         M, start_pos, max_seq, d_start_pos, rms_eps);
                     e->cur_launches++;
                     if (may_need_dsa) {
                         const uint32_t score_len = (d_start_pos != nullptr)
                             ? max_seq : std::min(start_pos + M, max_seq);
-                        k_k31_dsa_score_tokens<<<dim3((score_len + 3u) / 4u, M), 128, 0, e->stream>>>(
-                            d_dsa_qix, d_dsa_w_ix,
-                            L.d_idx_k_bf16, L.d_idx_k_fp8, L.d_idx_k_fp8_sc,
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3((score_len + 3u) / 4u, M), dim3(128u), 0u, use_pdl,
+                            k_k31_dsa_score_tokens,
+                            static_cast<const float*>(d_dsa_qix), static_cast<const float*>(d_dsa_w_ix),
+                            static_cast<const __nv_bfloat16*>(L.d_idx_k_bf16),
+                            static_cast<const uint8_t*>(L.d_idx_k_fp8),
+                            static_cast<const float*>(L.d_idx_k_fp8_sc),
                             d_dsa_scores, M, start_pos, max_seq, d_start_pos);
-                        k_k31_dsa_radix_topk<<<M, 256, 0, e->stream>>>(
-                            d_dsa_scores, d_dsa_topk, M, start_pos, max_seq,
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                            k_k31_dsa_radix_topk,
+                            static_cast<const float*>(d_dsa_scores), d_dsa_topk, M, start_pos, max_seq,
                             dsa_topk, dsa_skip_offset, d_start_pos);
                         e->cur_launches += 2u;
                         topk_ptr = d_dsa_topk;
@@ -5399,25 +5452,43 @@ struct Kimi31Runtime {
 
                 /* Absorbed NoPE MLA SDPA: consistent S=8 Split-KV on M <= 16 (Law-7 0-ULP M=1 == M=16!) */
                 if (M <= 16u) {
-                    k_k31_mla_sdpa_dsa_splitk<<<dim3(kMlaSplitK, H_loc, M), 128, 0, e->stream>>>(
-                        d_mla_q_abs, d_mla_q_b,
-                        L.d_c_kv_bf16, L.d_c_kv_fp8, L.d_c_kv_scale, L.d_k_pe_bf16, topk_ptr,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(kMlaSplitK, H_loc, M), dim3(128u), 0u, use_pdl,
+                        k_k31_mla_sdpa_dsa_splitk,
+                        static_cast<const float*>(d_mla_q_abs), static_cast<const float*>(d_mla_q_b),
+                        static_cast<const __nv_bfloat16*>(L.d_c_kv_bf16),
+                        static_cast<const uint8_t*>(L.d_c_kv_fp8),
+                        static_cast<const float*>(L.d_c_kv_scale),
+                        static_cast<const __nv_bfloat16*>(L.d_k_pe_bf16), topk_ptr,
                         d_mla_sp_o, d_mla_sp_m, d_mla_sp_l,
                         M, H_loc, kMlaSplitK, start_pos, dsa_topk, dsa_sparse_thresh, mla_scale, d_start_pos, kMlaQkHead);
-                    k_k31_mla_sdpa_dsa_splitk_reduce<<<dim3(H_loc, M), 128, 0, e->stream>>>(
-                        d_mla_sp_o, d_mla_sp_m, d_mla_sp_l, d_mla_attn_lat, M, H_loc, kMlaSplitK);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(H_loc, M), dim3(128u), 0u, use_pdl,
+                        k_k31_mla_sdpa_dsa_splitk_reduce,
+                        static_cast<const float*>(d_mla_sp_o), static_cast<const float*>(d_mla_sp_m),
+                        static_cast<const float*>(d_mla_sp_l), d_mla_attn_lat, M, H_loc, kMlaSplitK);
                     e->cur_launches += 2u;
                 } else {
-                    k_k31_mla_sdpa_dsa<<<dim3(H_loc, M), 128, 0, e->stream>>>(
-                        d_mla_q_abs, d_mla_q_b,
-                        L.d_c_kv_bf16, L.d_c_kv_fp8, L.d_c_kv_scale, L.d_k_pe_bf16, topk_ptr,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(H_loc, M), dim3(128u), 0u, use_pdl,
+                        k_k31_mla_sdpa_dsa,
+                        static_cast<const float*>(d_mla_q_abs), static_cast<const float*>(d_mla_q_b),
+                        static_cast<const __nv_bfloat16*>(L.d_c_kv_bf16),
+                        static_cast<const uint8_t*>(L.d_c_kv_fp8),
+                        static_cast<const float*>(L.d_c_kv_scale),
+                        static_cast<const __nv_bfloat16*>(L.d_k_pe_bf16), topk_ptr,
                         d_mla_attn_lat, M, H_loc, start_pos, dsa_topk, dsa_sparse_thresh, mla_scale, d_start_pos, kMlaQkHead);
                     e->cur_launches++;
                 }
 
                 /* V-Unembed + PER-ELEMENT Sigmoid Output Gate -> o_proj -> AllReduce */
-                k_k31_mla_v_unembed_elem_gate<<<dim3(H_loc, M), 128, 0, e->stream>>>(
-                    d_mla_attn_lat, L.d_w_vc_bf16, L.mla_g_proj.valid() ? d_mla_g : nullptr, d_mla_o_heads, M, H_loc);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(H_loc, M), dim3(128u), 0u, use_pdl,
+                    k_k31_mla_v_unembed_elem_gate,
+                    static_cast<const float*>(d_mla_attn_lat),
+                    static_cast<const __nv_bfloat16*>(L.d_w_vc_bf16),
+                    L.mla_g_proj.valid() ? static_cast<const float*>(d_mla_g) : static_cast<const float*>(nullptr),
+                    d_mla_o_heads, M, H_loc);
                 e->cur_launches++;
 
                 e->prof_mark(be_engine::PB_QKV);
@@ -5459,8 +5530,11 @@ struct Kimi31Runtime {
                 } else {
                     k31_rt_linear(e, L.dense_gate, e->d_norm, e->d_gate, M, true);
                     k31_rt_linear(e, L.dense_up,   e->d_norm, e->d_up,   M, true);
-                    k_k31_situ_glu<<<dim3((dense_inter_loc + 255u) / 256u, M), 256, 0, e->stream>>>(
-                        e->d_gate, e->d_up, e->d_act, M, dense_inter_loc, situ_beta, situ_linear_beta);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3((dense_inter_loc + 255u) / 256u, M), dim3(256u), 0u, use_pdl,
+                        k_k31_situ_glu,
+                        static_cast<const float*>(e->d_gate), static_cast<const float*>(e->d_up),
+                        e->d_act, M, dense_inter_loc, situ_beta, situ_linear_beta);
                     e->cur_launches++;
                 }
                 k31_invalidate_fp8_x(e);
@@ -5487,9 +5561,7 @@ struct Kimi31Runtime {
                                 const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                                 if (need_lg > e->moe_grp_logits_cap) {
                                     destroy_bb_graphs();
-                                    if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                                    cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                                    e->moe_grp_logits_cap = need_lg;
+                                    spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
                                 }
                                 const uint32_t k_rot = std::max(exp_dim, L.moe_gate.eff_exl3_k_pad());
                                 const uint32_t i_rot = std::max(L.moe_gate.N, L.moe_gate.eff_exl3_n_pad());
@@ -5499,8 +5571,12 @@ struct Kimi31Runtime {
                                 moe3d_ensure_coop_scratch(moe_sc, M, moe_top_k, k_rot, i_rot, exp_dim);
                             }
                             k31_rt_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
-                            k_k31_moe_router_sigmoid_bias<<<M, 256, 0, e->stream>>>(
-                                e->d_moe_grp_logits, L.d_expert_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                                k_k31_moe_router_sigmoid_bias,
+                                static_cast<const float*>(e->d_moe_grp_logits),
+                                static_cast<const float*>(L.d_expert_bias),
+                                moe_sc.d_top_ids, moe_sc.d_top_w,
                                 M, moe_num_experts, moe_top_k, moe_route_scale, 1u);
                             launch_moe3d_forward_m1_16(
                                 L.moe_gate, L.moe_up, L.moe_down,
@@ -5527,27 +5603,36 @@ struct Kimi31Runtime {
                     /* MOE_BF16 with exact SiTU-GLU */
                     if (!graph_mode) {
                         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
-                        if (need_lg > e->moe_grp_logits_cap) {
-                            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                            cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                            e->moe_grp_logits_cap = need_lg;
-                        }
+                        spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
                         frontier_ensure_moe3d_scratch(
                             e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
                             M, moe_top_k, exp_dim, L.moe_gate_bf16.N, false, false, false, false);
                     }
                     k31_run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
-                    k_k31_moe_router_sigmoid_bias<<<M, 256, 0, e->stream>>>(
-                        e->d_moe_grp_logits, L.d_expert_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                        k_k31_moe_router_sigmoid_bias,
+                        static_cast<const float*>(e->d_moe_grp_logits),
+                        static_cast<const float*>(L.d_expert_bias),
+                        moe_sc.d_top_ids, moe_sc.d_top_w,
                         M, moe_num_experts, moe_top_k, moe_route_scale, 1u);
-                    k_k31rt_bf16_moe_gu_situ<<<dim3((L.moe_gate_bf16.N + 3u) / 4u, M * moe_top_k), 128, 0, e->stream>>>(
-                        L.moe_gate_bf16.d_w, L.moe_up_bf16.d_w, moe_sc.d_top_ids, exp_in, moe_sc.d_act,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3((L.moe_gate_bf16.N + 3u) / 4u, M * moe_top_k), dim3(128u), 0u, use_pdl,
+                        k_k31rt_bf16_moe_gu_situ,
+                        static_cast<const __nv_bfloat16*>(L.moe_gate_bf16.d_w),
+                        static_cast<const __nv_bfloat16*>(L.moe_up_bf16.d_w),
+                        static_cast<const int32_t*>(moe_sc.d_top_ids), exp_in, moe_sc.d_act,
                         M, moe_top_k, L.moe_gate_bf16.E, L.moe_gate_bf16.N, L.moe_gate_bf16.K,
                         L.moe_gate_bf16.eff_stride_n(), L.moe_gate_bf16.row_offset,
                         L.moe_up_bf16.eff_stride_n(), L.moe_up_bf16.row_offset,
                         situ_beta, situ_linear_beta, ep_start, ep_end);
-                    k_k31rt_bf16_moe_down_combine<<<dim3((exp_dim + 3u) / 4u, M), 128, 0, e->stream>>>(
-                        L.moe_down_bf16.d_w, moe_sc.d_top_ids, moe_sc.d_top_w, moe_sc.d_act, exp_out,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3((exp_dim + 3u) / 4u, M), dim3(128u), 0u, use_pdl,
+                        k_k31rt_bf16_moe_down_combine,
+                        static_cast<const __nv_bfloat16*>(L.moe_down_bf16.d_w),
+                        static_cast<const int32_t*>(moe_sc.d_top_ids),
+                        static_cast<const float*>(moe_sc.d_top_w),
+                        static_cast<const float*>(moe_sc.d_act), exp_out,
                         M, moe_top_k, L.moe_down_bf16.E, exp_dim, L.moe_down_bf16.K, ep_start, ep_end);
                     e->cur_launches += 3u;
                 }
@@ -5556,13 +5641,19 @@ struct Kimi31Runtime {
                     /* EP AllReduce on latent [M, 3584] -> routed_expert_norm -> col-sharded routed_expert_up_proj */
                     if (!k31_allreduce_f32(e, d_lat_out, static_cast<size_t>(M) * moe_latent_dim, "k31_moe_lat_ar")) return false;
                     if (L.d_routed_norm != nullptr) {
-                        k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(d_lat_out, L.d_routed_norm, d_lat_out, M, moe_latent_dim, rms_eps, 0u);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(M), dim3(256u), 0u, use_pdl,
+                            k_eng_rmsnorm_rows,
+                            static_cast<const float*>(d_lat_out), static_cast<const float*>(L.d_routed_norm),
+                            d_lat_out, M, moe_latent_dim, rms_eps, 0u);
                         e->cur_launches++;
                     }
                     const float* up_src = d_lat_out;
                     if (moe_up_cloc < moe_latent_dim) {
-                        k_k31rt_slice_cols_f32<<<dim3((moe_up_cloc + 255u) / 256u, M), 256, 0, e->stream>>>(
-                            d_lat_out, d_lat_up_in, M, moe_latent_dim, moe_up_c0, moe_up_cloc);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3((moe_up_cloc + 255u) / 256u, M), dim3(256u), 0u, use_pdl,
+                            k_k31rt_slice_cols_f32,
+                            static_cast<const float*>(d_lat_out), d_lat_up_in, M, moe_latent_dim, moe_up_c0, moe_up_cloc);
                         e->cur_launches++;
                         up_src = d_lat_up_in;
                     }
@@ -5593,15 +5684,19 @@ struct Kimi31Runtime {
                     } else {
                         k31_rt_linear(e, L.shared_gate, e->d_norm, e->d_gate, M, true);
                         k31_rt_linear(e, L.shared_up,   e->d_norm, e->d_up,   M, true);
-                        k_k31_situ_glu<<<dim3((moe_sh_loc + 255u) / 256u, M), 256, 0, e->stream>>>(
-                            e->d_gate, e->d_up, e->d_act, M, moe_sh_loc, situ_beta, situ_linear_beta);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3((moe_sh_loc + 255u) / 256u, M), dim3(256u), 0u, use_pdl,
+                            k_k31_situ_glu,
+                            static_cast<const float*>(e->d_gate), static_cast<const float*>(e->d_up),
+                            e->d_act, M, moe_sh_loc, situ_beta, situ_linear_beta);
                         e->cur_launches++;
                     }
                     k31_invalidate_fp8_x(e);
                     k31_rt_linear(e, L.shared_down, e->d_act, e->d_o, M, true);
                     const size_t tot_h = static_cast<size_t>(M) * H;
-                    k_eng_add_f32<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                        e->d_down, e->d_o, tot_h);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u, use_pdl,
+                        k_eng_add_f32, e->d_down, static_cast<const float*>(e->d_o), tot_h);
                     e->cur_launches++;
                 }
 
@@ -5620,8 +5715,10 @@ struct Kimi31Runtime {
             for (uint32_t t = 0u; t < static_cast<uint32_t>(df2_tap_layers.size()); ++t) {
                 if (df2_tap_layers[t] == num_layers - 1u) {
                     const size_t tot_h = static_cast<size_t>(M) * H;
-                    k_k31_df2_capture_tap<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                        e->d_x, d_df2_taps, M, H, t, df2_fc_c0, df2_fc_k_loc);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u, use_pdl,
+                        k_k31_df2_capture_tap,
+                        static_cast<const float*>(e->d_x), d_df2_taps, M, H, t, df2_fc_c0, df2_fc_k_loc);
                     e->cur_launches++;
                 }
             }
@@ -5632,7 +5729,10 @@ struct Kimi31Runtime {
         /* 4. Final RMSNorm + LM Head Argmax on last row when requested */
         if (compute_logits) {
             const float* last_x = e->d_x + static_cast<size_t>(M - 1u) * H;
-            k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(last_x, e->d_final_norm, e->d_norm, 1u, H, rms_eps, 0u);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(1u), dim3(256u), 0u, use_pdl,
+                k_eng_rmsnorm_rows,
+                last_x, static_cast<const float*>(e->d_final_norm), e->d_norm, 1u, H, rms_eps, 0u);
             e->cur_launches++;
             e->prof_mark(be_engine::PB_LM_HEAD);
             run_lm_head_argmax(e, e->d_norm, 1u);

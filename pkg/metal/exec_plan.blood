@@ -1,0 +1,310 @@
+namespace bloodengine.metal
+
+/// Operation dispatch flags matching `BE_SOA_OP_*` in `native/metal/be_metal_imp_exec.h`.
+pub const METAL_SOA_OP_DISPATCH_THREADS: u32 = 1u32
+pub const METAL_SOA_OP_BARRIER_BEFORE: u32 = 2u32
+pub const METAL_SOA_OP_BARRIER_AFTER: u32 = 4u32
+pub const METAL_SOA_OP_SKIP: u32 = 8u32
+pub const METAL_SOA_OP_CONTIG_BUFS: u32 = 16u32
+
+/// Contiguous Structure-of-Arrays (`@derive(std.SoA)`) Metal compute dispatch op row.
+/// Pre-compiled once per model/layer layout so decode steps patch ONLY dynamic offsets
+/// (`patch_kv_and_pos_offsets`) and submit an entire 40–106 layer forward pass through
+/// `be_metal_exec_soa_plan` with ZERO `objc_msgSend` and ZERO heap allocations!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct MetalDispatchOpRow {
+    pub pso_idx: u32,
+    pub buf_start: u32,
+    pub buf_count: u32,
+    pub bytes_off: u32,
+    pub bytes_len: u32,
+    pub bytes_slot: u32,
+    pub tg_x: u32,
+    pub tg_y: u32,
+    pub tg_z: u32,
+    pub tptg_x: u32,
+    pub tptg_y: u32,
+    pub tptg_z: u32,
+    pub op_flags: u32,
+}
+
+/// Contiguous Structure-of-Arrays (`@derive(std.SoA)`) Metal buffer binding row.
+/// `dynamic_kind`: `0` = static weight/scratch offset, `1` = per-step KV cache offset (`base + pos * stride`),
+/// `2` = per-step position-indexed scratch offset.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct MetalBufferBindRow {
+    pub buf_idx: u32,
+    pub base_offset: u64,
+    pub offset: u64,
+    pub slot: u32,
+    pub stride_per_pos: u32,
+    pub dynamic_kind: u8,
+}
+
+pub const METAL_BIND_STATIC: u8 = 0u8
+pub const METAL_BIND_KV_POS: u8 = 1u8
+pub const METAL_BIND_SCRATCH_POS: u8 = 2u8
+
+/// Pre-compiled Blood-owned flat SoA Metal layer execution plan (`@derive(std.SoA)` columns).
+/// Eliminates per-token command construction overhead and dynamic Objective-C messaging.
+pub struct MetalCompiledLayerPlan {
+    pub ops: MetalDispatchOpRow.SoA,
+    pub binds: MetalBufferBindRow.SoA,
+    pub bytes_blob: Vec<u8>,
+    pub dynamic_bind_indices: Vec<u32>,
+    pub dynamic_pos_byte_offsets: Vec<u32>,
+    pub layer_count: u32,
+    pub num_psos: u32,
+    pub num_bufs: u32,
+    pub active_pos: u32,
+}
+
+pub fn MetalCompiledLayerPlan.new(layer_count: u32, num_psos: u32, num_bufs: u32) -> MetalCompiledLayerPlan {
+    MetalCompiledLayerPlan {
+        ops: MetalDispatchOpRow.SoA.new(),
+        binds: MetalBufferBindRow.SoA.new(),
+        bytes_blob: Vec.with_capacity(4096u64),
+        dynamic_bind_indices: Vec.with_capacity(256u64),
+        dynamic_pos_byte_offsets: Vec.with_capacity(256u64),
+        layer_count: layer_count,
+        num_psos: num_psos,
+        num_bufs: num_bufs,
+        active_pos: 0u32,
+    }
+}
+
+/// Append a static or position-dynamic buffer binding to the active dispatch plan.
+pub fn MetalCompiledLayerPlan.push_bind(
+    mut plan: MetalCompiledLayerPlan,
+    buf_idx: u32,
+    base_offset: u64,
+    slot: u32,
+    stride_per_pos: u32,
+    dynamic_kind: u8,
+) -> u32 {
+    let idx = plan.binds.len().to_u32()
+    plan.binds.push(MetalBufferBindRow {
+        buf_idx: buf_idx,
+        base_offset: base_offset,
+        offset: base_offset,
+        slot: slot,
+        stride_per_pos: stride_per_pos,
+        dynamic_kind: dynamic_kind,
+    })
+    if dynamic_kind != METAL_BIND_STATIC {
+        plan.dynamic_bind_indices.push(idx)
+    }
+    idx
+}
+
+/// Append a 4-byte little-endian `u32` inline parameter (`pos` or dimension) into `bytes_blob`,
+/// optionally tracking its offset for O(D) zero-alloc per-token patching!
+pub fn MetalCompiledLayerPlan.push_u32_param(
+    mut plan: MetalCompiledLayerPlan,
+    val: u32,
+    is_dynamic_pos: bool,
+) -> u32 {
+    let off = plan.bytes_blob.len().to_u32()
+    plan.bytes_blob.push((val & 255u32).to_u8())
+    plan.bytes_blob.push(((val >> 8u32) & 255u32).to_u8())
+    plan.bytes_blob.push(((val >> 16u32) & 255u32).to_u8())
+    plan.bytes_blob.push(((val >> 24u32) & 255u32).to_u8())
+    if is_dynamic_pos {
+        plan.dynamic_pos_byte_offsets.push(off)
+    }
+    off
+}
+
+/// Append a dispatch operation referencing bindings `[buf_start .. buf_start + buf_count)`.
+/// Automatically tags `METAL_SOA_OP_CONTIG_BUFS` when slots form a contiguous range `s0..s0+count-1`
+/// (`<= 16` buffers), enabling single-call `setBuffers:offsets:withRange:` batch binding!
+pub fn MetalCompiledLayerPlan.push_op(
+    mut plan: MetalCompiledLayerPlan,
+    row: MetalDispatchOpRow,
+) -> u32 {
+    let eff_flags = row.op_flags
+    if row.buf_count >= 2u32 && row.buf_count <= 16u32 {
+        let b0 = row.buf_start.to_u64()
+        let bc = row.buf_count.to_u64()
+        if b0 + bc <= plan.binds.len() {
+            let slots: [u32] = plan.binds.slot
+            let base_slot = slots[b0]
+            let contig = true
+            let k: u64 = 1u64
+            while k < bc {
+                if slots[b0 + k] != base_slot + k.to_u32() {
+                    contig = false
+                    break
+                }
+                k += 1u64
+            }
+            if contig {
+                eff_flags = eff_flags | METAL_SOA_OP_CONTIG_BUFS
+            }
+        }
+    }
+    let idx = plan.ops.len().to_u32()
+    plan.ops.push(MetalDispatchOpRow {
+        pso_idx: row.pso_idx,
+        buf_start: row.buf_start,
+        buf_count: row.buf_count,
+        bytes_off: row.bytes_off,
+        bytes_len: row.bytes_len,
+        bytes_slot: row.bytes_slot,
+        tg_x: row.tg_x,
+        tg_y: row.tg_y,
+        tg_z: row.tg_z,
+        tptg_x: row.tptg_x,
+        tptg_y: row.tptg_y,
+        tptg_z: row.tptg_z,
+        op_flags: eff_flags,
+    })
+    idx
+}
+
+/// Compile a synthetic N-layer transformer decode plan (`15` ops/layer: RMSNorm, Q/K/V, RoPE,
+/// KV-store, SDPA, O-proj, Residual, RMSNorm2, Gate/Up, SwiGLU, Down, Residual2 = 15 * L ops)
+/// into flat `@derive(std.SoA)` columns ready for zero-`objc_msgSend` dispatch!
+pub fn MetalCompiledLayerPlan.compile_decode_layers(
+    num_layers: u32,
+    hidden_dim: u32,
+    kv_stride_bytes: u32,
+) -> MetalCompiledLayerPlan {
+    let plan = MetalCompiledLayerPlan.new(num_layers, 12u32, 32u32)
+    let tg_h = if hidden_dim == 0u32 { 1u32 } else { (hidden_dim + 63u32) / 64u32 }
+    let li: u32 = 0u32
+    while li < num_layers {
+        let pos_off = plan.push_u32_param(0u32, true)
+        let _ = plan.push_u32_param(hidden_dim, false)
+        let op_k: u32 = 0u32
+        while op_k < 15u32 {
+            let b0 = plan.binds.len().to_u32()
+            let is_kv_op = op_k == 5u32 || op_k == 6u32
+            let _ = plan.push_bind(0u32, 0u64, 0u32, 0u32, METAL_BIND_STATIC)
+            let _ = plan.push_bind(
+                1u32 + (op_k & 7u32),
+                (li * 4096u32).to_u64(),
+                1u32,
+                if is_kv_op { kv_stride_bytes } else { 0u32 },
+                if is_kv_op { METAL_BIND_KV_POS } else { METAL_BIND_STATIC },
+            )
+            let _ = plan.push_bind(2u32 + (op_k & 3u32), 0u64, 2u32, 0u32, METAL_BIND_STATIC)
+            let pso_id = if op_k < 12u32 { op_k } else { op_k - 12u32 }
+            let _ = plan.push_op(MetalDispatchOpRow {
+                pso_idx: pso_id,
+                buf_start: b0,
+                buf_count: 3u32,
+                bytes_off: pos_off,
+                bytes_len: 8u32,
+                bytes_slot: 3u32,
+                tg_x: tg_h,
+                tg_y: 1u32,
+                tg_z: 1u32,
+                tptg_x: 128u32,
+                tptg_y: 1u32,
+                tptg_z: 1u32,
+                op_flags: 0u32,
+            })
+            op_k += 1u32
+        }
+        li += 1u32
+    }
+    plan
+}
+
+/// Zero-allocation per-token dynamic offset & position patcher (`@budget(max_heap_allocs: 0)`!).
+/// Touches ONLY the sparse dynamic KV bindings & position parameter offsets in O(L) time!
+@inline
+@overflow(wrap)
+pub fn MetalCompiledLayerPlan.patch_step_pos(mut plan: MetalCompiledLayerPlan, pos: u32) -> u32 {
+    plan.active_pos = pos
+    let pos_u64 = pos.to_u64()
+    let dyn_idx: [u32] = plan.dynamic_bind_indices
+    let n_dyn = dyn_idx.len()
+    let base_offs: [u64] = plan.binds.base_offset
+    let strides: [u32] = plan.binds.stride_per_pos
+    let n_binds = base_offs.len()
+
+    let patched: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n_dyn {
+        let bi = dyn_idx[i].to_u64()
+        if bi < n_binds {
+            plan.binds.offset[bi] = base_offs[bi] + (pos_u64 * strides[bi].to_u64())
+            patched += 1u32
+        }
+        i += 1u64
+    }
+
+    let b0 = (pos & 255u32).to_u8()
+    let b1 = ((pos >> 8u32) & 255u32).to_u8()
+    let b2 = ((pos >> 16u32) & 255u32).to_u8()
+    let b3 = ((pos >> 24u32) & 255u32).to_u8()
+    let pos_offs: [u32] = plan.dynamic_pos_byte_offsets
+    let n_pos = pos_offs.len()
+    let blen = plan.bytes_blob.len()
+    let j: u64 = 0u64
+    while j < n_pos {
+        let off = pos_offs[j].to_u64()
+        if off + 4u64 <= blen {
+            plan.bytes_blob[off] = b0
+            plan.bytes_blob[off + 1u64] = b1
+            plan.bytes_blob[off + 2u64] = b2
+            plan.bytes_blob[off + 3u64] = b3
+            patched += 1u32
+        }
+        j += 1u64
+    }
+    patched
+}
+
+/// Summary metrics for an audited flat SoA layer execution plan (`0` allocs).
+@derive(Copy, Eq, Show)
+pub struct MetalPlanAudit {
+    pub total_ops: u32,
+    pub contiguous_batch_ops: u32,
+    pub pso_switches: u32,
+    pub dynamic_patches: u32,
+}
+
+@inline
+pub fn MetalCompiledLayerPlan.audit(plan: MetalCompiledLayerPlan) -> MetalPlanAudit {
+    let n = plan.ops.len()
+    let psos: [u32] = plan.ops.pso_idx
+    let flags: [u32] = plan.ops.op_flags
+    let contig: u32 = 0u32
+    let switches: u32 = 0u32
+    let prev_pso: u32 = 4294967295u32
+    let i: u64 = 0u64
+    while i < n {
+        if (flags[i] & METAL_SOA_OP_SKIP) == 0u32 {
+            if (flags[i] & METAL_SOA_OP_CONTIG_BUFS) != 0u32 {
+                contig += 1u32
+            }
+            if psos[i] != prev_pso {
+                switches += 1u32
+                prev_pso = psos[i]
+            }
+        }
+        i += 1u64
+    }
+    MetalPlanAudit {
+        total_ops: n.to_u32(),
+        contiguous_batch_ops: contig,
+        pso_switches: switches,
+        dynamic_patches: (plan.dynamic_bind_indices.len() + plan.dynamic_pos_byte_offsets.len()).to_u32(),
+    }
+}
+
+/// Hardware microbenchmark (`blood bench`): Zero-alloc per-token `patch_step_pos` across an
+/// 80-layer (1,200-dispatch) `@derive(std.SoA)` `MetalCompiledLayerPlan`!
+pub fn bench_metal_soa_plan_patch_80l(mut b: std.perf.Bencher) -> u64 {
+    let plan = MetalCompiledLayerPlan.compile_decode_layers(80u32, 4096u32, 512u32)
+    let acc: u64 = 0u64
+    let pos: u32 = 1u32
+    while b.step() {
+        acc += plan.patch_step_pos(pos).to_u64()
+        pos = (pos + 1u32) & 4095u32
+    }
+    acc
+}

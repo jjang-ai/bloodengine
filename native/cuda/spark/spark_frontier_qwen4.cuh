@@ -1672,13 +1672,19 @@ static inline bool q4_convert_hc_mat_to_affine8_g32(
     }
 
     if (is_q8) {
-        bloodengine::spark::qwen4::k_q4_q8_0_to_affine8_g32_pdl<<<dim3((gpr + 7u) >> 3u, N), 256, 0, stream>>>(
+        bloodengine::cuda_math::be_launch_pdl(
+            stream, dim3((gpr + 7u) >> 3u, N), dim3(256u), 0u, true,
+            bloodengine::spark::qwen4::k_q4_q8_0_to_affine8_g32_pdl,
             reinterpret_cast<const uint8_t*>(m.d_w), new_w, new_s, new_b, N, K);
     } else if (is_q4k) {
-        bloodengine::spark::qwen4::k_q4_q4_k_to_affine8_g32_pdl<<<dim3(K >> 8u, N), 256, 0, stream>>>(
+        bloodengine::cuda_math::be_launch_pdl(
+            stream, dim3(K >> 8u, N), dim3(256u), 0u, true,
+            bloodengine::spark::qwen4::k_q4_q4_k_to_affine8_g32_pdl,
             reinterpret_cast<const uint8_t*>(m.d_w), new_w, new_s, new_b, N, K);
     } else if (is_q6k) {
-        bloodengine::spark::qwen4::k_q4_q6_k_to_affine8_g32_pdl<<<dim3(K >> 8u, N), 256, 0, stream>>>(
+        bloodengine::cuda_math::be_launch_pdl(
+            stream, dim3(K >> 8u, N), dim3(256u), 0u, true,
+            bloodengine::spark::qwen4::k_q4_q6_k_to_affine8_g32_pdl,
             reinterpret_cast<const uint8_t*>(m.d_w), new_w, new_s, new_b, N, K);
     } else {
         __nv_bfloat16* tmp_bf = nullptr;
@@ -1693,7 +1699,9 @@ static inline bool q4_convert_hc_mat_to_affine8_g32(
             cudaFree(tmp_bf); cudaFree(new_w); cudaFree(new_s); cudaFree(new_b);
             return false;
         }
-        bloodengine::spark::qwen4::k_q4_bf16_to_affine8_g32_pdl<<<dim3((gpr + 7u) >> 3u, N), 256, 0, stream>>>(
+        bloodengine::cuda_math::be_launch_pdl(
+            stream, dim3((gpr + 7u) >> 3u, N), dim3(256u), 0u, true,
+            bloodengine::spark::qwen4::k_q4_bf16_to_affine8_g32_pdl,
             tmp_bf, new_w, new_s, new_b, N, K);
         cudaStreamSynchronize(stream);
         cudaFree(tmp_bf);
@@ -3035,38 +3043,48 @@ struct Qwen4Runtime {
                 e->cur_launches++;
             }
             if (L.d_q_norm) {
-                k_eng_head_rmsnorm<<<dim3(Hq_loc, M), 32, 0, e->stream>>>(
-                    d_bank1, L.d_q_norm, M, Hq_loc, Hd, eps, norm_p1 ? 1u : 0u);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(Hq_loc, M), dim3(32u), 0u, frontier_pdl_enabled(),
+                    k_eng_head_rmsnorm, d_bank1, L.d_q_norm, M, Hq_loc, Hd, eps, norm_p1 ? 1u : 0u);
                 e->cur_launches++;
             }
             if (L.d_k_norm) {
-                k_eng_head_rmsnorm<<<dim3(Hkv_loc, M), 32, 0, e->stream>>>(
-                    d_k_buf, L.d_k_norm, M, Hkv_loc, Hd, eps, norm_p1 ? 1u : 0u);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(Hkv_loc, M), dim3(32u), 0u, frontier_pdl_enabled(),
+                    k_eng_head_rmsnorm, d_k_buf, L.d_k_norm, M, Hkv_loc, Hd, eps, norm_p1 ? 1u : 0u);
                 e->cur_launches++;
             }
-            k_eng_rope_rows<<<dim3(Hq_loc, M), 128, 0, e->stream>>>(
-                d_bank1, nullptr, M, Hq_loc, Hd, rotary_dim, start_pos, d_start_pos, rope_theta, 1.0f, 1.0f, 0u);
-            k_eng_rope_rows<<<dim3(Hkv_loc, M), 128, 0, e->stream>>>(
-                d_k_buf, nullptr, M, Hkv_loc, Hd, rotary_dim, start_pos, d_start_pos, rope_theta, 1.0f, 1.0f, 0u);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(Hq_loc, M), dim3(128u), 0u, frontier_pdl_enabled(),
+                k_eng_rope_rows, d_bank1, static_cast<const float*>(nullptr), M, Hq_loc, Hd, rotary_dim, start_pos, d_start_pos, rope_theta, 1.0f, 1.0f, 0u);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(Hkv_loc, M), dim3(128u), 0u, frontier_pdl_enabled(),
+                k_eng_rope_rows, d_k_buf, static_cast<const float*>(nullptr), M, Hkv_loc, Hd, rotary_dim, start_pos, d_start_pos, rope_theta, 1.0f, 1.0f, 0u);
             e->cur_launches += 2u;
 
             /* Append K/V to per-layer KV cache */
             const uint32_t gph = Hd >> 5u;
             if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
-                k_eng_kv_append_fp8<<<dim3(Hkv_loc * gph, M), 32, 0, e->stream>>>(
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(Hkv_loc * gph, M), dim3(32u), 0u, frontier_pdl_enabled(),
+                    k_eng_kv_append_fp8,
                     d_k_buf, d_v_buf,
                     reinterpret_cast<uint8_t*>(L.d_k_cache), L.d_k_scale,
                     reinterpret_cast<uint8_t*>(L.d_v_cache), L.d_v_scale,
                     M, start_pos, d_start_pos, Hkv_loc, Hd, max_seq, 0u);
             } else if (e->opts.kv_mode == BE_KV_BF16) {
                 const uint32_t kv_stride = Hkv_loc * Hd;
-                k_eng_kv_append_bf16<<<dim3((kv_stride + 255u) / 256u, M), 256, 0, e->stream>>>(
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3((kv_stride + 255u) / 256u, M), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_kv_append_bf16,
                     d_k_buf, d_v_buf,
                     reinterpret_cast<__nv_bfloat16*>(L.d_k_cache),
                     reinterpret_cast<__nv_bfloat16*>(L.d_v_cache),
                     M, start_pos, d_start_pos, Hkv_loc, Hd, max_seq, 0u);
             } else {
-                k_eng_kv_append_tq4<<<dim3(Hkv_loc * gph, M), 32, 0, e->stream>>>(
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(Hkv_loc * gph, M), dim3(32u), 0u, frontier_pdl_enabled(),
+                    k_eng_kv_append_tq4,
                     d_k_buf, d_v_buf,
                     reinterpret_cast<uint32_t*>(L.d_k_cache), L.d_k_scale,
                     reinterpret_cast<uint32_t*>(L.d_v_cache), L.d_v_scale,
@@ -3296,26 +3314,13 @@ struct Qwen4Runtime {
                 L.moe_gate3d.exl3_variant == L.moe_up3d.exl3_variant)
             {
                 const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
-                if (need_lg > e->moe_grp_logits_cap) {
-                    if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                    cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                    e->moe_grp_logits_cap = need_lg;
-                }
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
-                if (need_mk > e->moe_grp_mk_cap) {
-                    if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
-                    if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
-                    if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
-                    if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
-                    cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
-                    cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
-                    cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
-                    cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
-                    e->moe_grp_mk_cap = need_mk;
-                }
+                if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, need_mk)) { e->d_xhad = saved_xhad; return false; }
                 run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, M, true);
-                bloodengine::spark::moe3d::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
-                    e->d_moe_grp_logits, nullptr, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                    bloodengine::spark::moe3d::k_moe3d_route_batch,
+                    e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
                     M, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK),
                     0u, 0u, 1.0f);
                 e->cur_launches++;
@@ -3404,23 +3409,8 @@ struct Qwen4Runtime {
             /* Zero-Sync 3D GGUF MoE: M<=16 GPU-routed DP4A (Law-7 0-ULP, CUDA-Graph safe!),
              * M>=17 GPU-planned Grouped BF16 Tensor-Core Prefill (mma.m16n8k16)! */
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
-            if (need_lg > e->moe_grp_logits_cap) {
-                if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                e->moe_grp_logits_cap = need_lg;
-            }
             const size_t need_mk = static_cast<size_t>(M) * top_k;
-            if (need_mk > e->moe_grp_mk_cap) {
-                if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
-                if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
-                if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
-                if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
-                cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
-                cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
-                cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
-                cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
-                e->moe_grp_mk_cap = need_mk;
-            }
+            if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, need_mk)) return false;
             Qwen4RouterWeightKind rk{};
             if (M <= 16u && E <= 512u && top_k <= 16u &&
                 qwen4_rt_detail::q4_router_mat_ok(L.moe_router, rk)) {
@@ -3447,8 +3437,10 @@ struct Qwen4Runtime {
                 e->cur_launches++;
             } else {
                 run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, M, true);
-                bloodengine::spark::moe3d::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
-                    e->d_moe_grp_logits, nullptr, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                    bloodengine::spark::moe3d::k_moe3d_route_batch,
+                    e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
                     M, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK),
                     0u, 0u, 1.0f);
                 e->cur_launches++;
@@ -3464,23 +3456,8 @@ struct Qwen4Runtime {
         } else {
             /* Per-expert MoE (GGUF ffn_*_exps & EXL3 experts.{e}.* & BF16/FP8 HF) */
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
-            if (need_lg > e->moe_grp_logits_cap) {
-                if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                e->moe_grp_logits_cap = need_lg;
-            }
             const size_t need_mk = static_cast<size_t>(M) * top_k;
-            if (need_mk > e->moe_grp_mk_cap) {
-                if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
-                if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
-                if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
-                if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
-                cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
-                cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
-                cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
-                cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
-                e->moe_grp_mk_cap = need_mk;
-            }
+            if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, need_mk)) return false;
             Qwen4RouterWeightKind rk{};
             if (M <= 16u && E <= 512u && top_k <= 16u &&
                 qwen4_rt_detail::q4_router_mat_ok(L.moe_router, rk)) {
@@ -3507,8 +3484,10 @@ struct Qwen4Runtime {
                 e->cur_launches++;
             } else {
                 run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, M, true);
-                bloodengine::spark::moe3d::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
-                    e->d_moe_grp_logits, nullptr, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                    bloodengine::spark::moe3d::k_moe3d_route_batch,
+                    e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
                     M, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK),
                     0u, 0u, 1.0f);
                 e->cur_launches++;
@@ -3516,9 +3495,9 @@ struct Qwen4Runtime {
 
             std::vector<int32_t> h_ids(need_mk);
             std::vector<float>   h_wts(need_mk);
+            cudaMemcpyAsync(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            cudaMemcpyAsync(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
             cudaStreamSynchronize(e->stream);
-            cudaMemcpy(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost);
 
             if (M <= 16u) {
                 /* Strict 0-ULP batch-invariant M=1..16 deterministic k-order accumulation with
@@ -3720,11 +3699,7 @@ struct Qwen4Runtime {
                 /* M >= 17: 1-Sync Expert-Grouped Prefill across local EP experts */
                 cudaMemsetAsync(d_o_buf, 0, static_cast<size_t>(M) * H * sizeof(float), e->stream);
                 const size_t need_x = static_cast<size_t>(M) * H;
-                if (need_x > e->moe_grp_x_cap) {
-                    if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
-                    cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
-                    e->moe_grp_x_cap = need_x;
-                }
+                if (!spark_ensure_moe_grp_scratch(e, need_x, 0u, 0u)) return false;
                 std::vector<uint32_t> counts(ep_count, 0u);
                 for (size_t i = 0u; i < need_mk; ++i) {
                     const int32_t eid = h_ids[i];
@@ -3833,8 +3808,9 @@ struct Qwen4Runtime {
                     run_linear_safe(e, L.shared_expert_gate, d_x_blk, d_sg_logit, M, false);
                 }
                 const size_t smid = static_cast<size_t>(M) * L.shared_gate.N;
-                k_eng_mlp_act_f32<<<static_cast<unsigned>((smid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    d_bank0, d_bank1, d_bank2, smid, 0u, 0.0f);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((smid + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_mlp_act_f32, d_bank0, d_bank1, d_bank2, smid, 0u, 0.0f);
                 e->cur_launches++;
                 qwen4_rt_detail::q4_invalidate_fp8_x(e);
                 run_linear_safe(e, L.shared_down, d_bank2, d_sh_out, M, false);
@@ -3912,8 +3888,9 @@ struct Qwen4Runtime {
             run_linear_safe(e, mtp.fc_emb, d_mtp_en, d_mtp_ep, nc, false);
             if (mtp.fc_emb_is_flat) {
                 const size_t tot = static_cast<size_t>(nc) * hc_flat;
-                k_eng_add_f32<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    d_mtp_h, d_mtp_ep, tot);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_add_f32, d_mtp_h, d_mtp_ep, tot);
             } else {
                 launch_q4_mtp_add_eproj(d_mtp_h, d_mtp_ep, d_mtp_h, nc, H, hc_count, e->stream);
             }
@@ -3943,8 +3920,9 @@ struct Qwen4Runtime {
                     run_hc_collapse_ex(e, mf, last_row, last_alt, nullptr, nullptr, mpend, e->d_norm, nullptr, 1u);
                 }
                 if (mtp.d_final_norm != nullptr) {
-                    k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(
-                        e->d_norm, mtp.d_final_norm, e->d_norm, 1u, H, eps, mtp.layer_plus1 ? 1u : 0u);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(1u), dim3(256u), 0u, frontier_pdl_enabled(),
+                        k_eng_rmsnorm_rows, e->d_norm, mtp.d_final_norm, e->d_norm, 1u, H, eps, mtp.layer_plus1 ? 1u : 0u);
                     e->cur_launches++;
                 }
             }
@@ -4008,8 +3986,9 @@ struct Qwen4Runtime {
         run_linear_safe(e, mtp.fc_emb, d_mtp_en, d_mtp_ep, rows, false);
         if (mtp.fc_emb_is_flat) {
             const size_t tot = static_cast<size_t>(rows) * hc_flat;
-            k_eng_add_f32<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                d_mtp_h, d_mtp_ep, tot);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_add_f32, d_mtp_h, d_mtp_ep, tot);
         } else {
             launch_q4_mtp_add_eproj(d_mtp_h, d_mtp_ep, d_mtp_h, rows, H, hc_count, e->stream);
         }
@@ -4039,8 +4018,9 @@ struct Qwen4Runtime {
                 run_hc_collapse_ex(e, mf, last_row, last_alt, nullptr, nullptr, mpend, e->d_norm, nullptr, 1u);
             }
             if (mtp.d_final_norm != nullptr) {
-                k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(
-                    e->d_norm, mtp.d_final_norm, e->d_norm, 1u, H, eps, mtp.layer_plus1 ? 1u : 0u);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(1u), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_rmsnorm_rows, e->d_norm, mtp.d_final_norm, e->d_norm, 1u, H, eps, mtp.layer_plus1 ? 1u : 0u);
                 e->cur_launches++;
             }
         }
@@ -6117,6 +6097,21 @@ struct Qwen4Runtime {
             if (!pre_ok) e->can_graph_decode = false;
         }
 
+        /* Attach load-time lossless BF12 (M <= 8, <= 1e-6, 310-322.5 GB/s eff.) dense decode shadows
+         * across dense BF16 projections & LM head (opt-out via BE_NO_BF12=1, bypassed under exact_prefill_parity). */
+        if (spark_bf12_shadow_enabled()) {
+            auto attach_q4_bf12 = [&](BeMatrix& m) {
+                if (m.kind == MAT_BF16) spark_attach_bf12_shadow(m, e->stream, tot_bytes);
+            };
+            attach_q4_bf12(e->lm_head);
+            for (auto& L : layers) {
+                attach_q4_bf12(L.gdn_qkv); attach_q4_bf12(L.gdn_z); attach_q4_bf12(L.gdn_out);
+                attach_q4_bf12(L.q_proj);  attach_q4_bf12(L.k_proj); attach_q4_bf12(L.v_proj); attach_q4_bf12(L.o_proj);
+                attach_q4_bf12(L.moe_router);
+                attach_q4_bf12(L.shared_gate); attach_q4_bf12(L.shared_up); attach_q4_bf12(L.shared_down);
+            }
+        }
+
         /* Initialize Rule-0 Adaptive SpecDec Controller (seed ONLY, never caps ladder!) &
          * optional 2-Bit Exact-Rescore Proxy Draft Head (`BeMtpProxy2Head`, V >= 65536). */
         spec_ctrl.reset_request(V);
@@ -7366,23 +7361,8 @@ struct Qwen4Runtime {
             } else {
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
                 const size_t need_x  = static_cast<size_t>(M) * H;
-                if (need_x > e->moe_grp_x_cap) {
-                    if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
-                    cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
-                    e->moe_grp_x_cap = need_x;
-                }
-                if (need_mk > e->moe_grp_mk_cap || !e->d_moe_grp_ids || !e->d_moe_grp_wts ||
-                    !e->d_moe_grp_toks || !e->d_moe_grp_ewts) {
-                    if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
-                    if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
-                    if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
-                    if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
-                    cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
-                    cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
-                    cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
-                    cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
-                    e->moe_grp_mk_cap = need_mk;
-                }
+                const size_t need_lg = static_cast<size_t>(M) * E;
+                if (!spark_ensure_moe_grp_scratch(e, need_x, need_lg, need_mk)) return false;
                 Qwen4RouterWeightKind rk{};
                 if (M <= 16u && E <= 512u && top_k <= 16u && qwen4_rt_detail::q4_router_mat_ok(L.moe_router, rk)) {
                     Qwen4FusedRouterDesc rd{};
@@ -7398,24 +7378,20 @@ struct Qwen4Runtime {
                     launch_q4_fused_router_topk_pdl(rd, e->stream, frontier_pdl_enabled());
                     e->cur_launches++;
                 } else {
-                    const size_t need_lg = static_cast<size_t>(M) * E;
-                    if (need_lg > e->moe_grp_logits_cap) {
-                        if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                        cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                        e->moe_grp_logits_cap = need_lg;
-                    }
                     run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, M, true);
-                    bloodengine::spark::moe3d::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
-                        e->d_moe_grp_logits, nullptr, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                        bloodengine::spark::moe3d::k_moe3d_route_batch,
+                        e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
                         M, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK),
                         0u, 0u, 1.0f);
                     e->cur_launches++;
                 }
                 std::vector<int32_t> h_ids(need_mk);
                 std::vector<float>   h_wts(need_mk);
+                cudaMemcpyAsync(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+                cudaMemcpyAsync(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
                 cudaStreamSynchronize(e->stream);
-                cudaMemcpy(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
-                cudaMemcpy(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost);
                 cudaMemsetAsync(d_o_buf, 0, static_cast<size_t>(M) * H * sizeof(float), e->stream);
 
                 const uint32_t ep_cnt = (ep_end > ep_start) ? (ep_end - ep_start) : 0u;
@@ -7471,8 +7447,9 @@ struct Qwen4Runtime {
                 run_linear_safe(e, L.shared_up,   d_x_blk, d_bank1, M, false);
                 if (L.has_shared_expert_gate) run_linear_safe(e, L.shared_expert_gate, d_x_blk, d_sg_logit, M, false);
                 const size_t smid = static_cast<size_t>(M) * L.shared_gate.N;
-                k_eng_mlp_act_f32<<<static_cast<unsigned>((smid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    d_bank0, d_bank1, d_bank2, smid, 0u, 0.0f);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((smid + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_mlp_act_f32, d_bank0, d_bank1, d_bank2, smid, 0u, 0.0f);
                 run_linear_safe(e, L.shared_down, d_bank2, d_sh_out, M, false);
                 const size_t tot_h = static_cast<size_t>(M) * H;
                 q4_launch_pdl(e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u,

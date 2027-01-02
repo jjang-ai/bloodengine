@@ -1698,11 +1698,122 @@ private:
 };
 
 /* ============================================================================
+ * 4b. Page-Mapped Host Byte Slab (`BeEngramHostBytes` / `BeHostBytes`)
+ *     Uses anonymous `mmap`/`munmap` for >= 1 MiB allocations so macOS 26
+ *     Malloc Large zones return pages to the OS immediately on resize/destroy.
+ * ============================================================================ */
+
+class BeEngramHostBytes {
+public:
+    static constexpr size_t kMmapThreshold = 1024u * 1024u; /* 1 MiB */
+
+    BeEngramHostBytes() = default;
+    ~BeEngramHostBytes() { release(); }
+
+    BeEngramHostBytes(const BeEngramHostBytes&) = delete;
+    BeEngramHostBytes& operator=(const BeEngramHostBytes&) = delete;
+
+    BeEngramHostBytes(BeEngramHostBytes&& o) noexcept
+        : ptr_(o.ptr_), size_(o.size_), cap_(o.cap_), is_mmap_(o.is_mmap_) {
+        o.ptr_ = nullptr;
+        o.size_ = 0u;
+        o.cap_ = 0u;
+        o.is_mmap_ = false;
+    }
+
+    BeEngramHostBytes& operator=(BeEngramHostBytes&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr_ = o.ptr_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            is_mmap_ = o.is_mmap_;
+            o.ptr_ = nullptr;
+            o.size_ = 0u;
+            o.cap_ = 0u;
+            o.is_mmap_ = false;
+        }
+        return *this;
+    }
+
+    void release() {
+        if (ptr_) {
+            if (is_mmap_) {
+                munmap(ptr_, cap_);
+            } else {
+                free(ptr_);
+            }
+            ptr_ = nullptr;
+        }
+        size_ = 0u;
+        cap_ = 0u;
+        is_mmap_ = false;
+    }
+
+    void clear() { size_ = 0u; }
+
+    bool resize(size_t n) {
+        if (n <= cap_ && (ptr_ != nullptr || n == 0u)) {
+            size_ = n;
+            return true;
+        }
+        const size_t pg = 4096u;
+        const size_t new_cap = (n >= kMmapThreshold)
+            ? ((n + pg - 1u) & ~(pg - 1u))
+            : std::max<size_t>(64u, (n + 63u) & ~size_t(63u));
+        uint8_t* new_ptr = nullptr;
+        bool new_mmap = false;
+        if (new_cap >= kMmapThreshold) {
+            void* p = mmap(nullptr, new_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) return false;
+            new_ptr = static_cast<uint8_t*>(p);
+            new_mmap = true;
+        } else {
+            void* p = nullptr;
+            if (posix_memalign(&p, 64u, new_cap) != 0 || !p) return false;
+            new_ptr = static_cast<uint8_t*>(p);
+        }
+        if (ptr_ && size_ > 0u) {
+            memcpy(new_ptr, ptr_, std::min(size_, n));
+        }
+        release();
+        ptr_ = new_ptr;
+        size_ = n;
+        cap_ = new_cap;
+        is_mmap_ = new_mmap;
+        return true;
+    }
+
+    bool assign(size_t n, uint8_t val) {
+        if (!resize(n)) return false;
+        if (n > 0u && ptr_) memset(ptr_, val, n);
+        return true;
+    }
+
+    uint8_t*       data()        { return ptr_; }
+    const uint8_t* data() const  { return ptr_; }
+    size_t         size() const  { return size_; }
+    bool           empty() const { return size_ == 0u; }
+    bool           is_mmap() const { return is_mmap_; }
+    uint8_t*       begin()       { return ptr_; }
+    uint8_t*       end()         { return ptr_ ? (ptr_ + size_) : nullptr; }
+    uint8_t&       operator[](size_t i)       { return ptr_[i]; }
+    const uint8_t& operator[](size_t i) const { return ptr_[i]; }
+
+private:
+    uint8_t* ptr_ = nullptr;
+    size_t   size_ = 0u;
+    size_t   cap_ = 0u;
+    bool     is_mmap_ = false;
+};
+
+/* ============================================================================
  * 5. Dynamic Tiered 2-Way Clock Host Hot-Row Cache (`64K` -> Multi-GB, 0 B GPU)
  * ============================================================================ */
 
 class BeEngramHotRowCache {
 public:
+    using BeHostBytes = BeEngramHostBytes;
     static constexpr uint32_t kDefaultSlots64K  = 65536u;
     static constexpr uint32_t kDefaultSlots128K = 131072u;
     static constexpr uint64_t kEmptyTag = UINT64_MAX;
@@ -1872,9 +1983,9 @@ private:
     uint32_t set_shift_ = 49u;
     std::vector<uint64_t> tags_;
     std::vector<uint32_t> lens_;
-    std::vector<uint8_t>  clock_ref_;
-    std::vector<uint8_t>  set_hand_;
-    std::vector<uint8_t>  data_;
+    BeHostBytes           clock_ref_;
+    BeHostBytes           set_hand_;
+    BeHostBytes           data_;
     uint64_t hits_      = 0ULL;
     uint64_t misses_    = 0ULL;
     uint64_t inserts_   = 0ULL;
@@ -1894,12 +2005,18 @@ public:
     struct AlignedLaneBuf {
         uint8_t* ptr = nullptr;
         size_t   cap = 0u;
+        bool     is_mmap = false;
 
         void release() {
             if (ptr) {
-                free(ptr);
+                if (is_mmap) {
+                    munmap(ptr, cap);
+                } else {
+                    free(ptr);
+                }
                 ptr = nullptr;
                 cap = 0u;
+                is_mmap = false;
             }
         }
 
@@ -1908,11 +2025,22 @@ public:
             size_t new_cap = std::max<size_t>(kDefaultLaneBytes, cap);
             while (new_cap < need) new_cap <<= 1u;
             new_cap = (new_cap + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
-            void* raw = nullptr;
-            if (posix_memalign(&raw, kAlignBytes, new_cap) != 0 || !raw) return nullptr;
-            if (ptr) free(ptr);
-            ptr = static_cast<uint8_t*>(raw);
+            uint8_t* next_ptr = nullptr;
+            bool next_mmap = false;
+            if (new_cap >= BeEngramHostBytes::kMmapThreshold) {
+                void* raw = mmap(nullptr, new_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (raw == MAP_FAILED) return nullptr;
+                next_ptr = static_cast<uint8_t*>(raw);
+                next_mmap = true;
+            } else {
+                void* raw = nullptr;
+                if (posix_memalign(&raw, kAlignBytes, new_cap) != 0 || !raw) return nullptr;
+                next_ptr = static_cast<uint8_t*>(raw);
+            }
+            release();
+            ptr = next_ptr;
             cap = new_cap;
+            is_mmap = next_mmap;
             return ptr;
         }
     };
@@ -2158,13 +2286,44 @@ enum BeFastEngramMode : uint32_t {
     BE_ENGRAM_RAM  = 3u  /* Whole-table host RAM pin (bounded by ram_budget_bytes; overflow->SSD) */
 };
 
+#define BE_ENGRAM_COALESCE_GAP_BYTES 16384u /* 16 KiB APFS coalesce gap (NEVER 4 KiB: +38 ms syscalls on macOS!) */
+
 enum BeEngramCoalesceMode : uint32_t {
     BE_ENGRAM_COALESCE_EXACT_4K = 0u, /* Merge contiguous runs only => exact 1.000x read_amp */
-    BE_ENGRAM_COALESCE_GAP_4K   = 1u, /* Merge gaps <= 4 KiB                                 */
-    BE_ENGRAM_COALESCE_GAP_16K  = 2u, /* Merge gaps <= 16 KiB (cold APFS syscall reduction)  */
+    BE_ENGRAM_COALESCE_GAP_4K   = 1u, /* Merge gaps <= 4 KiB (diagnostic A/B only)           */
+    BE_ENGRAM_COALESCE_GAP_16K  = 2u, /* Merge gaps <= 16 KiB (macOS APFS roofline default)  */
     BE_ENGRAM_COALESCE_512B     = 3u, /* Exact 512 B NVMe sector alignment (~1.07x on 480B!) */
-    BE_ENGRAM_COALESCE_ADAPTIVE = 4u, /* Auto-pick 512B / EXACT_4K / GAP_16K by row geometry */
+    BE_ENGRAM_COALESCE_ADAPTIVE = 4u, /* Auto-pick GAP_16K on macOS / 512B on Linux O_DIRECT */
     BE_ENGRAM_COALESCE_PAGE_4K  = 5u  /* Explicit 4 KiB page-aligned window (baseline A/B)   */
+};
+
+/*
+ * Zero-GIL C-compatible batch pread request & statistics (`be_engram_batch_pread`).
+ * Sorts positioned reads by `(fd, file_offset)`, merges gaps <= `coalesce_gap_bytes`
+ * (default 16 KiB on macOS APFS), and dispatches all spans concurrently across a
+ * pre-warmed `BeStaticLandingPool` (32 lanes, QOS_CLASS_USER_INITIATED, zero GIL!).
+ */
+struct BeEngramPreadOp {
+    int      fd          = -1;
+    uint64_t file_offset = 0ULL;
+    uint32_t byte_len    = 0u;
+    uint8_t* dst         = nullptr;
+};
+
+struct BeEngramBatchPreadStats {
+    uint64_t ops_total       = 0ULL;
+    uint64_t syscalls        = 0ULL;
+    uint64_t logical_bytes   = 0ULL;
+    uint64_t physical_bytes  = 0ULL;
+    uint64_t coalesced_spans = 0ULL;
+    uint64_t direct_spans    = 0ULL;
+    double   elapsed_ms      = 0.0;
+
+    double read_amp() const {
+        return logical_bytes
+            ? static_cast<double>(physical_bytes) / static_cast<double>(logical_bytes)
+            : 1.0;
+    }
 };
 
 struct BeSharedMmap {
@@ -2334,11 +2493,181 @@ static inline int be_engram_pread_all(
     return 0;
 }
 
+/*
+ * Zero-GIL C++ / C-callable parallel coalesced `batch_pread`:
+ *   - Sorts ops by `(fd, file_offset)` and merges gaps <= `coalesce_gap_bytes` (default 16 KiB).
+ *   - Executes all merged spans in ONE parallel static-partitioned wave across `pool`
+ *     (QOS_CLASS_USER_INITIATED, zero per-call thread creation, P0 Engram NVMe priority).
+ *   - Direct zero-copy `pread` into `dst` when a span is contiguous in both file & memory;
+ *     reusable lane bounce buffer scatter otherwise (zero per-call malloc after warmup).
+ */
+static inline int be_engram_batch_pread(
+    BeStaticLandingPool& pool,
+    BeEngramScratchPool& scratch,
+    const BeEngramPreadOp* ops,
+    size_t num_ops,
+    uint32_t coalesce_gap_bytes = BE_ENGRAM_COALESCE_GAP_BYTES,
+    uint32_t max_blob_bytes = 256u * 1024u,
+    BeEngramBatchPreadStats* out_stats = nullptr
+) {
+    BeEngramBatchPreadStats st{};
+    if (!ops || num_ops == 0u) {
+        if (out_stats) *out_stats = st;
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    st.ops_total = num_ops;
+
+    std::vector<uint32_t> order;
+    order.reserve(num_ops);
+    for (size_t i = 0u; i < num_ops; ++i) {
+        if (ops[i].fd >= 0 && ops[i].byte_len > 0u && ops[i].dst != nullptr) {
+            order.push_back(static_cast<uint32_t>(i));
+            st.logical_bytes += ops[i].byte_len;
+        }
+    }
+    if (order.empty()) {
+        if (out_stats) *out_stats = st;
+        return 0;
+    }
+
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        if (ops[a].fd != ops[b].fd) return ops[a].fd < ops[b].fd;
+        if (ops[a].file_offset != ops[b].file_offset) return ops[a].file_offset < ops[b].file_offset;
+        return ops[a].byte_len > ops[b].byte_len;
+    });
+
+    struct BatchSpan {
+        int      fd;
+        uint64_t file_off;
+        uint64_t byte_len;
+        size_t   first_ord;
+        size_t   op_count;
+        bool     direct_to_dst;
+    };
+    std::vector<BatchSpan> spans;
+    spans.reserve(order.size());
+
+    const uint64_t max_gap  = static_cast<uint64_t>(coalesce_gap_bytes);
+    const uint64_t max_blob = static_cast<uint64_t>(std::max<uint32_t>(4096u, max_blob_bytes));
+
+    size_t i = 0u;
+    while (i < order.size()) {
+        const BeEngramPreadOp& first = ops[order[i]];
+        uint64_t sp_start = first.file_offset;
+        uint64_t sp_end   = first.file_offset + first.byte_len;
+        uint8_t* dst_end  = first.dst + first.byte_len;
+        bool all_direct   = true;
+        size_t first_ord  = i;
+        size_t cnt        = 1u;
+        ++i;
+
+        while (i < order.size()) {
+            const BeEngramPreadOp& nxt = ops[order[i]];
+            if (nxt.fd != first.fd) break;
+            const uint64_t nxt_end = nxt.file_offset + nxt.byte_len;
+            const uint64_t gap = (nxt.file_offset > sp_end) ? (nxt.file_offset - sp_end) : 0ULL;
+            if (gap > max_gap) break;
+            const uint64_t new_end = std::max(sp_end, nxt_end);
+            if (new_end - sp_start > max_blob) break;
+            if (nxt.file_offset != sp_end || nxt.dst != dst_end) {
+                all_direct = false;
+            } else {
+                dst_end += nxt.byte_len;
+            }
+            sp_end = new_end;
+            ++cnt;
+            ++i;
+        }
+        spans.push_back(BatchSpan{first.fd, sp_start, sp_end - sp_start, first_ord, cnt, all_direct});
+    }
+
+    st.coalesced_spans = spans.size();
+    const uint32_t active_lanes = static_cast<uint32_t>(
+        std::min<size_t>(std::max<uint32_t>(1u, pool.num_lanes()), spans.size()));
+    scratch.prewarm_lanes(active_lanes);
+
+    struct LaneRes {
+        uint64_t bytes = 0ULL;
+        uint64_t calls = 0ULL;
+        uint64_t direct = 0ULL;
+        int      err = 0;
+    };
+    std::vector<LaneRes> lres(active_lanes);
+
+    {
+        BeEngramNvmePrioGuard prio_guard(true);
+        pool.dispatch(active_lanes, [&](uint32_t lane, uint32_t active) {
+            const size_t begin = (static_cast<size_t>(lane) * spans.size()) / active;
+            const size_t end   = (static_cast<size_t>(lane + 1u) * spans.size()) / active;
+            LaneRes& lr = lres[lane];
+            for (size_t si = begin; si < end; ++si) {
+                const BatchSpan& sp = spans[si];
+                if (sp.direct_to_dst) {
+                    const BeEngramPreadOp& op0 = ops[order[sp.first_ord]];
+                    int rc = be_engram_pread_all(
+                        sp.fd, op0.dst, static_cast<size_t>(sp.byte_len), sp.file_off, &lr.bytes, &lr.calls);
+                    ++lr.direct;
+                    if (rc != 0 && lr.err == 0) lr.err = rc;
+                } else {
+                    uint8_t* bounce = scratch.lane_bounce(lane, static_cast<size_t>(sp.byte_len));
+                    if (!bounce) {
+                        if (lr.err == 0) lr.err = -ENOMEM;
+                        continue;
+                    }
+                    int rc = be_engram_pread_all(
+                        sp.fd, bounce, static_cast<size_t>(sp.byte_len), sp.file_off, &lr.bytes, &lr.calls);
+                    if (rc != 0) {
+                        if (lr.err == 0) lr.err = rc;
+                        continue;
+                    }
+                    for (size_t k = 0u; k < sp.op_count; ++k) {
+                        const BeEngramPreadOp& op = ops[order[sp.first_ord + k]];
+                        const size_t rel = static_cast<size_t>(op.file_offset - sp.file_off);
+                        memcpy(op.dst, bounce + rel, op.byte_len);
+                    }
+                }
+            }
+        });
+    }
+
+    int first_err = 0;
+    for (uint32_t l = 0u; l < active_lanes; ++l) {
+        st.physical_bytes += lres[l].bytes;
+        st.syscalls       += lres[l].calls;
+        st.direct_spans   += lres[l].direct;
+        if (first_err == 0 && lres[l].err != 0) first_err = lres[l].err;
+    }
+    st.elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (out_stats) *out_stats = st;
+    return first_err;
+}
+
+/* Process-wide zero-GIL C-style batch_pread entrypoint using a lazily initialized 32-lane pool. */
+static inline int be_engram_c_batch_pread(
+    const BeEngramPreadOp* ops,
+    size_t num_ops,
+    uint32_t coalesce_gap_bytes = BE_ENGRAM_COALESCE_GAP_BYTES,
+    BeEngramBatchPreadStats* out_stats = nullptr
+) {
+    static std::mutex g_bp_mu;
+    static BeStaticLandingPool g_bp_pool(32u);
+    static BeEngramScratchPool g_bp_scratch;
+    std::lock_guard<std::mutex> lk(g_bp_mu);
+    return be_engram_batch_pread(g_bp_pool, g_bp_scratch, ops, num_ops, coalesce_gap_bytes, 256u * 1024u, out_stats);
+}
+
 class BeFastEngramReader {
 public:
     struct Config {
         BeFastEngramMode mode = BE_ENGRAM_SSD;
-        BeEngramCoalesceMode coalesce_mode = BE_ENGRAM_COALESCE_EXACT_4K;
+#ifdef __APPLE__
+        /* macOS APFS roofline: 16 KiB coalesce gap (NEVER 4 KiB, which adds +38 ms syscalls!) */
+        BeEngramCoalesceMode coalesce_mode = BE_ENGRAM_COALESCE_GAP_16K;
+#else
+        BeEngramCoalesceMode coalesce_mode = BE_ENGRAM_COALESCE_ADAPTIVE;
+#endif
         uint32_t cold_lanes = 32u;
         uint32_t warm_parallel_lanes = 16u;
         uint32_t warm_inline_threshold = 256u;
@@ -3305,9 +3634,15 @@ private:
 
     inline BeEngramCoalesceMode resolve_coalesce_mode(uint32_t rb, size_t n_misses) const {
         if (cfg_.coalesce_mode != BE_ENGRAM_COALESCE_ADAPTIVE) return cfg_.coalesce_mode;
+#ifdef __APPLE__
+        /* On macOS APFS, coalesce gaps up to 16 KiB whenever multiple misses exist (NEVER 4 KiB!). */
+        if (n_misses >= 2u) return BE_ENGRAM_COALESCE_GAP_16K;
+        return (rb <= 2048u && (rb & 4095u) != 0u) ? BE_ENGRAM_COALESCE_512B : BE_ENGRAM_COALESCE_EXACT_4K;
+#else
         if (rb <= 2048u && (rb & 4095u) != 0u) return BE_ENGRAM_COALESCE_512B;
         if ((rb & 4095u) == 0u) return BE_ENGRAM_COALESCE_EXACT_4K;
         return (n_misses >= 64u) ? BE_ENGRAM_COALESCE_GAP_16K : BE_ENGRAM_COALESCE_EXACT_4K;
+#endif
     }
 
     template <typename RowVecT, typename SpanOutT>
@@ -3470,12 +3805,13 @@ private:
     uint8_t* uma_single_alloc_ = nullptr;
     size_t   uma_single_alloc_bytes_ = 0u;
 
+    using BeHostBytes = BeEngramHostBytes;
     mutable std::mutex gather_mu_;
     BeRowDedup dedup_;
     BeEngramHotRowCache hot_cache_;
     std::vector<uint32_t> query_to_unique_;
     std::vector<UniqueRow> unique_rows_;
-    std::vector<uint8_t> unique_scratch_;
+    BeHostBytes unique_scratch_;
     std::vector<size_t> misses_;
     std::vector<uint64_t> sorted_offs_;
     std::vector<ColdSpan> cold_spans_;
@@ -3487,7 +3823,7 @@ private:
     std::vector<uint32_t> mc_q2u_;
     std::vector<size_t> mc_misses_;
     std::vector<McSpan> mc_spans_;
-    std::vector<uint8_t> mc_scratch_;
+    BeHostBytes mc_scratch_;
 
     BeFastEngramStats stats_{};
 };
@@ -3499,7 +3835,8 @@ private:
 
 class BeEngramStageRing {
 public:
-    static constexpr uint32_t kNumSlots = 3u;
+    static constexpr uint32_t kNumSlots = 3u; /* Legacy 3-slot default */
+    static constexpr uint32_t kMaxSlots = 8u; /* Supports 2x4 double-buffered engram_raw[2][4]! */
 
     struct Slot {
         uint8_t* ptr = nullptr;
@@ -3531,11 +3868,12 @@ public:
     BeEngramStageRing(const BeEngramStageRing&) = delete;
     BeEngramStageRing& operator=(const BeEngramStageRing&) = delete;
 
-    int init(size_t bytes_per_slot, uint8_t* ext_slots[3] = nullptr) {
+    int init_slots(size_t bytes_per_slot, uint32_t n_slots, uint8_t* const* ext_slots = nullptr) {
         destroy();
-        if (bytes_per_slot == 0u) return -EINVAL;
+        if (bytes_per_slot == 0u || n_slots == 0u || n_slots > kMaxSlots) return -EINVAL;
+        num_slots_ = n_slots;
         const size_t aligned = (bytes_per_slot + 4095u) & ~size_t(4095u);
-        for (uint32_t i = 0u; i < kNumSlots; ++i) {
+        for (uint32_t i = 0u; i < num_slots_; ++i) {
             if (ext_slots && ext_slots[i]) {
                 slots_[i].ptr = ext_slots[i];
                 slots_[i].owns_mem = false;
@@ -3563,8 +3901,12 @@ public:
         return 0;
     }
 
+    int init(size_t bytes_per_slot, uint8_t* ext_slots[3] = nullptr) {
+        return init_slots(bytes_per_slot, kNumSlots, ext_slots);
+    }
+
     void destroy() {
-        for (uint32_t i = 0u; i < kNumSlots; ++i) {
+        for (uint32_t i = 0u; i < kMaxSlots; ++i) {
             if (slots_[i].owns_mem && slots_[i].ptr) {
                 free(slots_[i].ptr);
             }
@@ -3572,13 +3914,14 @@ public:
             slots_[i].capacity_bytes = 0u;
             slots_[i].owns_mem = false;
         }
+        num_slots_ = kNumSlots;
     }
 
     uint32_t acquire_writable_slot(uint32_t layer_id, uint32_t chunk_id) {
         std::unique_lock<std::mutex> lk(mu_);
         while (true) {
-            for (uint32_t step = 0u; step < kNumSlots; ++step) {
-                const uint32_t cand = (cursor_ + step) % kNumSlots;
+            for (uint32_t step = 0u; step < num_slots_; ++step) {
+                const uint32_t cand = (cursor_ + step) % num_slots_;
                 if (slots_[cand].is_idle()) {
                     slots_[cand].refcount.store(1u, std::memory_order_release);
                     slots_[cand].io_in_flight.store(true, std::memory_order_release);
@@ -3588,7 +3931,7 @@ public:
                     slots_[cand].valid_bytes = 0u;
                     slots_[cand].unique_rows = 0u;
                     slots_[cand].last_err    = 0;
-                    cursor_ = (cand + 1u) % kNumSlots;
+                    cursor_ = (cand + 1u) % num_slots_;
                     return cand;
                 }
             }
@@ -3611,7 +3954,7 @@ public:
 
     /* Lock-free atomic check whether `(layer_id, chunk_id)` has already landed in any slot. */
     inline bool is_ready_lockfree(uint32_t layer_id, uint32_t chunk_id, uint32_t* out_slot_idx = nullptr) const {
-        for (uint32_t i = 0u; i < kNumSlots; ++i) {
+        for (uint32_t i = 0u; i < num_slots_; ++i) {
             if (slots_[i].ready.load(std::memory_order_acquire) &&
                 slots_[i].refcount.load(std::memory_order_acquire) > 0u &&
                 slots_[i].layer_id == layer_id &&
@@ -3624,15 +3967,15 @@ public:
     }
 
     int wait_ready_slot(uint32_t layer_id, uint32_t chunk_id, uint32_t* out_slot_idx) {
-        uint32_t lf_slot = kNumSlots;
+        uint32_t lf_slot = num_slots_;
         if (is_ready_lockfree(layer_id, chunk_id, &lf_slot)) {
             if (out_slot_idx) *out_slot_idx = lf_slot;
             return slots_[lf_slot].last_err;
         }
         std::unique_lock<std::mutex> lk(mu_);
-        uint32_t found = kNumSlots;
+        uint32_t found = num_slots_;
         cv_.wait(lk, [&]() {
-            for (uint32_t i = 0u; i < kNumSlots; ++i) {
+            for (uint32_t i = 0u; i < num_slots_; ++i) {
                 if (slots_[i].refcount.load(std::memory_order_acquire) > 0u &&
                     slots_[i].ready.load(std::memory_order_acquire) &&
                     slots_[i].layer_id == layer_id &&
@@ -3676,10 +4019,12 @@ public:
 
     Slot& slot(uint32_t idx) { return slots_[idx]; }
     const Slot& slot(uint32_t idx) const { return slots_[idx]; }
+    uint32_t num_slots() const { return num_slots_; }
     uint64_t waits_on_busy() const { return waits_on_busy_; }
 
 private:
-    Slot slots_[kNumSlots];
+    Slot slots_[kMaxSlots];
+    uint32_t num_slots_ = kNumSlots;
     uint32_t cursor_ = 0u;
     uint64_t waits_on_busy_ = 0ULL;
     std::mutex mu_;
@@ -3890,19 +4235,48 @@ public:
 
     /*
      * Kick off a forward pass / prefill chunk before GPU begins Layer 0:
-     *  - CHAINED: enqueues `layers_[0]` (`L1`) immediately.
-     *  - PARALLEL: enqueues ALL active layers (`L1`, `L14`, ...) immediately.
+     *  - PARALLEL or >= 8-slot double-buffered ring: enqueues ALL active layers upfront
+     *    (L1 + L11 + L21 + L31) if not already pre-staged by cross-chunk read-ahead!
+     *  - CHAINED (3-slot ring): enqueues `layers_[0]` (`L1`) immediately (and `layers_[1]`
+     *    when ring has >= 4 slots) skipping any layer already resident in the ring.
      */
     void begin_forward(
         uint32_t chunk_id,
         const std::function<StagedLayerJob(uint32_t /*layer_id*/, uint32_t /*chunk_id*/)>& build_job_fn
     ) {
-        if (topology_ == BE_ENGRAM_PREFETCH_PARALLEL) {
+        const uint32_t nslots = ring_ ? ring_->num_slots() : BeEngramStageRing::kNumSlots;
+        const bool launch_all = (topology_ == BE_ENGRAM_PREFETCH_PARALLEL) ||
+                                (nslots >= static_cast<uint32_t>(layers_.size()) * 2u);
+        if (launch_all) {
             for (uint32_t lid : layers_) {
-                enqueue(build_job_fn(lid, chunk_id));
+                if (!is_layer_ready(lid, chunk_id) && !is_layer_queued_or_inflight_(lid, chunk_id)) {
+                    enqueue(build_job_fn(lid, chunk_id));
+                }
             }
         } else {
-            enqueue(build_job_fn(layers_[0], chunk_id));
+            const size_t upfront = (nslots >= 4u && layers_.size() >= 2u) ? 2u : 1u;
+            for (size_t i = 0u; i < upfront; ++i) {
+                const uint32_t lid = layers_[i];
+                if (!is_layer_ready(lid, chunk_id) && !is_layer_queued_or_inflight_(lid, chunk_id)) {
+                    enqueue(build_job_fn(lid, chunk_id));
+                }
+            }
+        }
+    }
+
+    /*
+     * Cross-chunk read-ahead: while GPU executes chunk `c` on bank `c & 1`, enqueue
+     * chunk `next_chunk_id` (`c + 1`) into the alternate bank `(c + 1) & 1` so ALL
+     * Engram layers of chunk `c + 1` land with 0.00 ms critical-path stall!
+     */
+    void prefetch_next_chunk(
+        uint32_t next_chunk_id,
+        const std::function<StagedLayerJob(uint32_t /*layer_id*/, uint32_t /*chunk_id*/)>& build_job_fn
+    ) {
+        for (uint32_t lid : layers_) {
+            if (!is_layer_ready(lid, next_chunk_id) && !is_layer_queued_or_inflight_(lid, next_chunk_id)) {
+                enqueue(build_job_fn(lid, next_chunk_id));
+            }
         }
     }
 
@@ -3911,8 +4285,8 @@ public:
     }
 
     /*
-     * Acquire `(layer_id, chunk_id)` from the 3-slot UMA ring (tracking exact critical-path
-     * wait time) AND immediately chain the next layer (`L1->L11->L21->L31`) in CHAINED mode!
+     * Acquire `(layer_id, chunk_id)` from the UMA ring (tracking exact critical-path
+     * wait time) AND immediately chain the next unqueued layer (`L1->L11->L21->L31`)!
      */
     int acquire_layer(
         uint32_t layer_id,
@@ -3922,7 +4296,7 @@ public:
         double* out_wait_ms = nullptr
     ) {
         total_acquires_.fetch_add(1ULL, std::memory_order_relaxed);
-        uint32_t slot = BeEngramStageRing::kNumSlots;
+        uint32_t slot = BeEngramStageRing::kMaxSlots;
         int rc = 0;
 
         if (ring_->is_ready_lockfree(layer_id, chunk_id, &slot)) {
@@ -3944,7 +4318,10 @@ public:
         if (topology_ == BE_ENGRAM_PREFETCH_CHAINED && next_job_fn) {
             for (size_t i = 0u; i + 1u < layers_.size(); ++i) {
                 if (layers_[i] == layer_id) {
-                    enqueue(next_job_fn(layers_[i + 1u], chunk_id));
+                    const uint32_t next_lid = layers_[i + 1u];
+                    if (!is_layer_ready(next_lid, chunk_id) && !is_layer_queued_or_inflight_(next_lid, chunk_id)) {
+                        enqueue(next_job_fn(next_lid, chunk_id));
+                    }
                     break;
                 }
             }
@@ -3965,6 +4342,23 @@ public:
 
 private:
     static inline size_t align64(size_t v) { return (v + 63u) & ~size_t(63u); }
+
+    bool is_layer_queued_or_inflight_(uint32_t layer_id, uint32_t chunk_id) const {
+        if (ring_) {
+            for (uint32_t i = 0u; i < ring_->num_slots(); ++i) {
+                const auto& s = ring_->slot(i);
+                if (s.io_in_flight.load(std::memory_order_acquire) &&
+                    s.layer_id == layer_id && s.chunk_id == chunk_id) {
+                    return true;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& j : queue_) {
+            if (j.layer_id == layer_id && j.chunk_id == chunk_id) return true;
+        }
+        return false;
+    }
 
     void run_loop() {
 #ifdef __APPLE__
@@ -4042,7 +4436,7 @@ private:
     BeEngramPrefetchTopology topology_ = BE_ENGRAM_PREFETCH_CHAINED;
     std::vector<uint32_t> layers_;
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<StagedLayerJob> queue_;
     bool stop_ = false;
@@ -4051,6 +4445,382 @@ private:
     std::atomic<uint64_t> total_acquires_{0ULL};
     std::atomic<uint64_t> total_wait_ns_{0ULL};
     std::thread worker_;
+};
+
+/* ============================================================================
+ * 9. Double-Buffered `engram_raw[2][4]` Bank + Cross-Chunk Read-Ahead Engine
+ *    (`BeEngramDoubleBufBank`)
+ *
+ * Designed specifically for Hy4.1-Flash-NVFP4 (4 Engram layers {L1, L11, L21, L31})
+ * to eliminate the 1,268 ms GPU-vs-E2E host/SSD stall:
+ *   - Bank `chunk_id & 1` holds `engram_raw[bank][0..3]` for active GPU compute
+ *   - Bank `(chunk_id + 1) & 1` receives background cross-chunk `batch_pread`
+ *     (`COALESCE_GAP = 16 KiB`) for the NEXT prefill chunk concurrently!
+ *   - Zero-GIL C `be_engram_batch_pread` lands rows directly into UMA buffers
+ *   - Lock-free atomic readiness check + Metal completion-handler GPU fence support
+ * ============================================================================ */
+
+class BeEngramDoubleBufBank {
+public:
+    static constexpr uint32_t kNumBanks  = 2u;
+    static constexpr uint32_t kNumLayers = 4u;
+
+    struct BankSlot {
+        uint8_t* ptr            = nullptr;
+        size_t   capacity_bytes = 0u;
+        bool     owns_mem       = false;
+        uint32_t layer_id       = 0u;
+        uint32_t chunk_id       = UINT32_MAX;
+        size_t   valid_bytes    = 0u;
+        uint32_t num_rows       = 0u;
+        int      last_err       = 0;
+        std::atomic<uint32_t> state{0u}; /* 0=IDLE, 1=LOADING, 2=READY, 3=GPU_IN_USE */
+        std::atomic<uint64_t> req_fence{0ULL};
+        std::atomic<uint64_t> done_fence{0ULL};
+
+        inline bool is_writable() const {
+            return state.load(std::memory_order_acquire) == 0u &&
+                   done_fence.load(std::memory_order_acquire) >= req_fence.load(std::memory_order_acquire);
+        }
+    };
+
+    struct LayerReadJob {
+        uint32_t chunk_id   = 0u;
+        uint32_t layer_ord  = 0u; /* 0..3 */
+        uint32_t layer_id   = 0u;
+        int      fd         = -1; /* Direct batch_pread mode if fd >= 0 */
+        uint64_t base_off   = 0ULL;
+        uint32_t row_bytes  = 192u;
+        uint64_t total_rows = 0ULL;
+        std::vector<uint64_t> row_indices;
+    };
+
+    struct Telemetry {
+        uint64_t chunks_submitted = 0ULL;
+        uint64_t layers_completed = 0ULL;
+        uint64_t zero_wait_hits   = 0ULL;
+        uint64_t total_awaits     = 0ULL;
+        uint64_t pread_syscalls   = 0ULL;
+        uint64_t logical_bytes    = 0ULL;
+        uint64_t physical_bytes   = 0ULL;
+        double   total_wait_ms    = 0.0;
+        double   total_io_ms      = 0.0;
+    };
+
+    BeEngramDoubleBufBank() = default;
+    ~BeEngramDoubleBufBank() { shutdown(); }
+
+    BeEngramDoubleBufBank(const BeEngramDoubleBufBank&) = delete;
+    BeEngramDoubleBufBank& operator=(const BeEngramDoubleBufBank&) = delete;
+
+    /*
+     * Initialize 2 x 4 = 8 `engram_raw[2][4]` buffers (external UMA pointers or 4K-aligned host alloc)
+     * and launch the dedicated high-QoS read-ahead worker thread backed by a 32-lane `BeStaticLandingPool`.
+     */
+    int init(
+        size_t bytes_per_slot,
+        uint32_t coalesce_gap_bytes = BE_ENGRAM_COALESCE_GAP_BYTES,
+        uint32_t io_lanes = 32u,
+        uint8_t* ext_ptrs[kNumBanks][kNumLayers] = nullptr,
+        BeFastEngramReader* reader_fallback = nullptr
+    ) {
+        shutdown();
+        if (bytes_per_slot == 0u) return -EINVAL;
+        coalesce_gap_bytes_ = coalesce_gap_bytes;
+        reader_ = reader_fallback;
+        pool_ = std::make_unique<BeStaticLandingPool>(io_lanes);
+        scratch_.prewarm_lanes(io_lanes);
+
+        const size_t aligned = (bytes_per_slot + 4095u) & ~size_t(4095u);
+        for (uint32_t b = 0u; b < kNumBanks; ++b) {
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                BankSlot& s = engram_raw_[b][l];
+                if (ext_ptrs && ext_ptrs[b][l]) {
+                    s.ptr = ext_ptrs[b][l];
+                    s.owns_mem = false;
+                } else {
+                    void* raw = nullptr;
+                    if (posix_memalign(&raw, 4096u, aligned) != 0 || !raw) {
+                        shutdown();
+                        return -ENOMEM;
+                    }
+                    memset(raw, 0, aligned);
+                    s.ptr = static_cast<uint8_t*>(raw);
+                    s.owns_mem = true;
+                }
+                s.capacity_bytes = bytes_per_slot;
+                s.chunk_id = UINT32_MAX;
+                s.valid_bytes = 0u;
+                s.num_rows = 0u;
+                s.last_err = 0;
+                s.state.store(0u, std::memory_order_relaxed);
+                s.req_fence.store(0ULL, std::memory_order_relaxed);
+                s.done_fence.store(0ULL, std::memory_order_relaxed);
+            }
+        }
+        reset_telemetry();
+        stop_ = false;
+        worker_ = std::thread([this]() { worker_loop_(); });
+        return 0;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        queue_.clear();
+        for (uint32_t b = 0u; b < kNumBanks; ++b) {
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                if (engram_raw_[b][l].owns_mem && engram_raw_[b][l].ptr) {
+                    free(engram_raw_[b][l].ptr);
+                }
+                engram_raw_[b][l].ptr = nullptr;
+                engram_raw_[b][l].owns_mem = false;
+                engram_raw_[b][l].capacity_bytes = 0u;
+            }
+        }
+        pool_.reset();
+        scratch_.destroy();
+    }
+
+    /* Enqueue one or all 4 layers for `chunk_id` into bank `chunk_id & 1u` (supports cross-chunk read-ahead!). */
+    int submit_layer(LayerReadJob job) {
+        if (job.layer_ord >= kNumLayers) return -EINVAL;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+        return 0;
+    }
+
+    int submit_chunk(uint32_t chunk_id, std::vector<LayerReadJob> jobs) {
+        if (jobs.empty()) return 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& j : jobs) {
+                j.chunk_id = chunk_id;
+                if (j.layer_ord < kNumLayers) queue_.push_back(std::move(j));
+            }
+        }
+        chunks_submitted_.fetch_add(1ULL, std::memory_order_relaxed);
+        cv_.notify_all();
+        return 0;
+    }
+
+    /* Lock-free atomic check whether `engram_raw[chunk_id & 1][layer_ord]` has already landed! */
+    inline bool is_ready_lockfree(uint32_t chunk_id, uint32_t layer_ord) const {
+        if (layer_ord >= kNumLayers) return false;
+        const BankSlot& s = engram_raw_[chunk_id & 1u][layer_ord];
+        return s.state.load(std::memory_order_acquire) == 2u && s.chunk_id == chunk_id;
+    }
+
+    /*
+     * Await `engram_raw[chunk_id & 1][layer_ord]` (called AFTER early GPU CB commit of Embed+L0!).
+     * Transitions slot READY (2) -> GPU_IN_USE (3) and returns direct UMA pointer to landed rows.
+     */
+    const uint8_t* await_layer(
+        uint32_t chunk_id,
+        uint32_t layer_ord,
+        size_t* out_valid_bytes = nullptr,
+        double* out_wait_ms = nullptr,
+        int* out_err = nullptr
+    ) {
+        if (layer_ord >= kNumLayers) {
+            if (out_err) *out_err = -EINVAL;
+            return nullptr;
+        }
+        total_awaits_.fetch_add(1ULL, std::memory_order_relaxed);
+        const uint32_t bank = chunk_id & 1u;
+        BankSlot& s = engram_raw_[bank][layer_ord];
+
+        if (s.state.load(std::memory_order_acquire) == 2u && s.chunk_id == chunk_id) {
+            zero_wait_hits_.fetch_add(1ULL, std::memory_order_relaxed);
+            s.state.store(3u, std::memory_order_release);
+            if (out_valid_bytes) *out_valid_bytes = s.valid_bytes;
+            if (out_wait_ms) *out_wait_ms = 0.0;
+            if (out_err) *out_err = s.last_err;
+            return s.ptr;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&]() {
+                return stop_ || (s.state.load(std::memory_order_acquire) == 2u && s.chunk_id == chunk_id);
+            });
+            if (s.state.load(std::memory_order_acquire) == 2u && s.chunk_id == chunk_id) {
+                s.state.store(3u, std::memory_order_release);
+            }
+        }
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        total_wait_ns_.fetch_add(ns, std::memory_order_relaxed);
+        if (out_valid_bytes) *out_valid_bytes = s.valid_bytes;
+        if (out_wait_ms) *out_wait_ms = static_cast<double>(ns) * 1e-6;
+        if (out_err) *out_err = s.last_err;
+        return (s.chunk_id == chunk_id) ? s.ptr : nullptr;
+    }
+
+    /* Attach a GPU completion fence before releasing the CPU reference. */
+    void attach_gpu_fence(uint32_t bank, uint32_t layer_ord, uint64_t fence_val) {
+        if (bank >= kNumBanks || layer_ord >= kNumLayers) return;
+        engram_raw_[bank][layer_ord].req_fence.store(fence_val, std::memory_order_release);
+    }
+
+    /* Release `engram_raw[bank][layer_ord]` back to IDLE (callable from Metal completion handler!). */
+    void release_layer(uint32_t bank, uint32_t layer_ord, uint64_t completed_fence = 0ULL) {
+        if (bank >= kNumBanks || layer_ord >= kNumLayers) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            BankSlot& s = engram_raw_[bank][layer_ord];
+            if (completed_fence > 0ULL) {
+                uint64_t cur = s.done_fence.load(std::memory_order_acquire);
+                if (completed_fence > cur) s.done_fence.store(completed_fence, std::memory_order_release);
+            }
+            if (s.done_fence.load(std::memory_order_acquire) >= s.req_fence.load(std::memory_order_acquire)) {
+                s.state.store(0u, std::memory_order_release);
+            }
+        }
+        cv_.notify_all();
+    }
+
+    uint8_t* raw_ptr(uint32_t bank, uint32_t layer_ord) {
+        return (bank < kNumBanks && layer_ord < kNumLayers) ? engram_raw_[bank][layer_ord].ptr : nullptr;
+    }
+    const uint8_t* raw_ptr(uint32_t bank, uint32_t layer_ord) const {
+        return (bank < kNumBanks && layer_ord < kNumLayers) ? engram_raw_[bank][layer_ord].ptr : nullptr;
+    }
+
+    void reset_telemetry() {
+        chunks_submitted_.store(0ULL, std::memory_order_relaxed);
+        layers_completed_.store(0ULL, std::memory_order_relaxed);
+        zero_wait_hits_.store(0ULL, std::memory_order_relaxed);
+        total_awaits_.store(0ULL, std::memory_order_relaxed);
+        pread_syscalls_.store(0ULL, std::memory_order_relaxed);
+        logical_bytes_.store(0ULL, std::memory_order_relaxed);
+        physical_bytes_.store(0ULL, std::memory_order_relaxed);
+        total_wait_ns_.store(0ULL, std::memory_order_relaxed);
+        total_io_ns_.store(0ULL, std::memory_order_relaxed);
+    }
+
+    Telemetry telemetry() const {
+        Telemetry t{};
+        t.chunks_submitted = chunks_submitted_.load(std::memory_order_acquire);
+        t.layers_completed = layers_completed_.load(std::memory_order_acquire);
+        t.zero_wait_hits   = zero_wait_hits_.load(std::memory_order_acquire);
+        t.total_awaits     = total_awaits_.load(std::memory_order_acquire);
+        t.pread_syscalls   = pread_syscalls_.load(std::memory_order_acquire);
+        t.logical_bytes    = logical_bytes_.load(std::memory_order_acquire);
+        t.physical_bytes   = physical_bytes_.load(std::memory_order_acquire);
+        t.total_wait_ms    = static_cast<double>(total_wait_ns_.load(std::memory_order_acquire)) * 1e-6;
+        t.total_io_ms      = static_cast<double>(total_io_ns_.load(std::memory_order_acquire)) * 1e-6;
+        return t;
+    }
+
+private:
+    void worker_loop_() {
+#ifdef __APPLE__
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+        std::vector<BeEngramPreadOp> ops;
+        while (true) {
+            LayerReadJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+
+            const uint32_t bank = job.chunk_id & 1u;
+            BankSlot& s = engram_raw_[bank][job.layer_ord];
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || s.is_writable(); });
+                if (stop_) break;
+                s.state.store(1u, std::memory_order_release);
+                s.chunk_id = job.chunk_id;
+                s.layer_id = job.layer_id;
+                s.last_err = 0;
+            }
+
+            const size_t nq = job.row_indices.size();
+            const size_t need_bytes = nq * static_cast<size_t>(job.row_bytes);
+            int rc = 0;
+            const auto t_io0 = std::chrono::steady_clock::now();
+
+            if (need_bytes > s.capacity_bytes) {
+                rc = -ENOSPC;
+            } else if (nq > 0u) {
+                if (job.fd >= 0) {
+                    ops.resize(nq);
+                    const uint64_t mod_r = (job.total_rows > 0ULL) ? job.total_rows : UINT64_MAX;
+                    for (size_t q = 0u; q < nq; ++q) {
+                        const uint64_t r = (mod_r < UINT64_MAX) ? (job.row_indices[q] % mod_r) : job.row_indices[q];
+                        ops[q] = BeEngramPreadOp{
+                            job.fd,
+                            job.base_off + r * static_cast<uint64_t>(job.row_bytes),
+                            job.row_bytes,
+                            s.ptr + q * static_cast<size_t>(job.row_bytes)
+                        };
+                    }
+                    BeEngramBatchPreadStats bpst{};
+                    rc = be_engram_batch_pread(*pool_, scratch_, ops.data(), ops.size(),
+                                               coalesce_gap_bytes_, 256u * 1024u, &bpst);
+                    pread_syscalls_.fetch_add(bpst.syscalls, std::memory_order_relaxed);
+                    logical_bytes_.fetch_add(bpst.logical_bytes, std::memory_order_relaxed);
+                    physical_bytes_.fetch_add(bpst.physical_bytes, std::memory_order_relaxed);
+                } else if (reader_) {
+                    rc = reader_->gather_rows(job.layer_id, 0u, job.row_indices.data(), nq, s.ptr);
+                } else {
+                    rc = -EINVAL;
+                }
+            }
+
+            const uint64_t io_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t_io0).count());
+            total_io_ns_.fetch_add(io_ns, std::memory_order_relaxed);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                s.valid_bytes = (rc == 0) ? need_bytes : 0u;
+                s.num_rows    = (rc == 0) ? static_cast<uint32_t>(nq) : 0u;
+                s.last_err    = rc;
+                s.state.store(2u, std::memory_order_release);
+            }
+            layers_completed_.fetch_add(1ULL, std::memory_order_release);
+            cv_.notify_all();
+        }
+    }
+
+    BankSlot engram_raw_[kNumBanks][kNumLayers];
+    uint32_t coalesce_gap_bytes_ = BE_ENGRAM_COALESCE_GAP_BYTES;
+    BeFastEngramReader* reader_ = nullptr;
+    std::unique_ptr<BeStaticLandingPool> pool_;
+    BeEngramScratchPool scratch_;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<LayerReadJob> queue_;
+    bool stop_ = false;
+    std::thread worker_;
+
+    std::atomic<uint64_t> chunks_submitted_{0ULL};
+    std::atomic<uint64_t> layers_completed_{0ULL};
+    std::atomic<uint64_t> zero_wait_hits_{0ULL};
+    std::atomic<uint64_t> total_awaits_{0ULL};
+    std::atomic<uint64_t> pread_syscalls_{0ULL};
+    std::atomic<uint64_t> logical_bytes_{0ULL};
+    std::atomic<uint64_t> physical_bytes_{0ULL};
+    std::atomic<uint64_t> total_wait_ns_{0ULL};
+    std::atomic<uint64_t> total_io_ns_{0ULL};
 };
 
 #endif /* BLOODENGINE_ENGRAM_FAST_H */

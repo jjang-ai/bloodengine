@@ -428,6 +428,30 @@ pub extern service MetalV2Sys {
     fn v2_context_tokens(handle: u64) -> u32 = "be_metal_v2_context_tokens"
     fn v2_set_prefix_controls(handle: u64, cache_salt_hash: u64, bypass_cache_read: u32) -> i32 = "be_metal_v2_set_prefix_controls"
     fn v2_unload(handle: u64) -> i32 = "be_metal_v2_unload"
+    fn v2_submit_decode_async(
+        handle: u64,
+        session_id: u64,
+        last_tok: i32,
+        temp: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+        max_out: u32,
+        mut out_ticket: u64,
+    ) -> i32 = "be_metal_v2_submit_decode_async"
+    fn v2_await_decode_async(
+        handle: u64,
+        ticket: u64,
+        @ptr mut out_toks: [i32],
+        max_out: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_await_decode_async"
+    fn v2_set_prefix_save_cutoff(
+        handle: u64,
+        session_id: u64,
+        save_token_count: u32,
+    ) -> i32 = "be_metal_v2_set_prefix_save_cutoff"
+    fn imp_soa_verify(dispatch_count: u32, mut out_probe: KernelProbe) -> i32 = "be_metal_imp_soa_verify"
 }
 
 /// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
@@ -898,6 +922,102 @@ pub fn MetalEngineV2Handle.unload(
         fail map_status(rc)
     }
     true
+}
+
+/// Non-blocking lock-free SPSC async decode submission (`~110 ns` crossing!) overlapping GPU decode
+/// step `t+1` with Blood detokenizer + reasoning/tool parser + SSE framing for step `t`.
+/// Returns `.None` gracefully when the loaded native library does not export this symbol.
+pub fn MetalEngineV2Handle.submit_decode_async(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    last_token: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    rng_seed: u64,
+    max_out_tokens: u32,
+) -> Option<u64> needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || max_out_tokens == 0u32 {
+        fail .InvalidArg
+    }
+    let ticket: u64 = 0u64
+    let rc = MetalV2Sys.v2_submit_decode_async(
+        h.raw,
+        session_id,
+        last_token,
+        temperature,
+        top_p,
+        top_k,
+        rng_seed,
+        max_out_tokens,
+        mut ticket,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    .Some(ticket)
+}
+
+/// Await a previously submitted lock-free SPSC async decode ticket and copy emitted token(s) into `out_tokens`.
+pub fn MetalEngineV2Handle.await_decode_async(
+    h: MetalEngineV2Handle,
+    ticket: u64,
+    mut out_tokens: [i32],
+) -> Option<(u32, BeSessionStepOutV2)> needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || ticket == 0u64 || out_tokens.is_empty() {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let max_out = out_tokens.len().to_u32()
+    let rc = MetalV2Sys.v2_await_decode_async(
+        h.raw,
+        ticket,
+        mut out_tokens,
+        max_out,
+        mut stats,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    let emitted = if stats.emitted_count > max_out { max_out } else { stats.emitted_count }
+    .Some((emitted, stats))
+}
+
+/// Stage a pre-`<think>` checkpoint cutoff (`save_token_count`) for the next `prefill_ids` call so
+/// short (`< 4096`) thinking-stripped Turn-2 prompts hit SSD immediately!
+pub fn MetalEngineV2Handle.set_prefix_save_cutoff(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    save_token_count: u32,
+) -> bool needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 {
+        fail .InvalidArg
+    }
+    let rc = MetalV2Sys.v2_set_prefix_save_cutoff(h.raw, session_id, save_token_count)
+    if rc == BE_ERR_UNSUPPORTED {
+        return false
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    true
+}
+
+/// Live Metal GPU verification of `BeMetalImpTable` + `be_metal_exec_soa_plan` (`0` `objc_msgSend`)
+/// against `[enc ...]` reference across `dispatch_count` compute dispatches!
+pub fn verify_metal_imp_soa(dispatch_count: u32) -> KernelProbe needs { MetalV2Sys } fails { MetalError } {
+    let probe = KernelProbe { status: 0i32, elements: 0u32, max_abs_err: 0.0, elapsed_us: 0.0 }
+    let rc = MetalV2Sys.imp_soa_verify(dispatch_count, mut probe)
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    probe
 }
 
 /// Destroy the native C ABI v2 Metal engine instance.

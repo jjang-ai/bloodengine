@@ -171,18 +171,10 @@ pub fn FirstByteMask256.allows_token_bytes(mask: FirstByteMask256, tok_bytes: [u
     mask.allows_byte(tok_bytes[0])
 }
 
-/// Count how many of the 256 possible first bytes are accepted by `mask`.
-@inline
+/// Count how many of the 256 possible first bytes are accepted by `mask` in 4 hardware `cnt` instructions!
+@inline(always)
 pub fn FirstByteMask256.allowed_count(mask: FirstByteMask256) -> u32 {
-    let cnt: u32 = 0u32
-    let b: u32 = 0u32
-    while b < 256u32 {
-        if mask.allows_byte(b.to_u8()) {
-            cnt += 1u32
-        }
-        b += 1u32
-    }
-    cnt
+    (std.u64.popcount(mask.w0) + std.u64.popcount(mask.w1) + std.u64.popcount(mask.w2) + std.u64.popcount(mask.w3)).to_u32()
 }
 
 /// Inline 256-bit (`[u64; 4]`) multi-word bitset used for zero-allocation tracking of up to 256
@@ -399,7 +391,20 @@ pub fn ThinkCloseMatcher.from_str(marker: str) -> ThinkCloseMatcher {
 
 @inline
 pub fn ThinkCloseMatcher.default_think() -> ThinkCloseMatcher {
-    ThinkCloseMatcher.from_str("</think>")
+    let buf: [u8; 64] = [0u8; 64]
+    buf[0] = 60u8  // '<'
+    buf[1] = 47u8  // '/'
+    buf[2] = 116u8 // 't'
+    buf[3] = 104u8 // 'h'
+    buf[4] = 105u8 // 'i'
+    buf[5] = 110u8 // 'n'
+    buf[6] = 107u8 // 'k'
+    buf[7] = 62u8  // '>'
+    ThinkCloseMatcher {
+        bytes: buf,
+        lps: [0u8; 64],
+        len: 8u32,
+    }
 }
 
 @inline
@@ -759,39 +764,74 @@ priv fn first_byte_mask_for_num_state(
 /// Query the exact 256-bit (`4 x u64`) first-byte acceptance filter in O(1) (`0` heap allocs!).
 @inline
 pub fn JsonSchemaFsm.query_first_byte_mask(mut fsm: JsonSchemaFsm) -> FirstByteMask256 {
-    if fsm.state == .InLiteral {
-        let eb = literal_expected_byte(fsm.lit_code)
-        if eb == 0u8 {
-            return FirstByteMask256.none()
-        }
-        return FirstByteMask256.with_single_byte(eb)
-    }
-    if fsm.state == .InStringEsc || fsm.state == .InObjectKeyEsc {
-        return first_byte_mask_for_json_escape()
-    }
-    if fsm.state == .InStringUniHex || fsm.state == .InObjectKeyUniHex {
-        return first_byte_mask_for_hex_digit()
+    let ws_bits: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 13) | (1u64 << 32)
+    let ws_no_nl: u64 = (1u64 << 9) | (1u64 << 13) | (1u64 << 32)
+    let eff_ws: u64 = if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN {
+        0u64
+    } else if fsm.nl_run >= MAX_STRUCTURAL_NEWLINE_RUN {
+        ws_no_nl
+    } else {
+        ws_bits
     }
     match fsm.state {
+        .InString | .InObjectKey => FirstByteMask256 {
+            w0: 0xFFFF_FFFF_0000_0000u64,
+            w1: std.u64.MAX,
+            w2: std.u64.MAX,
+            w3: 0x001F_FFFF_FFFF_FFFFu64,
+        },
+        .ExpectValue => {
+            if fsm.require_root_object && fsm.depth == 0u32 {
+                FirstByteMask256 { w0: eff_ws, w1: 1u64 << 59, w2: 0u64, w3: 0u64 }
+            } else {
+                FirstByteMask256 {
+                    w0: eff_ws | (1u64 << 34) | (1u64 << 45) | (1023u64 << 48),
+                    w1: (1u64 << 27) | (1u64 << 38) | (1u64 << 46) | (1u64 << 52) | (1u64 << 59),
+                    w2: 0u64,
+                    w3: 0u64,
+                }
+            }
+        }
+        .InObjectStart => FirstByteMask256 { w0: eff_ws | (1u64 << 34), w1: 1u64 << 61, w2: 0u64, w3: 0u64 },
+        .ExpectObjectKey => FirstByteMask256 { w0: eff_ws | (1u64 << 34), w1: 0u64, w2: 0u64, w3: 0u64 },
+        .ExpectColon => FirstByteMask256 { w0: eff_ws | (1u64 << 58), w1: 0u64, w2: 0u64, w3: 0u64 },
+        .InArrayStart => FirstByteMask256 {
+            w0: eff_ws | (1u64 << 34) | (1u64 << 45) | (1023u64 << 48),
+            w1: (1u64 << 27) | (1u64 << 29) | (1u64 << 38) | (1u64 << 46) | (1u64 << 52) | (1u64 << 59),
+            w2: 0u64,
+            w3: 0u64,
+        },
+        .AfterValue => {
+            if fsm.depth == 0u32 {
+                FirstByteMask256 { w0: eff_ws, w1: 0u64, w2: 0u64, w3: 0u64 }
+            } else {
+                let top_is_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+                let close_w1 = if top_is_obj { 1u64 << 61 } else { 1u64 << 29 }
+                FirstByteMask256 { w0: eff_ws | (1u64 << 44), w1: close_w1, w2: 0u64, w3: 0u64 }
+            }
+        }
+        .Done => FirstByteMask256 { w0: eff_ws, w1: 0u64, w2: 0u64, w3: 0u64 },
+        .WaitThinkClose => FirstByteMask256.all(),
+        .Error => FirstByteMask256.none(),
+        .InLiteral => {
+            let eb = literal_expected_byte(fsm.lit_code)
+            if eb == 0u8 { FirstByteMask256.none() } else { FirstByteMask256.with_single_byte(eb) }
+        }
+        .InStringEsc | .InObjectKeyEsc => first_byte_mask_for_json_escape(),
+        .InStringUniHex | .InObjectKeyUniHex => first_byte_mask_for_hex_digit(),
         .InNumSign | .InNumZero | .InNumInt | .InNumDot | .InNumFrac | .InNumExpStart | .InNumExpSign | .InNumExp => {
             let top_is_obj = fsm.depth > 0 && (((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1)
             let dcls = post_number_delim_classes(fsm.depth, top_is_obj)
             let eff_dcls = if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN { dcls & (~CLASS_WS) } else { dcls }
             let out = first_byte_mask_for_num_state(fsm.state, eff_dcls, false)
-            return if fsm.nl_run >= MAX_STRUCTURAL_NEWLINE_RUN { out.clear_byte(10u8) } else { out }
+            if fsm.nl_run >= MAX_STRUCTURAL_NEWLINE_RUN { out.clear_byte(10u8) } else { out }
         }
-        _ => {}
+        .InRawConst => {
+            let cls = fsm.query_allowed_mask()
+            let out = first_byte_mask_from_classes(cls)
+            if fsm.nl_run >= MAX_STRUCTURAL_NEWLINE_RUN { out.clear_byte(10u8) } else { out }
+        }
     }
-    let cls = fsm.query_allowed_mask()
-    let out = first_byte_mask_from_classes(cls)
-    if fsm.state != .WaitThinkClose
-        && fsm.state != .InString
-        && fsm.state != .InObjectKey
-        && fsm.nl_run >= MAX_STRUCTURAL_NEWLINE_RUN
-    {
-        return out.clear_byte(10u8)
-    }
-    out
 }
 
 @inline
@@ -2257,6 +2297,12 @@ priv fn execute_compile_task(
         let enum_item_blobs: Vec<Vec<u8>> = []
         let has_local_enum = false
         if (c.get_field("const") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+            let ck = cc.kind() catch { std.json.Bad { .. } => { return .Err("malformed const value") } }
+            // Object/array equality is not implemented by the compiled FSM.
+            // Reject rather than silently accepting any value of that type.
+            if ck == .Object || ck == .Array {
+                return .Err("unsupported compound const: object and array literals are not supported by the compiled JSON Schema FSM")
+            }
             let b = match cursor_raw_owned(cc) {
                 .Ok(v) => v,
                 .Err(e) => { return .Err(e.clone()) },
@@ -2275,6 +2321,10 @@ priv fn execute_compile_task(
                     std.json.Bad { .. } => { return .Err("malformed enum array") }
                 }
                 let .Some(ic) = item_opt else { break }
+                let ik = ic.kind() catch { std.json.Bad { .. } => { return .Err("malformed enum value") } }
+                if ik == .Object || ik == .Array {
+                    return .Err("unsupported compound enum: object and array literals are not supported by the compiled JSON Schema FSM")
+                }
                 let b = match cursor_raw_owned(ic) {
                     .Ok(v) => v,
                     .Err(e) => { return .Err(e.clone()) },
@@ -2334,9 +2384,6 @@ priv fn execute_compile_task(
                         local_nums.push(nv)
                     }
                     local_types = local_types | TYPE_BIT_NUMBER | TYPE_BIT_INTEGER
-                } else {
-                    if ik == .Object { local_types = local_types | TYPE_BIT_OBJECT }
-                    if ik == .Array { local_types = local_types | TYPE_BIT_ARRAY }
                 }
             }
 
@@ -5743,6 +5790,35 @@ pub fn CompiledJsonSchemaFsm.step_byte(
 /// (for all `<= 256`-property schemas)!
 @inline
 pub fn validate_json_against_compiled_schema(schema: CompiledJsonSchema, json_bytes: [u8]) -> bool {
+    // Fast single-lane stack path when no overflow prop words are needed (avoids zeroing 7 unused NFA lanes!):
+    if schema.max_overflow_prop_words == 0u32 {
+        let lane = make_compiled_lane(.ExpectValue, schema.root_node)
+        let tc = ThinkCloseMatcher.default_think()
+        let dummy_seen: Vec<u64> = []
+        let dummy_act: Vec<u64> = []
+        let i: u64 = 0u64
+        let n = json_bytes.len()
+        while i < n {
+            let b = json_bytes[i]
+            if lane_might_fork_on_byte(lane, schema, b) {
+                // Rare `anyOf` fork: promote cleanly to the full 8-lane NFA starting from byte 0!
+                let fsm = CompiledJsonSchemaFsm.new(schema, false)
+                let k: u64 = 0u64
+                while k < n {
+                    if fsm.step_byte(schema, json_bytes[k]) == .Error {
+                        return false
+                    }
+                    k += 1u64
+                }
+                return fsm.is_complete_for_schema(schema)
+            }
+            if step_lane_single_byte(mut lane, 0u32, schema, tc, b, 0u32, mut dummy_seen, mut dummy_act) == .Error {
+                return false
+            }
+            i += 1u64
+        }
+        return lane_is_complete(lane, schema)
+    }
     let fsm = CompiledJsonSchemaFsm.new(schema, false)
     let i: u64 = 0u64
     while i < json_bytes.len() {

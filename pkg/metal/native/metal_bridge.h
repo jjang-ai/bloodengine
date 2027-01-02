@@ -235,6 +235,38 @@ int32_t be_metal_v2_set_prefix_controls(
 
 int32_t be_metal_v2_unload(uint64_t handle);
 
+int32_t be_metal_v2_submit_decode_async(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint32_t max_out,
+    uint64_t *out_ticket
+);
+
+int32_t be_metal_v2_await_decode_async(
+    uint64_t handle,
+    uint64_t ticket,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_metal_v2_set_prefix_save_cutoff(
+    uint64_t handle,
+    uint64_t session_id,
+    uint32_t save_token_count
+);
+
+/* Live Metal IMP-cached + flat SoA plan dispatch parity & host-speedup verifier */
+int32_t be_metal_imp_soa_verify(
+    uint32_t dispatch_count,
+    be_kernel_probe_t *out_probe
+);
+
 #ifdef __cplusplus
 }
 #endif

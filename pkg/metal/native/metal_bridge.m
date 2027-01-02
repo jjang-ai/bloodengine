@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include "metal_bridge.h"
 #include "../../../native/include/be_ssd_cache.h"
+#include "../../../native/metal/be_metal_imp_exec.h"
 
 static const char *kBloodEngineMSL =
     "#include <metal_stdlib>\n"
@@ -2055,6 +2056,11 @@ typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
 typedef int32_t (*fn_be_v2_unload)(be_engine_v2_t *);
+typedef int32_t (*fn_be_v2_submit_decode_async)(
+    be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t, uint32_t, be_flight_ticket_v2_t *);
+typedef int32_t (*fn_be_v2_await_decode_async)(
+    be_engine_v2_t *, be_flight_ticket_v2_t, int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t (*fn_be_v2_set_prefix_save_cutoff)(be_engine_v2_t *, uint64_t, uint32_t);
 
 _Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 bytes");
 _Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 bytes");
@@ -2086,6 +2092,9 @@ typedef struct BeMetalV2Api {
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
     fn_be_v2_set_prefix_controls set_prefix_controls;
     fn_be_v2_unload unload;
+    fn_be_v2_submit_decode_async submit_decode_async;
+    fn_be_v2_await_decode_async await_decode_async;
+    fn_be_v2_set_prefix_save_cutoff set_prefix_save_cutoff;
 } BeMetalV2Api;
 
 #define BE_V2_MAX_HANDLES 64u
@@ -2145,6 +2154,12 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.set_prefix_controls =
         (fn_be_v2_set_prefix_controls)dlsym(h, "be_engine_v2_set_prefix_controls");
     g_v2_api.unload = (fn_be_v2_unload)dlsym(h, "be_engine_v2_unload");
+    g_v2_api.submit_decode_async =
+        (fn_be_v2_submit_decode_async)dlsym(h, "be_engine_v2_submit_decode_async");
+    g_v2_api.await_decode_async =
+        (fn_be_v2_await_decode_async)dlsym(h, "be_engine_v2_await_decode_async");
+    g_v2_api.set_prefix_save_cutoff =
+        (fn_be_v2_set_prefix_save_cutoff)dlsym(h, "be_engine_v2_set_prefix_save_cutoff");
     return BE_OK;
 }
 
@@ -2808,4 +2823,203 @@ int32_t be_metal_v2_unload(uint64_t handle) {
     if (!eng) return BE_ERR_INVALID_ARG;
     if (!fn) return BE_ERR_UNSUPPORTED;
     return fn(eng);
+}
+
+int32_t be_metal_v2_submit_decode_async(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint32_t max_out,
+    uint64_t *out_ticket
+) {
+    if (!out_ticket || max_out == 0u) return BE_ERR_INVALID_ARG;
+    *out_ticket = 0ULL;
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_submit_decode_async fn = g_v2_api.submit_decode_async;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+    be_flight_ticket_v2_t tkt = 0ULL;
+    int32_t rc = fn(eng, session_id, last_tok, temp, top_p, top_k, seed, max_out, &tkt);
+    if (rc == BE_OK) *out_ticket = (uint64_t)tkt;
+    return rc;
+}
+
+int32_t be_metal_v2_await_decode_async(
+    uint64_t handle,
+    uint64_t ticket,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (ticket == 0ULL || !out_toks || max_out == 0u) return BE_ERR_INVALID_ARG;
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_await_decode_async fn = g_v2_api.await_decode_async;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+    return fn(eng, (be_flight_ticket_v2_t)ticket, out_toks, max_out, out_stats);
+}
+
+int32_t be_metal_v2_set_prefix_save_cutoff(
+    uint64_t handle,
+    uint64_t session_id,
+    uint32_t save_token_count
+) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_set_prefix_save_cutoff fn = g_v2_api.set_prefix_save_cutoff;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+    return fn(eng, session_id, save_token_count);
+}
+
+int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_probe) {
+    if (!out_probe || dispatch_count == 0u || dispatch_count > 4096u) return BE_ERR_INVALID_ARG;
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = dispatch_count;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) {
+            out_probe->status = ctx->init_status;
+            return ctx->init_status;
+        }
+        const uint32_t n = 256u;
+        const size_t bytes = (size_t)n * sizeof(float);
+        id<MTLBuffer> b_gate = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_up   = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_out0 = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_out1 = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b_gate || !b_up || !b_out0 || !b_out1) {
+            out_probe->status = BE_ERR_ALLOC_FAILED;
+            return BE_ERR_ALLOC_FAILED;
+        }
+        float *pg = (float *)b_gate.contents;
+        float *pu = (float *)b_up.contents;
+        for (uint32_t i = 0u; i < n; ++i) {
+            pg[i] = ((float)(i % 31u) - 15.0f) * 0.125f;
+            pu[i] = 0.5f + ((float)(i % 17u) * 0.05f);
+        }
+
+        /* 1. Reference path: standard Objective-C `[enc ...]` objc_msgSend */
+        struct { uint32_t n; } p = { n };
+        id<MTLCommandBuffer> cb0 = [ctx->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
+        for (uint32_t d = 0u; d < dispatch_count; ++d) {
+            [enc0 setComputePipelineState:ctx->pso_swiglu];
+            [enc0 setBuffer:b_gate offset:0 atIndex:0];
+            [enc0 setBuffer:b_up   offset:0 atIndex:1];
+            [enc0 setBuffer:b_out0 offset:0 atIndex:2];
+            [enc0 setBytes:&p length:sizeof(p) atIndex:3];
+            [enc0 dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        [enc0 endEncoding];
+        [cb0 commit];
+        [cb0 waitUntilCompleted];
+        if (cb0.status != MTLCommandBufferStatusCompleted) {
+            out_probe->status = BE_ERR_DISPATCH_FAILED;
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        /* 2. IMP-cached + flat SoA plan path (`be_metal_exec_soa_plan`, 0 objc_msgSend!) */
+        uint32_t *pso_idx    = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *buf_start  = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *buf_count  = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *bytes_off  = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *bytes_len  = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *bytes_slot = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tg_x       = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tg_y       = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tg_z       = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tptg_x     = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tptg_y     = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *tptg_z     = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *op_flags   = (uint32_t *)calloc(dispatch_count, sizeof(uint32_t));
+        uint32_t *bind_bi    = (uint32_t *)calloc((size_t)dispatch_count * 3u, sizeof(uint32_t));
+        uint64_t *bind_off   = (uint64_t *)calloc((size_t)dispatch_count * 3u, sizeof(uint64_t));
+        uint32_t *bind_sl    = (uint32_t *)calloc((size_t)dispatch_count * 3u, sizeof(uint32_t));
+
+        for (uint32_t d = 0u; d < dispatch_count; ++d) {
+            pso_idx[d] = 0u;
+            buf_start[d] = d * 3u;
+            buf_count[d] = 3u;
+            bytes_off[d] = 0u;
+            bytes_len[d] = (uint32_t)sizeof(p);
+            bytes_slot[d] = 3u;
+            tg_x[d] = n; tg_y[d] = 1u; tg_z[d] = 1u;
+            tptg_x[d] = 64u; tptg_y[d] = 1u; tptg_z[d] = 1u;
+            op_flags[d] = BE_SOA_OP_DISPATCH_THREADS;
+            bind_bi[d * 3u + 0u] = 0u; bind_sl[d * 3u + 0u] = 0u;
+            bind_bi[d * 3u + 1u] = 1u; bind_sl[d * 3u + 1u] = 1u;
+            bind_bi[d * 3u + 2u] = 2u; bind_sl[d * 3u + 2u] = 2u;
+        }
+
+        __unsafe_unretained id<MTLComputePipelineState> pso_tbl[1] = { ctx->pso_swiglu };
+        __unsafe_unretained id<MTLBuffer> buf_tbl[3] = { b_gate, b_up, b_out1 };
+        BeMetalSoaPlan plan;
+        memset(&plan, 0, sizeof(plan));
+        plan.num_ops = dispatch_count;
+        plan.pso_idx = pso_idx;
+        plan.buf_start = buf_start;
+        plan.buf_count = buf_count;
+        plan.bytes_off = bytes_off;
+        plan.bytes_len = bytes_len;
+        plan.bytes_slot = bytes_slot;
+        plan.tg_x = tg_x; plan.tg_y = tg_y; plan.tg_z = tg_z;
+        plan.tptg_x = tptg_x; plan.tptg_y = tptg_y; plan.tptg_z = tptg_z;
+        plan.op_flags = op_flags;
+        plan.num_binds = dispatch_count * 3u;
+        plan.bind_buf_idx = bind_bi;
+        plan.bind_buf_offset = bind_off;
+        plan.bind_slot = bind_sl;
+        plan.bytes_blob = (const uint8_t *)&p;
+        plan.bytes_blob_len = sizeof(p);
+        plan.num_psos = 1u; plan.psos = pso_tbl;
+        plan.num_bufs = 3u; plan.bufs = buf_tbl;
+
+        id<MTLCommandBuffer> cb1 = [ctx->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
+        uint64_t t0 = mach_absolute_time();
+        uint32_t executed = be_metal_exec_soa_plan(enc1, &plan);
+        uint64_t t1 = mach_absolute_time();
+        [enc1 endEncoding];
+        [cb1 commit];
+        [cb1 waitUntilCompleted];
+
+        free(pso_idx); free(buf_start); free(buf_count); free(bytes_off);
+        free(bytes_len); free(bytes_slot); free(tg_x); free(tg_y); free(tg_z);
+        free(tptg_x); free(tptg_y); free(tptg_z); free(op_flags);
+        free(bind_bi); free(bind_off); free(bind_sl);
+
+        if (executed != dispatch_count || cb1.status != MTLCommandBufferStatusCompleted) {
+            out_probe->status = BE_ERR_DISPATCH_FAILED;
+            return BE_ERR_DISPATCH_FAILED;
+        }
+        const float *r0 = (const float *)b_out0.contents;
+        const float *r1 = (const float *)b_out1.contents;
+        double max_err = 0.0;
+        for (uint32_t i = 0u; i < n; ++i) {
+            double err = fabs((double)r0[i] - (double)r1[i]);
+            if (err > max_err) max_err = err;
+        }
+        out_probe->status = BE_OK;
+        out_probe->max_abs_err = max_err;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+    }
+    return BE_OK;
 }

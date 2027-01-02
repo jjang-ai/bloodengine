@@ -109,7 +109,9 @@ pub fn BpeMergeTable.insert(
     false
 }
 
-/// Single-load packed `(rank << 32) | merged_u32` 4-way `std.simd.u64x4` probe over pre-borrowed slices.
+/// Single-load packed `(rank << 32) | merged_u32` 4-slot-group L1 probe over pre-borrowed slices.
+/// Because `insert` fills group lanes 0..3 sequentially without deletions, scanning the 4 L1-resident
+/// `u64` keys exits on the very first `BPE_KEY_EMPTY` (1–2 loads on miss, zero NEON `bitmask`/`ctz`!).
 @inline(always)
 @overflow(wrap)
 priv fn lookup_packed_simd4(
@@ -120,24 +122,24 @@ priv fn lookup_packed_simd4(
     right: i32,
 ) -> u64 {
     let key = pack_bpe_pair(left, right)
-    let target_v = std.simd.u64x4.splat(key)
-    let empty_v = std.simd.u64x4.splat(BPE_KEY_EMPTY)
     let g = bpe_group_hash(key, group_mask)
     let probes: u64 = 0u64
     let max_groups = group_mask + 1u64
 
     while probes < max_groups {
         let base = g << 2u64
-        let kv = std.simd.u64x4.load_slice(keys, base)
-        let eq = kv == target_v
-        if std.simd.boolx4.any(eq) {
-            let hit_mask = std.simd.boolx4.bitmask(eq)
-            let lane = std.u32.trailing_zeros(hit_mask).to_u64()
-            return packed_vals[base + lane]
-        }
-        if std.simd.boolx4.any(kv == empty_v) {
-            return BPE_VAL_NONE
-        }
+        let k0 = keys[base]
+        if k0 == key { return packed_vals[base] }
+        if k0 == BPE_KEY_EMPTY { return BPE_VAL_NONE }
+        let k1 = keys[base + 1u64]
+        if k1 == key { return packed_vals[base + 1u64] }
+        if k1 == BPE_KEY_EMPTY { return BPE_VAL_NONE }
+        let k2 = keys[base + 2u64]
+        if k2 == key { return packed_vals[base + 2u64] }
+        if k2 == BPE_KEY_EMPTY { return BPE_VAL_NONE }
+        let k3 = keys[base + 3u64]
+        if k3 == key { return packed_vals[base + 3u64] }
+        if k3 == BPE_KEY_EMPTY { return BPE_VAL_NONE }
         g = (g + 1u64) & group_mask
         probes += 1u64
     }
@@ -196,7 +198,7 @@ priv fn find_min_rank_simd8(ranks: [u32], count: u64) -> (u32, u64) {
 /// Fast-path stack-resident O(1)-merge encoder for words of `<= 16` tokens:
 /// Packs `(rank << 6) | pos` into `ranks: [u32; 16]` so a single `u32x8.reduce_min` returns BOTH
 /// minimum rank AND exact leftmost tie-broken position with ZERO Phase-2 scan or bitmask extraction!
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn encode_word_small16(
     keys: [u64],
@@ -311,7 +313,7 @@ priv fn encode_word_small16(
 /// Stack-resident O(1)-merge linked-node encoder for medium words (`16 < n <= 64`):
 /// Single-pass `u32x8.min` + `reduce_min` on packed `(rank << 6) | pos` returns both min rank
 /// and exact leftmost position in ONE vector reduction (ZERO Phase-2 scan, ZERO array shifts!).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn encode_word_small64(
     keys: [u64],
@@ -326,6 +328,7 @@ priv fn encode_word_small64(
     let merged: [i32; 64] = [-1i32; 64]
     let prev: [u8; 64] = [255u8; 64]
     let next: [u8; 64] = [255u8; 64]
+    let block_min: [u32; 8] = [BPE_RANK_NONE; 8]
 
     let best_packed = BPE_RANK_NONE
     let t0 = initial_tokens[0]
@@ -342,6 +345,10 @@ priv fn encode_word_small64(
             let pk = (((pv >> 32u64).to_u32()) << 6u32) | p.to_u32()
             ranks[p] = pk
             merged[p] = pv.to_u32().to_i32()
+            let bi = p >> 3u64
+            if pk < block_min[bi] {
+                block_min[bi] = pk
+            }
             if pk < best_packed {
                 best_packed = pk
             }
@@ -359,7 +366,6 @@ priv fn encode_word_small64(
         return n.to_u32()
     }
 
-    let padded = ((pair_count + 7u64) >> 3u64) << 3u64
     let active_len = n
     while best_packed != BPE_RANK_NONE {
         let pos = (best_packed & 63u32).to_u64()
@@ -388,6 +394,13 @@ priv fn encode_word_small64(
             ranks[pos] = BPE_RANK_NONE
         }
 
+        let b_pos = pos >> 3u64
+        let b_nxt = nxt >> 3u64
+        block_min[b_pos] = std.simd.u32x8.reduce_min(std.simd.u32x8.load_slice(ranks, b_pos << 3u64))
+        if b_nxt != b_pos {
+            block_min[b_nxt] = std.simd.u32x8.reduce_min(std.simd.u32x8.load_slice(ranks, b_nxt << 3u64))
+        }
+
         let pr_u8 = prev[pos]
         if pr_u8 != 255u8 {
             let pr = pr_u8.to_u64()
@@ -398,6 +411,8 @@ priv fn encode_word_small64(
             } else {
                 ranks[pr] = BPE_RANK_NONE
             }
+            let b_pr = pr >> 3u64
+            block_min[b_pr] = std.simd.u32x8.reduce_min(std.simd.u32x8.load_slice(ranks, b_pr << 3u64))
         }
 
         active_len -= 1u64
@@ -405,23 +420,8 @@ priv fn encode_word_small64(
             break
         }
 
-        if padded == 64u64 {
-            let m01 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 0u64), std.simd.u32x8.load_slice(ranks, 8u64))
-            let m23 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 16u64), std.simd.u32x8.load_slice(ranks, 24u64))
-            let m45 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 32u64), std.simd.u32x8.load_slice(ranks, 40u64))
-            let m67 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 48u64), std.simd.u32x8.load_slice(ranks, 56u64))
-            let m03 = std.simd.u32x8.min(m01, m23)
-            let m47 = std.simd.u32x8.min(m45, m67)
-            best_packed = std.simd.u32x8.reduce_min(std.simd.u32x8.min(m03, m47))
-        } else {
-            let v_min = std.simd.u32x8.load_slice(ranks, 0u64)
-            let off: u64 = 8u64
-            while off < padded {
-                v_min = std.simd.u32x8.min(v_min, std.simd.u32x8.load_slice(ranks, off))
-                off += 8u64
-            }
-            best_packed = std.simd.u32x8.reduce_min(v_min)
-        }
+        // ONE single 8-lane `u32x8.reduce_min` over `block_min[0..8]` instead of scanning all 64 ranks!
+        best_packed = std.simd.u32x8.reduce_min(std.simd.u32x8.load_slice(block_min, 0u64))
     }
 
     let cur_u8: u8 = 0u8

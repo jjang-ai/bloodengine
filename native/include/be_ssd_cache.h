@@ -33,9 +33,11 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include "be_host_bytes.h"
 
 #if defined(__APPLE__) && !defined(__CUDACC__)
 #include <dispatch/dispatch.h>
+#include <pthread/qos.h>
 #define BE_SSD_HAS_GCD 1
 #else
 #define BE_SSD_HAS_GCD 0
@@ -63,6 +65,8 @@ extern "C" {
 #define BE_SSD_MAN_MAGIC            0x324D5342u /* 'BSM2' */
 #define BE_SSD_MAN_VERSION          4u
 #define BE_SSD_UNLINK_Q_CAP         64u
+#define BE_SSD_MAX_PINNED_BLOCKS    64u
+#define BE_SSD_NOCACHE_WRITE_MIN    65536u /* Enforce F_NOCACHE on all writes >= 64 KiB */
 
 /* Optional lossless ARM64 NEON compression flags (stored in hdr.reserved / slot.reserved_pad).
  * 100% backward-compatible with uncompressed slabs (flag == 0) and v1 expsplit (flags 1, 2). */
@@ -219,15 +223,24 @@ typedef struct be_ssd_cache {
     uint64_t evict_seq;
     pthread_mutex_t mu;
     int mu_init;
-    /* Background off-lock `.evict.rm` unlink worker (0 KV RAM copy!) */
+    /* Background off-lock `.evict.rm/` low-priority reaper worker (0 KV RAM copy, 0 lock stall!) */
     pthread_t bg_thr;
     pthread_cond_t bg_cv;
     int bg_started;
     int bg_stop;
+    int bg_qos_background;
+    uint32_t evict_dir_dirty;
     char unlink_q[BE_SSD_UNLINK_Q_CAP][608];
     uint32_t uq_head;
     uint32_t uq_tail;
     uint32_t uq_cnt;
+    uint64_t staged_unlinks;
+    uint64_t reaped_unlinks;
+    uint64_t nocache_write_opens;
+    /* Active-restore chain & 4K-block pin protection (`RestorePinGuard`) */
+    uint32_t *slot_restore_pins;
+    uint64_t pinned_blocks[BE_SSD_MAX_PINNED_BLOCKS];
+    uint32_t pinned_block_counts[BE_SSD_MAX_PINNED_BLOCKS];
     /* Optional pre-read coherence hook (e.g. async prefix flusher drain before external stats/free) */
     void (*pre_read_drain)(void *ctx);
     void *pre_read_ctx;
@@ -4251,8 +4264,10 @@ static inline int be_ssd_elz2_pack_impl(
         if (n_stripes >= 2u) {
             const size_t max_pgs_per_stripe = (n_pages + n_stripes - 1u) / n_stripes;
             const size_t stripe_cap = max_pgs_per_stripe * (BE_SSD_ELZ2_PAGE_BYTES + 8u);
-            uint8_t *tmp = (uint8_t *)malloc(stripe_cap * n_stripes);
-            if (tmp) {
+            be_host_bytes_t tmp_hb;
+            be_host_bytes_init(&tmp_hb);
+            if (be_host_bytes_resize(&tmp_hb, stripe_cap * n_stripes) == 0 && tmp_hb.ptr != NULL) {
+                uint8_t *tmp = tmp_hb.ptr;
                 be_ssd_elz2_i8_pack_ctx_t pctx;
                 memset(&pctx, 0, sizeof(pctx));
                 pctx.src = src;
@@ -4271,7 +4286,7 @@ static inline int be_ssd_elz2_pack_impl(
                         memcpy(cur, tmp + s * stripe_cap, pctx.out_lens[s]);
                         cur += pctx.out_lens[s];
                     }
-                    free(tmp);
+                    be_host_bytes_free(&tmp_hb);
                     uint32_t magic = BE_SSD_ELZ2_MAGIC;
                     uint64_t rbytes64 = (uint64_t)raw_bytes;
                     uint64_t sbytes64 = (uint64_t)(cur - (dst + 24u));
@@ -4282,7 +4297,7 @@ static inline int be_ssd_elz2_pack_impl(
                     *out_bytes = (size_t)(cur - dst);
                     return 1;
                 }
-                free(tmp);
+                be_host_bytes_free(&tmp_hb);
                 if (!ok_all || total_stream > (size_t)(end - cur)) return 0;
             }
         }
@@ -4701,28 +4716,28 @@ static inline void be_ssd_manifest_path(const be_ssd_cache_t *c, char *out, size
     snprintf(out, out_sz, "%s/manifest.bin", c->dir_path);
 }
 
-/* Fixed 4 MiB mmap bounce window — NEVER grows with payload size and NEVER leaks libmalloc Malloc Large! */
+/* Fixed 4 MiB BeHostBytes mmap bounce window — NEVER grows with payload size and NEVER retains Malloc Large! */
 static inline void *be_ssd_get_bounce(be_ssd_cache_t *c) {
     if (!c) return NULL;
     if (c->io_buf && c->io_buf_cap >= BE_SSD_IO_CHUNK) return c->io_buf;
-    void *p = mmap(NULL, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p != MAP_FAILED) {
+    int is_mm = 0;
+    uint8_t *p = be_host_bytes_alloc(BE_SSD_IO_CHUNK, &is_mm);
+    if (p) {
         c->io_buf = p;
         c->io_buf_cap = BE_SSD_IO_CHUNK;
-        c->io_buf_is_mmap = 1;
-        return c->io_buf;
-    }
-    void *nb = NULL;
-    if (posix_memalign(&nb, BE_SSD_ALIGN, BE_SSD_IO_CHUNK) == 0 && nb) {
-        c->io_buf = nb;
-        c->io_buf_cap = BE_SSD_IO_CHUNK;
-        c->io_buf_is_mmap = 0;
+        c->io_buf_is_mmap = is_mm;
         return c->io_buf;
     }
     return NULL;
 }
 
-static inline int be_ssd_open_direct(const char *path, int for_write, int want_dio) {
+static inline int be_ssd_should_use_nocache_write(int want_dio, uint64_t expected_bytes) {
+    return (want_dio != 0 || expected_bytes >= (uint64_t)BE_SSD_NOCACHE_WRITE_MIN) ? 1 : 0;
+}
+
+static inline int be_ssd_open_direct_sized(
+    const char *path, int for_write, int want_dio, uint64_t expected_bytes)
+{
     int flags = for_write ? (O_RDWR | O_CREAT) : O_RDONLY;
 #if defined(__linux__) && defined(O_DIRECT)
     if (want_dio) flags |= O_DIRECT;
@@ -4736,58 +4751,237 @@ static inline int be_ssd_open_direct(const char *path, int for_write, int want_d
 #endif
     if (fd < 0) return -1;
 #if defined(__APPLE__)
-    if (want_dio) {
+    const int use_nocache = for_write
+        ? be_ssd_should_use_nocache_write(want_dio, expected_bytes)
+        : (want_dio ? 1 : 0);
+    if (use_nocache) {
         (void)fcntl(fd, F_NOCACHE, 1);
+    }
+    if (want_dio) {
         (void)fcntl(fd, F_RDAHEAD, 0);
     }
+#else
+    (void)expected_bytes;
 #endif
     return fd;
 }
 
+static inline int be_ssd_open_direct(const char *path, int for_write, int want_dio) {
+    return be_ssd_open_direct_sized(path, for_write, want_dio, 0ULL);
+}
+
+static inline void be_ssd_evict_rm_dir(const be_ssd_cache_t *c, char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/.evict.rm", c->dir_path);
+}
+
+static inline uint64_t be_ssd_sweep_evict_rm_dir(const be_ssd_cache_t *c) {
+    if (!c || !c->dir_path[0]) return 0ULL;
+    char rmdir_path[560];
+    be_ssd_evict_rm_dir(c, rmdir_path, sizeof(rmdir_path));
+    DIR *dp = opendir(rmdir_path);
+    if (!dp) return 0ULL;
+    uint64_t removed = 0ULL;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+            continue;
+        }
+        char fp[768];
+        int n = snprintf(fp, sizeof(fp), "%s/%s", rmdir_path, de->d_name);
+        if (n > 0 && (size_t)n < sizeof(fp)) {
+            if (unlink(fp) == 0) ++removed;
+        }
+    }
+    closedir(dp);
+    return removed;
+}
+
 static inline void *be_ssd_bg_unlink_main(void *arg) {
     be_ssd_cache_t *c = (be_ssd_cache_t *)arg;
+#if defined(__APPLE__)
+    /* Low-priority background QoS so APFS block reclamation NEVER steals P-cores from inference! */
+    if (pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0) {
+        __atomic_store_n(&c->bg_qos_background, 1, __ATOMIC_RELEASE);
+    }
+#else
+    __atomic_store_n(&c->bg_qos_background, 1, __ATOMIC_RELEASE);
+#endif
     for (;;) {
         char path[608];
+        int has_path = 0;
+        int sweep_dir = 0;
         pthread_mutex_lock(&c->mu);
-        while (c->uq_cnt == 0u && !c->bg_stop) {
+        while (c->uq_cnt == 0u && c->evict_dir_dirty == 0u && !c->bg_stop) {
             pthread_cond_wait(&c->bg_cv, &c->mu);
         }
-        if (c->uq_cnt == 0u && c->bg_stop) {
+        if (c->uq_cnt > 0u) {
+            memcpy(path, c->unlink_q[c->uq_head], sizeof(path));
+            c->uq_head = (c->uq_head + 1u) % BE_SSD_UNLINK_Q_CAP;
+            c->uq_cnt--;
+            has_path = 1;
+        } else if (c->evict_dir_dirty != 0u) {
+            c->evict_dir_dirty = 0u;
+            sweep_dir = 1;
+        } else if (c->bg_stop) {
             pthread_mutex_unlock(&c->mu);
             break;
         }
-        memcpy(path, c->unlink_q[c->uq_head], sizeof(path));
-        c->uq_head = (c->uq_head + 1u) % BE_SSD_UNLINK_Q_CAP;
-        c->uq_cnt--;
         pthread_mutex_unlock(&c->mu);
-        /* Off-lock unlink of `.evict.rm` tombstones so APFS unlink latency never blocks inference! */
-        (void)unlink(path);
+        /* Off-lock unlink of `.evict.rm/` staged files so APFS unlink latency never blocks inference! */
+        if (has_path) {
+            if (unlink(path) == 0) {
+                __atomic_fetch_add(&c->reaped_unlinks, 1ULL, __ATOMIC_RELAXED);
+            }
+        } else if (sweep_dir) {
+            uint64_t nrm = be_ssd_sweep_evict_rm_dir(c);
+            if (nrm > 0ULL) {
+                __atomic_fetch_add(&c->reaped_unlinks, nrm, __ATOMIC_RELAXED);
+            }
+        }
     }
     return NULL;
 }
 
-/* Two-phase off-lock `.evict.rm` unlink: fast rename to `<path>.evict.rm`, unlink asynchronously outside lock. */
-static inline void be_ssd_evict_unlink_offlock(be_ssd_cache_t *c, const char *path) {
-    if (!c || !path || !path[0]) return;
+/*
+ * O(1) Off-Lock `stage_unlink`: atomically renames `path` into `<dir>/.evict.rm/<seq>.rm`
+ * (zero block-reclaim stall under quota locks!) and wakes the QOS_CLASS_BACKGROUND reaper.
+ * If the ring is full, marks `evict_dir_dirty = 1` instead of stalling on synchronous `unlink()`.
+ */
+static inline int be_ssd_stage_unlink(be_ssd_cache_t *c, const char *path) {
+    if (!c || !path || !path[0]) return -1;
     char rm_path[608];
-    uint64_t seq = ++c->evict_seq;
-    snprintf(rm_path, sizeof(rm_path), "%s.%llu.evict.rm", path, (unsigned long long)seq);
-    if (rename(path, rm_path) != 0) return;
+    uint64_t seq = __atomic_fetch_add(&c->evict_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+    int wn = snprintf(rm_path, sizeof(rm_path), "%s/.evict.rm/%llu.rm",
+                      c->dir_path, (unsigned long long)seq);
+    if (wn <= 0 || (size_t)wn >= sizeof(rm_path)) return -1;
+    if (rename(path, rm_path) != 0) {
+        if (errno == ENOENT) return 0;
+        /* Ensure `.evict.rm` exists once if caller created cache dir externally */
+        char rmdir_path[560];
+        be_ssd_evict_rm_dir(c, rmdir_path, sizeof(rmdir_path));
+        (void)mkdir(rmdir_path, 0755);
+        if (rename(path, rm_path) != 0) return -1;
+    }
+    __atomic_fetch_add(&c->staged_unlinks, 1ULL, __ATOMIC_RELAXED);
     if (c->bg_started) {
-        int queued = 0;
         pthread_mutex_lock(&c->mu);
         if (c->uq_cnt < BE_SSD_UNLINK_Q_CAP) {
             memcpy(c->unlink_q[c->uq_tail], rm_path, sizeof(rm_path));
             c->uq_tail = (c->uq_tail + 1u) % BE_SSD_UNLINK_Q_CAP;
             c->uq_cnt++;
-            pthread_cond_signal(&c->bg_cv);
-            queued = 1;
+        } else {
+            /* Ring full: NEVER stall caller with sync unlink; background reaper sweeps `.evict.rm/`! */
+            c->evict_dir_dirty = 1u;
         }
+        pthread_cond_signal(&c->bg_cv);
         pthread_mutex_unlock(&c->mu);
-        if (!queued) (void)unlink(rm_path);
     } else {
-        (void)unlink(rm_path);
+        if (unlink(rm_path) == 0) {
+            __atomic_fetch_add(&c->reaped_unlinks, 1ULL, __ATOMIC_RELAXED);
+        }
     }
+    return 0;
+}
+
+/* Backwards-compatible alias forwarding directly to O(1) `.evict.rm/` staging. */
+static inline void be_ssd_evict_unlink_offlock(be_ssd_cache_t *c, const char *path) {
+    (void)be_ssd_stage_unlink(c, path);
+}
+
+/* ============================================================================
+ * Active-Restore Pinning (`RestorePinGuard` C primitives)
+ * Protects actively restoring slots, parent chains, and 4K `.bkb` blocks from eviction.
+ * ============================================================================ */
+
+static inline int be_ssd_slot_is_restore_pinned(const be_ssd_cache_t *c, uint32_t idx) {
+    if (!c || idx >= c->max_slots || !c->slot_restore_pins) return 0;
+    return (__atomic_load_n(&c->slot_restore_pins[idx], __ATOMIC_ACQUIRE) > 0u) ? 1 : 0;
+}
+
+static inline void be_ssd_restore_pin_slot(be_ssd_cache_t *c, uint32_t idx) {
+    if (!c || idx >= c->max_slots || !c->slot_restore_pins) return;
+    __atomic_fetch_add(&c->slot_restore_pins[idx], 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline void be_ssd_restore_unpin_slot(be_ssd_cache_t *c, uint32_t idx) {
+    if (!c || idx >= c->max_slots || !c->slot_restore_pins) return;
+    uint32_t cur = __atomic_load_n(&c->slot_restore_pins[idx], __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&c->slot_restore_pins[idx], &cur, cur - 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+}
+
+static inline int be_ssd_restore_pin_block(be_ssd_cache_t *c, uint64_t block_hash) {
+    if (!c || block_hash == 0ULL || !c->mu_init) return 0;
+    int ok = 0;
+    pthread_mutex_lock(&c->mu);
+    uint32_t free_i = BE_SSD_NONE;
+    for (uint32_t i = 0u; i < BE_SSD_MAX_PINNED_BLOCKS; ++i) {
+        if (c->pinned_block_counts[i] > 0u && c->pinned_blocks[i] == block_hash) {
+            c->pinned_block_counts[i]++;
+            ok = 1;
+            break;
+        }
+        if (c->pinned_block_counts[i] == 0u && free_i == BE_SSD_NONE) {
+            free_i = i;
+        }
+    }
+    if (!ok && free_i != BE_SSD_NONE) {
+        c->pinned_blocks[free_i] = block_hash;
+        c->pinned_block_counts[free_i] = 1u;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&c->mu);
+    return ok;
+}
+
+static inline void be_ssd_restore_unpin_block(be_ssd_cache_t *c, uint64_t block_hash) {
+    if (!c || block_hash == 0ULL || !c->mu_init) return;
+    pthread_mutex_lock(&c->mu);
+    for (uint32_t i = 0u; i < BE_SSD_MAX_PINNED_BLOCKS; ++i) {
+        if (c->pinned_block_counts[i] > 0u && c->pinned_blocks[i] == block_hash) {
+            c->pinned_block_counts[i]--;
+            if (c->pinned_block_counts[i] == 0u) c->pinned_blocks[i] = 0ULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
+static inline int be_ssd_is_block_hash_pinned(be_ssd_cache_t *c, uint64_t block_hash) {
+    if (!c || block_hash == 0ULL || !c->mu_init) return 0;
+    int pinned = 0;
+    pthread_mutex_lock(&c->mu);
+    for (uint32_t i = 0u; i < BE_SSD_MAX_PINNED_BLOCKS; ++i) {
+        if (c->pinned_block_counts[i] > 0u && c->pinned_blocks[i] == block_hash) {
+            pinned = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return pinned;
+}
+
+static inline int be_ssd_parse_block_filename_hash(const char *fname, uint64_t *out_hash) {
+    if (!fname || !out_hash) return 0;
+    /* Expected format: 16 lowercase/uppercase hex digits + ".bkb" */
+    uint64_t v = 0ULL;
+    for (int i = 0; i < 16; ++i) {
+        char ch = fname[i];
+        uint64_t d = 0ULL;
+        if (ch >= '0' && ch <= '9') d = (uint64_t)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') d = (uint64_t)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') d = (uint64_t)(ch - 'A' + 10);
+        else return 0;
+        v = (v << 4u) | d;
+    }
+    if (strcmp(fname + 16, ".bkb") != 0) return 0;
+    *out_hash = v;
+    return 1;
 }
 
 static inline void be_ssd_hash_insert(be_ssd_cache_t *c, uint32_t idx) {
@@ -4868,10 +5062,43 @@ static inline void be_ssd_touch_slot(be_ssd_cache_t *c, uint32_t idx) {
     }
 }
 
+/* Walk active prefix chain (`key_hash` + ancestors) and pin every live slot against eviction. */
+static inline uint32_t be_ssd_restore_pin_chain(
+    be_ssd_cache_t *c, uint64_t key_hash, uint32_t *out_slots, uint32_t max_slots)
+{
+    if (!c || !c->slots || key_hash == 0ULL || !out_slots || max_slots == 0u) return 0u;
+    uint32_t count = 0u;
+    uint64_t cur_k = key_hash;
+    while (cur_k != 0ULL && count < max_slots) {
+        uint32_t idx = be_ssd_find_by_key(c, cur_k);
+        if (idx == BE_SSD_NONE) break;
+        int dup = 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (out_slots[i] == idx) { dup = 1; break; }
+        }
+        if (dup) break;
+        be_ssd_restore_pin_slot(c, idx);
+        out_slots[count++] = idx;
+        uint64_t next_k = c->slots[idx].parent_hash;
+        if (next_k == cur_k) break;
+        cur_k = next_k;
+    }
+    return count;
+}
+
+static inline void be_ssd_restore_unpin_chain(
+    be_ssd_cache_t *c, const uint32_t *slots, uint32_t count)
+{
+    if (!c || !slots) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        be_ssd_restore_unpin_slot(c, slots[i]);
+    }
+}
+
 static inline uint32_t be_ssd_evict_one_oldest(be_ssd_cache_t *c, int keep_for_reuse) {
     uint32_t cur = c->tail;
     while (cur != BE_SSD_NONE) {
-        if (!c->slots[cur].pinned) {
+        if (!c->slots[cur].pinned && !be_ssd_slot_is_restore_pinned(c, cur)) {
             be_ssd_hash_remove(c, cur);
             be_ssd_unlink_lru(c, cur);
             if (c->used_bytes >= c->slots[cur].aligned_bytes) c->used_bytes -= c->slots[cur].aligned_bytes;
@@ -4891,7 +5118,7 @@ static inline uint32_t be_ssd_evict_one_oldest(be_ssd_cache_t *c, int keep_for_r
             {
                 char spath[576];
                 be_ssd_slot_path(c, cur, spath, sizeof(spath));
-                be_ssd_evict_unlink_offlock(c, spath);
+                (void)be_ssd_stage_unlink(c, spath);
             }
             c->slots[cur].next = c->free_head;
             c->free_head = cur;
@@ -4922,7 +5149,15 @@ static inline void be_ssd_drain_unlinks(be_ssd_cache_t *c) {
         }
         pthread_mutex_unlock(&c->mu);
         if (!has) break;
-        (void)unlink(path);
+        if (unlink(path) == 0) {
+            __atomic_fetch_add(&c->reaped_unlinks, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    {
+        uint64_t nrm = be_ssd_sweep_evict_rm_dir(c);
+        if (nrm > 0ULL) {
+            __atomic_fetch_add(&c->reaped_unlinks, nrm, __ATOMIC_RELAXED);
+        }
     }
 }
 
@@ -4953,8 +5188,8 @@ static inline uint64_t be_ssd_scan_dir_files_bytes(
     return total;
 }
 
-static inline int be_ssd_evict_oldest_file_in_dir(
-    const char *dir, const char *suffix, const char *skip_name, uint64_t *freed_out)
+static inline int be_ssd_evict_oldest_file_in_dir_ex(
+    be_ssd_cache_t *c, const char *dir, const char *suffix, const char *skip_name, uint64_t *freed_out)
 {
     if (freed_out) *freed_out = 0ULL;
     if (!dir || !dir[0]) return 0;
@@ -4967,10 +5202,18 @@ static inline int be_ssd_evict_oldest_file_in_dir(
     char best_name[256];
     best_name[0] = '\0';
     struct dirent *de = NULL;
+    const int check_blk_pin = (c != NULL && suffix != NULL && strcmp(suffix, ".bkb") == 0) ? 1 : 0;
     while ((de = readdir(dp)) != NULL) {
         if (de->d_name[0] == '.') continue;
         if (suffix && !be_ssd_ends_with(de->d_name, suffix)) continue;
         if (skip_name && strcmp(de->d_name, skip_name) == 0) continue;
+        if (check_blk_pin) {
+            uint64_t bhash = 0ULL;
+            if (be_ssd_parse_block_filename_hash(de->d_name, &bhash) &&
+                be_ssd_is_block_hash_pinned(c, bhash)) {
+                continue;
+            }
+        }
         char fp[768];
         int n = snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name);
         if (n <= 0 || (size_t)n >= sizeof(fp)) continue;
@@ -5001,9 +5244,19 @@ static inline int be_ssd_evict_oldest_file_in_dir(
     char victim[768];
     int vn = snprintf(victim, sizeof(victim), "%s/%s", dir, best_name);
     if (vn <= 0 || (size_t)vn >= sizeof(victim)) return 0;
-    if (unlink(victim) != 0) return 0;
+    if (c) {
+        if (be_ssd_stage_unlink(c, victim) != 0) return 0;
+    } else {
+        if (unlink(victim) != 0) return 0;
+    }
     if (freed_out) *freed_out = best_sz;
     return 1;
+}
+
+static inline int be_ssd_evict_oldest_file_in_dir(
+    const char *dir, const char *suffix, const char *skip_name, uint64_t *freed_out)
+{
+    return be_ssd_evict_oldest_file_in_dir_ex(NULL, dir, suffix, skip_name, freed_out);
 }
 
 static inline void be_ssd_refresh_external_bytes(be_ssd_cache_t *c) {
@@ -5069,28 +5322,24 @@ static inline void be_ssd_evict_all_unpinned(
     char bdir[560], rdir[560];
     snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
     snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
-    int did_evict = 0;
     while (c->slots && c->active_entries > 0u) {
         if (be_ssd_evict_one_oldest(c, 0) == BE_SSD_NONE) break;
-        did_evict = 1;
     }
     while (c->blocks_bytes > 0ULL) {
         uint64_t freed = 0ULL;
-        if (!be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) break;
+        if (!be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) break;
         c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
         c->evictions++;
-        did_evict = 1;
     }
     if (allow_rslab_evict && !c->external_rslabs_pinned) {
         while (c->external_bytes > 0ULL) {
             uint64_t freed = 0ULL;
-            if (!be_ssd_evict_oldest_file_in_dir(rdir, ".bkv", NULL, &freed)) break;
+            if (!be_ssd_evict_oldest_file_in_dir_ex(c, rdir, ".bkv", NULL, &freed)) break;
             c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
             c->evictions++;
-            did_evict = 1;
         }
     }
-    if (did_evict) be_ssd_drain_unlinks(c);
+    /* All victims are staged via O(1) rename into `.evict.rm/`; background reaper unlinks off-lock! */
 }
 
 static inline int be_ssd_enforce_unified_quota(
@@ -5107,46 +5356,40 @@ static inline int be_ssd_enforce_unified_quota(
     char bdir[560], rdir[560];
     snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
     snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
-    int did_evict = 0;
 
     while (be_ssd_total_used_bytes(c) > max_allowed) {
         int progressed = 0;
         if (prefer_blocks_first && c->blocks_bytes > 0ULL) {
             uint64_t freed = 0ULL;
-            if (be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) {
+            if (be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) {
                 c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed && c->slots && c->active_entries > 0u) {
             if (be_ssd_evict_one_oldest(c, 0) != BE_SSD_NONE) {
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed && !prefer_blocks_first && c->blocks_bytes > 0ULL) {
             uint64_t freed = 0ULL;
-            if (be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) {
+            if (be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) {
                 c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed && allow_rslab_evict && !c->external_rslabs_pinned && c->external_bytes > 0ULL) {
             uint64_t freed = 0ULL;
-            if (be_ssd_evict_oldest_file_in_dir(rdir, ".bkv", NULL, &freed)) {
+            if (be_ssd_evict_oldest_file_in_dir_ex(c, rdir, ".bkv", NULL, &freed)) {
                 c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed) break;
     }
-    if (did_evict) be_ssd_drain_unlinks(c);
     return (be_ssd_total_used_bytes(c) <= max_allowed) ? 0 : -3;
 }
 
@@ -5194,9 +5437,13 @@ static inline int be_ssd_cache_init(
     snprintf(c->dir_path, sizeof(c->dir_path), "%s", dir_path);
     (void)mkdir(c->dir_path, 0755);
     {
-        char bdir[544];
+        char bdir[544], rmdir_path[560];
         snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
         (void)mkdir(bdir, 0755);
+        be_ssd_evict_rm_dir(c, rmdir_path, sizeof(rmdir_path));
+        (void)mkdir(rmdir_path, 0755);
+        /* Startup sweep: reclaim any orphaned `.evict.rm/` tombstones from prior crash/exit! */
+        (void)be_ssd_sweep_evict_rm_dir(c);
     }
     c->budget_bytes = budget_bytes ? budget_bytes : be_ssd_default_budget_bytes(c->dir_path);
     c->low_watermark_bytes = (c->budget_bytes * 85ULL) / 100ULL;
@@ -5208,6 +5455,8 @@ static inline int be_ssd_cache_init(
     for (uint32_t b = 0; b < BE_SSD_HASH_BUCKETS; ++b) c->hash_heads[b] = BE_SSD_NONE;
     c->slots = (be_ssd_slot_meta_t *)calloc(c->max_slots, sizeof(be_ssd_slot_meta_t));
     if (!c->slots) return -1;
+    c->slot_restore_pins = (uint32_t *)calloc(c->max_slots, sizeof(uint32_t));
+    if (!c->slot_restore_pins) { free(c->slots); c->slots = NULL; return -1; }
 
     if (pthread_mutex_init(&c->mu, NULL) == 0) {
         c->mu_init = 1;
@@ -5322,9 +5571,12 @@ static inline void be_ssd_cache_free(be_ssd_cache_t *c) {
         free(c->slots);
         c->slots = NULL;
     }
+    if (c->slot_restore_pins) {
+        free(c->slot_restore_pins);
+        c->slot_restore_pins = NULL;
+    }
     if (c->io_buf) {
-        if (c->io_buf_is_mmap) (void)munmap(c->io_buf, c->io_buf_cap);
-        else free(c->io_buf);
+        be_host_bytes_release(c->io_buf, c->io_buf_cap, c->io_buf_is_mmap);
         c->io_buf = NULL;
         c->io_buf_cap = 0;
         c->io_buf_is_mmap = 0;
@@ -6895,7 +7147,10 @@ static inline int be_ssd_cache_put_iov_flags(
 
     char spath[576];
     be_ssd_slot_path(c, slot_idx, spath, sizeof(spath));
-    int fd = be_ssd_open_direct(spath, 1, (int)c->use_direct_io);
+    if (be_ssd_should_use_nocache_write((int)c->use_direct_io, total_raw)) {
+        __atomic_fetch_add(&c->nocache_write_opens, 1ULL, __ATOMIC_RELAXED);
+    }
+    int fd = be_ssd_open_direct_sized(spath, 1, (int)c->use_direct_io, total_raw);
     if (fd < 0) { be_ssd_return_slot_free(c, slot_idx); return -5; }
 
     uint64_t written_aligned = 0u;
@@ -6986,7 +7241,7 @@ static inline void be_ssd_purge_corrupt_slot(be_ssd_cache_t *c, uint32_t idx) {
     if (c->used_bytes >= s->aligned_bytes) c->used_bytes -= s->aligned_bytes;
     else c->used_bytes = 0ULL;
     if (c->active_entries > 0u) c->active_entries--;
-    (void)unlink(spath);
+    (void)be_ssd_stage_unlink(c, spath);
     be_ssd_return_slot_free(c, idx);
     be_ssd_save_manifest(c);
 }
@@ -7144,7 +7399,11 @@ static inline int be_ssd_block_put_iov_flags(
 
     char tpath[608];
     snprintf(tpath, sizeof(tpath), "%s.tmp", bpath);
-    int fd = be_ssd_open_direct(tpath, 1, (int)c->use_direct_io);
+    const uint64_t blk_est_bytes = sizeof(be_ssd_blk_hdr_t) + (uint64_t)payload_bytes;
+    if (be_ssd_should_use_nocache_write((int)c->use_direct_io, blk_est_bytes)) {
+        __atomic_fetch_add(&c->nocache_write_opens, 1ULL, __ATOMIC_RELAXED);
+    }
+    int fd = be_ssd_open_direct_sized(tpath, 1, (int)c->use_direct_io, blk_est_bytes);
     if (fd < 0) return -5;
     uint64_t written_aligned = 0u;
     int rc = be_ssd_stream_write_single_pass_flags(
@@ -7506,4 +7765,76 @@ static inline void be_ssd_cache_get_stats(const be_ssd_cache_t *c, be_ssd_cache_
 
 #ifdef __cplusplus
 }
+
+/*
+ * C++17 RAII `RestorePinGuard` — pins an active restore chain (target key + all parent slots)
+ * AND any actively restoring 4K `.bkb` block hashes against concurrent quota eviction until
+ * restore finishes or unwinds on error.
+ */
+class RestorePinGuard {
+public:
+    static constexpr uint32_t kMaxChainDepth = 64u;
+    static constexpr uint32_t kMaxBlocks     = BE_SSD_MAX_PINNED_BLOCKS;
+
+    explicit RestorePinGuard(be_ssd_cache_t *cache) noexcept : cache_(cache) {}
+
+    RestorePinGuard(const RestorePinGuard &) = delete;
+    RestorePinGuard &operator=(const RestorePinGuard &) = delete;
+
+    RestorePinGuard(RestorePinGuard &&o) noexcept
+        : cache_(o.cache_), slot_count_(o.slot_count_), block_count_(o.block_count_)
+    {
+        for (uint32_t i = 0u; i < slot_count_; ++i) pinned_slots_[i] = o.pinned_slots_[i];
+        for (uint32_t i = 0u; i < block_count_; ++i) pinned_blocks_[i] = o.pinned_blocks_[i];
+        o.cache_ = nullptr;
+        o.slot_count_ = 0u;
+        o.block_count_ = 0u;
+    }
+
+    ~RestorePinGuard() { release(); }
+
+    uint32_t pin_chain(uint64_t key_hash) noexcept {
+        if (!cache_ || key_hash == 0ULL || slot_count_ >= kMaxChainDepth) return 0u;
+        const uint32_t added = be_ssd_restore_pin_chain(
+            cache_, key_hash, pinned_slots_ + slot_count_, kMaxChainDepth - slot_count_);
+        slot_count_ += added;
+        return added;
+    }
+
+    bool pin_slot(uint32_t slot_idx) noexcept {
+        if (!cache_ || slot_idx >= cache_->max_slots || slot_count_ >= kMaxChainDepth) return false;
+        be_ssd_restore_pin_slot(cache_, slot_idx);
+        pinned_slots_[slot_count_++] = slot_idx;
+        return true;
+    }
+
+    bool pin_block(uint64_t block_hash) noexcept {
+        if (!cache_ || block_hash == 0ULL || block_count_ >= kMaxBlocks) return false;
+        if (!be_ssd_restore_pin_block(cache_, block_hash)) return false;
+        pinned_blocks_[block_count_++] = block_hash;
+        return true;
+    }
+
+    void release() noexcept {
+        if (!cache_) return;
+        if (slot_count_ > 0u) {
+            be_ssd_restore_unpin_chain(cache_, pinned_slots_, slot_count_);
+            slot_count_ = 0u;
+        }
+        for (uint32_t i = 0u; i < block_count_; ++i) {
+            be_ssd_restore_unpin_block(cache_, pinned_blocks_[i]);
+        }
+        block_count_ = 0u;
+    }
+
+    uint32_t pinned_slot_count() const noexcept { return slot_count_; }
+    uint32_t pinned_block_count() const noexcept { return block_count_; }
+
+private:
+    be_ssd_cache_t *cache_ = nullptr;
+    uint32_t pinned_slots_[kMaxChainDepth]{};
+    uint32_t slot_count_ = 0u;
+    uint64_t pinned_blocks_[kMaxBlocks]{};
+    uint32_t block_count_ = 0u;
+};
 #endif

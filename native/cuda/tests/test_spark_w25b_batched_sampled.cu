@@ -560,6 +560,24 @@ static void verify_solo_vs_batched_parity(
         }
         W25B_CHECK(diffs >= 1u, "expected distinct seeds at T=1.2 to diverge (diffs=%u)", diffs);
 
+        /* 4b. The same prompt and seed give the same words, whatever the session ids are */
+        dparams[1] = dparams[0];
+        dparams[1].session_id = 9002ULL;
+        W25B_CHECK(api.reset_session(v2, 0ULL) == BE_OK, "reset same seed failed");
+        for (int b = 0; b < 2; ++b) {
+            W25B_CHECK(api.prefill_ids(v2, dsids[b], slots16[0].prompt.data(),
+                                       static_cast<uint32_t>(slots16[0].prompt.size()), &dcur[b], &sout) == BE_OK,
+                       "same seed prefill failed");
+        }
+        for (uint32_t st = 0u; st < 10u; ++st) {
+            W25B_CHECK(api.decode_batch_sampled_v2(
+                           v2, 2u, dsids, dcur, dparams, dout, &sout) == BE_OK,
+                       "same seed decode failed");
+            W25B_CHECK(dout[0] == dout[1], "same seed, step=%u: %d != %d", st, dout[0], dout[1]);
+            dcur[0] = dout[0];
+            dcur[1] = dout[1];
+        }
+
         /* 5. Fail-closed invalid argument + ABI mismatch checks */
         BeSampleParams bad_temp[2] = { dparams[0], dparams[1] }; bad_temp[0].temperature = -0.5f;
         BeSampleParams bad_topp[2] = { dparams[0], dparams[1] }; bad_topp[0].top_p = 1.5f;

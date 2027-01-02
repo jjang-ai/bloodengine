@@ -25,6 +25,9 @@ JOBS=""
 KEEP_TMP=0
 FAST_MATH=1
 PER_TARGET=1
+BUILD_CLI=0
+CLI_OUT="${REPO_ROOT}/build/bloodengine"
+BLOOD_CPU_TARGET="${BLOOD_CPU:-native}"
 
 usage() {
     cat <<'EOF'
@@ -37,6 +40,8 @@ Options:
   --no-fast-math        Compile with -fno-fast-math instead of -ffast-math
   --no-per-target       Emit only combined be_metal_{base|nax}.metallib bundles
   --keep-tmp            Preserve intermediate .metal/.air files in <out-dir>/.tmp
+  --build-cli [path]    Also build native optimized Blood CLI (`BLOOD_CPU=native --opt 3 --lto thin`)
+  --cli-only [path]     Skip .metallib build and ONLY build native optimized Blood CLI
   -h, --help            Show this help message
 EOF
 }
@@ -82,6 +87,24 @@ while [[ $# -gt 0 ]]; do
             KEEP_TMP=1
             shift
             ;;
+        --build-cli)
+            BUILD_CLI=1
+            if [[ $# -ge 2 && "${2}" != -* ]]; then
+                CLI_OUT="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --cli-only)
+            BUILD_CLI=2
+            if [[ $# -ge 2 && "${2}" != -* ]]; then
+                CLI_OUT="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
         -h|--help)
             usage
             exit 0
@@ -119,6 +142,21 @@ resolve_metal_toolchain() {
     echo "       Install Xcode with Metal Toolchain or set DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer." >&2
     exit 1
 }
+
+build_native_blood_cli() {
+    mkdir -p "$(dirname "${CLI_OUT}")"
+    echo "[be-blood-native] Building bloodengine.cli.main (BLOOD_CPU=${BLOOD_CPU_TARGET}, --opt 3 --lto thin) -> ${CLI_OUT}"
+    (
+        cd "${REPO_ROOT}"
+        BLOOD_CPU="${BLOOD_CPU_TARGET}" blood build --opt 3 --lto thin bloodengine.cli.main -o "${CLI_OUT}"
+    )
+    echo "[be-blood-native] Built ${CLI_OUT}"
+}
+
+if [[ "${BUILD_CLI}" -eq 2 ]]; then
+    build_native_blood_cli
+    exit 0
+fi
 
 resolve_metal_toolchain
 
@@ -441,3 +479,7 @@ finally:
     if not keep_tmp:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 PYEOF
+
+if [[ "${BUILD_CLI}" -eq 1 ]]; then
+    build_native_blood_cli
+fi

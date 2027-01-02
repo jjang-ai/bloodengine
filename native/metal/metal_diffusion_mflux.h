@@ -29,6 +29,13 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
         if (cls.find("Flux2") != std::string::npos) return "flux2";
         if (cls.find("FluxTransformer") != std::string::npos) return "flux1";
         if (cls.find("Wan") != std::string::npos) return "wan";
+        if (cls.find("MiniMaxH3") != std::string::npos || cls.find("MinimaxH3") != std::string::npos ||
+            cls.find("MiniMax-H3") != std::string::npos) return "minimax_h3";
+    }
+    JVal midx;
+    if (read_json_file(dit_path + "/../model_index.json", midx)) {
+        std::string mcls = midx.get_str("_class_name");
+        if (mcls.find("MiniMaxH3") != std::string::npos || mcls.find("MinimaxH3") != std::string::npos) return "minimax_h3";
     }
     SafetensorStore st;
     if (!st.index_path(dit_path)) return "flux2";
@@ -4027,20 +4034,24 @@ static bool run_mtl_qwen21_vae_decode(
             return true;
         };
 
-        if (H_img <= 512u && W_img <= 512u) {
+        const uint64_t est_q21_bytes = static_cast<uint64_t>(5ULL) * 288ULL * H_img * W_img * 4ULL;
+        const uint32_t q21_tile_lat = std::max(16u, ctx.tiled_vae.tile_lat / 2u);
+        const uint32_t q21_ov_lat   = std::max(4u,  ctx.tiled_vae.overlap_lat / 2u);
+        if (!be_vae_should_tile(ctx.dev, H_lat, W_lat, H_img, W_img, ctx.tiled_vae, 16u, est_q21_bytes)) {
             if (!decode_tile_2d(z_full.data(), H_lat, W_lat, out_rgb_hwc)) return false;
         } else {
-            const uint32_t tile_lat = 32u, ov_lat = 4u, step_lat = tile_lat - ov_lat;
+            const auto y_starts = be_vae_tile_starts(H_lat, q21_tile_lat, q21_ov_lat);
+            const auto x_starts = be_vae_tile_starts(W_lat, q21_tile_lat, q21_ov_lat);
             out_rgb_hwc.assign(static_cast<size_t>(H_img) * W_img * 3u, 0.0f);
             std::vector<float> w_acc(static_cast<size_t>(H_img) * W_img, 0.0f);
-            for (uint32_t ty0 = 0u; ty0 < H_lat; ty0 += step_lat) {
-                uint32_t ty1 = std::min(H_lat, ty0 + tile_lat);
-                if (ty1 == H_lat && ty1 > tile_lat) ty0 = H_lat - tile_lat;
-                uint32_t th = ty1 - ty0;
-                for (uint32_t tx0 = 0u; tx0 < W_lat; tx0 += step_lat) {
-                    uint32_t tx1 = std::min(W_lat, tx0 + tile_lat);
-                    if (tx1 == W_lat && tx1 > tile_lat) tx0 = W_lat - tile_lat;
-                    uint32_t tw = tx1 - tx0;
+            for (size_t iy = 0u; iy < y_starts.size(); ++iy) {
+                const uint32_t ty0 = y_starts[iy];
+                const uint32_t th  = std::min(q21_tile_lat, H_lat - ty0);
+                const auto wy_tab  = be_vae_feather_weights_1d(y_starts, iy, th, 16u);
+                for (size_t ix = 0u; ix < x_starts.size(); ++ix) {
+                    const uint32_t tx0 = x_starts[ix];
+                    const uint32_t tw  = std::min(q21_tile_lat, W_lat - tx0);
+                    const auto wx_tab  = be_vae_feather_weights_1d(x_starts, ix, tw, 16u);
                     std::vector<float> z_tile(static_cast<size_t>(64u) * th * tw);
                     for (uint32_t c = 0u; c < 64u; ++c)
                         for (uint32_t y = 0u; y < th; ++y)
@@ -4048,25 +4059,18 @@ static bool run_mtl_qwen21_vae_decode(
                                         &z_full[(static_cast<size_t>(c) * H_lat + (ty0 + y)) * W_lat + tx0], tw * 4u);
                     std::vector<float> t_rgb;
                     if (!decode_tile_2d(z_tile.data(), th, tw, t_rgb)) return false;
-                    uint32_t py0 = ty0 * 16u, px0 = tx0 * 16u, pH = th * 16u, pW = tw * 16u, blend = ov_lat * 16u;
+                    const uint32_t py0 = ty0 * 16u, px0 = tx0 * 16u, pH = th * 16u, pW = tw * 16u;
                     for (uint32_t y = 0u; y < pH; ++y) {
-                        float wy = 1.0f;
-                        if (ty0 > 0u && y < blend) wy = std::min(wy, cosine_feather(y, blend));
-                        if (ty1 < H_lat && (pH - 1u - y) < blend) wy = std::min(wy, cosine_feather(pH - 1u - y, blend));
+                        const float wy = wy_tab[y];
                         for (uint32_t x = 0u; x < pW; ++x) {
-                            float wx = 1.0f;
-                            if (tx0 > 0u && x < blend) wx = std::min(wx, cosine_feather(x, blend));
-                            if (tx1 < W_lat && (pW - 1u - x) < blend) wx = std::min(wx, cosine_feather(pW - 1u - x, blend));
-                            float ww = wy * wx;
+                            const float ww = wy * wx_tab[x];
                             size_t di = static_cast<size_t>(py0 + y) * W_img + (px0 + x);
                             size_t si = static_cast<size_t>(y) * pW + x;
                             w_acc[di] += ww;
                             for (uint32_t c = 0u; c < 3u; ++c) out_rgb_hwc[di * 3u + c] += ww * t_rgb[si * 3u + c];
                         }
                     }
-                    if (tx1 == W_lat) break;
                 }
-                if (ty1 == H_lat) break;
             }
             for (size_t i = 0; i < w_acc.size(); ++i) {
                 float inv = (w_acc[i] > 0.0f) ? (1.0f / w_acc[i]) : 1.0f;

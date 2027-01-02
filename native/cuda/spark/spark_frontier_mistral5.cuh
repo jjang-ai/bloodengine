@@ -141,7 +141,8 @@ static inline bool m5_load_matrix_slice(
     uint32_t weight_mode,
     BeMatrix& out,
     uint64_t& tot_bytes,
-    bool allow_bias = true)
+    bool allow_bias = true,
+    bool allow_bf12_shadow = true)
 {
     if (prefix.empty() || r_count == 0u || c_count == 0u) return false;
 
@@ -200,8 +201,15 @@ static inline bool m5_load_matrix_slice(
         return true;
     }
 
-    return load_matrix(ts, prefix, r_count, full_K, 0u, 0u, 1u, weight_mode, out, tot_bytes,
-                       allow_bias, r_start, {}, c_start, c_count);
+    if (!load_matrix(ts, prefix, r_count, full_K, 0u, 0u, 1u, weight_mode, out, tot_bytes,
+                     allow_bias, r_start, {}, c_start, c_count)) {
+        return false;
+    }
+    /* Load-time lossless BF12 (M <= 8, <= 1e-6, 310-322.5 GB/s eff.) dense decode shadow */
+    if (allow_bf12_shadow && out.kind == MAT_BF16) {
+        spark_attach_bf12_shadow(out, nullptr, tot_bytes);
+    }
+    return true;
 }
 
 /* Load 3D stacked MXFP4 projection [E, N_full, K/2] U8 or [E, N_full, K/8] U32 + UE8M0 [E, N_full, K/32] U8 */
@@ -1465,8 +1473,9 @@ struct Mistral5Runtime {
                 e->cur_launches += 4u;
                 if (add_bias && w.d_bias) {
                     const size_t tot = static_cast<size_t>(M) * w.N;
-                    k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255ULL) >> 8u), 256, 0, e->stream>>>(
-                        d_y, w.d_bias, M, w.N);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(static_cast<unsigned>((tot + 255ULL) >> 8u)), dim3(256u), 0u, frontier_pdl_enabled(),
+                        k_eng_add_bias_rows, d_y, w.d_bias, M, w.N);
                     e->cur_launches++;
                 }
                 return;
@@ -1518,13 +1527,17 @@ struct Mistral5Runtime {
                             return false;
                         }
                         const unsigned b_sh = static_cast<unsigned>((sh + 255ULL) >> 8u);
-                        k_eng_f32_to_bf16<<<b_sh, 256, 0, e->stream>>>(d_roce_shard_f32, d_roce_shard_bf16, sh);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(b_sh), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_eng_f32_to_bf16, d_roce_shard_f32, d_roce_shard_bf16, sh);
                         if (!check_roce_rc(e, be_roce_allgather_bf16_relayfree_4(
                                 e->roce, d_roce_shard_bf16, d_roce_full_bf16, sh, e->stream), tag)) {
                             return false;
                         }
                         const unsigned b_c = static_cast<unsigned>((c + 255ULL) >> 8u);
-                        k_eng_bf16_to_f32<<<b_c, 256, 0, e->stream>>>(d_roce_full_bf16, d_buf + off, c);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(b_c), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_eng_bf16_to_f32, d_roce_full_bf16, d_buf + off, c);
                         e->cur_launches += 4u;
                     }
                     return true;
@@ -1544,12 +1557,16 @@ struct Mistral5Runtime {
                     for (size_t off = 0u; off < count; off += chunk_cap) {
                         const size_t c = std::min<size_t>(count - off, chunk_cap);
                         const unsigned b_c = static_cast<unsigned>((c + 255ULL) >> 8u);
-                        k_eng_f32_to_bf16<<<b_c, 256, 0, e->stream>>>(d_buf + off, d_roce_full_bf16, c);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(b_c), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_eng_f32_to_bf16, d_buf + off, d_roce_full_bf16, c);
                         if (!check_roce_rc(e, be_roce_allreduce_bf16_triangle_3(
                                 e->roce, d_roce_full_bf16, c, e->stream), tag)) {
                             return false;
                         }
-                        k_eng_bf16_to_f32<<<b_c, 256, 0, e->stream>>>(d_roce_full_bf16, d_buf + off, c);
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(b_c), dim3(256u), 0u, frontier_pdl_enabled(),
+                            k_eng_bf16_to_f32, d_roce_full_bf16, d_buf + off, c);
                         e->cur_launches += 3u;
                     }
                     return true;
@@ -2718,7 +2735,7 @@ struct Mistral5Runtime {
         const std::string p_lm  = m5_find_prefix(ts, { "output", "lm_head", "language_model.lm_head" });
         if (p_emb.empty() || p_fn.empty()) return false;
 
-        if (!m5_load_matrix_slice(ts, p_emb, vocab_size, dim, 0u, vocab_size, 0u, dim, 0u, e->embed_tokens, tot_bytes, false)) return false;
+        if (!m5_load_matrix_slice(ts, p_emb, vocab_size, dim, 0u, vocab_size, 0u, dim, 0u, e->embed_tokens, tot_bytes, false, /*allow_bf12_shadow=*/false)) return false;
         if (!load_vec_f32(ts, p_fn, &e->d_final_norm, nullptr, &tot_bytes, 0u, 0u, dim)) return false;
         load_wide_conn(ts, { "wide_residual_readout", "output_connection", "model.output_connection", "final_connection" }, output_conn, tot_bytes);
 
@@ -2726,6 +2743,7 @@ struct Mistral5Runtime {
             const bool can_b16 = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u);
             if (can_b16) {
                 if (!load_matrix(ts, p_lm, vocab_size, dim, 3u, tp_rank, tp_ws, 0u, e->lm_head, tot_bytes, false)) return false;
+                if (e->lm_head.kind == MAT_BF16) spark_attach_bf12_shadow(e->lm_head, e->stream, tot_bytes);
                 e->lm_head_sharded_b16 = true;
             } else {
                 if (!m5_load_matrix_slice(ts, p_lm, vocab_size, dim, 0u, vocab_size, 0u, dim, 0u, e->lm_head, tot_bytes, false)) return false;
@@ -3084,19 +3102,25 @@ struct Mistral5Runtime {
                 reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
                 d_ids, d_out, M, H, e->embed_scale);
         } else if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
-            k_eng_embed_affine<<<dim3((H + 255u) >> 8u, M), 256, 0, e->stream>>>(
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3((H + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+                k_eng_embed_affine,
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
                 d_ids, d_out, M, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
         } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
-            k_eng_embed_fp4_micro<<<dim3((H + 255u) >> 8u, M), 256, 0, e->stream>>>(
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3((H + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+                k_eng_embed_fp4_micro,
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
                 d_ids, d_out, M, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
         } else {
             uint32_t et = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
-            k_eng_embed_dense<<<dim3((H + 255u) >> 8u, M), 256, 0, e->stream>>>(
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3((H + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+                k_eng_embed_dense,
                 e->embed_tokens.d_w, d_ids, d_out, M, H, et, e->embed_scale);
         }
         e->cur_launches++;
@@ -3656,8 +3680,9 @@ struct Mistral5Runtime {
                         for (uint32_t c0 = 0u; c0 < me_tot; c0 += row_cap) {
                             const uint32_t me = std::min<uint32_t>(row_cap, me_tot - c0);
                             const uint32_t off = base_off + c0;
-                            k_eng_gather_rows_f32<<<dim3(eb, me), 256, 0, e->stream>>>(
-                                exp_in, e->d_moe_grp_toks + off, e->d_moe_grp_x, me, exp_dim);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(eb, me), dim3(256u), 0u, pdl,
+                                k_eng_gather_rows_f32, exp_in, e->d_moe_grp_toks + off, e->d_moe_grp_x, me, exp_dim);
                             e->cur_launches++;
 #ifdef BE_HAS_CUBLASLT
                             e->fp8_pf.invalidate_x_cache();
@@ -3677,8 +3702,9 @@ struct Mistral5Runtime {
                             e->fp8_pf.invalidate_x_cache();
 #endif
                             run_linear(e, N.exp_down[le], e->d_act, e->d_o, me, false);
-                            k_eng_scatter_rows_f32<<<dim3(eb, me), 256, 0, e->stream>>>(
-                                e->d_o, e->d_moe_grp_ids + off, m5_moe_sc.d_down_slots, me, exp_dim);
+                            bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(eb, me), dim3(256u), 0u, pdl,
+                                k_eng_scatter_rows_f32, e->d_o, e->d_moe_grp_ids + off, m5_moe_sc.d_down_slots, me, exp_dim);
                             e->cur_launches++;
                         }
                     }

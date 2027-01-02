@@ -867,11 +867,9 @@ pub fn IncrementalByteLevelState.feed_bytes_into(
                     flush_held_scalars_to_bytes(mut st.held_scalars, mut out)
                 }
                 let emit_n = ascii_end - 1u64
-                let j: u64 = 0u64
-                while j < emit_n {
-                    out.push(raw[j])
-                    j += 1u64
-                }
+                let old_len = out.len()
+                std.Vec.resize_u8(mut out, old_len + emit_n, 0u8)
+                std.Vec.copy_from_slice(mut out, old_len, raw, 0u64, emit_n)
                 st.total_scalars_emitted += emit_n
                 st.held_scalars.push(raw[emit_n].to_u32())
                 st.ri_odd = false
@@ -1089,7 +1087,8 @@ pub fn is_decoding_boundary(token_text: str) -> bool {
     if token_text.starts_with("Ġ") || token_text.starts_with("Ċ") {
         return true
     }
-    let b0 = token_text.byte(0u64)
+    let tb: [u8] = token_text
+    let b0 = tb[0u64]
     b0 == 32u8 || b0 == 10u8 || b0 == 13u8 || b0 == 9u8
 }
 

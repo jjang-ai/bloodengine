@@ -2625,7 +2625,7 @@ inline cudaError_t launch_q4_split_gguf_ba(
 
 /* SMEM-resident GDN recurrence for decode / short verify (M <= 8, D_k, D_v <= 128).
  * Grid: (H_v), Block: D_v (128), Dynamic SMEM: D_k * D_v * sizeof(float) (64 KiB for 128x128). */
-__global__ __launch_bounds__(128, 1) void k_q4_gdn_rows(
+__global__ __launch_bounds__(128, 4) void k_q4_gdn_rows(
     const float* __restrict__ qkv,     /* [M, 2*H_k*D_k + H_v*D_v] post-conv SiLU */
     const float* __restrict__ a_proj,  /* [M, H_v] */
     const float* __restrict__ b_proj,  /* [M, H_v] */

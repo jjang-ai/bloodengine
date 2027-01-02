@@ -959,6 +959,19 @@ struct Inkling2Runtime {
         /* Embeddings, embed_norm, output_query, final_norm, lm_head (sliced to vocab_real!) */
         if (!ink2_load_bf16_exact(ts, pfx + "embed.weight",   0u, vocab_real, dim, e->embed_tokens, tot_bytes)) return false;
         if (!ink2_load_bf16_exact(ts, pfx + "unembed.weight", 0u, vocab_real, dim, e->lm_head,      tot_bytes)) return false;
+        /* Load-time lossless BF12 (M <= 8, <= 1e-6, 310-322.5 GB/s eff.) shadow + SparkCertifiedLmHead on V >= 32K */
+        spark_attach_bf12_shadow(e->lm_head, e->stream, tot_bytes);
+        if (!e->cert_head_ready && e->lm_head.kind == MAT_BF16 && e->lm_head.N >= 32768u && (e->lm_head.K & 31u) == 0u) {
+            const char* ch_env = std::getenv("BE_CERT_HEAD");
+            if (!(ch_env && ch_env[0] == '0')) {
+                bloodengine::spark::fast::SparkCertifiedLmHead& ch = e->cert_head;
+                if (ch.build_bf16(
+                        reinterpret_cast<const __nv_bfloat16*>(e->lm_head.d_w),
+                        e->lm_head.N, e->lm_head.K, e->stream) == cudaSuccess) {
+                    e->cert_head_ready = true;
+                }
+            }
+        }
         if (!load_vec_f32(ts, pfx + "embed_norm.weight",     &d_embed_norm,     nullptr, &tot_bytes, 0u, 0u, dim)) return false;
         if (!load_vec_f32(ts, pfx + "norm.weight",           &e->d_final_norm,  nullptr, &tot_bytes, 0u, 0u, dim)) return false;
         if (!load_vec_f32(ts, pfx + "attn_res.output_query", &d_output_query,   nullptr, &tot_bytes, 0u, 0u, dim)) return false;
@@ -1034,6 +1047,10 @@ struct Inkling2Runtime {
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wk_dv.weight", 0u, kv_dim, dim,   L.wk_dv, tot_bytes)) return false;
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wv_dv.weight", 0u, kv_dim, dim,   L.wv_dv, tot_bytes)) return false;
             if (!ink2_load_bf16_exact(ts, lp + ".attn.wo_ud.weight", 0u, dim,    q_dim, L.wo_ud, tot_bytes)) return false;
+            spark_attach_bf12_shadow(L.w_qgrs, e->stream, tot_bytes);
+            spark_attach_bf12_shadow(L.wk_dv,  e->stream, tot_bytes);
+            spark_attach_bf12_shadow(L.wv_dv,  e->stream, tot_bytes);
+            spark_attach_bf12_shadow(L.wo_ud,  e->stream, tot_bytes);
 
             if (!ink2_load_flat_f32(ts, lp + ".attn.q_l2_clip.scale",   q_dim,       &L.d_q_clip_sc, tot_bytes)) return false;
             if (!ink2_load_flat_f32(ts, lp + ".attn.rel_l2_clip.scale", H_q * d_rel, &L.d_r_clip_sc, tot_bytes)) return false;
@@ -1085,6 +1102,7 @@ struct Inkling2Runtime {
 
             /* MoE router & native experts */
             if (!ink2_load_bf16_exact(ts, lp + ".mlp.gate.weight", 0u, n_experts, dim, L.router, tot_bytes)) return false;
+            spark_attach_bf12_shadow(L.router, e->stream, tot_bytes);
             if (ts.has(lp + ".mlp.gate.bias")) {
                 if (!load_vec_f32(ts, lp + ".mlp.gate.bias", &L.d_router_bias, nullptr, &tot_bytes, 0u, 0u, n_experts)) return false;
             }
@@ -1501,21 +1519,29 @@ struct Inkling2Runtime {
             if ((loopcd_mode == INK2_LOOPCD_LOGITS || loopcd_mode == INK2_LOOPCD_LOGITS_ADAPTIVE) && d_loopcd_zref != nullptr) {
                 run_linear(e, e->lm_head, e->d_norm + static_cast<size_t>(M - 1u) * dim, e->d_logits, 1u, false);
                 if (final_softcap > 0.0f) {
-                    k_eng_final_logits_post<<<(vocab_real + 255u) >> 8u, 256, 0, e->stream>>>(e->d_logits, vocab_real, 1.0f, final_softcap);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3((vocab_real + 255u) >> 8u), dim3(256u), 0u, pdl,
+                        k_eng_final_logits_post, e->d_logits, vocab_real, 1.0f, final_softcap);
                     e->cur_launches++;
                 }
-                ink2_pdl_launch(e->stream, dim3(1u), dim3(256u), 0u, pdl,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(1u), dim3(256u), 0u, pdl,
                     k_ink2_rmsnorm_rows_pdl, d_loop_ref + static_cast<size_t>(M - 1u) * dim, e->d_final_norm, d_xq, 1u, dim, rms_eps);
                 e->cur_launches++;
                 run_linear(e, e->lm_head, d_xq, d_loopcd_zref, 1u, false);
                 if (final_softcap > 0.0f) {
-                    k_eng_final_logits_post<<<(vocab_real + 255u) >> 8u, 256, 0, e->stream>>>(d_loopcd_zref, vocab_real, 1.0f, final_softcap);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3((vocab_real + 255u) >> 8u), dim3(256u), 0u, pdl,
+                        k_eng_final_logits_post, d_loopcd_zref, vocab_real, 1.0f, final_softcap);
                     e->cur_launches++;
                 }
-                ink2_pdl_launch(e->stream, dim3(1u), dim3(256u), 0u, pdl,
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(1u), dim3(256u), 0u, pdl,
                     k_ink2_loopcd_logits_pdl, e->d_logits, d_loopcd_zref, 1u, vocab_real,
                     loopcd_omega, (loopcd_mode == INK2_LOOPCD_LOGITS_ADAPTIVE) ? 1u : 0u);
-                k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(e->d_logits, vocab_real, e->d_argmax);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(1u), dim3(256u), 0u, pdl,
+                    k_eng_argmax_f32, e->d_logits, vocab_real, e->d_argmax);
                 e->cur_launches += 2u;
             } else {
                 run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(M - 1u) * dim, 1u);

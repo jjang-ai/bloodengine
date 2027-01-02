@@ -2309,3 +2309,32 @@ pub fn BatchScheduler.commit_batched_specdec_step(
         batch_step_ms,
     )
 }
+
+/// Apple Silicon 128-byte cache-line aligned (`@align(128)`) hot scheduler telemetry snapshot
+/// eliminating cross-core false sharing between decode scheduler and HTTP/SSE telemetry readers!
+@align(128)
+@derive(Eq, Show)
+pub struct BatchSchedulerHotTelemetry {
+    pub steps_planned: u64,
+    pub completed_slots: u64,
+    pub cancelled_slots: u64,
+    pub solo_to_batch_handoffs: u64,
+    pub batch_to_solo_collapses: u64,
+    pub shared_prefix_admissions: u64,
+    pub coalesced_followers: u64,
+    pub total_promised_sibling_bytes: u64,
+}
+
+@inline
+pub fn BatchScheduler.hot_telemetry(sched: BatchScheduler) -> BatchSchedulerHotTelemetry {
+    BatchSchedulerHotTelemetry {
+        steps_planned: sched.steps_planned,
+        completed_slots: sched.completed_slots,
+        cancelled_slots: sched.cancelled_slots,
+        solo_to_batch_handoffs: sched.solo_to_batch_handoffs,
+        batch_to_solo_collapses: sched.batch_to_solo_collapses,
+        shared_prefix_admissions: sched.shared_prefix_admissions,
+        coalesced_followers: sched.coalesced_followers,
+        total_promised_sibling_bytes: sched.total_promised_sibling_bytes,
+    }
+}

@@ -199,6 +199,11 @@ typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
 typedef int32_t (*fn_be_v2_unload)(be_engine_v2_t *);
+typedef int32_t (*fn_be_v2_submit_decode_async)(
+    be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t, uint32_t, be_flight_ticket_v2_t *);
+typedef int32_t (*fn_be_v2_await_decode_async)(
+    be_engine_v2_t *, be_flight_ticket_v2_t, int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t (*fn_be_v2_set_prefix_save_cutoff)(be_engine_v2_t *, uint64_t, uint32_t);
 
 /* Spark v1 function pointer types (native/cuda/spark/spark_engine.h) */
 typedef int32_t (*fn_be_v1_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
@@ -236,6 +241,9 @@ typedef struct BeStubApi {
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
+    fn_be_v2_submit_decode_async v2_submit_decode_async;
+    fn_be_v2_await_decode_async v2_await_decode_async;
+    fn_be_v2_set_prefix_save_cutoff v2_set_prefix_save_cutoff;
     /* Mode 2: Spark v1 adapter */
     fn_be_v1_load v1_load;
     fn_be_v1_free v1_free;
@@ -269,6 +277,9 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     fn_be_v2_set_prefix_controls v2_set_prefix_controls;
     fn_be_v2_unload v2_unload;
+    fn_be_v2_submit_decode_async v2_submit_decode_async;
+    fn_be_v2_await_decode_async v2_await_decode_async;
+    fn_be_v2_set_prefix_save_cutoff v2_set_prefix_save_cutoff;
     /* Mode 2 state */
     be_engine_t *v1_eng;
     fn_be_v1_free v1_free;
@@ -716,6 +727,9 @@ static int32_t bind_one_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         BE_LOAD_SYM(next_api.v2_set_prefix_controls, h, "be_engine_v2_set_prefix_controls");
         BE_LOAD_SYM(next_api.v2_unload, h, "be_engine_v2_unload");
+        BE_LOAD_SYM(next_api.v2_submit_decode_async, h, "be_engine_v2_submit_decode_async");
+        BE_LOAD_SYM(next_api.v2_await_decode_async, h, "be_engine_v2_await_decode_async");
+        BE_LOAD_SYM(next_api.v2_set_prefix_save_cutoff, h, "be_engine_v2_set_prefix_save_cutoff");
         g_stub_api = next_api;
         return BE_OK;
     }
@@ -1039,6 +1053,9 @@ uint64_t be_metal_v2_create(
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
         slot->v2_set_prefix_controls = api.v2_set_prefix_controls;
         slot->v2_unload = api.v2_unload;
+        slot->v2_submit_decode_async = api.v2_submit_decode_async;
+        slot->v2_await_decode_async = api.v2_await_decode_async;
+        slot->v2_set_prefix_save_cutoff = api.v2_set_prefix_save_cutoff;
     } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
         be_engine_opts_t opts;
         memset(&opts, 0, sizeof(opts));
@@ -1882,6 +1899,76 @@ int32_t be_metal_v2_unload(uint64_t handle) {
     return rc;
 }
 
+int32_t be_metal_v2_submit_decode_async(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint32_t max_out,
+    uint64_t *out_ticket
+) {
+    if (!out_ticket || max_out == 0u) return BE_ERR_INVALID_ARG;
+    *out_ticket = 0ULL;
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_submit_decode_async) {
+        be_flight_ticket_v2_t tkt = 0ULL;
+        rc = slot->v2_submit_decode_async(slot->v2_eng, session_id, last_tok, temp, top_p, top_k, seed, max_out, &tkt);
+        if (rc == BE_OK) *out_ticket = (uint64_t)tkt;
+    }
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_await_decode_async(
+    uint64_t handle,
+    uint64_t ticket,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (ticket == 0ULL || !out_toks || max_out == 0u) return BE_ERR_INVALID_ARG;
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_await_decode_async) {
+        rc = slot->v2_await_decode_async(slot->v2_eng, (be_flight_ticket_v2_t)ticket, out_toks, max_out, out_stats);
+    } else if (out_stats) {
+        out_stats->status_code = BE_ERR_UNSUPPORTED;
+    }
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_set_prefix_save_cutoff(
+    uint64_t handle,
+    uint64_t session_id,
+    uint32_t save_token_count
+) {
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_set_prefix_save_cutoff) {
+        rc = slot->v2_set_prefix_save_cutoff(slot->v2_eng, session_id, save_token_count);
+    }
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_probe) {
+    (void)dispatch_count;
+    if (out_probe) {
+        memset(out_probe, 0, sizeof(*out_probe));
+        out_probe->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
+}
+
 #else /* Non-Linux / Windows clean fail-closed stubs */
 
 uint64_t be_metal_phys_footprint_bytes(void) {
@@ -2115,6 +2202,53 @@ int32_t be_metal_v2_set_prefix_controls(
 int32_t be_metal_v2_unload(uint64_t handle) {
     (void)handle;
     return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_submit_decode_async(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint32_t max_out,
+    uint64_t *out_ticket
+) {
+    (void)handle; (void)session_id; (void)last_tok; (void)temp; (void)top_p;
+    (void)top_k; (void)seed; (void)max_out;
+    if (out_ticket) *out_ticket = 0ULL;
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_await_decode_async(
+    uint64_t handle,
+    uint64_t ticket,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    (void)handle; (void)ticket; (void)out_toks; (void)max_out;
+    if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status_code = BE_ERR_UNSUPPORTED; }
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_set_prefix_save_cutoff(
+    uint64_t handle,
+    uint64_t session_id,
+    uint32_t save_token_count
+) {
+    (void)handle; (void)session_id; (void)save_token_count;
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_imp_soa_verify(uint32_t dispatch_count, be_kernel_probe_t *out_probe) {
+    (void)dispatch_count;
+    if (out_probe) {
+        memset(out_probe, 0, sizeof(*out_probe));
+        out_probe->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
 }
 
 #endif /* defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */

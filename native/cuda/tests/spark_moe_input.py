@@ -15,11 +15,11 @@ def cut(start, end):
 
 
 # The real expert loop for one token, with the real run_linear below it. Only the kernels are replaced.
-loop = cut("                    bool moe_q8_ready = false;", "            if (e->routed_scaling_factor != 1.0f) {")
-loop = loop[:loop.rindex("                }\n            }\n")]
+loop = cut("                bool moe_q8_ready = false;", "            if (e->routed_scaling_factor != 1.0f) {")
+loop = loop[:loop.rindex("            }\n")]
 source = cut("static void run_linear(", "\n}\n") + "\n}\n" + cut("static inline bool launch_gguf_dp4a_linear(", "\n}\n") + "\n}\n"
 source += "static void experts(be_engine* e, CausalLayer& L, const float* xm, const int32_t* h_ids, const float* h_wts, uint32_t H) {\n"
-source += "    const uint32_t m = 0;\n" + loop + "\n}\n"
+source += loop + "\n}\n"
 source = re.sub(r"k_eng_mlp_act_f32<<<[^;]*;", "((void)0);", source)
 source = re.sub(r"k_eng_gemv_gguf_\w+<<<[^;]*\(w\.d_w\), d_x,[^;]*;", "used(w.d_w, d_x);", source)
 source = re.sub(r"(?:bloodengine::spark::)?(?:exl3|fast)::launch_\w+(?:<[^;<>]*>)?\([^;]*;", "((void)0);", source)

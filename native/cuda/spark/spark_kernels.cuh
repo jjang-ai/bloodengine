@@ -1285,7 +1285,7 @@ struct DeltaRecurrentDesc {
     uint32_t per_channel_decay; /* 1 = KDA (Ling), 0 = GDN (Qwen3.5/MiMo) */
 };
 
-static __global__ __launch_bounds__(128, 1) void k_spark_delta_ssm_step(
+static __global__ __launch_bounds__(128, 4) void k_spark_delta_ssm_step(
     const __grid_constant__ DeltaRecurrentDesc d)
 {
     extern __shared__ float s_S[]; /* [D * D] */
@@ -1448,7 +1448,7 @@ struct MoeRouteDesc {
     MoeGroups groups = {};
 };
 
-static __global__ __launch_bounds__(256, 1) void k_spark_moe_route(
+static __global__ __launch_bounds__(256, 2) void k_spark_moe_route(
     const __grid_constant__ MoeRouteDesc d)
 {
     __shared__ float s_score[512];

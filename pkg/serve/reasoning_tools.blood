@@ -722,11 +722,13 @@ priv fn shift_left_in_place(mut v: Vec<u8>, drop_count: u64) {
 
 @inline
 priv fn push_slice_bytes(mut dst: Vec<u8>, src: [u8]) {
-    let i: u64 = 0u64
-    while i < src.len() {
-        dst.push(src[i])
-        i += 1u64
+    let slen = src.len()
+    if slen == 0u64 {
+        return
     }
+    let old_len = dst.len()
+    std.Vec.resize_u8(mut dst, old_len + slen, 0u8)
+    std.Vec.copy_from_slice(mut dst, old_len, src, 0u64, slen)
 }
 
 priv fn bytes_to_str_lossless(raw: [u8]) -> str {
@@ -1063,8 +1065,17 @@ priv fn emit_visible_tracking_non_ws(
 
 @inline
 priv fn update_reasoning_fence_tracker(mut parser: StreamingReasoningParser, slice: [u8]) {
+    let n = slice.len()
+    if n == 0u64 {
+        return
+    }
+    if std.bytes.find_byte(slice, 0u64, n, 96u8) == n {
+        parser.last_emitted_reasoning_byte = slice[n - 1u64]
+        parser.reasoning_backtick_run = 0u32
+        return
+    }
     let i: u64 = 0u64
-    while i < slice.len() {
+    while i < n {
         let b = slice[i]
         parser.last_emitted_reasoning_byte = b
         if b == 96u8 {
@@ -2437,8 +2448,9 @@ pub fn strip_gemma4_history_thoughts(content: str) -> str {
         let after_open = best_pos + best_len
         if opt_find_from(content, close_tag, after_open) is .Some(cpos) {
             let next_pos = cpos + close_tag.len()
+            let content_b: [u8] = content
             // Strip single framing newline immediately following `<channel|>`
-            if next_pos < n && content.byte(next_pos) == 10u8 {
+            if next_pos < n && content_b[next_pos] == 10u8 {
                 next_pos += 1u64
             }
             pos = next_pos
@@ -3045,7 +3057,8 @@ pub fn encode_xml_param_value_with_schema(val_raw: str, schema_type: ParamSchema
         .Number => {
             let t = val_raw.trim()
             if !t.is_empty() && !contains_unquoted_non_finite_json(t) {
-                let b0 = t.byte(0u64)
+                let tb: [u8] = t
+                let b0 = tb[0u64]
                 if (b0 == 45u8 || (b0 >= 48u8 && b0 <= 57u8)) && is_valid_strict_json_value(t) {
                     return t
                 }
@@ -3084,7 +3097,8 @@ pub fn encode_xml_param_value_with_schema(val_raw: str, schema_type: ParamSchema
                 return t
             }
             if !t.is_empty() && !contains_unquoted_non_finite_json(t) {
-                let b0 = t.byte(0u64)
+                let tb: [u8] = t
+                let b0 = tb[0u64]
                 if (b0 == 123u8 || b0 == 91u8 || b0 == 45u8 || (b0 >= 48u8 && b0 <= 57u8)) && is_valid_strict_json_value(t) {
                     return t
                 }
@@ -3928,8 +3942,10 @@ priv fn parse_qwen3_coder_xml_calls_mode(
             rejected += 1u32
             continue
         }
+        let t_b: [u8] = t
         let inner = t[(gt + 1u64)..end_fn]
-        let fn_close_preceded_by_nl = end_fn > (gt + 1u64) && t.byte(end_fn - 1u64) == 10u8
+        let inner_b: [u8] = inner
+        let fn_close_preceded_by_nl = end_fn > (gt + 1u64) && t_b[end_fn - 1u64] == 10u8
         let pairs: Vec<(str, str, ParamSchemaType)> = []
         let cursor: u64 = 0u64
         let ok_fn = true
@@ -3940,7 +3956,7 @@ priv fn parse_qwen3_coder_xml_calls_mode(
             while search < inner.len() {
                 let .Some(lt_pos) = opt_find_from(inner, "<", search) else { break }
                 let at_head = inner[cursor..lt_pos].trim().is_empty()
-                let at_line_start = lt_pos > 0u64 && inner.byte(lt_pos - 1u64) == 10u8
+                let at_line_start = lt_pos > 0u64 && inner_b[lt_pos - 1u64] == 10u8
                 if at_head || at_line_start {
                     if inspect_qwen_param_opener_at(inner, lt_pos) is .Some((pk, vs)) {
                         found_open = .Some((pk, vs))
@@ -5181,6 +5197,20 @@ pub struct StreamingToolParser {
     pub orphan_strip_tags: Vec<Vec<u8>>,
     pub tool_schemas: Vec<ToolSchemaDef>,
     pub allowed_tool_names: Vec<str>,
+    priv tool_trigger_lut: NibbleStopLut = make_tool_trigger_lut(),
+}
+
+priv fn make_tool_trigger_lut() -> NibbleStopLut {
+    let lut = NibbleStopLut.empty()
+    lut.add_byte(60u8)  // '<'
+    lut.add_byte(91u8)  // '['
+    lut.add_byte(93u8)  // ']'
+    lut.add_byte(96u8)  // '`'
+    lut.add_byte(123u8) // '{'
+    lut.add_byte(125u8) // '}'
+    lut.add_byte(99u8)  // 'c' ("commentary to=")
+    lut.add_byte(116u8) // 't' ("to=")
+    lut
 }
 
 pub fn StreamingToolParser.new(parallel_tool_calls: bool) -> StreamingToolParser {
@@ -5464,23 +5494,29 @@ priv fn prefix_matches_at(chunk: [u8], pos: u64, needle: [u8]) -> bool {
 }
 
 @inline
-priv fn chunk_may_trigger_tool(chunk: [u8]) -> bool {
+priv fn chunk_may_trigger_tool_lut(lut: NibbleStopLut, chunk: [u8]) -> bool {
     let comm: [u8] = "commentary to="
     let tofn: [u8] = "to="
     let n = chunk.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = chunk[i]
-        if b == 60u8 || b == 91u8 || b == 93u8 || b == 96u8 || b == 123u8 || b == 125u8 {
+    let pos: u64 = 0u64
+    while pos < n {
+        pos = lut.find_first(chunk, pos, n)
+        if pos >= n {
+            return false
+        }
+        let b = chunk[pos]
+        if b == 99u8 {
+            if prefix_matches_at(chunk, pos, comm) {
+                return true
+            }
+        } else if b == 116u8 {
+            if prefix_matches_at(chunk, pos, tofn) {
+                return true
+            }
+        } else {
             return true
         }
-        if b == 99u8 && prefix_matches_at(chunk, i, comm) {
-            return true
-        }
-        if b == 116u8 && prefix_matches_at(chunk, i, tofn) {
-            return true
-        }
-        i += 1u64
+        pos += 1u64
     }
     false
 }
@@ -5552,8 +5588,19 @@ pub fn StreamingToolParser.feed_bytes_fast(
     if valid_utf8_prefix_len(chunk) != chunk.len() {
         return false
     }
-    if chunk_may_trigger_tool(chunk) {
+    if chunk_may_trigger_tool_lut(parser.tool_trigger_lut, chunk) {
         return false
+    }
+    if !chunk.is_empty()
+        && parser.visible_json_brace_depth == 0u32
+        && !parser.visible_in_json_str
+        && !parser.capped_after_first
+    {
+        // Fast-path guarantee: chunk contains zero `{`, `}`, `` ` ``, `<`, `[`, `]` and `tool_bt_run == 0`,
+        // so both JSON-depth and markdown-code trackers are invariant — copy directly in one memcpy!
+        parser.last_visible_byte = chunk[chunk.len() - 1u64]
+        push_slice_bytes(mut out_visible, chunk)
+        return true
     }
     emit_visible_respecting_cap_ws(mut parser, chunk, mut out_visible)
     true

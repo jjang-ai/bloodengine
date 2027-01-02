@@ -651,18 +651,51 @@ kernel void be_m_dfly2_gather_kv(
         ulong srow = valid ? ulong(uint(raw)) : 0UL;
         if (p.lat_mode == 0u) {
             device const uint16_t *src = (device const uint16_t *)src_lat + srow * stride;
-            for (uint d = tid; d < stride; d += 256u) dst[d] = valid ? src[d] : uint16_t(0u);
+            if ((stride & 3u) == 0u) {
+                uint s4 = stride >> 2u;
+                device const ushort4 *src4 = (device const ushort4 *)src;
+                device ushort4 *dst4 = (device ushort4 *)dst;
+                for (uint d = tid; d < s4; d += 256u) dst4[d] = valid ? src4[d] : ushort4(0u);
+            } else {
+                for (uint d = tid; d < stride; d += 256u) dst[d] = valid ? src[d] : uint16_t(0u);
+            }
         } else {
             uint row_b = p.kl + p.pe * 2u;
             device const uint8_t *sr = src_lat + srow * row_b;
             device const float *sc_r = src_sc + srow * (p.kl >> 5u);
-            for (uint d = tid; d < p.kl; d += 256u) {
-                float v = 0.0f;
-                if (valid) {
-                    float sc = sc_r[d >> 5u];
-                    v = (p.lat_mode == 2u) ? (dfly2_fp8_e4m3_f(sr[d]) * sc) : (float(((device const int8_t *)sr)[d]) * sc);
+            if ((p.kl & 3u) == 0u) {
+                uint kl4 = p.kl >> 2u;
+                device const uchar4 *sr4 = (device const uchar4 *)sr;
+                device ushort4 *dst4 = (device ushort4 *)dst;
+                for (uint d = tid; d < kl4; d += 256u) {
+                    if (valid) {
+                        float sc = sc_r[d >> 3u];
+                        float4 fv;
+                        if (p.lat_mode == 2u) {
+                            uchar4 qb = sr4[d];
+                            fv = float4(dfly2_fp8_e4m3_f(qb.x), dfly2_fp8_e4m3_f(qb.y),
+                                        dfly2_fp8_e4m3_f(qb.z), dfly2_fp8_e4m3_f(qb.w)) * sc;
+                        } else {
+                            char4 qi = ((device const char4 *)sr)[d];
+                            fv = float4(float(qi.x), float(qi.y), float(qi.z), float(qi.w)) * sc;
+                        }
+                        dst4[d] = ushort4(uint16_t(as_type<uint>(fv.x) >> 16u),
+                                          uint16_t(as_type<uint>(fv.y) >> 16u),
+                                          uint16_t(as_type<uint>(fv.z) >> 16u),
+                                          uint16_t(as_type<uint>(fv.w) >> 16u));
+                    } else {
+                        dst4[d] = ushort4(0u);
+                    }
                 }
-                dst[d] = uint16_t(as_type<uint>(v) >> 16u);
+            } else {
+                for (uint d = tid; d < p.kl; d += 256u) {
+                    float v = 0.0f;
+                    if (valid) {
+                        float sc = sc_r[d >> 5u];
+                        v = (p.lat_mode == 2u) ? (dfly2_fp8_e4m3_f(sr[d]) * sc) : (float(((device const int8_t *)sr)[d]) * sc);
+                    }
+                    dst[d] = uint16_t(as_type<uint>(v) >> 16u);
+                }
             }
             device const uint16_t *sp = (device const uint16_t *)(sr + p.kl);
             for (uint d = tid; d < p.pe; d += 256u) dst[p.kl + d] = valid ? sp[d] : uint16_t(0u);

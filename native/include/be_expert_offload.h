@@ -68,10 +68,14 @@ extern "C" {
  * ============================================================================ */
 
 #define BE_EXPERT_MAX_COMPONENTS     6u
-#define BE_EXPERT_DEFAULT_COALESCE_B 16384u
+#define BE_EXPERT_DEFAULT_COALESCE_B 16384u /* 16 KiB APFS coalesce gap (NEVER 4 KiB: +38 ms syscalls!) */
 #define BE_EXPERT_COACT_COALESCE_B   65536u /* 64 KiB gap-bounded coalesced preadv default */
 #define BE_EXPERT_MAX_BLOB_BYTES     (4u * 1024u * 1024u)
 #define BE_EXPERT_GIB                (1024ULL * 1024ULL * 1024ULL)
+#ifdef __cplusplus
+static_assert(BE_EXPERT_DEFAULT_COALESCE_B == 16384u,
+              "BE_EXPERT_DEFAULT_COALESCE_B must be 16 KiB (never 4 KiB on macOS APFS)");
+#endif
 
 typedef enum BeExpertCodecKind {
     BE_EXPERT_CODEC_AFFINE     = 0,
@@ -2626,12 +2630,14 @@ public:
     BePrefillAheadRing(const BePrefillAheadRing&) = delete;
     BePrefillAheadRing& operator=(const BePrefillAheadRing&) = delete;
 
-    /* Initialize N-slot (2..4, default 3 for L / L+1 / L+2 lookahead slab reuse) 4K-aligned UMA/host ring. */
+    /* Initialize N-slot (2..4, default 3 for L / L+1 / L+2 lookahead slab reuse) 4K-aligned UMA/host ring.
+     * Supports zero-sync atomic readiness polling, GPU-fence release, and dual-worker L+1/L+2 overlap! */
     int init_depth(
         size_t bytes_per_buffer,
         BeExpertIoPool* io_pool,
         uint32_t depth = 3u,
-        uint8_t* const* ext_bufs = nullptr
+        uint8_t* const* ext_bufs = nullptr,
+        uint32_t num_bg_workers = 0u
     ) {
         shutdown();
         if (bytes_per_buffer == 0u || !io_pool || depth < 2u || depth > kMaxSlots) return -EINVAL;
@@ -2654,20 +2660,33 @@ public:
             }
             slots_[s].capacity_bytes = bytes_per_buffer;
             slots_[s].state = SlotState::IDLE;
+            atomic_state_[s].store(static_cast<uint8_t>(SlotState::IDLE), std::memory_order_relaxed);
+            atomic_layer_[s].store(UINT32_MAX, std::memory_order_relaxed);
+            req_fence_[s].store(0ULL, std::memory_order_relaxed);
+            done_fence_[s].store(0ULL, std::memory_order_relaxed);
         }
         stop_          = false;
         active_idx_    = 0;
         submit_cursor_ = (ring_depth_ == 2u) ? 1u : 0u;
         ready_cursor_  = submit_cursor_;
         slab_reuses_   = 0ULL;
-        bg_thread_     = std::thread([this]() { bg_loop(); });
+        zero_wait_hits_.store(0ULL, std::memory_order_relaxed);
+        wait_ns_total_.store(0ULL, std::memory_order_relaxed);
+        l2_overlap_hits_.store(0ULL, std::memory_order_relaxed);
+        /* Default 2 concurrent workers for depth >= 3 so L+1 and L+2 NVMe reads overlap! */
+        const uint32_t nw = (num_bg_workers > 0u) ? std::min<uint32_t>(num_bg_workers, 2u)
+                                                  : ((ring_depth_ >= 3u) ? 2u : 1u);
+        bg_threads_.reserve(nw);
+        for (uint32_t w = 0u; w < nw; ++w) {
+            bg_threads_.emplace_back([this]() { bg_loop(); });
+        }
         return 0;
     }
 
     /* Initialize double-buffered 4K-aligned UMA/host staging buffers (`slot[0]`, `slot[1]`). */
     int init(size_t bytes_per_buffer, BeExpertIoPool* io_pool, uint8_t* ext_buf0 = nullptr, uint8_t* ext_buf1 = nullptr) {
         uint8_t* bufs[2] = { ext_buf0, ext_buf1 };
-        return init_depth(bytes_per_buffer, io_pool, 2u, bufs);
+        return init_depth(bytes_per_buffer, io_pool, 2u, bufs, 1u);
     }
 
     void shutdown() {
@@ -2676,12 +2695,19 @@ public:
             stop_ = true;
         }
         cv_.notify_all();
-        if (bg_thread_.joinable()) bg_thread_.join();
+        for (auto& t : bg_threads_) {
+            if (t.joinable()) t.join();
+        }
+        bg_threads_.clear();
         for (uint32_t s = 0u; s < kMaxSlots; ++s) {
             if (slots_[s].owns_mem && slots_[s].ptr) {
                 free(slots_[s].ptr);
             }
             slots_[s] = StageBuffer{};
+            atomic_state_[s].store(static_cast<uint8_t>(SlotState::IDLE), std::memory_order_relaxed);
+            atomic_layer_[s].store(UINT32_MAX, std::memory_order_relaxed);
+            req_fence_[s].store(0ULL, std::memory_order_relaxed);
+            done_fence_[s].store(0ULL, std::memory_order_relaxed);
         }
         while (!pending_q_.empty()) pending_q_.pop();
         ring_depth_    = 2u;
@@ -2690,12 +2716,29 @@ public:
         ready_cursor_  = 1u;
     }
 
-    /* Return pointer to the next available (`IDLE`) slab in the rotating ring for building jobs into it. */
+    /* Zero-sync lock-free check whether `layer_id` has already landed in any UMA pinned slab! */
+    inline bool is_ready_lockfree(uint32_t layer_id, uint32_t* out_slot_idx = nullptr) const noexcept {
+        for (uint32_t s = 0u; s < ring_depth_; ++s) {
+            if (atomic_state_[s].load(std::memory_order_acquire) == static_cast<uint8_t>(SlotState::READY) &&
+                atomic_layer_[s].load(std::memory_order_acquire) == layer_id) {
+                if (out_slot_idx) *out_slot_idx = s;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool slot_is_idle_locked_(uint32_t s) const noexcept {
+        return slots_[s].state == SlotState::IDLE &&
+               done_fence_[s].load(std::memory_order_acquire) >= req_fence_[s].load(std::memory_order_acquire);
+    }
+
+    /* Return pointer to the next available (`IDLE` + fence-cleared) slab in the rotating ring. */
     uint8_t* staging_next_ptr() {
         std::unique_lock<std::mutex> lk(mu_);
         uint32_t next_idx = submit_cursor_;
         cv_.wait(lk, [this, next_idx]() {
-            return stop_ || slots_[next_idx].state == SlotState::IDLE;
+            return stop_ || slot_is_idle_locked_(next_idx);
         });
         if (stop_) return nullptr;
         return slots_[next_idx].ptr;
@@ -2717,7 +2760,7 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         uint32_t next_idx = submit_cursor_;
         cv_.wait(lk, [this, next_idx]() {
-            return stop_ || slots_[next_idx].state == SlotState::IDLE;
+            return stop_ || slot_is_idle_locked_(next_idx);
         });
         if (stop_) return -ECANCELED;
 
@@ -2729,6 +2772,8 @@ public:
         sb.expert_offsets     = std::move(expert_offsets);
         sb.state              = SlotState::LOADING;
         sb.last_err           = 0;
+        atomic_layer_[next_idx].store(layer_id, std::memory_order_release);
+        atomic_state_[next_idx].store(static_cast<uint8_t>(SlotState::LOADING), std::memory_order_release);
 
         PendingItem pi{};
         pi.slot_idx     = static_cast<int>(next_idx);
@@ -2743,9 +2788,11 @@ public:
 
     /*
      * Wait for the next FIFO staged slab (`ready_cursor_`) to complete async I/O, mark it `IN_USE`,
-     * and advance `ready_cursor_`. Caller MUST call `release_active()` when Layer compute completes.
+     * and advance `ready_cursor_`. Tracks zero-wait lock-free hits & exact critical-path wait time.
      */
     const StageBuffer* acquire_ready(uint32_t expected_layer_id, int* out_err = nullptr) {
+        const bool was_ready_lf = is_ready_lockfree(expected_layer_id);
+        const auto t0 = was_ready_lf ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mu_);
         uint32_t next_idx = ready_cursor_;
         cv_.wait(lk, [this, next_idx]() {
@@ -2759,23 +2806,92 @@ public:
             if (out_err) *out_err = -ENOENT;
             return nullptr;
         }
+        if (was_ready_lf) {
+            zero_wait_hits_.fetch_add(1ULL, std::memory_order_relaxed);
+        } else {
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            wait_ns_total_.fetch_add(ns, std::memory_order_relaxed);
+        }
         active_idx_   = static_cast<int>(next_idx);
         ready_cursor_ = (ready_cursor_ + 1u) % ring_depth_;
         slots_[active_idx_].state = SlotState::IN_USE;
+        atomic_state_[active_idx_].store(static_cast<uint8_t>(SlotState::IN_USE), std::memory_order_release);
         if (out_err) *out_err = slots_[active_idx_].last_err;
         return &slots_[active_idx_];
     }
 
-    void release_active() {
+    /*
+     * Out-of-order L+1 / L+2 acquire by `expected_layer_id` (avoids head-of-line blocking when
+     * dual workers complete L+1 and L+2 concurrently!).
+     */
+    const StageBuffer* acquire_ready_by_layer(uint32_t expected_layer_id, uint32_t* out_slot_idx = nullptr, int* out_err = nullptr) {
+        uint32_t lf_slot = ring_depth_;
+        const bool was_ready_lf = is_ready_lockfree(expected_layer_id, &lf_slot);
+        const auto t0 = was_ready_lf ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lk(mu_);
+        uint32_t found = ring_depth_;
+        cv_.wait(lk, [&]() {
+            if (stop_) return true;
+            for (uint32_t s = 0u; s < ring_depth_; ++s) {
+                if (slots_[s].state == SlotState::READY && slots_[s].layer_id == expected_layer_id) {
+                    found = s;
+                    return true;
+                }
+            }
+            return false;
+        });
+        if (stop_ || found >= ring_depth_) {
+            if (out_err) *out_err = -ECANCELED;
+            return nullptr;
+        }
+        if (was_ready_lf) {
+            zero_wait_hits_.fetch_add(1ULL, std::memory_order_relaxed);
+            if (found != ready_cursor_) l2_overlap_hits_.fetch_add(1ULL, std::memory_order_relaxed);
+        } else {
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            wait_ns_total_.fetch_add(ns, std::memory_order_relaxed);
+        }
+        active_idx_ = static_cast<int>(found);
+        slots_[found].state = SlotState::IN_USE;
+        atomic_state_[found].store(static_cast<uint8_t>(SlotState::IN_USE), std::memory_order_release);
+        if (out_slot_idx) *out_slot_idx = found;
+        if (out_err) *out_err = slots_[found].last_err;
+        return &slots_[found];
+    }
+
+    /* Zero-sync GPU fence attachment so Metal completion handlers can release UMA slabs directly! */
+    void attach_gpu_fence(uint32_t slot_idx, uint64_t fence_val) {
+        if (slot_idx >= ring_depth_) return;
+        req_fence_[slot_idx].store(fence_val, std::memory_order_release);
+    }
+
+    void release_slot(uint32_t slot_idx, uint64_t completed_fence = 0ULL) {
+        if (slot_idx >= ring_depth_) return;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (active_idx_ >= 0 && static_cast<uint32_t>(active_idx_) < ring_depth_ &&
-                slots_[active_idx_].state == SlotState::IN_USE) {
-                slots_[active_idx_].state = SlotState::IDLE;
+            if (completed_fence > 0ULL) {
+                uint64_t cur = done_fence_[slot_idx].load(std::memory_order_acquire);
+                if (completed_fence > cur) done_fence_[slot_idx].store(completed_fence, std::memory_order_release);
+            }
+            if (slots_[slot_idx].state == SlotState::IN_USE &&
+                done_fence_[slot_idx].load(std::memory_order_acquire) >= req_fence_[slot_idx].load(std::memory_order_acquire)) {
+                slots_[slot_idx].state = SlotState::IDLE;
+                atomic_state_[slot_idx].store(static_cast<uint8_t>(SlotState::IDLE), std::memory_order_release);
+                atomic_layer_[slot_idx].store(UINT32_MAX, std::memory_order_release);
                 ++slab_reuses_;
             }
         }
         cv_.notify_all();
+    }
+
+    void release_active() {
+        if (active_idx_ >= 0 && static_cast<uint32_t>(active_idx_) < ring_depth_) {
+            release_slot(static_cast<uint32_t>(active_idx_), 0ULL);
+        }
     }
 
     int active_slot_index() const { return active_idx_; }
@@ -2784,6 +2900,9 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return slab_reuses_;
     }
+    uint64_t zero_wait_hits() const { return zero_wait_hits_.load(std::memory_order_acquire); }
+    uint64_t l2_overlap_hits() const { return l2_overlap_hits_.load(std::memory_order_acquire); }
+    double   wait_ms_total() const { return static_cast<double>(wait_ns_total_.load(std::memory_order_acquire)) * 1e-6; }
 
 private:
     struct PendingItem {
@@ -2812,6 +2931,7 @@ private:
                 slots_[pi.slot_idx].last_err = rc;
                 slots_[pi.slot_idx].last_io  = st;
                 slots_[pi.slot_idx].state    = SlotState::READY;
+                atomic_state_[pi.slot_idx].store(static_cast<uint8_t>(SlotState::READY), std::memory_order_release);
             }
             cv_.notify_all();
         }
@@ -2819,17 +2939,24 @@ private:
 
     BeExpertIoPool* io_pool_ = nullptr;
     StageBuffer slots_[kMaxSlots];
+    std::atomic<uint8_t>  atomic_state_[kMaxSlots]{};
+    std::atomic<uint32_t> atomic_layer_[kMaxSlots]{};
+    std::atomic<uint64_t> req_fence_[kMaxSlots]{};
+    std::atomic<uint64_t> done_fence_[kMaxSlots]{};
     uint32_t ring_depth_ = 2u;
     int active_idx_ = 0;
     uint32_t submit_cursor_ = 1u;
     uint32_t ready_cursor_ = 1u;
     uint64_t slab_reuses_ = 0ULL;
+    std::atomic<uint64_t> zero_wait_hits_{0ULL};
+    std::atomic<uint64_t> wait_ns_total_{0ULL};
+    std::atomic<uint64_t> l2_overlap_hits_{0ULL};
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
     std::queue<PendingItem> pending_q_;
-    std::thread bg_thread_;
+    std::vector<std::thread> bg_threads_;
 };
 
 /* ----------------------------------------------------------------------------
@@ -3240,7 +3367,11 @@ public:
         tick_  = 0ULL;
 
         stop_prefetch_ = false;
-        prefetch_thread_ = std::thread([this]() { prefetch_loop(); });
+        pf_active_workers_ = 0u;
+        prefetch_threads_.reserve(2u);
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            prefetch_threads_.emplace_back([this]() { prefetch_loop(); });
+        }
         return 0;
     }
 
@@ -3250,7 +3381,10 @@ public:
             stop_prefetch_ = true;
         }
         pf_cv_.notify_all();
-        if (prefetch_thread_.joinable()) prefetch_thread_.join();
+        for (auto& t : prefetch_threads_) {
+            if (t.joinable()) t.join();
+        }
+        prefetch_threads_.clear();
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& lp : layers_) {
@@ -3618,10 +3752,34 @@ public:
         }
     }
 
+    /* Predict & enqueue BOTH L+1 (P1) and L+2 (P2) concurrently for AR & DFly2.1 decode overlap! */
+    uint32_t enqueue_dual_lookahead_l1_l2(
+        uint32_t current_layer,
+        const float* hidden_state,
+        const uint32_t* current_experts,
+        size_t n_current_experts,
+        uint32_t top_n_l1,
+        uint32_t top_n_l2,
+        bool use_wtinylfu_admission = false
+    ) {
+        uint32_t total = 0u;
+        if (current_layer + 1u < num_layers_ && top_n_l1 > 0u) {
+            total += predict_and_prefetch_lookahead(
+                current_layer, hidden_state, current_experts, n_current_experts,
+                current_layer + 1u, top_n_l1, use_wtinylfu_admission);
+        }
+        if (current_layer + 2u < num_layers_ && top_n_l2 > 0u) {
+            total += predict_and_prefetch_lookahead(
+                current_layer, hidden_state, current_experts, n_current_experts,
+                current_layer + 2u, top_n_l2, use_wtinylfu_admission);
+        }
+        return total;
+    }
+
     /* Block until all currently queued background prefetches finish. */
     void wait_all_prefetches() {
         std::unique_lock<std::mutex> lk(pf_mu_);
-        pf_idle_cv_.wait(lk, [this]() { return pf_queue_.empty() && !pf_busy_; });
+        pf_idle_cv_.wait(lk, [this]() { return pf_queue_.empty() && pf_active_workers_ == 0u; });
     }
 
     BeExpertStoreStats stats() const {
@@ -3729,7 +3887,7 @@ private:
                 if (stop_prefetch_ && pf_queue_.empty()) break;
                 task = std::move(pf_queue_.front());
                 pf_queue_.pop();
-                pf_busy_ = true;
+                ++pf_active_workers_;
             }
 
             BeExpertDescriptor desc_copy{};
@@ -3778,7 +3936,7 @@ private:
 
             {
                 std::lock_guard<std::mutex> lk(pf_mu_);
-                pf_busy_ = false;
+                if (pf_active_workers_ > 0u) --pf_active_workers_;
             }
             pf_idle_cv_.notify_all();
         }
@@ -3805,8 +3963,8 @@ private:
     std::condition_variable pf_idle_cv_;
     std::queue<PrefetchTask> pf_queue_;
     bool stop_prefetch_ = false;
-    bool pf_busy_ = false;
-    std::thread prefetch_thread_;
+    uint32_t pf_active_workers_ = 0u;
+    std::vector<std::thread> prefetch_threads_;
 };
 
 /* ----------------------------------------------------------------------------
@@ -4105,11 +4263,11 @@ public:
             dec.enable_l2 = (dec.k_l2 > 0u);
             ++stats_.balanced_decisions;
         } else {
-            /* Regime 1: BALANCED (0.70 <= hit_rate < 0.85) */
+            /* Regime 1: BALANCED (0.70 <= hit_rate < 0.85) — scale L+2 with top_k (e.g. 4 of 8 for Hy4.1!) */
             dec.regime = 1u;
             if (high_conf) {
                 dec.k_l1 = std::min(top_k, num_experts ? num_experts : top_k);
-                dec.k_l2 = std::min<uint32_t>(2u, top_k);
+                dec.k_l2 = std::min(top_k, std::max<uint32_t>(2u, top_k / 2u));
             } else {
                 dec.k_l1 = std::max<uint32_t>(1u, top_k / 2u);
                 dec.k_l2 = 0u;

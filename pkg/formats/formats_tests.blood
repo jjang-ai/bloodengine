@@ -379,7 +379,19 @@ test "gguf embedded tokenizer extraction and to_hf_tokenizer_json bpe and unigra
         let v_cur = m_cur.field("vocab")?
         assert (v_cur.u64_or("hi", 999u64) ?? 999u64) == 5u64
         let pt_cur = cur.field("pre_tokenizer")?
-        assert (pt_cur.str_or("type", "") ?? "") == "ByteLevel"
+        // Qwen2 GGUF uses a distinct Split recipe, not GPT-2's ByteLevel regex.
+        assert (pt_cur.str_or("type", "") ?? "") == "Sequence"
+        let steps = pt_cur.field("pretokenizers")?
+        let split = steps.index(0u64)?
+        let bytes = steps.index(1u64)?
+        assert (split.str_or("type", "") ?? "") == "Split"
+        assert (split.str_or("behavior", "") ?? "") == "Isolated"
+        assert !(split.bool_or("invert", true) ?? true)
+        let pattern = split.field("pattern")?
+        assert (pattern.str_or("Regex", "") ?? "").contains("\\p{N}|")
+        assert (bytes.str_or("type", "") ?? "") == "ByteLevel"
+        assert !(bytes.bool_or("use_regex", true) ?? true)
+        assert !(bytes.bool_or("add_prefix_space", true) ?? true)
         let pp_cur = cur.field("post_processor")?
         assert (pp_cur.str_or("type", "") ?? "") == "TemplateProcessing"
 

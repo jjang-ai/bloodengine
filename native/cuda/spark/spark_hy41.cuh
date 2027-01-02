@@ -4283,7 +4283,7 @@ __global__ __launch_bounds__(256, 2) void k_hy41_dsa_pool_group4(
  * Zero scratch required up to 6144 groups (24,576 tokens) via SMEM key cache; for longer context
  * pass `d_scores_scratch [M, score_stride]` (or nullptr for exact scratch-free recompute).
  * Grid: `M`, Block: `256`. */
-__global__ __launch_bounds__(256, 1) void k_hy41_dsa_score_topk512(
+__global__ __launch_bounds__(256, 2) void k_hy41_dsa_score_topk512(
     const float*   __restrict__ Q_ix,            /* [M, 16, 128] F32 (post tail-64 RoPE) */
     const float*   __restrict__ w_ix,            /* [M, 16] F32 (raw head weights; scaled by 0.0220970869f) */
     const float*   __restrict__ K_grp,           /* [g_total, 128] F32 */
@@ -21733,7 +21733,7 @@ __global__ __launch_bounds__(256, 4) void k_hy41_affine_compute_exp_max(
 }
 
 /* Single-CTA BM=128 Tile Table Builder for M <= 256 (strict single-exit PDL). */
-__global__ __launch_bounds__(256, 1) void k_hy41_affine_build_tiles_bm128(
+__global__ __launch_bounds__(256, 2) void k_hy41_affine_build_tiles_bm128(
     const int32_t*      __restrict__ top_ids,
     const float*        __restrict__ top_w,
     int32_t*            __restrict__ out_slot_tok,
@@ -21825,7 +21825,7 @@ __global__ __launch_bounds__(256, 4) void k_hy41_affine_hist_mcta(
     BE_PDL_TAIL();
 }
 
-__global__ __launch_bounds__(256, 1) void k_hy41_affine_prefix_bm128(
+__global__ __launch_bounds__(256, 2) void k_hy41_affine_prefix_bm128(
     const uint32_t*     __restrict__ exp_cnt,
     uint32_t*           __restrict__ exp_off,
     uint32_t*           __restrict__ exp_cur,

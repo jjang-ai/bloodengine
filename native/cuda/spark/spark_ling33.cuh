@@ -1079,6 +1079,7 @@ void k_l33_rope_interleaved(
     const int32_t* __restrict__ d_pos_dev = nullptr,
     float theta = kRopeTheta)
 {
+    BE_PDL_ENTRY();
     const uint32_t m    = blockIdx.y;
     const uint32_t h    = blockIdx.x * 4u + (threadIdx.x >> 5u);
     const uint32_t lane = threadIdx.x & 31u;
@@ -1117,6 +1118,7 @@ void k_l33_mla_kv_write_bf16(
     uint32_t c_out_stride = kMlaKvLora,
     uint32_t k_out_stride = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     if (m >= M) return;
     const uint32_t pos  = (d_pos_dev ? static_cast<uint32_t>(d_pos_dev[0]) : pos0_host) + m;
@@ -1151,6 +1153,7 @@ void k_l33_mla_kv_write_fp8(
     uint32_t c_in_stride = kMlaKvLora,
     uint32_t k_in_stride = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     const uint32_t g    = blockIdx.x;
     const uint32_t m    = blockIdx.y;
     const uint32_t lane = threadIdx.x;
@@ -1197,6 +1200,7 @@ void k_l33_mla_q_absorb(
     uint32_t M, uint32_t H_loc,
     uint32_t q_head_stride = kMlaQkHead)
 {
+    BE_PDL_ENTRY();
     const uint32_t r_base = blockIdx.x * 128u;
     const uint32_t h      = blockIdx.y;
     const uint32_t m0     = blockIdx.z * 4u;
@@ -1395,6 +1399,7 @@ void k_l33_csa_pool_block4(
     float eps = kRmsEps,
     float rope_theta = kRopeTheta)
 {
+    BE_PDL_ENTRY();
     const uint32_t b = blockIdx.x;
     const uint32_t d = threadIdx.x;
     if (b >= n_blks || d >= kCsaIdxDim) return;
@@ -1427,7 +1432,7 @@ void k_l33_csa_pool_block4(
 
 /* Streaming CSA block pooling (handles arbitrary pos0 & M=1..max_m with [4, 128] staging buffers,
  * CUDA-Graph safe via d_pos_dev). Grid: 1, Block: 128. */
-__global__ __launch_bounds__(128, 1)
+__global__ __launch_bounds__(128, 4)
 void k_l33_csa_pool_block4_stream(
     const float*   __restrict__ wk,          /* [M, 128] */
     const float*   __restrict__ wk_gate,     /* [M, 128] */
@@ -1444,6 +1449,7 @@ void k_l33_csa_pool_block4_stream(
     float*         __restrict__ k_stage_snap  = nullptr, /* optional [M-1, 4, 128] */
     float*         __restrict__ kg_stage_snap = nullptr) /* optional [M-1, 4, 128] */
 {
+    BE_PDL_ENTRY();
     const uint32_t d = threadIdx.x;
     if (d >= kCsaIdxDim || M == 0u) return;
 
@@ -1617,6 +1623,7 @@ void k_l33_csa_score_topk512(
     uint32_t apply_q_rope = 0u,
     float rope_theta = kRopeTheta)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
 
@@ -1691,6 +1698,7 @@ void k_l33_csa_score_blocks(
     uint32_t apply_q_rope = 0u,
     float rope_theta = kRopeTheta)
 {
+    BE_PDL_ENTRY();
     const uint32_t m    = blockIdx.y;
     const uint32_t b    = blockIdx.x * 4u + (threadIdx.x >> 5u);
     const uint32_t lane = threadIdx.x & 31u;
@@ -1752,6 +1760,7 @@ void k_l33_csa_select_topk512(
     uint32_t pos0_host, uint32_t M, uint32_t max_blocks,
     const int32_t* __restrict__ d_pos_dev = nullptr)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const uint32_t pos   = (d_pos_dev ? static_cast<uint32_t>(d_pos_dev[0]) : pos0_host) + m;
@@ -1791,6 +1800,7 @@ void k_l33_mla_sdpa_csa(
     uint32_t c_kv_stride   = kMlaKvLora,
     uint32_t k_pe_stride   = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     const uint32_t h   = blockIdx.x;
     const uint32_t m   = blockIdx.y;
     const uint32_t tid = threadIdx.x; /* 0..127 (each thread owns 4 latent dims!) */
@@ -1907,6 +1917,7 @@ void k_l33_mla_v_unembed_scalar_gate(
     uint32_t g_stride = 0u, /* 0 -> defaults to H_loc */
     uint32_t g_offset = 0u) /* e.g. 2112 if reading directly from fused qkvg */
 {
+    BE_PDL_ENTRY();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -2298,6 +2309,7 @@ void k_l33_mla_sdpa_dspark_swa(
     uint32_t c_kv_stride   = kMlaKvLora,
     uint32_t k_pe_stride   = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     const uint32_t h   = blockIdx.x;
     const uint32_t m   = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -3690,6 +3702,7 @@ void k_l33_mla_sdpa_csa_splitk_part(
     float    scale         = kMlaScale,
     uint32_t q_rope_stride = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     const uint32_t h   = blockIdx.x;
     const uint32_t sp  = blockIdx.y;
     const uint32_t m   = blockIdx.z;
@@ -3795,6 +3808,7 @@ void k_l33_mla_sdpa_csa_splitk_reduce(
     float*       __restrict__ attn_lat,
     uint32_t M, uint32_t H_loc, uint32_t n_splits)
 {
+    BE_PDL_ENTRY();
     const uint32_t h   = blockIdx.x;
     const uint32_t m   = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -3905,6 +3919,7 @@ void k_l33_mla_q_absorb_tc(
     float*               __restrict__ q_abs,  /* [M, H_loc, 512] FP32 */
     uint32_t M, uint32_t H_loc, uint32_t q_head_stride)
 {
+    BE_PDL_ENTRY();
     const uint32_t c0 = blockIdx.x * kL33TcCols, h = blockIdx.y, m0 = blockIdx.z * kL33TcRows;
     if (h >= H_loc || m0 >= M || c0 >= kMlaKvLora) return;
     __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
@@ -3952,6 +3967,7 @@ void k_l33_csa_score_blocks_tc(
     float*       __restrict__ idx_scores,  /* [M, max_blocks] */
     uint32_t M, uint32_t n_blks, uint32_t max_blocks)
 {
+    BE_PDL_ENTRY();
     const uint32_t b0 = blockIdx.x * kL33TcCols, m0 = blockIdx.y * 2u;
     if (m0 >= M || b0 >= n_blks) return;
     __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
@@ -4005,6 +4021,7 @@ void k_l33_mla_v_unembed_scalar_gate_tc(
     float*               __restrict__ o_out,    /* [M, H_loc, 128] FP32 */
     uint32_t M, uint32_t H_loc)
 {
+    BE_PDL_ENTRY();
     const uint32_t h = blockIdx.x, m0 = blockIdx.y * kL33TcRows;
     if (h >= H_loc || m0 >= M) return;
     __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
@@ -4061,6 +4078,7 @@ void k_l33_mla_sdpa_csa_tc(
     float    scale         = kMlaScale,
     uint32_t q_rope_stride = kMlaQkRope)
 {
+    BE_PDL_ENTRY();
     constexpr uint32_t BM = 16u;
     constexpr uint32_t BN = 32u;
     constexpr uint32_t D_QK = 576u;
@@ -4330,7 +4348,7 @@ void k_l33_dspark_confidence_step(
     BE_PDL_TAIL();
 }
 
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_l33_dspark_markov_seed(
     const float*         __restrict__ base_logits,
     const int32_t*       __restrict__ prev_tok,
@@ -4495,7 +4513,7 @@ void k_l33_dspark_markov_argmax_pruned(
     BE_PDL_TAIL();
 }
 
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_l33_dspark_markov_argmax_reduce(
     const float*   __restrict__ part_val,
     const int32_t* __restrict__ part_id,

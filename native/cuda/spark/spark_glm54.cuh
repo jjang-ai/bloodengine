@@ -2078,7 +2078,7 @@ void k_glm54_df2_merge_top16_tp(
 
 /* Single-block GPU 256-Rank Markov Chain Selector (GLM-5.4-DFlash2).
  * Grid: 1, Block: 256 (8 warps x 2 passes = 16 candidates evaluated in parallel per draft position). */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_glm54_df2_markov_select(
     const Glm54TopKCand* __restrict__ top16,       /* [depth, 16] */
     const float*         __restrict__ sel_h,       /* nullable: [depth, rank] FP32 */

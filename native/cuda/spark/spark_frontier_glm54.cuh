@@ -3383,6 +3383,28 @@ struct Glm54Runtime {
     /* Wave 20C Native MOE3D_EXL3 Prefill (M >= 17):
      *   Hot experts (cnt >= 16, 128-aligned): L2-Tiled EXL3 -> BF16/MXFP8 TC GEMM (`launch_exl3_tiled_tc_prefill`)
      *   Sparse experts (1 <= cnt < 16): Cooperative Law-7 0-ULP `launch_moe3d_forward_m1_16` */
+    void ensure_glm54_exl3_moe_scratch(
+        uint32_t tot_loc, uint32_t max_me, uint32_t K_in, uint32_t I_loc, uint32_t H_out)
+    {
+        auto grow_f = [](float*& p, size_t& cap, size_t need) {
+            if (need <= cap && p) return;
+            if (p) cudaFree(p);
+            cudaMalloc(&p, need * sizeof(float));
+            cap = need;
+        };
+        if (tot_loc > exl3_moe_tok_cap) {
+            if (d_exl3_moe_toks) cudaFree(d_exl3_moe_toks);
+            if (d_exl3_moe_wts)  cudaFree(d_exl3_moe_wts);
+            cudaMalloc(&d_exl3_moe_toks, tot_loc * sizeof(int32_t));
+            cudaMalloc(&d_exl3_moe_wts,  tot_loc * sizeof(float));
+            exl3_moe_tok_cap = tot_loc;
+        }
+        grow_f(d_exl3_moe_x, exl3_moe_x_cap, static_cast<size_t>(max_me) * K_in);
+        grow_f(d_exl3_moe_g, exl3_moe_g_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_u, exl3_moe_u_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_y, exl3_moe_y_cap, static_cast<size_t>(max_me) * H_out);
+    }
+
     void run_glm54_exl3_moe_prefill(be_engine* e, Layer& L, uint32_t M) {
         using namespace bloodengine::spark::glm54;
         using namespace bloodengine::spark::glm54_rt;
@@ -3394,20 +3416,14 @@ struct Glm54Runtime {
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
             destroy_bb_graphs();
-            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-            cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-            e->moe_grp_logits_cap = need_lg;
+            spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
         }
         glm54_run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true, false);
 
         const size_t n_mk = static_cast<size_t>(M) * moe_top_k;
         if (n_mk > moe_cap_ids) {
             destroy_bb_graphs();
-            if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
-            if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
-            cudaMalloc(&moe_sc.d_top_ids, n_mk * sizeof(int32_t));
-            cudaMalloc(&moe_sc.d_top_w,   n_mk * sizeof(float));
-            moe_cap_ids = n_mk;
+            frontier_ensure_moe3d_top_ids(moe_sc, moe_cap_ids, n_mk);
         }
         be_launch_pdl(
             e->stream, dim3(M), dim3(256u), 0u, glm54_pdl_enabled(),
@@ -3460,23 +3476,7 @@ struct Glm54Runtime {
             }
         }
 
-        auto grow_f = [](float*& p, size_t& cap, size_t need) {
-            if (need <= cap && p) return;
-            if (p) cudaFree(p);
-            cudaMalloc(&p, need * sizeof(float));
-            cap = need;
-        };
-        if (tot_loc > exl3_moe_tok_cap) {
-            if (d_exl3_moe_toks) cudaFree(d_exl3_moe_toks);
-            if (d_exl3_moe_wts)  cudaFree(d_exl3_moe_wts);
-            cudaMalloc(&d_exl3_moe_toks, tot_loc * sizeof(int32_t));
-            cudaMalloc(&d_exl3_moe_wts,  tot_loc * sizeof(float));
-            exl3_moe_tok_cap = tot_loc;
-        }
-        grow_f(d_exl3_moe_x, exl3_moe_x_cap, static_cast<size_t>(max_me) * K_in);
-        grow_f(d_exl3_moe_g, exl3_moe_g_cap, static_cast<size_t>(max_me) * I_loc);
-        grow_f(d_exl3_moe_u, exl3_moe_u_cap, static_cast<size_t>(max_me) * I_loc);
-        grow_f(d_exl3_moe_y, exl3_moe_y_cap, static_cast<size_t>(max_me) * H_out);
+        ensure_glm54_exl3_moe_scratch(tot_loc, max_me, K_in, I_loc, H_out);
 
         cudaMemcpyAsync(d_exl3_moe_toks, h_toks.data(), tot_loc * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(d_exl3_moe_wts,  h_ewts.data(), tot_loc * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
@@ -3908,9 +3908,7 @@ struct Glm54Runtime {
                         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                         if (need_lg > e->moe_grp_logits_cap) {
                             destroy_bb_graphs();
-                            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                            cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                            e->moe_grp_logits_cap = need_lg;
+                            spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
                         }
                         const bool need_rg = (L.moe_gate.kind == MOE3D_JANGT || L.moe_gate.kind == MOE3D_JANGH2 || L.moe_gate.kind == MOE3D_EXL3);
                         const bool need_ru = (L.moe_up.kind   == MOE3D_JANGT || L.moe_up.kind   == MOE3D_JANGH2 || L.moe_up.kind   == MOE3D_EXL3);
@@ -3948,9 +3946,7 @@ struct Glm54Runtime {
                     const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                     if (need_lg > e->moe_grp_logits_cap) {
                         destroy_bb_graphs();
-                        if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                        cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                        e->moe_grp_logits_cap = need_lg;
+                        spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
                     }
                     frontier_ensure_moe3d_scratch(
                         e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,

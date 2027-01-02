@@ -79,6 +79,7 @@
 #define BE_ENGRAM_HEAD_DIM    96u
 #define BE_ENGRAM_ROW_BYTES   (BE_ENGRAM_HEAD_DIM * 2u) /* 192 B = 96 x BF16 */
 #define BE_ENGRAM_TOK_DIM     (BE_ENGRAM_NUM_HEADS * BE_ENGRAM_HEAD_DIM) /* 1536 BF16 */
+#define BE_ENGRAM_MACOS_COALESCE_GAP_BYTES 16384u /* 16 KiB macOS APFS gap (NEVER 4 KiB!) */
 
 /* Canonical N-gram polynomial + SplitMix64 constants (shared bit-for-bit with pkg/runtime/engram.blood) */
 #define BE_ENGRAM_MULT_0 23703573157769ULL
@@ -934,9 +935,16 @@ struct BeEngramStore {
         }
 #endif
 
-        /* Sorted, deduplicated & coalesced STATX_DIOALIGN (512 B on NVMe) pread fallback */
+        /* Sorted, deduplicated & gap-coalesced pread fallback (16 KiB APFS gap on macOS!) */
+#ifdef __APPLE__
+        const uint64_t coalesce_gap = static_cast<uint64_t>(BE_ENGRAM_MACOS_COALESCE_GAP_BYTES);
+        const uint32_t max_coalesce = static_cast<uint32_t>(
+            (aligned_slab_bytes < 262144u) ? aligned_slab_bytes : 262144u);
+#else
+        const uint64_t coalesce_gap = 0ULL;
         const uint32_t max_coalesce = static_cast<uint32_t>(
             (aligned_slab_bytes < 65536u) ? aligned_slab_bytes : 65536u);
+#endif
         size_t i = 0u;
         while (i < n_reqs) {
             const uint64_t sp_off = reqs[i].page_off;
@@ -947,7 +955,7 @@ struct BeEngramStore {
                 if (reqs[j].page_off >= sp_off && r_end <= sp_end) {
                     ++stats.dedup_page_hits;
                     ++j;
-                } else if (reqs[j].page_off <= sp_end && (r_end - sp_off) <= max_coalesce) {
+                } else if (reqs[j].page_off <= sp_end + coalesce_gap && (r_end - sp_off) <= max_coalesce) {
                     if (r_end > sp_end) sp_end = r_end;
                     ++j;
                 } else {

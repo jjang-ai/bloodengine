@@ -7,6 +7,10 @@ pub struct SseFramer {
     pub buf: std.bytes.Bytes,
     pub json_escape_lut: NibbleStopLut,
     pub frames_written: u64,
+    priv cached_prefix: std.bytes.Bytes,
+    priv cached_id: std.bytes.Bytes,
+    priv cached_model: std.bytes.Bytes,
+    priv cached_kind: u8,
 }
 
 pub fn SseFramer.with_capacity(cap_bytes: u64) -> SseFramer {
@@ -15,7 +19,54 @@ pub fn SseFramer.with_capacity(cap_bytes: u64) -> SseFramer {
         buf: std.bytes.Bytes.with_capacity(cap),
         json_escape_lut: NibbleStopLut.for_json_escape(),
         frames_written: 0u64,
+        cached_prefix: std.bytes.Bytes.with_capacity(256u64),
+        cached_id: std.bytes.Bytes.with_capacity(64u64),
+        cached_model: std.bytes.Bytes.with_capacity(128u64),
+        cached_kind: 0u8,
     }
+}
+
+@inline(always)
+priv fn slice_eq_u8(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        if !std.simd.boolx16.all(std.simd.u8x16.load_slice(a, i) == std.simd.u8x16.load_slice(b, i)) {
+            return false
+        }
+        i += 16u64
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@cold
+priv fn rebuild_openai_cached_prefix(
+    mut framer: SseFramer,
+    kind: u8,
+    id: [u8],
+    model: [u8],
+    mid_field: [u8],
+) {
+    framer.cached_id.clear()
+    framer.cached_id.push_bytes(id)
+    framer.cached_model.clear()
+    framer.cached_model.push_bytes(model)
+    framer.cached_prefix.clear()
+    framer.cached_prefix.push_str("data: {\"id\":")
+    push_json_escaped_bytes(mut framer.cached_prefix, framer.json_escape_lut, id)
+    framer.cached_prefix.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_escaped_bytes(mut framer.cached_prefix, framer.json_escape_lut, model)
+    framer.cached_prefix.push_bytes(mid_field)
+    framer.cached_kind = kind
 }
 
 /// Expose the framed SSE wire bytes as a zero-copy `[u8]` view ready for `write_out` / socket send.
@@ -82,7 +133,45 @@ pub fn push_json_escaped_bytes(
     buf.push_byte(34u8) // '"'
 }
 
+@inline
+priv fn write_cached_openai_delta(
+    mut framer: SseFramer,
+    kind: u8,
+    id: [u8],
+    model: [u8],
+    mid_field: [u8],
+    payload: [u8],
+) -> u64 {
+    if framer.cached_kind != kind
+        || !slice_eq_u8(framer.cached_id.view_of(), id)
+        || !slice_eq_u8(framer.cached_model.view_of(), model)
+    {
+        rebuild_openai_cached_prefix(mut framer, kind, id, model, mid_field)
+    }
+    let pref = framer.cached_prefix.view_of()
+    let lut = framer.json_escape_lut
+    framer.buf.clear()
+    if !lut.contains_any(payload) {
+        let suf: [u8] = "\"}}]}\n\n"
+        let need = pref.len() + 1u64 + payload.len() + suf.len()
+        let written = framer.buf.write_spare(need) { mut w =>
+            w.push_bytes(pref)
+            w.push(34u8)
+            w.push_bytes(payload)
+            w.push_bytes(suf)
+        }
+        framer.frames_written += 1u64
+        return written
+    }
+    framer.buf.push_bytes(pref)
+    push_json_escaped_bytes(mut framer.buf, lut, payload)
+    framer.buf.push_str("}}]}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
 /// Write an OpenAI `/v1/chat/completions` content delta SSE frame directly into `framer.buf` (`0` allocs!).
+/// Caches pre-escaped per-request `(id, model)` prefix + single-shot `Bytes.write_spare` fast path!
 @inline
 pub fn SseFramer.write_openai_content_delta(
     mut framer: SseFramer,
@@ -90,16 +179,8 @@ pub fn SseFramer.write_openai_content_delta(
     model: [u8],
     content: [u8],
 ) -> u64 {
-    framer.buf.clear()
-    framer.buf.push_str("data: {\"id\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
-    framer.buf.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
-    framer.buf.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, content)
-    framer.buf.push_str("}}]}\n\n")
-    framer.frames_written += 1u64
-    framer.buf.len()
+    let mid: [u8] = ",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+    write_cached_openai_delta(mut framer, 1u8, id, model, mid, content)
 }
 
 /// Write an OpenAI `/v1/chat/completions` reasoning delta SSE frame directly into `framer.buf` (`0` allocs!).
@@ -110,16 +191,8 @@ pub fn SseFramer.write_openai_reasoning_delta(
     model: [u8],
     reasoning: [u8],
 ) -> u64 {
-    framer.buf.clear()
-    framer.buf.push_str("data: {\"id\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
-    framer.buf.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
-    framer.buf.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
-    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, reasoning)
-    framer.buf.push_str("}}]}\n\n")
-    framer.frames_written += 1u64
-    framer.buf.len()
+    let mid: [u8] = ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":"
+    write_cached_openai_delta(mut framer, 2u8, id, model, mid, reasoning)
 }
 
 /// Write an OpenAI tool-call argument continuation delta (omitting `id`/`type`/`name`) with `0` allocs!

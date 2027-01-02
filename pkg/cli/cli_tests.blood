@@ -995,3 +995,133 @@ test "servers that share a model keep one seed, however the node count was given
     assert default_request_seed(2u32, "") is .Some(42u64)
     assert default_request_seed(1u32, "2") is .Some(42u64)
 }
+
+priv fn problem_with(model: str) -> str needs { std.sys.Fs } {
+    model_path_problem(model) ?? "no problem"
+}
+
+priv fn gguf_header_bytes() -> Vec<u8> {
+    let b: Vec<u8> = [0x47u8, 0x47u8, 0x55u8, 0x46u8, 3u8, 0u8, 0u8, 0u8]
+    b.push(1u8)
+    while b.len() < 16u64 { b.push(0u8) }
+    b.push(1u8)
+    while b.len() < 24u64 { b.push(0u8) }
+    b
+}
+
+test "serve: a model path that doesn't exist is named, with what to do" {
+    provide { std.sys.Host } {
+        let p = problem_with("/nonexistent/be-a6/model.gguf")
+        assert p.contains("'/nonexistent/be-a6/model.gguf'") && p.contains("--model")
+        assert p.contains("doesn't download models")
+    }
+}
+
+test "serve: a .gguf file that isn't a model is refused before the engine reads it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-gguf-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let empty = td.join("empty.gguf")?
+        std.sys.write_text(empty, "")?
+        assert problem_with(empty).contains("isn't a complete GGUF")
+        let text = td.join("text.gguf")?
+        std.sys.write_text(text, "this is not a model file at all")?
+        assert problem_with(text).contains("isn't a complete GGUF") && problem_with(text).contains("Download it again")
+        let good = td.join("good.gguf")?
+        std.sys.Fs.write(good, gguf_header_bytes())?
+        assert model_path_problem(good) is .None
+    }
+}
+
+test "serve: a file of another type is told apart from a model folder" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-file-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let f = td.join("model.bin")?
+        std.sys.write_text(f, "x")?
+        assert problem_with(f).contains(".gguf") && problem_with(f).contains("folder")
+    }
+}
+
+test "serve: a model folder needs its settings and its weights" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-dir-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        assert problem_with(td.path()).contains("config.json")
+        std.sys.write_text(td.join("config.json")?, "{}")?
+        assert problem_with(td.path()).contains(".safetensors")
+        std.sys.write_text(td.join("model.safetensors")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
+}
+
+test "serve: a folder with params.json and weights is accepted" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-params-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.write_text(td.join("params.json")?, "{}")?
+        std.sys.write_text(td.join("consolidated.safetensors")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
+}
+
+test "serve: a folder that holds a GGUF file points at that file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-nested-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let f = td.join("small.gguf")?
+        std.sys.Fs.write(f, gguf_header_bytes())?
+        assert problem_with(td.path()).contains("--model '${f}'")
+    }
+}
+
+test "serve: a missing engine library gives the build command for this machine" {
+    let mac = missing_engine_problem("", .Metal)
+    assert mac.contains("libbloodengine_metal.dylib") && mac.contains("clang++") && !mac.contains("cuda")
+    let spark = missing_engine_problem("", .Spark)
+    assert spark.contains("libbloodengine_cuda_spark.so") && spark.contains("-DBE_SPARK_ARCHS=121a")
+    let desktop = missing_engine_problem("", .DesktopCard)
+    assert desktop.contains("-DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a")
+    assert missing_engine_problem("", .OtherCuda).contains("docs/CUDA-BLACKWELL.md")
+    let vulkan = missing_engine_problem("", .Vulkan)
+    assert vulkan.contains("-S native/vulkan") && vulkan.contains("BLOODENGINE_VULKAN_LIB")
+    assert missing_engine_problem("", .NoGpu).contains("no supported GPU")
+}
+
+test "serve: a named engine library that doesn't load is named, not another platform's" {
+    let p = missing_engine_problem("/opt/nope.dylib", .Metal)
+    assert p.contains("'/opt/nope.dylib'") && p.contains("--engine-lib") && p.contains("BLOODENGINE_ENGINE_LIB")
+    for name in ENGINE_LIB_ENV {
+        assert p.contains(name)
+    }
+    assert !p.contains("cuda")
+}
+
+test "serve: the notice says chat is off and that the server still runs" {
+    let n = chat_off_notice("the reason")
+    assert n.contains("Chat is off: the reason") && n.contains("still starts") && n.contains("restart")
+}
+
+test "serve: weights that the index places in a subfolder are found" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-index-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.write_text(td.join("config.json")?, "{}")?
+        std.sys.write_text(td.join("model.safetensors.index.json")?, "{\"weight_map\": {\"a.weight\": \"parts/one.safetensors\"}}")?
+        // The index often arrives first, so on its own it doesn't count as weights.
+        assert problem_with(td.path()).contains("no weights")
+        std.sys.Fs.make_dir_all(td.join("parts")?)?
+        std.sys.write_text(td.join("parts/one.safetensors")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
+}
+
+test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is accepted" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-ds41j-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.write_text(td.join("config.json")?, "{}")?
+        std.sys.write_text(td.join("rank0.ds41j")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
+}

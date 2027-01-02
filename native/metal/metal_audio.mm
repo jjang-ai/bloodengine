@@ -1933,7 +1933,16 @@ static bool be_audio_ingest_pcm_to_mono_16k(
 
     std::vector<float> mono(frames, 0.0f);
     const double inv_ch = 1.0 / (double)channels;
-    if (audio_fmt == 1u && bits_per_sample == 16u) {
+    if (audio_fmt == 1u && bits_per_sample == 8u) {
+        for (size_t i = 0; i < frames; ++i) {
+            double s = 0.0;
+            const uint8_t* fp = data_ptr + i * frame_bytes;
+            for (uint16_t c = 0; c < channels; ++c) {
+                s += ((double)fp[c] - 128.0) * (1.0 / 128.0);
+            }
+            mono[i] = (float)(s * inv_ch);
+        }
+    } else if (audio_fmt == 1u && bits_per_sample == 16u) {
         for (size_t i = 0; i < frames; ++i) {
             double s = 0.0;
             const uint8_t* fp = data_ptr + i * frame_bytes;
@@ -2052,6 +2061,131 @@ static bool be_audio_load_wav_16k_multich(const std::string& path, BeWavAudio& o
     bool rd = (fread(buf.data(), 1, buf.size(), f) == buf.size());
     fclose(f);
     return rd && be_audio_parse_wav_bytes_16k(buf.data(), buf.size(), out);
+}
+
+/* Full-featured RIFF/WAVE reference audio decoder (PCM 8/16/24/32 + IEEE F32/F64 + 0xFFFE,
+ * preserving stereo or downmixing to mono, arbitrary target sample-rate resampling). */
+struct BeRefWavAudio {
+    uint32_t sample_rate = 0u;
+    uint32_t channels    = 0u;
+    std::vector<float> pcm; /* interleaved [frames * channels] */
+};
+
+static bool be_audio_decode_riff_wave_ref(
+    const uint8_t* buf, size_t len, uint32_t target_sr, bool want_stereo, BeRefWavAudio& out)
+{
+    out = BeRefWavAudio{};
+    if (!buf || len < 44u) return false;
+    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) return false;
+    uint16_t audio_fmt = 0u, channels = 0u, bits_per_sample = 0u;
+    uint32_t sr = 0u;
+    bool got_fmt = false;
+    const uint8_t* data_ptr = nullptr;
+    size_t data_bytes = 0u;
+    size_t pos = 12u;
+    while (pos + 8u <= len) {
+        uint32_t csz = 0u;
+        memcpy(&csz, buf + pos + 4u, 4);
+        const uint8_t* cid = buf + pos;
+        pos += 8u;
+        size_t avail = std::min<size_t>(csz, len - pos);
+        if (memcmp(cid, "fmt ", 4) == 0 && avail >= 16u) {
+            memcpy(&audio_fmt, buf + pos, 2);
+            memcpy(&channels, buf + pos + 2u, 2);
+            memcpy(&sr, buf + pos + 4u, 4);
+            memcpy(&bits_per_sample, buf + pos + 14u, 2);
+            if (audio_fmt == 0xFFFEu && avail >= 40u) {
+                uint16_t sub_fmt = 0u;
+                memcpy(&sub_fmt, buf + pos + 24u, 2);
+                audio_fmt = sub_fmt;
+            }
+            got_fmt = true;
+        } else if (memcmp(cid, "data", 4) == 0) {
+            data_ptr = buf + pos;
+            data_bytes = avail;
+            break;
+        }
+        size_t adv = (size_t)csz + ((size_t)csz & 1u);
+        if (adv > len - pos) break;
+        pos += adv;
+    }
+    if (!got_fmt || !data_ptr || data_bytes == 0u || channels == 0u || channels > 16u || sr == 0u || sr > 384000u) return false;
+    if (bits_per_sample == 0u || (bits_per_sample & 7u) != 0u) return false;
+    uint32_t bps = bits_per_sample / 8u;
+    size_t frame_bytes = (size_t)bps * (size_t)channels;
+    size_t frames = data_bytes / frame_bytes;
+    if (frames == 0u) return false;
+
+    auto rd = [&](const uint8_t* p, float& v) -> bool {
+        if (audio_fmt == 1u && bits_per_sample == 8u)  { v = ((float)p[0] - 128.0f) * (1.0f / 128.0f); return true; }
+        if (audio_fmt == 1u && bits_per_sample == 16u) { int16_t s = 0; memcpy(&s, p, 2); v = (float)s * (1.0f / 32768.0f); return true; }
+        if (audio_fmt == 1u && bits_per_sample == 24u) {
+            int32_t s = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u));
+            if (s & 0x00800000) s |= (int32_t)0xFF000000u;
+            v = (float)((double)s * (1.0 / 8388608.0)); return true;
+        }
+        if (audio_fmt == 1u && bits_per_sample == 32u) { int32_t s = 0; memcpy(&s, p, 4); v = (float)((double)s * (1.0 / 2147483648.0)); return true; }
+        if (audio_fmt == 3u && bits_per_sample == 32u) { float s = 0.0f; memcpy(&s, p, 4); v = std::isfinite(s) ? s : 0.0f; return true; }
+        if (audio_fmt == 3u && bits_per_sample == 64u) { double s = 0.0; memcpy(&s, p, 8); v = std::isfinite(s) ? (float)s : 0.0f; return true; }
+        return false;
+    };
+    float probe = 0.0f;
+    if (!rd(data_ptr, probe)) return false;
+
+    const uint32_t out_ch = want_stereo ? 2u : 1u;
+    std::vector<float> dec(frames * out_ch, 0.0f);
+    for (size_t i = 0; i < frames; ++i) {
+        const uint8_t* fp = data_ptr + i * frame_bytes;
+        if (!want_stereo) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < channels; ++c) { float s = 0.0f; (void)rd(fp + (size_t)c * bps, s); acc += s; }
+            dec[i] = (float)(acc / (double)channels);
+        } else if (channels == 1u) {
+            float s = 0.0f; (void)rd(fp, s); dec[i * 2u] = s; dec[i * 2u + 1u] = s;
+        } else if (channels == 2u) {
+            float l = 0.0f, r = 0.0f; (void)rd(fp, l); (void)rd(fp + bps, r); dec[i * 2u] = l; dec[i * 2u + 1u] = r;
+        } else {
+            double al = 0.0, ar = 0.0; uint32_t nl = 0u, nr = 0u;
+            for (uint32_t c = 0; c < channels; ++c) {
+                float s = 0.0f; (void)rd(fp + (size_t)c * bps, s);
+                if ((c & 1u) == 0u) { al += s; ++nl; } else { ar += s; ++nr; }
+            }
+            dec[i * 2u] = nl ? (float)(al / nl) : 0.0f;
+            dec[i * 2u + 1u] = nr ? (float)(ar / nr) : dec[i * 2u];
+        }
+    }
+    const uint32_t eff_sr = (target_sr > 0u) ? target_sr : sr;
+    if (eff_sr != sr && frames > 1u) {
+        double ratio = (double)eff_sr / (double)sr;
+        size_t n_out = std::max<size_t>(1u, (size_t)llround((double)frames * ratio));
+        std::vector<float> res(n_out * out_ch, 0.0f);
+        for (size_t i = 0; i < n_out; ++i) {
+            double src = (double)i / ratio;
+            size_t i0 = std::min<size_t>((size_t)src, frames - 1u);
+            size_t i1 = std::min<size_t>(i0 + 1u, frames - 1u);
+            double f = src - (double)i0;
+            for (uint32_t c = 0; c < out_ch; ++c)
+                res[i * out_ch + c] = (float)(dec[i0 * out_ch + c] * (1.0 - f) + dec[i1 * out_ch + c] * f);
+        }
+        dec.swap(res);
+    }
+    out.sample_rate = eff_sr;
+    out.channels = out_ch;
+    out.pcm.swap(dec);
+    return !out.pcm.empty();
+}
+
+static bool be_audio_load_ref_wav(const std::string& path, uint32_t target_sr, bool want_stereo, BeRefWavAudio& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 44 || sz > (256L << 20)) { fclose(f); return false; }
+    std::vector<uint8_t> buf((size_t)sz);
+    bool rd = (fread(buf.data(), 1, buf.size(), f) == buf.size());
+    fclose(f);
+    return rd && be_audio_decode_riff_wave_ref(buf.data(), buf.size(), target_sr, want_stereo, out);
 }
 
 static std::string read_file_str(const std::string& p) {
@@ -3884,9 +4018,9 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
 int main(int argc, char** argv) {
     be_audio_install_process_guards();
     @autoreleasepool {
-        std::string model_dir, wav_path, arch = "auto", quant = "f16";
+        std::string model_dir, wav_path, ref_audio_path, arch = "auto", quant = "f16";
         AudioRunOpts run_opts;
-        bool selftest = false, direct_io = true, metal_aot_on = true;
+        bool selftest = false, direct_io = true, metal_aot_on = true, turbo_mode = false;
         auto parse_bool_str = [](const std::string& v) -> bool {
             return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
         };
@@ -3909,6 +4043,9 @@ int main(int argc, char** argv) {
             else if (a == "--quant" && i + 1 < argc) quant = argv[++i];
             else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
+            else if (a == "--ref-audio" && i + 1 < argc) ref_audio_path = argv[++i];
+            else if (a == "--turbo" || a == "--minimax-h3-turbo") turbo_mode = true;
+            else if (a.rfind("--turbo=", 0) == 0) turbo_mode = parse_bool_str(a.substr(8));
             else if (a == "--batch-windows" && i + 1 < argc) run_opts.batch_windows = std::max(1u, std::min(4u, (uint32_t)atoi(argv[++i])));
             else if (a == "--vad") run_opts.use_vad = true;
             else if (a == "--vad-min-silence-ms" && i + 1 < argc) run_opts.vad_min_silence_ms = (uint32_t)atoi(argv[++i]);
@@ -3925,7 +4062,15 @@ int main(int argc, char** argv) {
             else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
             else if (a == "--profile-ms" || a == "--profile") run_opts.profile_ms = true;
         }
-        (void)direct_io;
+        (void)direct_io; (void)turbo_mode;
+        if (!ref_audio_path.empty()) {
+            BeRefWavAudio ref_wav;
+            if (!be_audio_load_ref_wav(ref_audio_path, 44100u, true, ref_wav)) {
+                fprintf(stderr, "Failed to decode --ref-audio WAV '%s'\n", ref_audio_path.c_str());
+                return 2;
+            }
+            if (wav_path.empty()) wav_path = ref_audio_path;
+        }
         if (!selftest && (model_dir.empty() || wav_path.empty())) {
             fprintf(stderr, "Usage: %s [--selftest] [--arch auto|parakeet|whisper|moonshine] --model <dir> --wav <16khz.wav>\n", argv[0]);
             return 2;
@@ -4104,12 +4249,34 @@ int main(int argc, char** argv) {
                     pcm_err = std::max(pcm_err, fabs((double)out.pcm[i] - ref));
                 }
             }
-            /* E: Reject invalid channel counts (0 and 17) cleanly */
+            /* E: Reject invalid channel counts (0 and 17) cleanly + PCM-8 & Stereo RIFF/WAVE Reference Decoder */
             {
                 BeWavAudio bad;
                 std::vector<uint8_t> dummy_pcm(64, 0);
                 if (be_audio_ingest_pcm_to_mono_16k(dummy_pcm.data(), dummy_pcm.size(), 3u, 0u, 32u, 16000u, bad)) pcm_ok = false;
                 if (be_audio_ingest_pcm_to_mono_16k(dummy_pcm.data(), dummy_pcm.size(), 3u, 17u, 32u, 16000u, bad)) pcm_ok = false;
+
+                std::vector<uint8_t> raw8(128u);
+                for (uint32_t i = 0; i < 128u; ++i) raw8[i] = (uint8_t)((i & 1u) ? 192u : 64u); /* +0.5 / -0.5 */
+                BeWavAudio out8;
+                auto wb8 = build_wav(1u, 1u, 8u, 16000u, raw8, false);
+                if (!be_audio_parse_wav_bytes_16k(wb8.data(), wb8.size(), out8) || out8.pcm.size() != 128u) pcm_ok = false;
+                else for (uint32_t i = 0; i < 128u; ++i) pcm_err = std::max(pcm_err, fabs((double)out8.pcm[i] - ((i & 1u) ? 0.5 : -0.5)));
+
+                std::vector<uint8_t> raw_st(160u * 2u * 4u);
+                for (uint32_t i = 0; i < 160u; ++i) {
+                    float l = 0.35f, r = -0.25f;
+                    memcpy(&raw_st[(i * 2u + 0u) * 4u], &l, 4);
+                    memcpy(&raw_st[(i * 2u + 1u) * 4u], &r, 4);
+                }
+                BeRefWavAudio ref_st;
+                auto wbst = build_wav(3u, 2u, 32u, 48000u, raw_st, true);
+                if (!be_audio_decode_riff_wave_ref(wbst.data(), wbst.size(), 44100u, true, ref_st) ||
+                    ref_st.channels != 2u || ref_st.sample_rate != 44100u || ref_st.pcm.size() < 200u) pcm_ok = false;
+                else for (size_t i = 0; i + 1u < ref_st.pcm.size(); i += 2u) {
+                    pcm_err = std::max(pcm_err, fabs((double)ref_st.pcm[i] - 0.35));
+                    pcm_err = std::max(pcm_err, fabs((double)ref_st.pcm[i + 1u] + 0.25));
+                }
             }
 
             /* FlashAttention D=64 GOLD kernel parity check (bidirectional & causal vs exact FP32 be_a_sdpa_general) */

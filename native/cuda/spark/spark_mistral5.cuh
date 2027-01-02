@@ -2744,7 +2744,7 @@ void k_m5_moe_router_norm_sigmoid_pdl(
 
 /* 0-Sync On-Device Route Deduplicator for M=1..16 Cooperative Weight Sharing (C in [1..8]).
  * Grid = 1, Block = 256. Supports M*top_k <= 256. EP filters [ep_start, ep_end). */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_m5_moe_dedup_m16_pdl(
     const int32_t* __restrict__ top_ids, /* [M * top_k] */
     int32_t*       __restrict__ u_exp,   /* [M * top_k] local expert id */
@@ -3184,7 +3184,7 @@ void k_m5_moe_weighted_reduce_pdl(
 
 /* Zero-Sync GPU-Native Group Plan & BM=64 Tile Scheduler for M>=17 TC MoE Prefill.
  * Grid = 1, Block = 256. Supports E_loc <= 1024. */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_m5_moe_group_plan_pdl(
     const int32_t* __restrict__ top_ids,     /* [M * top_k] */
     int32_t*       __restrict__ sorted_tok,  /* [M * top_k] */
@@ -4519,7 +4519,7 @@ static inline uint32_t m5_sf_persistent_ctas(uint32_t ctas_per_sm = 3u) {
  * Emits packed tile metadata uint4{loc_e, m0, mc, 0} into tile_meta + resets persistent atomic counters
  * in d_plan_hdr[4] = {n_tiles, ctr_w1=0, ctr_dn=0, 0} -> ZERO extra counter memset launches!
  * Grid = 1, Block = 256. 16 KiB SMEM, 0 spills, strict single-exit PDL! */
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void k_m5_moe_group_plan_u64_pdl(
     const int32_t* __restrict__ top_ids,     /* [M * top_k] */
     int32_t*       __restrict__ sorted_tok,  /* [M * top_k] */

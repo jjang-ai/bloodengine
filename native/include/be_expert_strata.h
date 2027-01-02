@@ -97,6 +97,7 @@ inline constexpr int32_t  BE_STRATA_SLOT_MISS              = -1;
 inline constexpr uint32_t BE_STRATA_MAX_EXTENTS_PER_EXPERT = 16u;
 inline constexpr uint32_t BE_STRATA_PAGE_ALIGN             = 4096u;
 inline constexpr uint32_t BE_STRATA_DEFAULT_DIO_ALIGN      = 4096u;
+inline constexpr uint32_t BE_STRATA_MACOS_COALESCE_GAP_B   = 16384u; /* 16 KiB APFS gap (NEVER 4 KiB!) */
 
 inline constexpr uint16_t BE_STRATA_FLAG_NONE              = 0u;
 inline constexpr uint16_t BE_STRATA_FLAG_SHARED            = 1u << 0;
@@ -1343,7 +1344,9 @@ inline bool be_strata_pread_exact(
     return true;
 }
 
-/* Read all disk extents of `desc` into `dst` (size >= desc.total_bytes). */
+/* Read all disk extents of `desc` into `dst` (size >= desc.total_bytes).
+ * On macOS APFS, sorts extents per shard and coalesces gaps <= 16 KiB (`BE_STRATA_MACOS_COALESCE_GAP_B`)
+ * into single `pread` syscalls to avoid per-component syscall stalls! */
 inline bool be_strata_read_expert_pread(
     const std::vector<BeStrataShardFile>& shards,
     const BeStrataExpertDesc&             desc,
@@ -1362,13 +1365,77 @@ inline bool be_strata_read_expert_pread(
         if (ext.slot_offset > prev_end) {
             memset(dst + prev_end, 0, ext.slot_offset - prev_end);
         }
+        prev_end = ext.slot_offset + static_cast<uint32_t>(ext.byte_length);
+    }
+#ifdef __APPLE__
+    if (desc.extent_count > 1u && aligned_bounce && bounce_cap >= 32768u) {
+        uint16_t ord[BE_STRATA_MAX_EXTENTS_PER_EXPERT];
+        for (uint16_t k = 0u; k < desc.extent_count; ++k) ord[k] = k;
+        std::sort(ord, ord + desc.extent_count, [&](uint16_t a, uint16_t b) {
+            const auto& ea = desc.extents[a];
+            const auto& eb = desc.extents[b];
+            if (ea.file_idx != eb.file_idx) return ea.file_idx < eb.file_idx;
+            return ea.file_offset < eb.file_offset;
+        });
+        uint16_t i = 0u;
+        while (i < desc.extent_count) {
+            const auto& e0 = desc.extents[ord[i]];
+            uint64_t sp_start = e0.file_offset;
+            uint64_t sp_end   = e0.file_offset + e0.byte_length;
+            uint16_t j = static_cast<uint16_t>(i + 1u);
+            while (j < desc.extent_count) {
+                const auto& en = desc.extents[ord[j]];
+                if (en.file_idx != e0.file_idx) break;
+                const uint64_t gap = (en.file_offset > sp_end) ? (en.file_offset - sp_end) : 0ULL;
+                if (gap > static_cast<uint64_t>(BE_STRATA_MACOS_COALESCE_GAP_B)) break;
+                const uint64_t new_end = std::max(sp_end, en.file_offset + en.byte_length);
+                if (new_end - sp_start > static_cast<uint64_t>(bounce_cap)) break;
+                sp_end = new_end;
+                ++j;
+            }
+            if (j == static_cast<uint16_t>(i + 1u)) {
+                if (!be_strata_pread_exact(
+                        shards[e0.file_idx], e0.file_offset, e0.byte_length,
+                        dst + e0.slot_offset, aligned_bounce, bounce_cap,
+                        out_reads_issued, out_bytes_read)) {
+                    return false;
+                }
+            } else {
+                const BeStrataShardFile& sh = shards[e0.file_idx];
+                const size_t sp_len = static_cast<size_t>(sp_end - sp_start);
+                if (sp_start > sh.file_bytes || sp_len > sh.file_bytes - sp_start) return false;
+                size_t got = 0u;
+                while (got < sp_len) {
+                    ssize_t n = 0;
+                    do {
+                        n = ::pread(sh.fd, aligned_bounce + got, sp_len - got,
+                                    static_cast<off_t>(sp_start + got));
+                    } while (n < 0 && errno == EINTR);
+                    if (n <= 0) return false;
+                    got += static_cast<size_t>(n);
+                    if (out_reads_issued) ++(*out_reads_issued);
+                    if (out_bytes_read)   (*out_bytes_read) += static_cast<uint64_t>(n);
+                }
+                for (uint16_t k = i; k < j; ++k) {
+                    const auto& ek = desc.extents[ord[k]];
+                    memcpy(dst + ek.slot_offset,
+                           aligned_bounce + static_cast<size_t>(ek.file_offset - sp_start),
+                           static_cast<size_t>(ek.byte_length));
+                }
+            }
+            i = j;
+        }
+        return true;
+    }
+#endif
+    for (uint16_t k = 0u; k < desc.extent_count; ++k) {
+        const BeStrataDiskExtent& ext = desc.extents[k];
         if (!be_strata_pread_exact(
                 shards[ext.file_idx], ext.file_offset, ext.byte_length,
                 dst + ext.slot_offset, aligned_bounce, bounce_cap,
                 out_reads_issued, out_bytes_read)) {
             return false;
         }
-        prev_end = ext.slot_offset + static_cast<uint32_t>(ext.byte_length);
     }
     return true;
 }
