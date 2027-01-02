@@ -15,5 +15,6 @@ Package {
         Dep { name: "bloodengine.cuda.blackwell", allow_ffi: true },
         Dep { name: "bloodengine.vulkan", allow_ffi: true },
         Dep { name: "bloodengine.hexagon", allow_ffi: true },
+        Dep { name: "bloodengine.hip", allow_ffi: true },
     ]
 }
