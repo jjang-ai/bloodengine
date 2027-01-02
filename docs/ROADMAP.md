@@ -9,13 +9,20 @@ What is left to build, most important first. Checked against `main` at `52defe3`
 
 ## What we're working towards
 
-BloodEngine runs large AI models on your own hardware: one engine and one chat server, written in Blood, with native code for each kind of graphics chip. Three goals decide the order of everything below.
+BloodEngine runs AI models on your own hardware: one engine and one chat server, written in Blood, with native code for each kind of graphics chip. Two goals lead everything below.
 
-| Goal | Where it stands | What's left |
+**1. In as many hands as possible.** We want people to run it, test it and fix it on the devices they own. A report from a machine we don't have is worth as much as code, so [find your machine](#find-your-machine) and take a job.
+
+**2. Every model, every format, every device, at top speed.** Text, vision, image, video, speech to text and text to speech, in as many quantized formats as we can support, as fast as each device allows, without worse answers.
+
+What that means in practice:
+
+| Aim | Where it stands | What's left |
 |---|---|---|
-| **1. As fast as it gets on the big open models, without worse answers.** Qwen4, DeepSeek V4.1, Hy4.1 and Ling 3.3 come first. | All four have their own code for Mac and DGX Spark. | More speed, the largest models in full, and a check that answers stay as good (`M1` to `M8`, `T5`) |
-| **2. One chat server that works on every machine.** | Mac, DGX Spark and RTX 50 answer chats. Vulkan for AMD, Intel and older NVIDIA cards is being tested. | Vulkan, installing without a compiler, tests with the apps people use (`A1` to `A5`, `V1` to `V9`, `X3`) |
-| **3. Fast with several users at once.** | Many models share the work between chats. Most of the large hybrid ones still answer one chat at a time on DGX Spark. | Shared steps and saved prompts for all of them (`M2`, `M3`, `T8`) |
+| **Works on every machine** | Mac, DGX Spark and RTX 50 answer chats. Vulkan for AMD, Intel and older NVIDIA cards is being tested. | Vulkan, installing without a compiler, Windows, tests with the apps people use (`A1` to `A5`, `V1` to `V9`, `X3`) |
+| **Runs the models and files people have** | Safetensors and GGUF with many quantized formats. Chat, pictures, video, speech in and out, embeddings. Not every kind runs on every device. | Testing real files, pictures in chat on Spark, adapters, voice chat (`T9`, `M7`, `V4`, `X1`, `X8`) |
+| **Top speed, without worse answers** | The big open models Qwen4, DeepSeek V4.1, Hy4.1 and Ling 3.3 have their own code for Mac and DGX Spark. | More speed, the largest models in full, a check that answers stay as good (`M1` to `M6`, `T5`) |
+| **Fast with several users at once** | Many models share the work between chats. Most of the large hybrid ones still answer one chat at a time on DGX Spark. | Shared steps and saved prompts for all of them (`M2`, `M3`, `T8`) |
 
 After that: one model over more machines (Priority 5) and ideas nobody has started (Priority 6).
 
