@@ -13797,6 +13797,8 @@ pub linear struct ConcurrentBatchServerLoop {
     pub next_wait_ticket: u64,
     pub total_completed_requests: u64,
     pub total_closed_connections: u64,
+    last_read_ns: u64,   // start of the last pass over the sockets
+    evict_idle_ns: u64,  // silent for this long: gives way to a new client when all connections are taken
     pub total_keepalive_reused_requests: u64,
     pub total_batched_decode_steps: u64,
     pub single_crossing_batch_steps: u64,
@@ -13851,6 +13853,8 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         next_wait_ticket: 1u64,
         total_completed_requests: 0u64,
         total_closed_connections: 0u64,
+        last_read_ns: 0u64,
+        evict_idle_ns: 1_000_000_000u64,
         total_keepalive_reused_requests: 0u64,
         total_batched_decode_steps: 0u64,
         single_crossing_batch_steps: 0u64,
@@ -13930,14 +13934,73 @@ priv fn push_accepted_peer_with_loopback(
     })
 }
 
+/// With every connection taken and a new client waiting: the one that has sent nothing for longest, at least
+/// `evict_idle_ns`. Measured up to the last time the sockets were read, so a request that arrived while a long
+/// engine call ran still counts. Queued, answered and streaming connections are never picked.
+priv fn find_evictable_idle_peer_idx(srv: ConcurrentBatchServerLoop) -> Option<u64> {
+    let found = false
+    let oldest: u64 = 0u64
+    let oldest_ns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < srv.peers.len() {
+        let p = srv.peers[i]
+        if p.phase == .ReadingRequest && p.wait_ticket == 0u64 && p.stream_opt.is_empty()
+            && srv.last_read_ns >= p.last_activity_ns
+            && (srv.last_read_ns - p.last_activity_ns) >= srv.evict_idle_ns
+            && (!found || p.last_activity_ns < oldest_ns) {
+            found = true
+            oldest = i
+            oldest_ns = p.last_activity_ns
+        }
+        i += 1u64
+    }
+    if found { .Some(oldest) } else { .None }
+}
+
+/// The connection that gives way to a new client. Its socket is read once more first: a request that came in since
+/// the last pass, during a long engine call for example, keeps its place.
+priv fn silent_peer_idx(mut srv: ConcurrentBatchServerLoop) -> Option<u64> needs { std.sys.Net } {
+    while true {
+        let .Some(idx) = find_evictable_idle_peer_idx(srv) else { break }
+        let fd = srv.peer_fds.view_linear()[idx]
+        match try std.sys.Net.recv_upto(fd, mut srv.peers[idx].rx_buf, 16384u64) {
+            .Ok(0u64) => { return .Some(idx) },
+            .Ok(_) => { srv.peers[idx].last_activity_ns = std.perf.now_ns() },
+            .Err(_) => { return .Some(idx) },
+        }
+    }
+    .None
+}
+
+priv fn evict_peer_at(mut srv: ConcurrentBatchServerLoop, idx: u64) needs { std.sys.Net } {
+    match move (try std.Vec.swap_remove(mut srv.peer_fds, idx)) {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd),
+        .Err(_) => {},
+    }
+    let last_opt = try srv.peers.pop()
+    if last_opt is .Ok(last_conn) {
+        if idx < srv.peers.len() {
+            srv.peers[idx] = move last_conn
+        }
+    }
+    srv.total_closed_connections += 1u64
+}
+
 /// Non-blockingly accept up to `max_tcp_peers` simultaneous TCP clients with zero head-of-line blocking
 /// (decoupled from active engine chat slot capacity `max_slots` so `/health`, `OPTIONS`, and queued chats never stall!).
+/// When all are taken, a new client gets the place of the connection that has been silent for longest.
 pub fn ConcurrentBatchServerLoop.accept_pending(mut srv: ConcurrentBatchServerLoop) -> u32 needs { std.sys.Net } {
     let accepted: u32 = 0u32
-    while srv.peers.len() < srv.max_tcp_peers.to_u64() {
+    while accepted < srv.max_tcp_peers {
+        let full = srv.peers.len() >= srv.max_tcp_peers.to_u64()
+        let silent: Option<u64> = if full { silent_peer_idx(mut srv) } else { .None }
+        if full && silent.is_none() {
+            break
+        }
         let p_res = try std.sys.Net.accept_nonblocking(srv.listener)
         match move p_res {
             .Ok(peer) => {
+                if silent is .Some(idx) { evict_peer_at(mut srv, idx) }
                 let is_lb = srv.is_loopback
                 push_accepted_peer_with_loopback(mut srv, move peer, is_lb)
                 accepted += 1u32
@@ -13952,10 +14015,16 @@ priv fn accept_pending_with_peer_inspection(
     mut srv: ConcurrentBatchServerLoop,
 ) -> u32 needs { std.sys.Net, std.sys.Fs } {
     let accepted: u32 = 0u32
-    while srv.peers.len() < srv.max_tcp_peers.to_u64() {
+    while accepted < srv.max_tcp_peers {
+        let full = srv.peers.len() >= srv.max_tcp_peers.to_u64()
+        let silent: Option<u64> = if full { silent_peer_idx(mut srv) } else { .None }
+        if full && silent.is_none() {
+            break
+        }
         let p_res = try std.sys.Net.accept_nonblocking(srv.listener)
         match move p_res {
             .Ok(peer) => {
+                if silent is .Some(idx) { evict_peer_at(mut srv, idx) }
                 let is_lb = inspect_accepted_peer_is_loopback(peer, srv.bind_addr)
                 push_accepted_peer_with_loopback(mut srv, move peer, is_lb)
                 accepted += 1u32
@@ -15230,6 +15299,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 ) -> u32 needs { std.sys.Net } {
     let work: u32 = srv.accept_pending()
     let now_ns = std.perf.now_ns()
+    srv.last_read_ns = now_ns
 
     // Phase 1: Service non-blocking socket reads, writes, Keep-Alive framing, and disconnect probes!
     let i: u64 = 0u64
