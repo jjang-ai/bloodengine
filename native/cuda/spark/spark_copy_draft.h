@@ -17,6 +17,49 @@
 
 namespace bloodengine::spark {
 
+/*
+ * Keeps score of text found by a short match (4 words): is checking it worth more than the drafter's own pass?
+ * Costs are in rows of a check; a check also costs about 3.5 rows at any width and a draft about 1.7 (one Spark).
+ * Like the copies, it depends on tokens alone, so every rank decides the same.
+ */
+class CopyTrust {
+public:
+    void reset() { *this = CopyTrust(); }
+
+    /* `len` found words on their own, instead of a drafted pass. */
+    bool alone(uint32_t len) {
+        const float l = static_cast<float>(len);
+        return allow(alone_, kAlone, (1.0f + alone_ * l) * draft_cost() >= words_ * (kCheck + 1.0f + l));
+    }
+    /* Found words behind a draft: each adds a row. */
+    bool tail() { return allow(tail_, kTail, tail_ * draft_cost() >= words_); }
+
+    void saw_alone(uint32_t sent, uint32_t kept) { mix(alone_, share(sent, kept), 0.25f); }
+    void saw_tail(uint32_t sent, uint32_t kept)  { mix(tail_, share(sent, kept), 0.25f); }
+    void saw_draft(uint32_t sent, uint32_t kept) {
+        mix(words_, 1.0f + static_cast<float>(kept), 0.1f);
+        mix(rows_, 1.0f + static_cast<float>(sent), 0.1f);
+    }
+
+private:
+    static constexpr float kAlone = 0.3f, kTail = 0.5f; /* share kept, before anything is known */
+    static constexpr float kCheck = 3.5f, kDraft = 1.7f;
+
+    static float share(uint32_t sent, uint32_t kept) {
+        return static_cast<float>(std::min(sent, kept)) / static_cast<float>(std::max(1u, sent));
+    }
+    static void mix(float& a, float v, float w) { a += w * (v - a); }
+    /* A refusal raises the share, slower above its start, so that it is tried again now and then wherever the limit is. */
+    static bool allow(float& q, float start, bool ok) {
+        if (!ok) q = std::min(1.0f, q + (q < start ? 0.01f : 0.002f));
+        return ok;
+    }
+    float draft_cost() const { return kCheck + kDraft + rows_; }
+
+    float alone_ = kAlone, tail_ = kTail;
+    float words_ = 3.0f, rows_ = 5.0f; /* of a drafted pass */
+};
+
 class CopyDraft {
 public:
     static constexpr uint32_t kKey      = 8u;  /* tokens in an index key */
@@ -26,7 +69,10 @@ public:
     static constexpr uint32_t kGap      = 8u;  /* tokens an edit may add or drop before going on */
     static constexpr uint32_t kResumeIn = 48u; /* give up on the last place after this many tokens */
 
+    CopyTrust trust; /* for this chat */
+
     void reset() {
+        trust.reset();
         last_.clear();
         tail_.clear();
         indexed_ = 0u;
@@ -37,6 +83,16 @@ public:
         sent_ = misses_ = 0u;
     }
 
+    void set_media_tokens(int32_t image_token_id, int32_t video_token_id = -1) noexcept {
+        image_token_id_ = image_token_id;
+        video_token_id_ = video_token_id;
+    }
+
+    bool is_media_tok(int32_t t) const noexcept {
+        return (image_token_id_ >= 0 && t == image_token_id_) ||
+               (video_token_id_ >= 0 && t == video_token_id_);
+    }
+
     /* `hist` is the whole chat including the newest token. Fills `out` with up to
      * `min(max_rows - 1, room)` tokens; returns false when there is nothing worth copying. */
     bool propose(const std::vector<int32_t>& hist, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
@@ -44,6 +100,7 @@ public:
         sent_ = 0u;
         const size_t n = hist.size();
         if (max_rows < 2u || room == 0u || n <= kKey) return false;
+        if (is_media_tok(hist[n - 1u])) return false;
         if (!same_chat(hist)) reset(); /* another chat, or this one was cut back */
         index(hist);
 
@@ -51,7 +108,13 @@ public:
         if (!resume(hist, from) && !find(hist, from)) return false;
 
         const uint32_t rows = std::min(max_rows, rows_);
-        const size_t take = std::min<size_t>({ rows - 1u, room, n - from });
+        size_t take = std::min<size_t>({ rows - 1u, room, n - from });
+        for (size_t i = 0u; i < take; ++i) {
+            if (is_media_tok(hist[from + i])) {
+                take = i;
+                break;
+            }
+        }
         if (take == 0u) return false;
         out.assign(hist.begin() + static_cast<std::ptrdiff_t>(from),
                    hist.begin() + static_cast<std::ptrdiff_t>(from + take));
@@ -65,6 +128,7 @@ public:
     /* Report how many tokens of the last copy the model agreed with. */
     void observe(uint32_t accepted) {
         if (sent_ == 0u) return;
+        trust.saw_alone(sent_, accepted); /* an edit that copies well lets short matches in too */
         if (accepted >= sent_) {
             rows_ = std::min(rows_ * 2u, 1024u);
             min_new_ = kMinNew;
@@ -78,6 +142,9 @@ public:
         }
         sent_ = 0u;
     }
+
+    /* A shared check had room for fewer tokens than `propose` gave: only the first `n` were sent. */
+    void sent_only(uint32_t n) { sent_ = std::min(sent_, n); }
 
 private:
     static constexpr uint32_t kStartRows = 8u;
@@ -96,7 +163,15 @@ private:
     /* Index every key that ends before the newest token, so a lookup never finds itself. */
     void index(const std::vector<int32_t>& hist) {
         const size_t end = hist.size() - 1u;
-        for (size_t e = std::max<size_t>(indexed_, kKey); e <= end; ++e) last_[key(hist.data() + e - kKey)] = e;
+        for (size_t e = std::max<size_t>(indexed_, kKey); e <= end; ++e) {
+            bool has_media = false;
+            if (image_token_id_ >= 0 || video_token_id_ >= 0) {
+                for (uint32_t j = 0u; j < kKey; ++j) {
+                    if (is_media_tok(hist[e - kKey + j])) { has_media = true; break; }
+                }
+            }
+            if (!has_media) last_[key(hist.data() + e - kKey)] = e;
+        }
         indexed_ = end + 1u;
         const size_t keep = std::min<size_t>(kTail, indexed_);
         tail_.assign(hist.begin() + static_cast<std::ptrdiff_t>(indexed_ - keep),
@@ -137,6 +212,11 @@ private:
     }
 
     bool find(const std::vector<int32_t>& hist, size_t& from) const {
+        if (image_token_id_ >= 0 || video_token_id_ >= 0) {
+            for (uint32_t j = 0u; j < kKey; ++j) {
+                if (is_media_tok(hist[hist.size() - kKey + j])) return false;
+            }
+        }
         const auto it = last_.find(key(hist.data() + hist.size() - kKey));
         if (it == last_.end() || it->second >= hist.size()) return false;
         from = it->second;
@@ -153,6 +233,69 @@ private:
     uint32_t rows_ = kStartRows;
     uint32_t sent_ = 0u;
     uint32_t misses_ = 0u;
+    int32_t  image_token_id_ = -1;
+    int32_t  video_token_id_ = -1;
+};
+
+/* One chat's text and copy draft, for checks shared by several chats. */
+class SeatCopy {
+public:
+    void set_media_tokens(int32_t image_token_id, int32_t video_token_id = -1) noexcept {
+        image_token_id_ = image_token_id;
+        video_token_id_ = video_token_id;
+        draft_.set_media_tokens(image_token_id, video_token_id);
+    }
+
+    /* `n` tokens were run at `pos`. What was there before, such as guesses that failed, is replaced. */
+    void note(uint32_t pos, const int32_t* toks, uint32_t n) {
+        if (pos > chat_.size()) { chat_.clear(); return; } /* part of the text is missing: don't copy */
+        chat_.resize(pos);
+        chat_.reserve(pos + n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const int32_t t = toks[i];
+            if ((image_token_id_ >= 0 && t == image_token_id_) ||
+                (video_token_id_ >= 0 && t == video_token_id_)) {
+                /* Replace placeholder tokens with position-unique negative sentinels so spans never match! */
+                chat_.push_back(-static_cast<int32_t>(pos + i + 1u));
+            } else {
+                chat_.push_back(t);
+            }
+        }
+    }
+
+    bool propose(int32_t newest, uint32_t pos, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
+        out.clear();
+        if (pos == 0u || pos > chat_.size()) return false;
+        if ((image_token_id_ >= 0 && newest == image_token_id_) ||
+            (video_token_id_ >= 0 && newest == video_token_id_)) return false;
+        note(pos, &newest, 1u);
+        if (!draft_.propose(chat_, max_rows, room, out)) return false;
+        for (size_t i = 0u; i < out.size(); ++i) {
+            if (out[i] < 0) {
+                out.resize(i);
+                break;
+            }
+        }
+        return !out.empty();
+    }
+
+    void observe(uint32_t sent, uint32_t accepted) {
+        draft_.sent_only(sent);
+        draft_.observe(accepted);
+        if (sent == 0u) return;
+        const float tried = static_cast<float>(accepted < sent ? accepted + 1u : sent);
+        hit_ += 0.25f * (static_cast<float>(std::min(accepted, sent)) / tried - hit_);
+    }
+
+    /* Chance that a copied token is right; never so low that the chat stops trying. */
+    float hit() const { return std::max(hit_, 0.5f); }
+
+private:
+    std::vector<int32_t> chat_;
+    CopyDraft draft_;
+    float hit_ = 0.95f;
+    int32_t image_token_id_ = -1;
+    int32_t video_token_id_ = -1;
 };
 
 } // namespace bloodengine::spark

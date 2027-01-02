@@ -55,7 +55,9 @@ Size the budget for the model and the prompts you actually repeat. On an RTX 509
 * If the caller consumes that prediction greedily, the engine can also restore the next attention row and updated recurrent state and return the second prediction. This saves a decode step when the first token opens a channel. The remaining response is generated normally. Changing the input token or sampling at this boundary runs the usual decode from the prompt.
 * This path covers the standard CUDA Spark text runtime, Inkling 2 and Mistral 5 on one GPU. It skips cancellable prompt passes, explicit sampling calls, explicit suffix restores and speculative decoding. An edited prompt can still reuse a verified disk prefix. Disk snapshots keep their existing format and always leave a suffix to process.
 * The standard hybrid checkpoint includes GDN and ShortConv state. Standalone Mamba, Falcon-H1 and Nemotron-H stay on their existing path until the serializer covers their state. Mistral 5's Mamba-2 output gate uses the GDP checkpoint.
-* Automatic lookup by token IDs is disabled for salted, session-keyed and media requests. The same applies to `keep_cache_in_ram: false`, `skip_prefix_cache: true` and `X-Cache-Control: no-store`. The server handles explicit keyed disk saves separately.
+* The RAM checkpoint uses only token IDs, so it skips salted prompts. The verified disk pool isolates these prompts by cache group. Session keys, media, `keep_cache_in_ram: false`, `skip_prefix_cache: true` and `X-Cache-Control: no-store` disable both automatic paths. The server handles explicit keyed disk saves separately.
+* `X-Cache-Control: bypass` or `no-cache` skips automatic reads and still permits a fresh save. In all modes, a slot can finish reading the same growing prompt without starting over. The token prefix, group or media digest and cache policy must match, with no intervening decode, cancellation or reset.
+* Spark ABI v2 callers set the controls on the calling thread immediately before each prefix operation, including each part of a long prompt. The next call consumes them. The slot keeps its own policy through decode.
 
 ## 4-Door Serving Parity (`pkg/serve`)
 

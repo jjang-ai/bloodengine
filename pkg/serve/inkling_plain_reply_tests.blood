@@ -1,0 +1,40 @@
+namespace bloodengine.serve
+
+test "Inkling with thinking off: the reply text is not dropped" {
+    let pipe = StreamingTurnPipeline.new(.InklingChannels, .None, .Disabled, 64u32, "<|message_model|><|content_text|>", [], true)
+    let vis = ""
+    for piece in ["Hello", " world", "<|end_message|>"] {
+        let ev = pipe.feed_bytes(std.bytes.of_str(piece))
+        vis.push(ev.visible_delta)
+    }
+    let fin = pipe.finish()
+    vis.push(fin.visible_delta)
+    assert vis == "Hello world"
+
+    // A model that opens the channel itself still works, and so does thinking.
+    let again = StreamingTurnPipeline.new(.InklingChannels, .None, .Disabled, 64u32, "<|message_model|><|content_text|>", [], true)
+    let a = again.feed_bytes(std.bytes.of_str("<|content_text|>Hi<|end_message|>"))
+    assert "${a.visible_delta}${again.finish().visible_delta}" == "Hi"
+}
+
+test "Inkling with thinking off: a tool call after the text still arrives" {
+    for step in [1u64, 1000u64] {
+        let pipe = StreamingTurnPipeline.new(.InklingChannels, .None, .Disabled, 64u32, "<|message_model|><|content_text|>", [], true)
+        let vis = ""
+        let n = 0u64
+        let raw: [u8] = "Hi<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"a\":1}}<|end_message|>"
+        let i = 0u64
+        while i < raw.len() {
+            let e = if i + step < raw.len() { i + step } else { raw.len() }
+            let ev = pipe.feed_bytes(raw[i..e])
+            vis.push(ev.visible_delta)
+            n += ev.tool_calls.len()
+            i = e
+        }
+        let fin = pipe.finish()
+        vis.push(fin.visible_delta)
+        n += fin.tool_calls.len()
+        assert vis == "Hi"
+        assert n == 1u64
+    }
+}

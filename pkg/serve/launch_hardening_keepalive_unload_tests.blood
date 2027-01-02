@@ -1,0 +1,56 @@
+namespace bloodengine.serve
+
+test "launch_hardening_keep_alive_zero_refuses_unload_while_other_chat_active" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+        prefix_cache_mode: "off",
+    })
+    st.attach_live_engine(777u64)
+
+    // Simulate another client currently mid-stream (`active_requests == 1` before this request arrives).
+    st.active_requests = 1u64
+
+    let unload_calls: u32 = 0u32
+    let resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/api/chat", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[],\"keep_alive\":0}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .ResetSession { unload_model, .. } => {
+                if unload_model { unload_calls += 1u32 }
+                .Reset { code: 0i32 }
+            },
+            _ => .Avail { ok: false },
+        }
+    }
+
+    // Must return 409 Conflict and keep the live engine handle intact for the active chat!
+    assert resp.status == 409u16
+    assert unload_calls == 0u32
+    assert st.engine_handle == 777u64
+    assert st.server_state == "ok"
+
+    // Once the other chat finishes (`active_requests == 0`), keep_alive: 0 unloads cleanly!
+    st.active_requests = 0u64
+    let resp2 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/api/chat", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[],\"keep_alive\":0}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .ResetSession { unload_model, .. } => {
+                if unload_model { unload_calls += 1u32 }
+                .Reset { code: 0i32 }
+            },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert resp2.status == 200u16
+    assert unload_calls == 1u32
+    assert st.engine_handle == 0u64
+    assert st.server_state == "unloaded"
+}

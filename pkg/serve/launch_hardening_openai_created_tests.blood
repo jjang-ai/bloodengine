@@ -1,0 +1,58 @@
+namespace bloodengine.serve
+
+test "launch_hardening_openai_responses_and_chunks_include_created_timestamp" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "created-test-model",
+        max_context: 4096u32,
+        allow_stub_placeholders: true,
+        prefix_cache_mode: "off",
+    })
+
+    // 1. Non-streaming /v1/chat/completions MUST include integer `"created"`.
+    let r_chat = dispatch_http_request(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"created-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true),
+    )
+    assert r_chat.status == 200u16
+    let cur_chat = std.json.Cursor.new(r_chat.body)
+    let created_chat = cur_chat.opt_i64("created") catch { std.json.Bad { .. } => .None }
+    assert created_chat is .Some(v) && v > 0i64
+
+    // 2. Streaming /v1/chat/completions MUST include integer `"created"` on EVERY JSON chunk.
+    let r_stream = dispatch_http_request(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"created-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}", [], true),
+    )
+    assert r_stream.status == 200u16 && r_stream.is_sse
+    let sse_txt = std.text.from_utf8_lossy(r_stream.body)
+    let chunk_count: u32 = 0u32
+    for ln in sse_txt.lines() {
+        if ln.starts_with("data: {") {
+            let json_part = ln[6u64..ln.len()]
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_part))
+            let c_val = cur.opt_i64("created") catch { std.json.Bad { .. } => .None }
+            assert c_val is .Some(v) && v > 0i64
+            chunk_count += 1u32
+        }
+    }
+    assert chunk_count >= 3u32
+
+    // 3. Non-streaming & streaming /v1/completions MUST include integer `"created"`.
+    let r_cmp = dispatch_http_request(
+        mut st,
+        make_test_http_req(.Post, "/v1/completions", "{\"model\":\"created-test-model\",\"prompt\":\"hi\"}", [], true),
+    )
+    assert r_cmp.status == 200u16
+    let cur_cmp = std.json.Cursor.new(r_cmp.body)
+    let created_cmp = cur_cmp.opt_i64("created") catch { std.json.Bad { .. } => .None }
+    assert created_cmp is .Some(v) && v > 0i64
+
+    // 4. Direct SseFramer fast-path OpenAI frames MUST include integer `"created"`.
+    let framer = SseFramer.with_capacity(512u64)
+    let _ = framer.write_openai_content_delta(std.bytes.of_str("chatcmpl-1"), std.bytes.of_str("m"), std.bytes.of_str("hi"))
+    assert std.text.from_utf8_lossy(framer.frame_bytes()).contains("\"created\":")
+    let _ = framer.write_openai_tool_args_delta(std.bytes.of_str("chatcmpl-1"), std.bytes.of_str("m"), 0u32, std.bytes.of_str("{}"))
+    assert std.text.from_utf8_lossy(framer.frame_bytes()).contains("\"created\":")
+    let _ = framer.write_openai_completion_delta(std.bytes.of_str("cmpl-1"), std.bytes.of_str("m"), std.bytes.of_str("hi"))
+    assert std.text.from_utf8_lossy(framer.frame_bytes()).contains("\"created\":")
+}

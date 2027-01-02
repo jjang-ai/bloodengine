@@ -71,9 +71,13 @@ enum BePleExecMode : uint32_t {
 };
 
 enum BePleElemDType : uint32_t {
-    BE_PLE_DT_F32  = 0u,
-    BE_PLE_DT_BF16 = 1u,
-    BE_PLE_DT_FP16 = 2u
+    BE_PLE_DT_F32         = 0u,
+    BE_PLE_DT_BF16        = 1u,
+    BE_PLE_DT_FP16        = 2u,
+    BE_PLE_DT_GGUF_Q8_0   = 3u,
+    BE_PLE_DT_GGUF_IQ4_NL = 4u,
+    BE_PLE_DT_GGUF_Q4_0   = 5u,
+    BE_PLE_DT_GGUF_Q5_1   = 6u
 };
 
 enum BePleGateMode : uint32_t {
@@ -211,6 +215,52 @@ static inline __attribute__((always_inline)) float ple_rd_elem(device const uint
     if (dt == 0u) return ((device const float *)buf)[idx];
     if (dt == 1u) return ple_bf16_to_f32(((device const uint16_t *)buf)[idx]);
     return ple_fp16_to_f32(((device const uint16_t *)buf)[idx]);
+}
+
+constant int8_t kPleSsdIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+static inline __attribute__((always_inline)) float ple_rd_gguf_row_elem(
+    device const uint8_t *buf, uint dt, ulong row, uint head_dim, uint d)
+{
+    uint blk = d >> 5u;
+    uint loc = d & 31u;
+    if (dt == 3u) {
+        /* GGUF Q8_0: 34 B / 32 elems (2-byte FP16 scale d + 32 int8 quants) */
+        ulong rb = ulong(head_dim >> 5u) * 34ul;
+        device const uint8_t *bp = buf + row * rb + ulong(blk) * 34ul;
+        float sc = float(as_type<half>(ushort(uint(bp[0]) | (uint(bp[1]) << 8u))));
+        return float(as_type<char>(bp[2u + loc])) * sc;
+    }
+    if (dt == 4u) {
+        /* GGUF IQ4_NL: 18 B / 32 elems (2-byte FP16 scale d + 16 packed nib bytes) */
+        ulong rb = ulong(head_dim >> 5u) * 18ul;
+        device const uint8_t *bp = buf + row * rb + ulong(blk) * 18ul;
+        float sc = float(as_type<half>(ushort(uint(bp[0]) | (uint(bp[1]) << 8u))));
+        uint8_t qb = bp[2u + (loc & 15u)];
+        uint nib = (loc < 16u) ? (qb & 15u) : (qb >> 4u);
+        return float(kPleSsdIq4Nl[nib]) * sc;
+    }
+    if (dt == 5u) {
+        /* GGUF Q4_0: 18 B / 32 elems (2-byte FP16 scale d + 16 packed nib bytes) */
+        ulong rb = ulong(head_dim >> 5u) * 18ul;
+        device const uint8_t *bp = buf + row * rb + ulong(blk) * 18ul;
+        float sc = float(as_type<half>(ushort(uint(bp[0]) | (uint(bp[1]) << 8u))));
+        uint8_t qb = bp[2u + (loc & 15u)];
+        int q = int((loc < 16u) ? (qb & 15u) : (qb >> 4u)) - 8;
+        return float(q) * sc;
+    }
+    /* dt == 6u: GGUF Q5_1: 24 B / 32 elems (fp16 d, fp16 m, u32 qh, 16 nib bytes) */
+    ulong rb = ulong(head_dim >> 5u) * 24ul;
+    device const uint8_t *bp = buf + row * rb + ulong(blk) * 24ul;
+    float sc = float(as_type<half>(ushort(uint(bp[0]) | (uint(bp[1]) << 8u))));
+    float mn = float(as_type<half>(ushort(uint(bp[2]) | (uint(bp[3]) << 8u))));
+    uint qh = uint(bp[4]) | (uint(bp[5]) << 8u) | (uint(bp[6]) << 16u) | (uint(bp[7]) << 24u);
+    uint8_t qb = bp[8u + (loc & 15u)];
+    uint q4 = (loc < 16u) ? (qb & 15u) : (qb >> 4u);
+    uint q5 = q4 | (((qh >> loc) & 1u) << 4u);
+    return fma(float(q5), sc, mn);
 }
 
 static inline __attribute__((always_inline)) float ple_sigmoid(float x) {
@@ -515,6 +565,8 @@ static inline __attribute__((always_inline)) float ple_dequant_elem(
         float sc = ple_rd_elem(sd.sh_s, sd.s_dt, grow * ulong(sd.gpr) + ulong(g));
         float bi = ple_rd_elem(sd.sh_b, sd.b_dt, grow * ulong(sd.gpr) + ulong(g));
         val = fma(float(q & mask), sc, bi);
+    } else if (sd.w_dt >= 3u) {
+        val = ple_rd_gguf_row_elem(sd.sh_w, sd.w_dt, grow, head_dim, d);
     } else {
         val = ple_rd_elem(sd.sh_w, sd.w_dt, grow * ulong(head_dim) + ulong(d));
     }
@@ -735,6 +787,8 @@ kernel void be_m_ple_ssd_dequant_scatter(
             float sc = ple_rd_elem(raw_s, p.s_dt, uid64 * ulong(p.gpr) + ulong(g));
             float bi = ple_rd_elem(raw_b, p.b_dt, uid64 * ulong(p.gpr) + ulong(g));
             val = fma(float(q & mask), sc, bi);
+        } else if (p.w_dt >= 3u) {
+            val = ple_rd_gguf_row_elem(raw_w, p.w_dt, uid64, p.head_dim, d);
         } else {
             val = ple_rd_elem(raw_w, p.w_dt, uid64 * ulong(p.head_dim) + ulong(d));
         }

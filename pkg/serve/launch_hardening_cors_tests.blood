@@ -1,0 +1,35 @@
+namespace bloodengine.serve
+
+test "launch_hardening_cors_preflight_allows_openai_and_anthropic_js_sdk_headers" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "cors-model",
+        allowed_origins: ["http://localhost:3000"],
+        prefix_cache_mode: "off",
+    })
+    let resp = dispatch_http_request(
+        mut st,
+        make_test_http_req(
+            .Options,
+            "/v1/chat/completions",
+            "",
+            [
+                ("origin", "http://localhost:3000"),
+                ("access-control-request-method", "POST"),
+                ("access-control-request-headers", "authorization,content-type,x-stainless-lang,x-stainless-os,anthropic-beta,anthropic-dangerous-direct-browser-access"),
+            ],
+            true,
+        ),
+    )
+    assert resp.status == 204u16
+    let allow_hdrs = ""
+    for h in resp.extra_headers {
+        if std.text.ascii_lower_str(h.0) == "access-control-allow-headers" {
+            allow_hdrs = std.text.ascii_lower_str(h.1)
+        }
+    }
+    assert allow_hdrs.contains("x-stainless-lang")
+    assert allow_hdrs.contains("x-stainless-os")
+    assert allow_hdrs.contains("x-stainless-runtime")
+    assert allow_hdrs.contains("anthropic-beta")
+    assert allow_hdrs.contains("anthropic-dangerous-direct-browser-access")
+}

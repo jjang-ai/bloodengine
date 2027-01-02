@@ -31,6 +31,7 @@ add_custom_target(be_vulkan_shaders DEPENDS "${BE_VK_SPV_HEADER}")
 
 add_library(bloodengine_vulkan SHARED
     dense_model.cpp
+    qwen4_model.cpp
     weights.cpp
     vulkan_engine_abi_v2.cpp
 )

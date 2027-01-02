@@ -130,6 +130,9 @@ int32_t  be_metal_v2_load(const char *path);
 uint32_t be_metal_v2_is_loaded(void);
 uint32_t be_metal_v2_backend_label(uint8_t *out_buf, size_t out_cap);
 
+/* The folder of the running program, without a zero at the end. Returns its length, or 0. */
+uint32_t be_metal_exe_dir(uint8_t *out_buf, size_t out_cap);
+
 /* Live C ABI v2 engine lifecycle & session execution bridge */
 uint64_t be_metal_v2_create(
     const be_runtime_config_v2_t *cfg,

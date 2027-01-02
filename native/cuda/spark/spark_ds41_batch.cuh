@@ -2152,6 +2152,180 @@ __global__ __launch_bounds__(256, 4) void k_ds41_batch_sample_logits_pdl(
     DS41B_PDL_TAIL();
 }
 
+/* 3i. Batched Ragged Per-Slot Trailing-64 Forward RoPE across B = 1..128 slots!
+ *     Applies exact zero-stack FP64 Cody-Waite interleaved RoPE to the trailing 64 dims
+ *     of every head using per-row `d_slot_pos[b]` (handles kv [B,1,512], q [B,H_loc,512], iq [B,32,128]).
+ *     Grid: dim3(B, (n_heads + 7) / 8), Block: 256 (8 warps x 32 RoPE pairs). */
+__global__ __launch_bounds__(256, 4) void k_ds41_batch_rope_tail64_pdl(
+    __nv_bfloat16* __restrict__ data,       /* [B, n_heads, head_dim] */
+    const float*   __restrict__ inv_freq,   /* [32] */
+    const int32_t* __restrict__ d_slot_pos, /* [B] */
+    int B, int n_heads, int head_dim)
+{
+    DS41B_PDL_ENTRY();
+    const int b    = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x >> 5u);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int h    = static_cast<int>(blockIdx.y) * 8 + warp;
+    if (b < B && h < n_heads && head_dim >= static_cast<int>(kBatchQkRopeDim)) {
+        const int pos = __ldg(d_slot_pos + b);
+        const double ang = static_cast<double>(pos) * static_cast<double>(__ldg(inv_freq + lane));
+        double sd = 0.0, cd = 0.0;
+        ds41b_sincos_exact_nostack(ang, &sd, &cd);
+        const float c = static_cast<float>(cd);
+        const float s = static_cast<float>(sd);
+        __nv_bfloat16* row = data + (static_cast<size_t>(b) * n_heads + h) * head_dim;
+        const int j = (head_dim - static_cast<int>(kBatchQkRopeDim)) + lane * 2;
+        const float a  = __bfloat162float(row[j]);
+        const float bv = __bfloat162float(row[j + 1]);
+        row[j]     = __float2bfloat16(a * c - bv * s);
+        row[j + 1] = __float2bfloat16(a * s + bv * c);
+    }
+    DS41B_PDL_TAIL();
+}
+
+/* 3i-bis. Batched Q/KV RMSNorm + Per-Slot Ragged Trailing-64 Forward RoPE (1 launch, 0-ULP solo parity!).
+ *     Exact match to solo `k_ds41_qkv_post_norm_rope_bf16`, replacing `eff_sp + m` with `d_slot_pos[b]`.
+ *     Grid: dim3(B, 2), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_batch_qkv_post_norm_rope_bf16_pdl(
+    __nv_bfloat16* __restrict__ q_lora_bf16, /* [B, 1280] in-place */
+    const float*   __restrict__ q_norm_f32,  /* [1280] */
+    __nv_bfloat16* __restrict__ kv_bf16,     /* [B, 512] in-place */
+    const float*   __restrict__ kv_norm_f32, /* [512] */
+    const float*   __restrict__ inv_freq,    /* [32] */
+    const int32_t* __restrict__ d_slot_pos,  /* [B] */
+    int B, float eps)
+{
+    DS41B_PDL_ENTRY();
+    const int b    = static_cast<int>(blockIdx.x);
+    const int mode = static_cast<int>(blockIdx.y);
+    if (b < B) {
+        const int tid  = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        __shared__ float s_buf[1280];
+        __shared__ float s_w[8];
+
+        if (mode == 0) {
+            constexpr int D = 1280;
+            __nv_bfloat16* qr = q_lora_bf16 + static_cast<size_t>(b) * D;
+            float sq = 0.0f;
+            #pragma unroll
+            for (int it = 0; it < 5; ++it) {
+                const int d = it * 256 + tid;
+                const float v = __bfloat162float(__ldg(qr + d));
+                s_buf[d] = v;
+                sq = fmaf(v, v, sq);
+            }
+            sq = ds41b_warp_sum_f32(sq);
+            if (lane == 0) s_w[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                const float tot = ds41b_warp_sum_f32((lane < 8) ? s_w[lane] : 0.0f);
+                if (lane == 0) s_w[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+            }
+            __syncthreads();
+            const float rsq = s_w[0];
+            #pragma unroll
+            for (int it = 0; it < 5; ++it) {
+                const int d = it * 256 + tid;
+                qr[d] = __float2bfloat16(s_buf[d] * rsq * __ldg(q_norm_f32 + d));
+            }
+        } else {
+            constexpr int D = static_cast<int>(kBatchHeadDim);
+            __nv_bfloat16* kr = kv_bf16 + static_cast<size_t>(b) * D;
+            float sq = 0.0f;
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int d = it * 256 + tid;
+                const float v = __bfloat162float(__ldg(kr + d));
+                s_buf[d] = v;
+                sq = fmaf(v, v, sq);
+            }
+            sq = ds41b_warp_sum_f32(sq);
+            if (lane == 0) s_w[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                const float tot = ds41b_warp_sum_f32((lane < 8) ? s_w[lane] : 0.0f);
+                if (lane == 0) s_w[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+            }
+            __syncthreads();
+            const float rsq = s_w[0];
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int d = it * 256 + tid;
+                const __nv_bfloat16 bv = __float2bfloat16(s_buf[d] * rsq * __ldg(kv_norm_f32 + d));
+                if (d < D - static_cast<int>(kBatchQkRopeDim)) kr[d] = bv;
+                else                                           s_buf[d] = __bfloat162float(bv);
+            }
+            __syncthreads();
+            if (tid < static_cast<int>(kBatchRopeHalfDim)) {
+                const int pos = __ldg(d_slot_pos + b);
+                double sd = 0.0, cd = 0.0;
+                ds41b_sincos_exact_nostack(static_cast<double>(pos) * static_cast<double>(__ldg(inv_freq + tid)), &sd, &cd);
+                const float c = static_cast<float>(cd), s = static_cast<float>(sd);
+                const int d0 = (D - static_cast<int>(kBatchQkRopeDim)) + tid * 2;
+                const float x0 = s_buf[d0 + 0], x1 = s_buf[d0 + 1];
+                *reinterpret_cast<__nv_bfloat162*>(kr + d0) =
+                    __floats2bfloat162_rn(x0 * c - x1 * s, x0 * s + x1 * c);
+            }
+        }
+    }
+    DS41B_PDL_TAIL();
+}
+
+/* 3j. Solo -> Paged KV Pool Copy Kernel (zero host syncs during slot prefill sync!).
+ *     Copies compressed entries [c_start .. c_start + n_entries) from solo contiguous KV/IK buffers
+ *     into `slot_id`'s physical pages via `page_table` (supports both compact FP4-288B/68B and BF16).
+ *     Grid: dim3(n_entries), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_batch_copy_solo_to_paged_pdl(
+    const __nv_bfloat16* __restrict__ src_kv_bf16, /* nullable [cap, 512] */
+    const uint8_t*       __restrict__ src_kv_fp4,  /* nullable [cap, 288] */
+    const __nv_bfloat16* __restrict__ src_ik_bf16, /* nullable [cap, 128] */
+    const uint8_t*       __restrict__ src_ik_fp4,  /* nullable [cap,  68] */
+    __nv_bfloat16*       __restrict__ dst_kv_bf16, /* nullable [phys_rows, 512] */
+    uint8_t*             __restrict__ dst_kv_fp4,  /* nullable [phys_rows, 288] */
+    __nv_bfloat16*       __restrict__ dst_ik_bf16, /* nullable [phys_rows, 128] */
+    uint8_t*             __restrict__ dst_ik_fp4,  /* nullable [phys_rows,  68] */
+    const int32_t*       __restrict__ page_table,  /* [slot_cap, max_pages_slot] */
+    int slot_id, int max_pages_slot, int c_start, int n_entries)
+{
+    DS41B_PDL_ENTRY();
+    const int ei  = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (ei < n_entries) {
+        const int cidx = c_start + ei;
+        const int64_t phys_row = ds41b_translate_phys_row(page_table, slot_id, max_pages_slot, cidx);
+        if (phys_row >= 0) {
+            if (src_kv_bf16 != nullptr && dst_kv_bf16 != nullptr) {
+                const __nv_bfloat16* s = src_kv_bf16 + static_cast<size_t>(cidx) * kBatchHeadDim;
+                __nv_bfloat16*       d = dst_kv_bf16 + static_cast<size_t>(phys_row) * kBatchHeadDim;
+                d[tid]       = __ldg(s + tid);
+                d[tid + 256] = __ldg(s + tid + 256);
+            } else if (src_kv_fp4 != nullptr && dst_kv_fp4 != nullptr) {
+                const uint8_t* s = src_kv_fp4 + static_cast<size_t>(cidx) * kBatchKvEntryBytesFp4;
+                uint8_t*       d = dst_kv_fp4 + static_cast<size_t>(phys_row) * kBatchKvEntryBytesFp4;
+                if (tid < static_cast<int>(kBatchKvEntryBytesFp4 >> 2u)) {
+                    reinterpret_cast<uint32_t*>(d)[tid] = __ldg(reinterpret_cast<const uint32_t*>(s) + tid);
+                }
+            }
+            if (src_ik_bf16 != nullptr && dst_ik_bf16 != nullptr) {
+                if (tid < static_cast<int>(kBatchIndexHeadDim)) {
+                    dst_ik_bf16[static_cast<size_t>(phys_row) * kBatchIndexHeadDim + tid] =
+                        __ldg(src_ik_bf16 + static_cast<size_t>(cidx) * kBatchIndexHeadDim + tid);
+                }
+            } else if (src_ik_fp4 != nullptr && dst_ik_fp4 != nullptr) {
+                const uint8_t* s = src_ik_fp4 + static_cast<size_t>(cidx) * kBatchIkEntryBytesFp4;
+                uint8_t*       d = dst_ik_fp4 + static_cast<size_t>(phys_row) * kBatchIkEntryBytesFp4;
+                if (tid < static_cast<int>(kBatchIkEntryBytesFp4 >> 2u)) {
+                    reinterpret_cast<uint32_t*>(d)[tid] = __ldg(reinterpret_cast<const uint32_t*>(s) + tid);
+                }
+            }
+        }
+    }
+    DS41B_PDL_TAIL();
+}
+
 #endif /* __CUDACC__ */
 
 } // namespace bloodengine::spark::ds41_batch
@@ -2182,11 +2356,16 @@ struct Ds41BatchRuntime {
     int32_t*                                            d_out_tokens   = nullptr; /* [128] */
 
     /* Pinned host mirrors for single-DMA zero-sync step upload / download */
-    int32_t*                                            h_slot_ids_pin = nullptr;
-    int32_t*                                            h_tok_ids_pin  = nullptr;
-    int32_t*                                            h_slot_pos_pin = nullptr;
-    int32_t*                                            h_out_tok_pin  = nullptr;
-    bloodengine::spark::ds41_batch::Ds41BatchSampleCfg* h_cfgs_pin     = nullptr;
+    int32_t*                                            h_slot_ids_pin    = nullptr;
+    int32_t*                                            h_tok_ids_pin     = nullptr;
+    int32_t*                                            h_slot_pos_pin    = nullptr;
+    int32_t*                                            h_slot_c_len_pin[4]{};
+    int32_t*                                            h_write_cidx_pin[4]{};
+    uint8_t*                                            h_save_carry_pin[3]{};
+    uint8_t*                                            h_is_img_pin      = nullptr;
+    int32_t*                                            h_out_tok_pin     = nullptr;
+    bloodengine::spark::ds41_batch::Ds41BatchSampleCfg* h_cfgs_pin        = nullptr;
+    cudaEvent_t                                         ev_step_done      = nullptr;
 
     /* Atomic-free WIDE_CSR MoE scratch (covers B=1..128, routes<=768, E<=384) */
     int32_t*                                            d_csr_offsets  = nullptr; /* [385] */
@@ -2245,8 +2424,10 @@ struct Ds41BatchRuntime {
             alloc_h(&h_slot_ids_pin, kBatchMaxSlots * sizeof(int32_t)) &&
             alloc_h(&h_tok_ids_pin,  kBatchMaxSlots * sizeof(int32_t)) &&
             alloc_h(&h_slot_pos_pin, kBatchMaxSlots * sizeof(int32_t)) &&
+            alloc_h(&h_is_img_pin,   kBatchMaxSlots * sizeof(uint8_t)) &&
             alloc_h(&h_out_tok_pin,  kBatchMaxSlots * sizeof(int32_t)) &&
             alloc_h(&h_cfgs_pin,     kBatchMaxSlots * sizeof(Ds41BatchSampleCfg)) &&
+            (cudaEventCreateWithFlags(&ev_step_done, cudaEventDisableTiming) == cudaSuccess) &&
             alloc_d(&d_csr_offsets, (kBatchNumExperts + 1u) * sizeof(int32_t)) &&
             alloc_d(&d_csr_slots,   kBatchMaxRoutes * sizeof(int32_t)) &&
             alloc_d(&d_csr_rows,    kBatchMaxRoutes * sizeof(int32_t)) &&
@@ -2260,11 +2441,14 @@ struct Ds41BatchRuntime {
             alloc_d(&d_num_tiles,   8u * sizeof(int32_t)) &&
             alloc_d(&d_tile_ctr,    4u * sizeof(int32_t));
         for (uint32_t s = 0u; ok && s < kBatchNumKvSources; ++s) {
-            ok = alloc_d(&d_slot_c_len[s], kBatchMaxSlots * sizeof(int32_t)) &&
-                 alloc_d(&d_write_cidx[s], kBatchMaxSlots * sizeof(int32_t));
+            ok = alloc_d(&d_slot_c_len[s],     kBatchMaxSlots * sizeof(int32_t)) &&
+                 alloc_d(&d_write_cidx[s],     kBatchMaxSlots * sizeof(int32_t)) &&
+                 alloc_h(&h_slot_c_len_pin[s], kBatchMaxSlots * sizeof(int32_t)) &&
+                 alloc_h(&h_write_cidx_pin[s], kBatchMaxSlots * sizeof(int32_t));
         }
         for (uint32_t s = 0u; ok && s < 3u; ++s) {
-            ok = alloc_d(&d_save_carry[s], kBatchMaxSlots * sizeof(uint8_t));
+            ok = alloc_d(&d_save_carry[s],     kBatchMaxSlots * sizeof(uint8_t)) &&
+                 alloc_h(&h_save_carry_pin[s], kBatchMaxSlots * sizeof(uint8_t));
         }
         if (!ok) {
             free();
@@ -2279,9 +2463,16 @@ struct Ds41BatchRuntime {
         kv_pool.free_gpu();
         cf(d_slot_ids); cf(d_tok_ids); cf(d_slot_pos); cf(d_is_img);
         cf(d_sample_cfgs); cf(d_out_tokens);
-        for (uint32_t s = 0u; s < 4u; ++s) { cf(d_slot_c_len[s]); cf(d_write_cidx[s]); }
-        for (uint32_t s = 0u; s < 3u; ++s) { cf(d_save_carry[s]); }
-        ch(h_slot_ids_pin); ch(h_tok_ids_pin); ch(h_slot_pos_pin); ch(h_out_tok_pin); ch(h_cfgs_pin);
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            cf(d_slot_c_len[s]); cf(d_write_cidx[s]);
+            ch(h_slot_c_len_pin[s]); ch(h_write_cidx_pin[s]);
+        }
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            cf(d_save_carry[s]); ch(h_save_carry_pin[s]);
+        }
+        ch(h_slot_ids_pin); ch(h_tok_ids_pin); ch(h_slot_pos_pin);
+        ch(h_is_img_pin); ch(h_out_tok_pin); ch(h_cfgs_pin);
+        if (ev_step_done) { cudaEventDestroy(ev_step_done); ev_step_done = nullptr; }
         cf(d_csr_offsets); cf(d_csr_slots); cf(d_csr_rows); cf(d_csr_weights); cf(d_inv_sorted);
         cf(d_grp_exp); cf(d_grp_cnt); cf(d_grp_slots); cf(d_num_grps);
         cf(d_tile_meta); cf(d_num_tiles); cf(d_tile_ctr);
@@ -2390,19 +2581,172 @@ struct Ds41BatchRuntime {
 
         if (page_table_dirty) kv_pool.sync_page_tables_to_gpu(stream);
 
+        std::memcpy(h_is_img_pin, out_plan.slot_is_img, static_cast<size_t>(B) * sizeof(uint8_t));
         cudaMemcpyAsync(d_slot_ids,    h_slot_ids_pin, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_tok_ids,     h_tok_ids_pin,  static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_slot_pos,    h_slot_pos_pin, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_is_img,      out_plan.slot_is_img, static_cast<size_t>(B) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_is_img,      h_is_img_pin,   static_cast<size_t>(B) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_sample_cfgs, h_cfgs_pin, static_cast<size_t>(B) * sizeof(Ds41BatchSampleCfg), cudaMemcpyHostToDevice, stream);
         for (uint32_t s = 0u; s < kBatchNumKvSources; ++s) {
-            cudaMemcpyAsync(d_slot_c_len[s], out_plan.slot_c_len[s], static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_write_cidx[s], out_plan.slot_comp_write_idx[s], static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            std::memcpy(h_slot_c_len_pin[s], out_plan.slot_c_len[s], static_cast<size_t>(B) * sizeof(int32_t));
+            std::memcpy(h_write_cidx_pin[s], out_plan.slot_comp_write_idx[s], static_cast<size_t>(B) * sizeof(int32_t));
+            cudaMemcpyAsync(d_slot_c_len[s], h_slot_c_len_pin[s], static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_write_cidx[s], h_write_cidx_pin[s], static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         }
         for (uint32_t s = 0u; s < 3u; ++s) {
-            cudaMemcpyAsync(d_save_carry[s], out_plan.slot_save_carry[s], static_cast<size_t>(B) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+            std::memcpy(h_save_carry_pin[s], out_plan.slot_save_carry[s], static_cast<size_t>(B) * sizeof(uint8_t));
+            cudaMemcpyAsync(d_save_carry[s], h_save_carry_pin[s], static_cast<size_t>(B) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
         }
         return true;
+    }
+
+    /* 1-call batched ragged per-slot trailing-64 Forward RoPE across B = 1..128 slots. */
+    void launch_batch_rope_tail64(
+        __nv_bfloat16* d_data,
+        const float*   d_inv_freq,
+        uint32_t       B,
+        uint32_t       n_heads,
+        uint32_t       head_dim,
+        cudaStream_t   stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (!d_data || !d_inv_freq || B == 0u || n_heads == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B, (n_heads + 7u) / 8u), dim3(256u), 0u,
+                         k_ds41_batch_rope_tail64_pdl,
+                         d_data, d_inv_freq, d_slot_pos,
+                         static_cast<int>(B), static_cast<int>(n_heads), static_cast<int>(head_dim));
+    }
+
+    /* 1-call batched Q/KV RMSNorm + per-slot ragged trailing-64 Forward RoPE (0-ULP solo parity). */
+    void launch_batch_qkv_post_norm_rope(
+        __nv_bfloat16* d_q_lora_bf16,
+        const float*   d_q_norm_f32,
+        __nv_bfloat16* d_kv_bf16,
+        const float*   d_kv_norm_f32,
+        const float*   d_inv_freq,
+        uint32_t       B,
+        float          eps,
+        cudaStream_t   stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (!d_q_lora_bf16 || !d_q_norm_f32 || !d_kv_bf16 || !d_kv_norm_f32 || !d_inv_freq || B == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B, 2u), dim3(256u), 0u,
+                         k_ds41_batch_qkv_post_norm_rope_bf16_pdl,
+                         d_q_lora_bf16, d_q_norm_f32, d_kv_bf16, d_kv_norm_f32,
+                         d_inv_freq, d_slot_pos, static_cast<int>(B), eps);
+    }
+
+    /* 1-call batched SWA-128 ring commit across B = 1..128 slots. */
+    void launch_batch_kv_commit_swa(
+        const __nv_bfloat16* d_kv_in,
+        uint32_t             layer_id,
+        uint32_t             B,
+        cudaStream_t         stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (!d_kv_in || !kv_pool.d_swa_rings || B == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B), dim3(256u), 0u,
+                         k_ds41_batch_kv_commit_swa_ring_pdl,
+                         d_kv_in, kv_pool.d_swa_rings, d_slot_ids, d_slot_pos,
+                         static_cast<int>(layer_id), static_cast<int>(B));
+    }
+
+    /* 1-call batched ratio=2 paged KV compression + carry save across B = 1..128 slots. */
+    void launch_batch_kv_compress_ratio2(
+        uint32_t             pool_idx,
+        const __nv_bfloat16* d_ckv_in,
+        const __nv_bfloat16* d_cgate_in,
+        const __nv_bfloat16* d_comp_norm,
+        const __nv_bfloat16* d_idx_wk,
+        const __nv_bfloat16* d_idx_k_norm,
+        const float*         d_yarn_inv_freq,
+        uint32_t             B,
+        cudaStream_t         stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (pool_idx >= 3u || !d_ckv_in || !d_cgate_in || B == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B), dim3(256u), 0u,
+                         k_ds41_batch_kv_compress_ratio2_pdl,
+                         d_ckv_in, d_cgate_in,
+                         kv_pool.d_carry_ckv[pool_idx], kv_pool.d_carry_cgate[pool_idx], kv_pool.d_carry_pos[pool_idx],
+                         d_comp_norm, d_idx_wk, d_idx_k_norm, d_yarn_inv_freq,
+                         kv_pool.d_page_tables[pool_idx], d_slot_ids, d_slot_pos,
+                         d_write_cidx[pool_idx], d_save_carry[pool_idx],
+                         kv_pool.use_bf16_kv ? kv_pool.d_kv_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_kv_fp4[pool_idx],
+                         kv_pool.use_bf16_kv ? kv_pool.d_ik_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_ik_fp4[pool_idx],
+                         static_cast<int>(B), static_cast<int>(kv_pool.max_pages_slot[pool_idx]));
+    }
+
+    /* 1-call batched ratio=1 paged KV compression (L20) across B = 1..128 slots. */
+    void launch_batch_kv_compress_ratio1(
+        const __nv_bfloat16* d_ckv_in,
+        const __nv_bfloat16* d_comp_norm,
+        const __nv_bfloat16* d_idx_wk,
+        const __nv_bfloat16* d_idx_k_norm,
+        const float*         d_yarn_inv_freq,
+        uint32_t             B,
+        cudaStream_t         stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        constexpr uint32_t pool_idx = 3u;
+        if (!d_ckv_in || B == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B), dim3(256u), 0u,
+                         k_ds41_batch_kv_compress_ratio1_pdl,
+                         d_ckv_in, d_comp_norm, d_idx_wk, d_idx_k_norm, d_yarn_inv_freq,
+                         kv_pool.d_page_tables[pool_idx], d_slot_ids, d_write_cidx[pool_idx],
+                         kv_pool.use_bf16_kv ? kv_pool.d_kv_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_kv_fp4[pool_idx],
+                         kv_pool.use_bf16_kv ? kv_pool.d_ik_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_ik_fp4[pool_idx],
+                         static_cast<int>(B), static_cast<int>(kv_pool.max_pages_slot[pool_idx]));
+    }
+
+    /* 1-call batched ragged CSA2 Top-512 sparse indexer across B = 1..128 slots. */
+    void launch_batch_csa2_topk512(
+        uint32_t             pool_idx,
+        const __nv_bfloat16* d_iq,
+        const float*         d_iw,
+        int32_t*             d_out_topk,
+        uint32_t             B,
+        cudaStream_t         stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (pool_idx >= kBatchNumKvSources || !d_iq || !d_iw || !d_out_topk || B == 0u) return;
+        ds41b_launch_pdl(stream, dim3(B), dim3(256u), 0u,
+                         k_ds41_batch_csa2_score_topk512_pdl,
+                         d_iq, d_iw,
+                         kv_pool.use_bf16_kv ? kv_pool.d_ik_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_ik_fp4[pool_idx],
+                         kv_pool.d_page_tables[pool_idx], d_slot_ids, d_slot_c_len[pool_idx],
+                         d_out_topk, static_cast<int>(B), static_cast<int>(kv_pool.max_pages_slot[pool_idx]));
+    }
+
+    /* 1-call solo -> paged KV pool copy for prefill synchronization (zero host sync!). */
+    void copy_solo_pool_to_slot(
+        uint32_t             pool_idx,
+        uint32_t             slot_id,
+        uint32_t             c_start,
+        uint32_t             n_entries,
+        const __nv_bfloat16* solo_kv_bf16,
+        const uint8_t*       solo_kv_fp4,
+        const __nv_bfloat16* solo_ik_bf16,
+        const uint8_t*       solo_ik_fp4,
+        cudaStream_t         stream) const
+    {
+        using namespace bloodengine::spark::ds41_batch;
+        if (pool_idx >= kBatchNumKvSources || slot_id >= kv_pool.slot_cap || n_entries == 0u) return;
+        ds41b_launch_pdl(stream, dim3(n_entries), dim3(256u), 0u,
+                         k_ds41_batch_copy_solo_to_paged_pdl,
+                         solo_kv_bf16, solo_kv_fp4, solo_ik_bf16, solo_ik_fp4,
+                         kv_pool.use_bf16_kv ? kv_pool.d_kv_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_kv_fp4[pool_idx],
+                         kv_pool.use_bf16_kv ? kv_pool.d_ik_bf16[pool_idx] : nullptr,
+                         kv_pool.use_bf16_kv ? nullptr : kv_pool.d_ik_fp4[pool_idx],
+                         kv_pool.d_page_tables[pool_idx],
+                         static_cast<int>(slot_id), static_cast<int>(kv_pool.max_pages_slot[pool_idx]),
+                         static_cast<int>(c_start), static_cast<int>(n_entries));
     }
 
     /* 1-call atomic-free WIDE_CSR router + tile builder for Ds41Runtime MoE layers (B = 1..128). */
@@ -2568,7 +2912,11 @@ struct Ds41BatchRuntime {
                 return false;
             }
             if (out_tokens_host != nullptr) {
-                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                if (ev_step_done == nullptr ||
+                    cudaEventRecord(ev_step_done, stream) != cudaSuccess ||
+                    cudaEventSynchronize(ev_step_done) != cudaSuccess) {
+                    return false;
+                }
                 std::memcpy(out_tokens_host, h_out_tok_pin, static_cast<size_t>(B) * sizeof(int32_t));
             }
         }

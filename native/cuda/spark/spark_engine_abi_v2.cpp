@@ -19,19 +19,26 @@
 #include "bloodengine_abi.h"
 #include "bloodengine_engine_abi.h"
 #include "spark_engine.h"
+#include "spark_m5_no_mtp_diag.h"
 #include "spark_sampling_gpu.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4068) /* the same: `#pragma unroll` is for nvcc */
 #endif
 #include "spark_certified_sampler.cuh"
 #include "spark_specdec_tpos.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -77,6 +84,7 @@ static_assert(sizeof(BeTopLogprob) == sizeof(be_token_logprob_v2_t),
  * Weak Host Fallback Definitions for Standalone 8-Symbol Mock Harness Linking
  * (Overridden by strong CUDA symbols when linked with `spark_engine.cu`!)
  * ============================================================================ */
+#if !defined(_WIN32) /* MSVC has no weak functions; the DLL always links `spark_engine.cu`, which has them all. */
 extern "C" {
 
 __attribute__((weak)) void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ctx) {
@@ -88,6 +96,11 @@ __attribute__((weak)) void be_engine_set_cancel_callback(be_engine_t *eng, be_ca
 __attribute__((weak)) uint32_t be_engine_max_batch_slots(const be_engine_t *eng) {
     (void)eng;
     return 1u;
+}
+
+__attribute__((weak)) uint32_t be_engine_context_tokens(const be_engine_t *eng) {
+    (void)eng;
+    return 2048u;
 }
 
 __attribute__((weak)) uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len) {
@@ -116,6 +129,15 @@ __attribute__((weak)) uint8_t *be_engine_retry_storage(be_engine_t *, size_t) {
 
 __attribute__((weak)) int32_t be_engine_copy_retry(be_engine_t *, uint32_t, bool, uint8_t *, size_t, bool) {
     return BE_ERR_UNSUPPORTED;
+}
+
+__attribute__((weak)) uint32_t be_engine_longest_saved_prefix(
+    be_engine_t *eng, const int32_t *prompt_ids, uint32_t prompt_len)
+{
+    (void)eng;
+    (void)prompt_ids;
+    (void)prompt_len;
+    return 0u;
 }
 
 __attribute__((weak)) int32_t be_engine_peek_prefix_key_tokens(
@@ -332,6 +354,36 @@ __attribute__((weak)) int32_t be_engine_decode_sampled_slot(
     return BE_OK;
 }
 
+__attribute__((weak)) uint32_t be_engine_slots_share_pass(const be_engine_t *eng) {
+    (void)eng;
+    return 0u;
+}
+
+__attribute__((weak)) int32_t be_engine_decode_multi_slot_greedy(
+    be_engine_t *eng, const be_spark_seat_step_t *steps, uint32_t num_steps, uint32_t enable_spec,
+    int32_t *out_tokens, uint32_t *out_counts, uint32_t *out_drafted, uint32_t *out_accepted)
+{
+    (void)eng; (void)steps; (void)num_steps; (void)enable_spec;
+    (void)out_tokens; (void)out_counts; (void)out_drafted; (void)out_accepted;
+    return BE_ERR_UNAVAILABLE;
+}
+
+__attribute__((weak)) int32_t be_engine_logits_multi_slot(
+    be_engine_t *eng, const be_spark_seat_step_t *steps, uint32_t num_steps,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    (void)eng; (void)steps; (void)num_steps; (void)out_logits; (void)vocab_cap; (void)out_vocab_len;
+    return BE_ERR_UNAVAILABLE;
+}
+
+__attribute__((weak)) int32_t be_engine_prefill_logits(
+    const be_engine_t *eng, uint32_t slot_idx, uint32_t next_pos,
+    float *out_logits, uint32_t vocab_cap, uint32_t *out_vocab_len)
+{
+    (void)eng; (void)slot_idx; (void)next_pos; (void)out_logits; (void)vocab_cap; (void)out_vocab_len;
+    return BE_ERR_UNAVAILABLE;
+}
+
 __attribute__((weak)) int32_t be_engine_step_multi_slot_async(
     be_engine_t *eng,
     const be_spark_batch_slot_req_t *reqs,
@@ -453,7 +505,27 @@ __attribute__((weak)) int32_t be_spark_record_stream_event(be_engine_t *eng, voi
     return BE_OK;
 }
 
+__attribute__((weak)) int32_t be_engine_set_slot_media_digest(
+    be_engine_t *eng, uint32_t slot_idx, uint64_t media_digest, uint32_t prefix_flags)
+{
+    (void)eng; (void)slot_idx; (void)media_digest; (void)prefix_flags;
+    return BE_OK;
+}
+
+__attribute__((weak)) int32_t be_engine_roce_bcast_ctrl(be_engine_t *eng, void *msg_64b) {
+    (void)eng; (void)msg_64b;
+    return BE_OK;
+}
+
+__attribute__((weak)) int32_t be_engine_roce_bcast_host_bytes(
+    be_engine_t *eng, void *host_buf, size_t nbytes, uint32_t root_rank)
+{
+    (void)eng; (void)host_buf; (void)nbytes; (void)root_rank;
+    return BE_OK;
+}
+
 } /* extern "C" */
+#endif
 
 namespace {
 
@@ -608,6 +680,21 @@ struct RetryCache {
     }
 };
 
+struct PrefixControls {
+    uint64_t digest = 0ULL;
+    uint32_t flags = 0u;
+
+    bool bypass_read() const { return flags != 0u; }
+    bool skip_auto_save() const { return (flags & BE_SPARK_PREFIX_NO_AUTO_SAVE) != 0u; }
+};
+
+// The existing two-call ABI has no session ID on the setter. Pair it with
+// the next prefix operation by this caller, even if another caller enters
+// the same engine first. A newly loaded engine never inherits an old handle's
+// controls. Once consumed, only the request and its own slot carry them.
+static std::atomic<uint64_t> next_prefix_id{1};
+static thread_local std::unordered_map<uint64_t, PrefixControls> pending_controls;
+
 struct SessionRecord {
     uint32_t slot_idx    = 0u;
     uint64_t lru_tick    = 0ULL;
@@ -615,6 +702,8 @@ struct SessionRecord {
     uint32_t kv_pos      = 0u;
     uint32_t prefix_hit_tokens = 0u;
     int32_t  last_token  = -1;
+    PrefixControls prefix{};
+    uint32_t reused_tokens = 0u;   // prior hits, excluding writes during this prompt
 
     /* Exact token sequence resident in KV rows [0 .. emitted_pos - 1], and generated-only history. */
     std::vector<int32_t> kv_tokens;
@@ -666,6 +755,8 @@ struct SessionRecord {
         kv_pos = 0u;
         prefix_hit_tokens = 0u;
         last_token = -1;
+        prefix = {};
+        reused_tokens = 0u;
         kv_tokens.clear();
         gen_only_tokens.clear();
         just_prefilled = false;
@@ -719,6 +810,8 @@ static uint64_t query_process_rss_bytes() noexcept {
     const long page_sz = sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) return 0ULL;
     return static_cast<uint64_t>(resident_pages) * static_cast<uint64_t>(page_sz);
+#elif defined(_WIN32)
+    return be_win32_rss_bytes();
 #elif defined(__APPLE__)
     task_vm_info_data_t vm_info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -830,8 +923,17 @@ struct be_engine_v2_s {
     bool is_recurrent_arch = false;
     bool is_qwen4 = false;
     RetryCache retries;
-    bool bypass_read = false;
-    bool salted = false;
+    const uint64_t prefix_id = next_prefix_id.fetch_add(1, std::memory_order_relaxed);
+
+    PrefixControls take_prefix_controls() const {
+        auto it = pending_controls.find(prefix_id);
+        if (it == pending_controls.end()) return {};
+        const auto controls = it->second;
+        pending_controls.erase(it);
+        return controls;
+    }
+
+    bool worker_loop_active = false;
 
     uint64_t lru_clock = 1ULL;
     std::array<uint64_t, kSparkMaxBatchV2> slot_owners{};
@@ -1016,6 +1118,7 @@ static int32_t prefill_session_locked(
     uint64_t session_id,
     const int32_t *prompt_ids,
     uint32_t prompt_len,
+    PrefixControls controls,
     const be_sampling_desc_v2_t *explicit_sampling,
     int32_t *out_first_token,
     be_session_step_out_v2_t *out_stats)
@@ -1048,6 +1151,40 @@ static int32_t prefill_session_locked(
         return svrc;
     }
 
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (1ULL << 32u); /* magic="SRV2", op=OP_PREFILL */
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(prompt_len) |
+                  ((explicit_sampling ? 1ULL : 0ULL) << 32u);
+        ctrl[3] = controls.digest;
+        ctrl[4] = controls.flags;
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        std::vector<int32_t> bcast_toks(prompt_ids, prompt_ids + prompt_len);
+        if (be_engine_roce_bcast_host_bytes(engine->eng, bcast_toks.data(),
+                                            bcast_toks.size() * sizeof(int32_t), 0u) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (explicit_sampling) {
+            be_sampling_desc_v2_t wire_s = *explicit_sampling;
+            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
+            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
+            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
+            wire_s.out_sampled_logprobs_ptr = 0ULL;
+            wire_s.out_top_logprobs_ptr = 0ULL;
+            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
+            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    }
+
+    const uint64_t req_media_digest = controls.digest;
     const auto t0 = std::chrono::steady_clock::now();
 
     SessionRecord *rec_ptr = nullptr;
@@ -1094,18 +1231,32 @@ static int32_t prefill_session_locked(
     rec.just_prefilled = false;
 
     rec.retry_opening = false;
+    if (rec.restored_prefix_pending && (rec.prefix.digest != controls.digest ||
+        (controls.bypass_read() && !rec.restored_verified_on_gpu))) {
+        // A verified restore may be followed by a suffix, which cannot
+        // safely be interpreted as the full prompt for a different group.
+        if (rec.restored_verified_on_gpu) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        rec.restored_prefix_pending = false;
+        rec.pending_restore_key.clear();
+        rec.pending_restore_len = 0u;
+    }
     const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
-    const bool allow_read = !engine->bypass_read && !engine->salted;
+    // The disk pool keys by digest. The pinned cache keys only by token IDs.
+    const bool read_pool = engine->prefix_cache_enabled && engine->has_verified_pool && !controls.bypass_read();
     // A prior explicit GPU restore can be followed by a *suffix* rather than a full
     // prompt. A deferred file-key probe, on the other hand, always receives all IDs.
     // The sampled API can request a greedy seed before drawing from logits.
     // Even in that case, preserve its usual disk-prefix and sampling path.
-    const bool retryable = engine->retries.limit && allow_read && !explicit_sampling && unconstrained_greedy &&
+    const bool retryable = engine->retries.limit && !controls.skip_auto_save() && req_media_digest == 0ULL &&
+        !explicit_sampling && unconstrained_greedy &&
         (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr)) &&
         !rec.restored_verified_on_gpu;
     const std::string_view key(reinterpret_cast<const char *>(prompt_ids), sizeof(*prompt_ids) * prompt_len);
-    RetryCache::Entry *retry = retryable ? engine->retries.find(key) : nullptr;
-    if (retry || (!allow_read && !rec.restored_verified_on_gpu)) {
+    RetryCache::Entry *retry = retryable && !controls.bypass_read() ? engine->retries.find(key) : nullptr;
+    if (retry) {
         if (!fresh_slot) {
             const int32_t rc = be_engine_reset_slot_state(engine->eng, rec.slot_idx);
             if (rc != BE_OK) {
@@ -1113,17 +1264,17 @@ static int32_t prefill_session_locked(
                 return rc;
             }
         }
+        // A successful file probe has not loaded any rows yet. The entire
+        // prompt is available, so an exact RAM hit can supersede the probe.
         rec.restored_prefix_pending = false;
         rec.pending_restore_key.clear();
         rec.pending_restore_len = 0u;
-        if (retry) {
-            const int32_t rc = restore_retry_locked(engine, rec, *retry, prompt_len, false);
-            if (rc != BE_OK) {
-                if (out_stats) out_stats->status_code = rc;
-                return rc;
-            }
-            prefix_hit_tokens = prompt_len;
+        const int32_t rc = restore_retry_locked(engine, rec, *retry, prompt_len, false);
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
         }
+        prefix_hit_tokens = prompt_len;
     } else if (rec.restored_prefix_pending) {
         const uint32_t saved_pos = rec.restored_verified_on_gpu ? rec.emitted_pos : rec.pending_restore_len;
         const std::string pending_key = rec.pending_restore_key;
@@ -1168,6 +1319,9 @@ static int32_t prefill_session_locked(
                 if (out_stats) out_stats->status_code = rrc;
                 return rrc;
             }
+            (void)be_engine_set_slot_media_digest(
+                engine->eng, rec.slot_idx, req_media_digest,
+                req_media_digest ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
             uint32_t got = 0u;
             if (prompt_len >= 2u) {
                 double lms = 0.0;
@@ -1234,18 +1388,21 @@ static int32_t prefill_session_locked(
                 final_ctx_pos = prompt_len;
             }
         }
-    } else if (!fresh_slot && !(engine->prefix_cache_enabled && engine->has_verified_pool) &&
-               engine->num_batch_slots <= 1u && still_reading && !rec.append_blocked &&
+    } else if (!fresh_slot && still_reading && !rec.append_blocked &&
+               rec.prefix.digest == req_media_digest && rec.prefix.flags == controls.flags &&
                rec.emitted_pos > 0u && rec.kv_pos == rec.emitted_pos &&
                rec.kv_tokens.size() == rec.emitted_pos && prompt_len > rec.emitted_pos &&
                std::memcmp(rec.kv_tokens.data(), prompt_ids,
-                           static_cast<size_t>(rec.emitted_pos) * sizeof(int32_t)) == 0) {
-        /* The next part of a prompt this chat is still reading: the server sends a long one as [0..2048),
-         * [0..4096), ... Read only what is new. Once a word was written the prompt starts over, because a drafter
-         * may have taken the state further than the reply. */
+                           static_cast<size_t>(rec.emitted_pos) * sizeof(int32_t)) == 0 &&
+               !(read_pool && req_media_digest == 0ULL &&
+                 be_engine_longest_saved_prefix(engine->eng, prompt_ids, prompt_len) > rec.emitted_pos)) {
+        /* This chat already holds the start of the prompt: read only what is new, unless more of it is saved
+         * (loading clears this state first, so look before). The server sends a prompt as [0..512), [0..1024), ...
+         * while other chats write, and every part was read again from the first token. Once a word was written the
+         * prompt starts over, because a drafter may have taken the state further than the reply. */
         input_off = rec.emitted_pos;
         kv_start_pos = rec.emitted_pos;
-        prefix_hit_tokens = rec.prefix_hit_tokens;  /* nothing came from saved chats */
+        prefix_hit_tokens = rec.reused_tokens; /* only what came from saved chats */
         final_ctx_pos = prompt_len;
     } else {
         if (!fresh_slot) {
@@ -1257,8 +1414,11 @@ static int32_t prefill_session_locked(
                 return rrc;
             }
         }
+        (void)be_engine_set_slot_media_digest(
+            engine->eng, rec.slot_idx, req_media_digest,
+            (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
         /* Automatic token-verified longest-prefix match across multi-turn chats when prefix pool is active! */
-        if (engine->prefix_cache_enabled && engine->has_verified_pool && prompt_len >= 2u) {
+        if (read_pool && prompt_len >= 2u) {
             uint32_t auto_hit = 0u;
             double lms = 0.0;
             const int32_t mrc = be_engine_match_and_restore_prefix_slot(
@@ -1274,15 +1434,17 @@ static int32_t prefill_session_locked(
         }
     }
 
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec.slot_idx, req_media_digest,
+        (req_media_digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
+
     const uint32_t to_run = prompt_len - input_off;
-    /* A first token drawn with `be_engine_v2_prefill_sampled` changes nothing in the prompt pass, so the
-     * drafters read the prompt as they do before a greedy reply. */
-    const bool plain_draw = explicit_sampling && eff_samp->want_logprobs == 0u && eff_samp->top_logprobs == 0u &&
-                            (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
-    const uint32_t enable_spec =
-        (engine->spec_enabled && (unconstrained_greedy || plain_draw) && rec.slot_idx == 0u) ? 1u : 0u;
-    const uint32_t auto_save_m1 = (allow_read && engine->prefix_cache_enabled && engine->has_verified_pool &&
-                                   full_prompt_len_for_cache >= 2u) ? 1u : 0u;
+    /* Decouple prefill drafter tap capture from plain_draw/logprobs/FSM: prompt forward is
+     * identical regardless of token-#0 sampling, so VL/logprobs/FSM prefills warm drafter taps! */
+    const bool slot_can_guess = (rec.slot_idx == 0u) || (be_engine_slots_share_pass(engine->eng) != 0u);
+    const uint32_t enable_spec = (engine->spec_enabled && slot_can_guess) ? 1u : 0u;
+    const uint32_t auto_save_m1 = (engine->prefix_cache_enabled && engine->has_verified_pool &&
+                                   !controls.skip_auto_save() && full_prompt_len_for_cache >= 2u) ? 1u : 0u;
 
     int32_t first_tok = retry ? retry->first : -1;
     double prefill_ms = 0.0;
@@ -1305,7 +1467,14 @@ static int32_t prefill_session_locked(
         return rc;
     }
 
-    if (retryable && !retry) retry = engine->retries.save(engine->eng, key, prompt_len, first_tok);
+    if (retryable && !retry) {
+        // A fresh read may replace an older checkpoint for the same IDs.
+        if (controls.bypass_read()) {
+            auto old = engine->retries.by_prompt.find(key);
+            if (old != engine->retries.by_prompt.end()) engine->retries.drop(old->second);
+        }
+        retry = engine->retries.save(engine->eng, key, prompt_len, first_tok);
+    }
     rec.retry_opening = retry && retry->opening_bytes;
     engine->total_ssd_write_bytes += step_ssd_write;
     *out_first_token = first_tok;
@@ -1316,6 +1485,8 @@ static int32_t prefill_session_locked(
         ? (final_ctx_pos - 1u)
         : prefix_hit_tokens;
     rec.last_token = first_tok;
+    rec.prefix = controls;
+    rec.reused_tokens = prefix_hit_tokens;
     rec.kv_tokens.assign(full_prompt_for_cache, full_prompt_for_cache + final_ctx_pos);
     rec.gen_only_tokens.clear();
     rec.gen_only_tokens.push_back(first_tok);
@@ -1370,6 +1541,32 @@ static int32_t decode_session_locked(
         return svrc;
     }
 
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (2ULL << 32u); /* OP_DECODE */
+        ctrl[1] = session_id;
+        ctrl[2] = static_cast<uint64_t>(static_cast<uint32_t>(last_token)) |
+                  (static_cast<uint64_t>(max_out_tokens) << 32u);
+        ctrl[3] = eff_samp ? 1ULL : 0ULL;
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (eff_samp) {
+            be_sampling_desc_v2_t wire_s = *eff_samp;
+            wire_s.logit_bias_ptr = 0ULL; wire_s.logit_bias_len = 0u;
+            wire_s.fsm_bitmask_ptr = 0ULL; wire_s.fsm_bitmask_words = 0u;
+            wire_s.gen_history_ptr = 0ULL; wire_s.gen_history_len = 0u;
+            wire_s.out_sampled_logprobs_ptr = 0ULL;
+            wire_s.out_top_logprobs_ptr = 0ULL;
+            wire_s.cancel_cb_ptr = 0ULL; wire_s.cancel_ctx_ptr = 0ULL;
+            if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                if (out_stats) out_stats->status_code = BE_ERR_COMM_FAILED;
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    }
+
     const uint64_t norm_sid = (session_id == 0ULL) ? 1ULL : session_id;
     auto sit = engine->sessions.find(norm_sid);
     if (static_cast<uint32_t>(last_token) >= engine->info.vocab_size ||
@@ -1383,7 +1580,6 @@ static int32_t decode_session_locked(
     SessionRecord &rec = sit->second;
     rec.lru_tick = ++engine->lru_clock;
     const bool opening = rec.just_prefilled && rec.retry_opening && last_token == rec.last_token &&
-                         !engine->bypass_read && !engine->salted &&
                          (!eff_samp || (eff_samp->temperature == 0.f && !eff_samp->cancel_cb_ptr));
     rec.just_prefilled = false;
     rec.retry_opening = false;
@@ -1391,7 +1587,7 @@ static int32_t decode_session_locked(
     const auto t0 = std::chrono::steady_clock::now();
     const bool unconstrained_greedy =
         bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp) &&
-        (rec.slot_idx == 0u);
+        (rec.slot_idx == 0u || be_engine_slots_share_pass(engine->eng) != 0u);
 
     uint32_t emitted_count = 0u;
     uint32_t spec_acc_out = 0u;
@@ -1775,6 +1971,9 @@ int32_t be_engine_v2_create_configured(
     } else if (const char *env_peer = std::getenv("BE_PEER_HOST"); env_peer && env_peer[0] != '\0') {
         st->peer_host = env_peer;
     }
+    if (const uint64_t chunk = cfg->reserved_ptrs[1]; chunk > 0u) { /* --prefill-chunk wins over the variable */
+        setenv("BE_PREFILL_CHUNK", std::to_string(std::clamp<uint64_t>(chunk, 256u, 32768u)).c_str(), 1);
+    }
     st->tp_world_size = tp_world_size;
     st->tp_rank = tp_rank;
     st->dcp_size = dcp_size;
@@ -1855,13 +2054,14 @@ int32_t be_engine_v2_create_configured(
     }
 
     opts.weight_mode = static_cast<uint32_t>(BE_WEIGHT_NATIVE);
-    opts.max_seq_len = (cfg->max_context > 0u) ? cfg->max_context : 2048u;
+    opts.max_seq_len = cfg->max_context;
     const uint32_t req_batch = (cfg->max_batch > 0u) ? cfg->max_batch : 1u;
     opts.max_batch_size = std::min<uint32_t>(req_batch, kSparkEngineMaxBatch);
     opts.use_cuda_graph = 1u;
     opts.use_direct_io = ((cfg->flags & BE_CFG_FLAG_DIRECT_IO) != 0u) ? 1u : 0u;
     opts.tp_rank = st->tp_rank;
     opts.tp_world_size = st->tp_world_size;
+    opts.dcp_size = st->dcp_size;
     opts.roce_port = st->roce_port;
     opts.roce_peer_host = st->peer_host.empty() ? nullptr : st->peer_host.c_str();
     opts.load_vision = ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) ? 1u : 0u;
@@ -1877,6 +2077,18 @@ int32_t be_engine_v2_create_configured(
                     std::to_string(static_cast<unsigned long long>(::getuid()));
                 (void)::mkdir(st->prefix_cache_dir.c_str(), 0700);
             }
+        }
+        if (st->tp_world_size > 1u) {
+            const std::string rank_tag =
+                std::string("/tp") + std::to_string(st->tp_world_size) +
+                "_r" + std::to_string(st->tp_rank);
+            if (st->prefix_cache_dir.size() < rank_tag.size() ||
+                st->prefix_cache_dir.compare(
+                    st->prefix_cache_dir.size() - rank_tag.size(), rank_tag.size(), rank_tag) != 0) {
+                (void)::mkdir(st->prefix_cache_dir.c_str(), 0755);
+                st->prefix_cache_dir += rank_tag;
+            }
+            (void)::mkdir(st->prefix_cache_dir.c_str(), 0755);
         }
         opts.ssd_cache_dir = st->prefix_cache_dir.c_str();
         opts.ssd_cache_mb = (cfg->ssd_cache_mb > 0u) ? cfg->ssd_cache_mb : 512u;
@@ -1900,7 +2112,15 @@ int32_t be_engine_v2_create_configured(
         opts.engram_dir = nullptr;
     }
 
-    const int32_t rc = be_engine_load(&opts, &st->eng, &st->info);
+    // Opt-in M5 no-MTP memory diagnostic: only an explicit ABI-v2 spec-off
+    // load may opt in. Keep this scope around the native load, not later API
+    // requests; the legacy opts.draft_k==0 can also mean adaptive drafting.
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    {
+        bloodengine::spark::m5_mtp_diag::ScopedV2LoadRequest request(
+            std::getenv("BE_M5_NO_MTP_LOAD"), cfg->spec_mode == BE_SPEC_MODE_OFF);
+        rc = be_engine_load(&opts, &st->eng, &st->info);
+    }
     if (rc != BE_OK || !st->eng) {
         return (rc != BE_OK) ? rc : BE_ERR_UNAVAILABLE;
     }
@@ -1908,7 +2128,7 @@ int32_t be_engine_v2_create_configured(
         be_engine_set_exact_prefill_parity(st->eng, 1u);
     }
 
-    st->max_seq_len = opts.max_seq_len;
+    st->max_seq_len = (opts.max_seq_len > 0u) ? opts.max_seq_len : be_engine_context_tokens(st->eng);
     st->num_batch_slots = std::min<uint32_t>(
         std::max<uint32_t>(be_engine_max_batch_slots(st->eng), 1u),
         kSparkMaxBatchV2);
@@ -1939,7 +2159,7 @@ int32_t be_engine_v2_create(
     if (!model_dir || model_dir[0] == '\0' || !out_engine) return BE_ERR_INVALID_ARG;
     be_runtime_config_v2_t cfg{};
     cfg.abi_version = BLOODENGINE_ABI_V2;
-    cfg.max_context = (max_context > 0u) ? max_context : 2048u;
+    cfg.max_context = max_context;
     cfg.max_batch = (max_batch > 0u) ? max_batch : 1u;
     cfg.kv_mode = BE_KV_MODE_FP8;
     cfg.expert_offload_mode = BE_EXPERT_OFFLOAD_AUTO;
@@ -1954,6 +2174,7 @@ int32_t be_engine_v2_create(
 
 void be_engine_v2_destroy(be_engine_v2_t *engine) {
     if (!engine) return;
+    pending_controls.erase(engine->prefix_id);
     {
         std::lock_guard<std::mutex> lock(engine->mu);
         for (auto &rs : engine->ring) {
@@ -1968,6 +2189,11 @@ void be_engine_v2_destroy(be_engine_v2_t *engine) {
             rs.in_flight = false;
         }
         if (engine->eng) {
+            if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+                uint64_t ctrl[8]{};
+                ctrl[0] = (0x53525632ULL) | (8ULL << 32u); /* OP_SHUTDOWN */
+                (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
+            }
             be_engine_drain_prefix_flusher(engine->eng);
             be_engine_free(engine->eng);
             engine->eng = nullptr;
@@ -2271,6 +2497,9 @@ int32_t be_engine_v2_await_step(
     be_step_result_v2_t *out_result)
 {
     if (!engine || ticket == 0ULL) return BE_ERR_INVALID_ARG;
+    if (ticket == BE_SERVE_WORKER_TICKET) {
+        return be_engine_v2_run_worker_loop(engine);
+    }
 
     std::lock_guard<std::mutex> lock(engine->mu);
     if (!engine->eng) return BE_ERR_UNAVAILABLE;
@@ -2460,18 +2689,6 @@ int32_t be_engine_v2_retire_expert_dma(
     return BE_ERR_INVALID_ARG;
 }
 
-int32_t be_engine_v2_set_prefix_controls(
-    be_engine_v2_t *engine, uint64_t cache_salt_hash, uint32_t bypass_cache_read)
-{
-    if (!engine) return BE_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lock(engine->mu);
-    engine->bypass_read = bypass_cache_read != 0u;
-    // Spark's implicit token keys don't include a tenant salt. Never use the
-    // shared automatic caches for a salted request.
-    engine->salted = cache_salt_hash != 0u;
-    return BE_OK;
-}
-
 int32_t be_engine_v2_set_session_sampling(
     be_engine_v2_t *engine,
     uint64_t session_id,
@@ -2513,7 +2730,7 @@ int32_t be_engine_v2_prefill_ids(
     }
     std::lock_guard<std::mutex> lock(engine->mu);
     return prefill_session_locked(
-        engine, session_id, prompt_ids, prompt_len, nullptr, out_first_token, out_stats);
+        engine, session_id, prompt_ids, prompt_len, engine->take_prefix_controls(), nullptr, out_first_token, out_stats);
 }
 
 int32_t be_engine_v2_prefill_sampled(
@@ -2535,7 +2752,7 @@ int32_t be_engine_v2_prefill_sampled(
     }
     std::lock_guard<std::mutex> lock(engine->mu);
     return prefill_session_locked(
-        engine, session_id, prompt_ids, prompt_len, sampling, out_first_token, out_stats);
+        engine, session_id, prompt_ids, prompt_len, engine->take_prefix_controls(), sampling, out_first_token, out_stats);
 }
 
 int32_t be_engine_v2_decode_next(
@@ -2744,6 +2961,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
+    const auto controls = engine ? engine->take_prefix_controls() : PrefixControls{};
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_restored_tokens) *out_restored_tokens = 0u;
 
@@ -2781,6 +2999,9 @@ int32_t be_engine_v2_match_and_restore_prefix(
         }
     }
     rec->reset_inference_state();
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, controls.digest,
+        (controls.digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint64_t read_bytes = 0ULL;
@@ -2808,6 +3029,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
     rec->emitted_pos = restored;
     rec->kv_pos = restored;
     rec->prefix_hit_tokens = restored;
+    rec->prefix = controls;
     rec->kv_tokens.assign(prompt_ids, prompt_ids + restored);
     rec->restored_prefix_pending = (restored > 0u);
     rec->restored_verified_on_gpu = (restored > 0u);
@@ -2837,6 +3059,7 @@ int32_t be_engine_v2_save_prefix_tokens_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
+    if (engine) engine->take_prefix_controls(); // save uses the digest bound to the resident slot
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (!engine || !prompt_ids || token_count == 0u) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
@@ -2910,6 +3133,7 @@ int32_t be_engine_v2_save_prefix_ssd(
     const char *cache_key_hex,
     be_session_step_out_v2_t *out_stats)
 {
+    if (engine) engine->take_prefix_controls(); // save uses the digest bound to the resident slot
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (!engine || !is_valid_cache_key(cache_key_hex)) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
@@ -2986,6 +3210,7 @@ int32_t be_engine_v2_load_prefix_ssd(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats)
 {
+    const auto controls = engine ? engine->take_prefix_controls() : PrefixControls{};
     if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_restored_tokens) *out_restored_tokens = 0u;
 
@@ -3020,8 +3245,13 @@ int32_t be_engine_v2_load_prefix_ssd(
     /* A caller may ask for several keys before it sends its prompt: the longest one counts. */
     const std::string earlier_key = rec->pending_restore_key;
     const uint32_t earlier_len =
-        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
+        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu && rec->prefix.digest == controls.digest)
+        ? rec->pending_restore_len : 0u;
     rec->reset_inference_state();
+    rec->prefix = controls;
+    (void)be_engine_set_slot_media_digest(
+        engine->eng, rec->slot_idx, controls.digest,
+        (controls.digest != 0ULL) ? BE_PREFIX_FLAG_HAS_MEDIA : 0u);
 
     uint32_t restored = 0u;
     uint32_t found = 0u;
@@ -3096,6 +3326,13 @@ int32_t be_engine_v2_reset_session(
 
     std::lock_guard<std::mutex> lock(engine->mu);
     if (!engine->eng) return BE_ERR_UNAVAILABLE;
+
+    if (engine->tp_world_size > 1u && engine->tp_rank == 0u && !engine->worker_loop_active) {
+        uint64_t ctrl[8]{};
+        ctrl[0] = (0x53525632ULL) | (6ULL << 32u); /* OP_RESET_SESSION */
+        ctrl[1] = session_id;
+        (void)be_engine_roce_bcast_ctrl(engine->eng, ctrl);
+    }
 
     if (session_id == 0ULL) {
         engine->sessions.clear();
@@ -3204,7 +3441,13 @@ int32_t be_engine_v2_eval_logits(
     if (reeval_prefill_tail) {
         /* Immediate post-prefill Token-#0 logits hook (`seed_tok == prompt_ids[prompt_len - 1]`):
          * Evaluate at exact RoPE position `emitted_pos - 1` without duplicating `seed_tok`! */
-        if (engine->is_recurrent_arch) {
+        /* Reading the last token a second time moves any state that steps forward with each token, so take
+         * the scores the reading already made where the engine kept them. */
+        rc = be_engine_prefill_logits(engine->eng, rec.slot_idx, rec.emitted_pos,
+                                      out_logits_f32, vocab_cap, out_vocab_len);
+        if (rc == BE_OK) {
+            /* nothing to run */
+        } else if (engine->is_recurrent_arch) {
             const int32_t rrc = (engine->num_batch_slots <= 1u)
                 ? be_engine_reset_state(engine->eng)
                 : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
@@ -3308,7 +3551,7 @@ int32_t be_engine_v2_decode_batch_v2(
     const auto t0 = std::chrono::steady_clock::now();
     SessionRecord *recs[kSparkMaxBatchV2]{};
     be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
-    uint64_t seen_slots_mask = 0ULL;
+    SlotMask128 seen_slots;
 
     for (uint32_t b = 0u; b < slot_count; ++b) {
         const int32_t lt = last_tokens[b];
@@ -3327,12 +3570,11 @@ int32_t be_engine_v2_decode_batch_v2(
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        const uint64_t bit = 1ULL << rec.slot_idx;
-        if ((seen_slots_mask & bit) != 0ULL) {
+        if (seen_slots.test(rec.slot_idx)) {
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        seen_slots_mask |= bit;
+        seen_slots.set(rec.slot_idx);
 
         if (rec.kv_pos > rec.emitted_pos) {
             if (engine->is_recurrent_arch) {
@@ -3470,10 +3712,21 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
         if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
         return BE_ERR_UNAVAILABLE;
     }
-    if (slot_count > engine->num_batch_slots) {
+    const bool seats_share = be_engine_slots_share_pass(engine->eng) != 0u;
+    bool refused = slot_count > engine->num_batch_slots;
+    for (uint32_t b = 0u; seats_share && b < slot_count; ++b) {
+        /* Plain greedy chats take be_engine_v2_step_batch, which checks guesses ahead. Said before any chat loses
+         * tokens checked ahead. */
+        const BeSampleParams &sp = slot_params[b];
+        refused |= (sp.temperature <= 0.0f || sp.top_k == 1u) && eff_reps[b] == 1.0f && sp.frequency_penalty == 0.0f &&
+                   sp.presence_penalty == 0.0f && sp.fsm_bitmask_words == 0u;
+    }
+    if (refused) {
         if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
         return BE_ERR_UNSUPPORTED;
     }
+    /* The step for several requests draws like a chat alone: same seed and position, same word. */
+    need_pen_or_fsm |= seats_share;
 
     const uint32_t max_fsm_words = ((engine->info.vocab_size + 31u) >> 5u) + 64u;
     const auto t0 = std::chrono::steady_clock::now();
@@ -3481,7 +3734,7 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
     be_spark_batch_sampled_slot_t slots[kSparkMaxBatchV2]{};
     be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
     be_sampling_desc_v2_t sdescs[kSparkMaxBatchV2]{};
-    uint64_t seen_slots_mask = 0ULL;
+    SlotMask128 seen_slots;
 
     for (uint32_t b = 0u; b < slot_count; ++b) {
         const BeSampleParams &sp = slot_params[b];
@@ -3506,12 +3759,11 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        const uint64_t bit = 1ULL << rec.slot_idx;
-        if ((seen_slots_mask & bit) != 0ULL) {
+        if (seen_slots.test(rec.slot_idx)) {
             if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
             return BE_ERR_INVALID_ARG;
         }
-        seen_slots_mask |= bit;
+        seen_slots.set(rec.slot_idx);
 
         if (rec.kv_pos > rec.emitted_pos) {
             if (engine->is_recurrent_arch) {
@@ -3608,6 +3860,261 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
         out_stats->total_tokens_in_ctx = total_ctx;
     }
     return BE_OK;
+}
+
+int32_t be_engine_v2_step_batch(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_vocab_len) *out_vocab_len = 0u;
+    const auto fail = [&](int32_t rc) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    };
+    const bool want_logits = (vocab_cap > 0u);
+    if (!engine || slot_count == 0u || slot_count > BE_STEP_BATCH_MAX_SLOTS || !session_ids || !last_tokens) {
+        return fail(BE_ERR_INVALID_ARG);
+    }
+    if (want_logits ? (!out_logits_f32 || !out_vocab_len) : (!max_out || !out_tokens || !out_counts)) {
+        return fail(BE_ERR_INVALID_ARG);
+    }
+
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->eng || engine->info.vocab_size == 0u) return fail(BE_ERR_UNAVAILABLE);
+    if (slot_count > engine->num_batch_slots || be_engine_slots_share_pass(engine->eng) == 0u) {
+        return fail(BE_ERR_UNSUPPORTED);
+    }
+
+    /* Look at every chat before any of them moves. */
+    const auto t0 = std::chrono::steady_clock::now();
+    SessionRecord *recs[BE_STEP_BATCH_MAX_SLOTS]{};
+    SlotMask128 seen;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        if (last_tokens[b] < 0 || static_cast<uint32_t>(last_tokens[b]) >= engine->info.vocab_size ||
+            (!want_logits && max_out[b] == 0u)) {
+            return fail(BE_ERR_INVALID_ARG);
+        }
+        auto sit = engine->sessions.find((session_ids[b] == 0ULL) ? 1ULL : session_ids[b]);
+        if (sit == engine->sessions.end()) return fail(BE_ERR_INVALID_ARG);
+        SessionRecord &rec = sit->second;
+        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots ||
+            seen.test(rec.slot_idx)) {
+            return fail(BE_ERR_INVALID_ARG);
+        }
+        /* Tokens checked ahead are handed out first, so scores can't be asked for while some are left. */
+        if (rec.burst_available() > 0u && (want_logits || last_tokens[b] != rec.last_token)) {
+            return fail(want_logits ? BE_ERR_UNAVAILABLE : BE_ERR_UNSUPPORTED);
+        }
+        if (!want_logits && rec.has_sampling_cfg &&
+            !bloodengine::spark::sampling::sampling_is_unconstrained_greedy(&rec.sampling_cfg)) {
+            return fail(BE_ERR_UNSUPPORTED);
+        }
+        seen.set(rec.slot_idx);
+        recs[b] = &rec;
+    }
+
+    be_spark_seat_step_t steps[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t who[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t n_run = 0u;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        if (!want_logits && recs[b]->burst_available() > 0u) continue;
+        be_spark_seat_step_t &st = steps[n_run];
+        st.slot_idx  = recs[b]->slot_idx;
+        st.pos       = recs[b]->emitted_pos;
+        st.cur_token = last_tokens[b];
+        st.max_emit  = want_logits ? 1u : std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
+        who[n_run++] = b;
+    }
+
+    int32_t  toks[BE_STEP_BATCH_MAX_SLOTS * BE_STEP_BATCH_MAX_TOKENS]{};
+    uint32_t cnts[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t drf[BE_STEP_BATCH_MAX_SLOTS]{};
+    uint32_t acc[BE_STEP_BATCH_MAX_SLOTS]{};
+    if (n_run > 0u) {
+        const int32_t rc = want_logits
+            ? be_engine_logits_multi_slot(engine->eng, steps, n_run, out_logits_f32, vocab_cap, out_vocab_len)
+            : be_engine_decode_multi_slot_greedy(engine->eng, steps, n_run, engine->spec_enabled ? 1u : 0u,
+                                                 toks, cnts, drf, acc);
+        if (rc != BE_OK) return fail(rc == BE_ERR_UNAVAILABLE ? BE_ERR_UNSUPPORTED : rc);
+    }
+
+    uint64_t total_ctx = 0ULL;
+    uint32_t total_out = 0u;
+    uint32_t total_acc = 0u;
+    for (uint32_t r = 0u; r < n_run; ++r) {
+        const uint32_t b = who[r];
+        SessionRecord &rec = *recs[b];
+        rec.clear_burst();
+        rec.just_prefilled = false;
+        rec.kv_tokens.resize(rec.emitted_pos);
+        rec.kv_tokens.push_back(last_tokens[b]);
+        if (want_logits) {
+            rec.gen_only_tokens.push_back(last_tokens[b]);
+            rec.last_token = last_tokens[b];
+            rec.emitted_pos += 1u;
+            total_out += 1u;
+        } else {
+            const uint32_t n = cnts[r];
+            const int32_t *t = toks + static_cast<size_t>(r) * BE_STEP_BATCH_MAX_TOKENS;
+            for (uint32_t k = 0u; k < n; ++k) {
+                out_tokens[b * BE_STEP_BATCH_MAX_TOKENS + k] = t[k];
+                rec.gen_only_tokens.push_back(t[k]);
+                if (k + 1u < n) rec.kv_tokens.push_back(t[k]);
+            }
+            out_counts[b] = n;
+            rec.last_token = t[n - 1u];
+            rec.emitted_pos += n;
+            rec.spec_drafted += drf[r];
+            rec.spec_accepted += acc[r];
+            engine->total_spec_drafted += drf[r];
+            engine->total_spec_accepted += acc[r];
+            total_out += n;
+            total_acc += acc[r];
+        }
+        rec.kv_pos = rec.emitted_pos;
+        rec.lru_tick = ++engine->lru_clock;
+        engine->last_emitted_token = rec.last_token;
+    }
+    if (!want_logits) {
+        for (uint32_t b = 0u; b < slot_count; ++b) {
+            SessionRecord &rec = *recs[b];
+            if (rec.burst_available() == 0u) continue;
+            be_session_step_out_v2_t one{};
+            uint32_t want = std::min<uint32_t>(max_out[b], BE_STEP_BATCH_MAX_TOKENS);
+            want = std::min<uint32_t>(want, rec.burst_available());
+            const int32_t rc = decode_session_locked(engine, (session_ids[b] == 0ULL) ? 1ULL : session_ids[b],
+                                                     last_tokens[b], nullptr,
+                                                     out_tokens + b * BE_STEP_BATCH_MAX_TOKENS, want, &one);
+            if (rc != BE_OK) return fail(rc);
+            out_counts[b] = one.emitted_count;
+            total_out += one.emitted_count;
+        }
+    }
+    for (uint32_t b = 0u; b < slot_count; ++b) total_ctx += recs[b]->emitted_pos;
+
+    if (out_stats) {
+        out_stats->emitted_count = total_out;
+        out_stats->specdec_accepted = total_acc;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = total_ctx;
+    }
+    return BE_OK;
+}
+
+int32_t be_engine_v2_set_prefix_controls(
+    be_engine_v2_t *engine,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    if (cache_salt_hash || bypass_cache_read) {
+        pending_controls[engine->prefix_id] = {cache_salt_hash, bypass_cache_read};
+    } else {
+        pending_controls.erase(engine->prefix_id);
+    }
+    return BE_OK;
+}
+
+int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine) {
+    if (!engine) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->eng) return BE_ERR_UNAVAILABLE;
+    if (engine->tp_world_size <= 1u || engine->tp_rank == 0u) return BE_OK;
+
+    engine->worker_loop_active = true;
+    struct WorkerGuard {
+        bool &flag;
+        ~WorkerGuard() { flag = false; }
+    } wg{ engine->worker_loop_active };
+
+    std::vector<int32_t> prompt_buf;
+    std::vector<int32_t> out_tok_buf(kSparkMaxSpecBurst, -1);
+    for (;;) {
+        uint64_t ctrl[8]{};
+        if (be_engine_roce_bcast_ctrl(engine->eng, ctrl) != BE_OK) {
+            return BE_ERR_COMM_FAILED;
+        }
+        const uint32_t magic = static_cast<uint32_t>(ctrl[0] & 0xFFFFFFFFULL);
+        const uint32_t op    = static_cast<uint32_t>((ctrl[0] >> 32u) & 0xFFFFFFFFULL);
+        if (magic != 0x53525632u) return BE_ERR_COMM_FAILED;
+
+        const uint64_t sid = ctrl[1];
+        if (op == 8u) { /* OP_SHUTDOWN */
+            return BE_OK;
+        } else if (op == 1u) { /* OP_PREFILL */
+            const uint32_t plen = static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL);
+            const bool has_samp = ((ctrl[2] >> 32u) != 0ULL);
+            const PrefixControls controls{ctrl[3], static_cast<uint32_t>(ctrl[4])};
+            if (plen == 0u || plen > engine->max_seq_len) return BE_ERR_INVALID_ARG;
+            prompt_buf.resize(plen);
+            if (be_engine_roce_bcast_host_bytes(engine->eng, prompt_buf.data(),
+                                                prompt_buf.size() * sizeof(int32_t), 0u) != BE_OK) {
+                return BE_ERR_COMM_FAILED;
+            }
+            be_sampling_desc_v2_t wire_s{};
+            if (has_samp) {
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+            }
+            int32_t first_tok = -1;
+            be_session_step_out_v2_t stats{};
+            (void)prefill_session_locked(
+                engine, sid, prompt_buf.data(), plen, controls,
+                has_samp ? &wire_s : nullptr, &first_tok, &stats);
+        } else if (op == 2u) { /* OP_DECODE */
+            const int32_t last_tok = static_cast<int32_t>(static_cast<uint32_t>(ctrl[2] & 0xFFFFFFFFULL));
+            const uint32_t max_out = std::max<uint32_t>(1u, static_cast<uint32_t>(ctrl[2] >> 32u));
+            const bool has_samp    = (ctrl[3] != 0ULL);
+            be_sampling_desc_v2_t wire_s{};
+            if (has_samp) {
+                if (be_engine_roce_bcast_host_bytes(engine->eng, &wire_s, sizeof(wire_s), 0u) != BE_OK) {
+                    return BE_ERR_COMM_FAILED;
+                }
+            }
+            if (out_tok_buf.size() < max_out) out_tok_buf.resize(max_out, -1);
+            be_session_step_out_v2_t stats{};
+            (void)decode_session_locked(
+                engine, sid, last_tok, has_samp ? &wire_s : nullptr,
+                out_tok_buf.data(), max_out, &stats);
+        } else if (op == 6u) { /* OP_RESET_SESSION */
+            if (sid == 0ULL) {
+                engine->sessions.clear();
+                engine->slot_occupied.fill(false);
+                engine->slot_owners.fill(0ULL);
+                engine->last_emitted_token = -1;
+                (void)be_engine_reset_state(engine->eng);
+            } else {
+                auto it = engine->sessions.find(sid);
+                if (it != engine->sessions.end()) {
+                    const uint32_t hw_slot = it->second.slot_idx;
+                    engine->sessions.erase(it);
+                    if (hw_slot < engine->num_batch_slots) {
+                        engine->slot_occupied[hw_slot] = false;
+                        engine->slot_owners[hw_slot] = 0ULL;
+                        if (engine->num_batch_slots <= 1u) (void)be_engine_reset_state(engine->eng);
+                        else (void)be_engine_reset_slot_state(engine->eng, hw_slot);
+                    }
+                }
+            }
+        }
+    }
 }
 
 } /* extern "C" */

@@ -165,13 +165,13 @@ int main() {
             if (four) rows == 1 ? dual(k_ds41_mxfp8_dual_gemv_bf16<1, true>) : dual(k_ds41_mxfp8_dual_gemv_bf16<8, true>);
             else      rows == 1 ? dual(k_ds41_mxfp8_dual_gemv_bf16<1>) : dual(k_ds41_mxfp8_dual_gemv_bf16<8>);
             check("two in one", a, y.data(), four); check("two in one", b, z.data(), four);
-            auto one = [&](auto k) { run(upto(2), 128, [&] { k(x.data(), aw, as, nullptr, y.data(), nullptr, nullptr, 0, 0, rows, N0, D, 1); }); };
+            auto one = [&](auto k) { run(upto(2), 128, [&] { k(x.data(), aw, as, nullptr, y.data(), nullptr, nullptr, 0, 0, rows, N0, D, 1, nullptr); }); };
             if (four) rows == 1 ? one(k_ds41_mxfp8_stream_gemv_bf16<1, false, false, true>) : one(k_ds41_mxfp8_stream_gemv_bf16<8, false, false, true>);
             else      rows == 1 ? one(k_ds41_mxfp8_stream_gemv_bf16<1, false, false>) : one(k_ds41_mxfp8_stream_gemv_bf16<8, false, false>);
             check("one", a, y.data(), four);
         }
         /* Two output groups: rows from 1024 on read the second group of inputs. */
-        auto grouped = [&](auto k) { run(some, 128, [&] { k(x.data(), o.p4(), o.s4.data(), nullptr, y.data(), nullptr, nullptr, 0, 0, rows, 1028, 0, 2); }); };
+        auto grouped = [&](auto k) { run(some, 128, [&] { k(x.data(), o.p4(), o.s4.data(), nullptr, y.data(), nullptr, nullptr, 0, 0, rows, 1028, 0, 2, nullptr); }); };
         rows == 1 ? grouped(k_ds41_mxfp8_stream_gemv_bf16<1, false, true, true>) : grouped(k_ds41_mxfp8_stream_gemv_bf16<8, false, true, true>);
         for (int r = 0; r < rows; ++r) for (int n : rows4) {
             double size, t = sum(o.four.data() + size_t(n) * 4096, x.data() + (2 * r + n / 1024) * 4096, 4096, size);

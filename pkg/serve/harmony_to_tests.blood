@@ -1,0 +1,9 @@
+namespace bloodengine.serve
+
+test "a harmony call keeps its name when an argument holds to=" {
+    for args in ["{\"url\":\"https://x/q?to=1\"}", "{\"cmd\":\"run --to=functions.other x\"}"] {
+        let (_, calls, rejected, _) = feed_tool_1byte(true, "<|start|>assistant<|channel|>commentary to=functions.open_url<|constrain|>json<|message|>${args}<|call|>")
+        assert rejected == 0u32 && calls.len() == 1u64
+        assert calls[0].name == "open_url" && calls[0].arguments_json == args
+    }
+}

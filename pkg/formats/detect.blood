@@ -471,6 +471,8 @@ pub fn module_prefix_of(tensor_name: str) -> str {
         ".qscales",
         ".scales",
         ".biases",
+        ".weight_g",
+        ".weight_v",
         ".weight",
     ]
     for suf in suffixes {
@@ -522,6 +524,9 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
     for e in entries {
         let p = module_prefix_of(e.name)
         if e.name.ends_with(".weight") {
+            main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with(".weight_v") {
+            // Weight normalization (audio VAEs, vocoders): `weight_g` and `weight_v` stand in for `weight`; `weight_v` has its shape
             main_weights.push((p, e.dtype_tag.clone()))
         } else if e.name.ends_with(".bg4_hi.w1.stream") || e.name.ends_with(".bg4_lo.w1.stream") {
             has_bg4.insert(p.clone(), true)

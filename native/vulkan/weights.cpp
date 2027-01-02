@@ -4,7 +4,7 @@
  * Licensed under the MIT License.
  */
 #include "weights.h"
-#include "gguf_q8_model.h"
+#include "gguf_dense_model.h"
 
 #include <cmath>
 
@@ -41,23 +41,85 @@ bool wide_reads(const Matrix& m) {
     return on && ((m.fmt == FMT_BF16 && m.K % 8 == 0) || (m.fmt == FMT_AFFINE && m.bits == 4 && m.gs % 32 == 0));
 }
 
+static bool expert_splitk_ok(const Context& ctx, const Matrix& m, uint32_t rows) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_EXPERT_SPLITK", 1) != 0;
+    if (!on) return false;
+    const uint32_t gx = (rows + 3u) / 4u;
+    if (gx > ctx.max_groups_x()) return false;
+    if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
+    if (m.fmt == FMT_AFFINE && m.K % m.gs == 0) {
+        if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
+    }
+    return false;
+}
+
+bool splitk_reads(const Matrix& m) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_SPLITK", 1) != 0;
+    if (!on) return false;
+    if ((m.fmt == FMT_BF16 || m.fmt == FMT_F16) && m.K % 8 == 0) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && m.K % m.gs == 0) {
+        if (m.bits == 4 && m.gs >= 32 && m.gs % 32 == 0) return true;
+        if (m.bits == 6 && m.gs >= 16 && m.gs % 16 == 0 && m.K % 64 == 0) return true;
+        if (m.bits == 8 && m.gs >= 16 && m.gs % 16 == 0) return true;
+    }
+    return false;
+}
+
+bool coopmat_reads(const Context& ctx, const Matrix& m, uint32_t M) {
+    static const bool on = env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0;
+    static const uint32_t min_m = static_cast<uint32_t>(env_u64("BE_VULKAN_COOPMAT_MIN_M", 16));
+    if (!on || !ctx.coopmat_ready || M < min_m || (m.K % 32u) != 0u) return false;
+    if (m.fmt == FMT_BF16 || m.fmt == FMT_F16) return true;
+    if (m.fmt == FMT_AFFINE && m.gs > 0 && (m.K % m.gs) == 0u) {
+        if (m.bits == 4 && m.gs >= 32 && (m.gs % 32u) == 0u) return true;
+        if (m.bits == 6 && m.gs >= 16 && (m.gs % 16u) == 0u && (m.K % 64u) == 0u) return true;
+        if (m.bits == 8 && m.gs >= 16 && (m.gs % 16u) == 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
                    const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale) {
-    const PipeId pipe = wide_reads(m) ? PIPE_LINEAR_WIDE : PIPE_LINEAR;
+    const bool use_cm = coopmat_reads(ctx, m, M);
+    const bool wide = wide_reads(m);
+    const bool splitk = splitk_reads(m);
     for (const auto& p : m.parts) {
         const struct { uint32_t M, N, K, fmt, bits, gs, wpr, gpr, sb_fmt, y_stride, row0, x_row0; float y_scale; } pc{
             M, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, m.N, p.row0, x_row0, y_scale};
         /* Float weights have no scales: bind the weights again, the shader doesn't read them there. */
         const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
         const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        const uint32_t gx_cm = (p.rows + 63u) / 64u;
+        const uint32_t gx_sk = (p.rows + 3u) / 4u;
+        if (use_cm && gx_cm <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_COOPMAT, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_cm, (M + 63u) / 64u);
+        } else if (splitk && gx_sk <= ctx.max_groups_x()) {
+            ctx.dispatch(cb, pool, PIPE_LINEAR_SPLITK, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), gx_sk, (M + 3u) / 4u);
+        } else {
+            ctx.dispatch(cb, pool, wide ? PIPE_LINEAR_WIDE : PIPE_LINEAR, {&x, &p.w, &s, &b, &y}, &pc, sizeof(pc), (p.rows + 63) / 64, M);
+        }
     }
     if (m.bias.buf) {
         ctx.compute_barrier(cb);
         const uint32_t pc[2] = {M, m.N};
         ctx.dispatch(cb, pool, PIPE_ADD_BIAS, {&y, &m.bias}, pc, sizeof(pc), (m.N + 63) / 64, M);
+    }
+}
+
+void record_expert_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
+                          const Buf& x, const Buf& y, const Buf& expert_ids,
+                          uint32_t M, uint32_t chosen, uint32_t rows, bool x_per_choice) {
+    const bool use_sk = expert_splitk_ok(ctx, m, rows);
+    const PipeId pipe = use_sk ? PIPE_EXPERT_LINEAR_SPLITK : PIPE_EXPERT_LINEAR;
+    const uint32_t gx = use_sk ? (rows + 3u) / 4u : (rows + 63u) / 64u;
+    for (const auto& p : m.parts) {
+        const uint32_t pc[13] = {M * chosen, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen, x_per_choice ? 1u : 0u};
+        const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
+        const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
+        ctx.dispatch(cb, pool, pipe, {&x, &p.w, &s, &b, &y, &expert_ids}, pc, sizeof(pc), gx, M * chosen);
     }
 }
 
@@ -101,7 +163,8 @@ struct Source {
     Matrix m; /* the layout only, no parts */
     const uint8_t *w = nullptr, *s = nullptr, *b = nullptr;
     uint64_t w_row = 0, sb_row = 0;
-    bool q8_0 = false; /* signed GGUF blocks are repacked into the established affine layout at upload */
+    uint32_t gguf_type = 0; /* GGUF blocks repacked into the established affine layout at upload */
+    uint64_t gguf_row = 0;
     std::vector<uint8_t> one_scale; /* a per-tensor scale, copied for every row */
 };
 
@@ -175,17 +238,20 @@ Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K
             for (uint64_t r = 0; r < N; ++r) std::memcpy(src.one_scale.data() + r * src.sb_row, fs->data, src.sb_row);
             src.s = src.one_scale.data();
         }
-    } else if (w->dtype == "Q8_0") {
-        if (ws[1] != K || K % 32u != 0u) refuse(base + ": Q8_0 needs complete 32-value blocks");
-        src.q8_0 = true;
+    } else if (w->dtype == "Q8_0" || w->dtype == "Q5_0" || w->dtype == "Q4_K" || w->dtype == "Q5_K" || w->dtype == "Q6_K") {
+        const bool q8 = w->dtype == "Q8_0", q4 = w->dtype == "Q4_K", q50 = w->dtype == "Q5_0", q5 = w->dtype == "Q5_K";
+        const uint64_t block = q8 || q50 ? 32 : 256;
+        if (ws[1] != K || K % block != 0u) refuse(base + ": GGUF quantization needs complete blocks");
         m.fmt = FMT_AFFINE;
-        m.bits = 8;
-        m.gs = 32;
-        m.wpr = static_cast<uint32_t>(K / 4);
-        m.gpr = static_cast<uint32_t>(K / 32);
+        m.bits = q8 ? 8 : (q50 || q5) ? 5 : q4 ? 4 : 6;
+        src.gguf_type = q8 ? 8 : q50 ? 6 : q4 ? 12 : q5 ? 13 : 14;
+        m.gs = q8 || q50 || q4 || q5 ? 32 : 16;
+        m.wpr = static_cast<uint32_t>(K * m.bits / 32);
+        m.gpr = static_cast<uint32_t>(K / m.gs);
         m.sb_fmt = FMT_F32;
-        src.w_row = K;
-        src.sb_row = (K / 32) * sizeof(float);
+        src.w_row = K * m.bits / 8;
+        src.sb_row = (K / m.gs) * sizeof(float);
+        src.gguf_row = K / block * (q8 ? 34 : q50 ? 22 : q4 ? 144 : q5 ? 176 : 210);
     } else {
         if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
         if (w->dtype == "BF16") m.fmt = FMT_BF16;
@@ -233,7 +299,7 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
             for (uint64_t at = r; at < r + n;) {
                 const Source& f = from[at / N];
                 const uint64_t row = at % N, rows = std::min(N - row, r + n - at), to = at - r;
-                if (f.q8_0) {
+                if (f.gguf_type) {
                     // Keep signed codes and their original half scale, not requantized weights.
                     // Repack bounded row batches; the original mapped file is never rewritten.
                     const uint64_t batch = std::min<uint64_t>(rows, std::max<uint64_t>(1, (8u << 20) / (w_row + 2 * sb_row)));
@@ -242,8 +308,15 @@ Matrix load_stack(Context& ctx, TensorModel& st, const std::vector<std::string>&
                     for (uint64_t j = 0; j < rows; j += batch) {
                         const uint64_t count = std::min(batch, rows - j);
                         for (uint64_t k = 0; k < count; ++k) {
-                            repack_q8_row(f.w + (row + j + k) * m.gpr * 34u, m.K,
-                                          codes.data() + k * w_row, scales_fp.data() + k * m.gpr, biases_fp.data() + k * m.gpr);
+                            const uint8_t* in = f.w + (row + j + k) * f.gguf_row;
+                            uint8_t* out = codes.data() + k * w_row;
+                            float* scale = scales_fp.data() + k * m.gpr;
+                            float* bias = biases_fp.data() + k * m.gpr;
+                            if (f.gguf_type == 8) repack_q8_row(in, m.K, out, scale, bias);
+                            else if (f.gguf_type == 12) repack_q4k_row(in, m.K, out, scale, bias);
+                            else if (f.gguf_type == 6) repack_q50_row(in, m.K, out, scale, bias);
+                            else if (f.gguf_type == 13) repack_q5k_row(in, m.K, out, scale, bias);
+                            else repack_q6k_row(in, m.K, out, scale, bias);
                         }
                         ctx.upload(p.w, (to + j) * w_row, codes.data(), count * w_row);
                         ctx.upload(p.s, (to + j) * sb_row, scales_fp.data(), count * sb_row);

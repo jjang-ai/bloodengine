@@ -87,5 +87,5 @@ with TemporaryDirectory() as directory:
     path.write_bytes(path.read_bytes()[:-1])
     for result in load(tmp, path):
         assert list(map(float, result.stdout.split())) == [2] * 7
-    gguf(path, "gemma4", rope_freqs=factors)
+    gguf(path, "gemma3", rope_freqs=factors)
     compare(path, [])

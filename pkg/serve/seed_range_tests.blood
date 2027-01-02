@@ -1,0 +1,75 @@
+namespace bloodengine.serve
+
+// A reply of several tokens, and the seed of every draw the engine was asked for.
+priv fn seed_range_post(path: str, seed: str, extra: str, mut seen: Vec<u64>) -> HttpResponse {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 8192u32,
+    })
+    w27g_attach_qwen_tok(mut st)
+    st.attach_live_engine(2707u64)
+    let body = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"max_tokens\":4,\"temperature\":1.0,\"stream\":false${seed}${extra}}"
+    dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true)) { cmd =>
+        match cmd {
+            .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { req: d, .. } => {
+                seen.push(d.rng_seed)
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [17i32], stats: LiveStepTelemetry.zero() } }
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+}
+
+test "a seed at the top of the 64-bit range is answered" {
+    for seed in ["18446744073709551615", "18446744073709551614", "9223372036854775808"] {
+        for extra in ["", ",\"n\":2"] {
+            let seen: Vec<u64> = []
+            let r = seed_range_post("/v1/chat/completions", ",\"seed\":${seed}", extra, mut seen)
+            assert r.status == 200u16
+            assert seen.len() >= 3u64 && seen[1] == seen[0]
+        }
+        let seen: Vec<u64> = []
+        assert seed_range_post("/api/chat", ",\"options\":{\"seed\":${seed},\"temperature\":1.0}", "", mut seen).status == 200u16
+        assert seen.len() >= 3u64
+    }
+}
+
+test "ordinary seeds are passed on unchanged, negative ones are accepted" {
+    let seen: Vec<u64> = []
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":77", "", mut seen).status == 200u16
+    assert seen[0] == 77u64
+
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":-5", "", mut a).status == 200u16
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":-5", "", mut b).status == 200u16
+    assert a == b && a.len() >= 3u64
+    let low: Vec<u64> = []
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":-9223372036854775808", "", mut low).status == 200u16
+    let none: Vec<u64> = []
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":-1", "", mut none).status == 200u16
+
+    let bad: Vec<u64> = []
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":\"x\"", "", mut bad).status == 400u16
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":1.5", "", mut bad).status == 400u16
+    assert seed_range_post("/v1/chat/completions", ",\"seed\":18446744073709551616", "", mut bad).status == 400u16
+}
+
+test "several pictures from a seed at the top of the range are answered" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", max_context: 8192u32 })
+    let top = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"n\":2,\"seed\":18446744073709551615}", [], true))
+    assert top.status == 200u16
+    // The first picture keeps its seed, as it does in the "seeds" list; the next one starts again from 0.
+    assert std.text.from_utf8_lossy(top.body).contains("\"seeds\":[18446744073709551615,0]")
+    let plain = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"n\":2,\"seed\":7}", [], true))
+    assert plain.status == 200u16
+}

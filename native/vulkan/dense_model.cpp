@@ -7,8 +7,9 @@
  * Licensed under the MIT License.
  */
 #include "dense_model.h"
-#include "gguf_q8_model.h"
+#include "gguf_dense_model.h"
 
+#include <chrono>
 #include <cmath>
 
 namespace bloodengine::vulkan {
@@ -153,7 +154,7 @@ void DenseModel::release() {
         for (Buf& b : s.v) ctx_.free(b);
     }
     for (Buf* b : {&final_norm_, &rows_, &rope_, &rope_local_, &out_tok_, &logits_back_, &x_, &norm_, &q_, &k_, &v_, &qn_, &kn_,
-                   &attn_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
+                   &attn_, &parts_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
 }
 
 void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
@@ -162,9 +163,11 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     std::string suffix = dir.size() >= 5 ? dir.substr(dir.size() - 5) : "";
     for (char& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     const bool gguf = suffix == ".gguf";
+    const char* gguf_label = nullptr;
     if (gguf) {
-        auto mapped = std::make_unique<GgufQ8Model>(dir);
+        auto mapped = std::make_unique<GgufDenseModel>(dir);
         root = mapped->config();
+        gguf_label = mapped->label();
         weights = std::move(mapped);
     } else {
         std::string text;
@@ -285,6 +288,8 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
         std::fprintf(stderr, "BloodEngine Vulkan: room for %zu chats at once, not %u\n", slots_.size(), max_slots);
     }
     cap_ = static_cast<uint32_t>(std::max<uint64_t>(std::min<uint64_t>(cap_, most), slots_.size()));
+    fixed_rows_ = env_u64("BE_PREFILL_CHUNK", 0) != 0;
+    prompt_rows_ = fixed_rows_ ? cap_ : std::min(cap_, 32u);
     replay_ = env_u64("BE_VULKAN_REPLAY", 1) != 0;
 
     /* Scratch first, so that it gets the card's own memory when the weights don't all fit. */
@@ -298,6 +303,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     for (Buf* b : {&x_, &norm_}) *b = ctx_.alloc(R * H_ * 4, Mem::Device);
     o_ = ctx_.alloc(R * out_width * 4, Mem::Device);
     for (Buf* b : {&q_, &attn_}) *b = ctx_.alloc(R * Hq_ * Hd_ * 4, Mem::Device);
+    if (const uint64_t n = outs * Hq_ * ctx_.sdpa_parts * (Hd_ + 2) * 4; n && n <= ctx_.max_buffer) parts_ = ctx_.alloc(n, Mem::Device);
     for (Buf* b : {&k_, &v_}) *b = ctx_.alloc(R * Hkv_ * Hd_ * 4, Mem::Device);
     for (Buf* b : {&gate_, &up_, &act_}) *b = ctx_.alloc(R * mlp_width * 4, Mem::Device);
     if (experts_) {
@@ -380,7 +386,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
 
     cb_ = ctx_.new_cmd();
     std::fprintf(stderr, "BloodEngine Vulkan: %s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
-                 type.c_str(), gguf ? "GGUF Q8_0 (affine repack)" : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
+                 type.c_str(), gguf ? gguf_label : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
                      : layers_[0].q.fmt == FMT_BF16 ? "BF16" : layers_[0].q.fmt == FMT_F16 ? "FP16" : layers_[0].q.fmt == FMT_FP8 ? "FP8" : "FP32",
                  static_cast<int>(ctx_.info.name_len), reinterpret_cast<const char*>(ctx_.info.name), max_seq_,
                  kv_fp16_ ? "FP16" : "FP32",
@@ -459,13 +465,20 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
         ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_ROPE_KV_F16 : PIPE_ROPE_KV, {q, k, &v_, &s.k[li], &s.v[li], &rows_, l.window && rope_local_.buf ? &rope_local_ : &rope_}, pc, sizeof(pc), Hq_ + Hkv_, g[i].rows);
     }
     ctx_.compute_barrier(cb);
+    const bool parts = M == ng && parts_.buf; /* one row per chat */
     for (uint32_t i = 0; i < ng; ++i) {
         const Slot& s = slots_[g[i].slot];
         const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } pc{
             g[i].rows, g[i].row0, Hq_, Hkv_, Hd_, l.window, attn_scale_};
-        ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA, {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_, g[i].rows);
+        if (parts) ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_PARTS_F16 : PIPE_SDPA_PARTS, {q, &s.k[li], &s.v[li], &parts_, &rows_}, &pc, sizeof(pc), Hq_, ctx_.sdpa_parts);
+        else ctx_.dispatch(cb, pool, kv_fp16_ ? PIPE_SDPA_F16 : PIPE_SDPA, {q, &s.k[li], &s.v[li], &attn_, &rows_}, &pc, sizeof(pc), Hq_, g[i].rows);
     }
     ctx_.compute_barrier(cb);
+    if (parts) {
+        const uint32_t pc[3] = {M, Hq_, Hd_};
+        ctx_.dispatch(cb, pool, PIPE_SDPA_JOIN, {&parts_, &attn_}, pc, sizeof(pc), Hq_, M);
+        ctx_.compute_barrier(cb);
+    }
     record_linear(ctx_, cb, pool, l.o, attn_, o_, M, 0);
     ctx_.compute_barrier(cb);
     if (norm_out_) {
@@ -502,12 +515,7 @@ void DenseModel::record_layer(VkCommandBuffer cb, VkDescriptorPool pool, uint32_
  * serves every token. Row m's choice s is row m * chosen_ + s of gate_, up_, act_ and o_. */
 void DenseModel::record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M) {
     auto through = [&](const Matrix& m, const Buf& x, const Buf& y, uint32_t rows, bool x_per_choice) {
-        for (const auto& p : m.parts) {
-            const uint32_t pc[13] = {M * chosen_, p.rows, m.K, m.fmt, m.bits, m.gs, m.wpr, m.gpr, m.sb_fmt, rows, p.row0, chosen_, x_per_choice ? 1u : 0u};
-            const Buf& s = (m.fmt == FMT_AFFINE || m.fmt == FMT_FP8) ? p.s : p.w;
-            const Buf& b = m.fmt == FMT_AFFINE ? p.b : p.w;
-            ctx_.dispatch(cb, pool, PIPE_EXPERT_LINEAR, {&x, &p.w, &s, &b, &y, &expert_ids_}, pc, sizeof(pc), (rows + 63) / 64, M * chosen_);
-        }
+        record_expert_linear(ctx_, cb, pool, m, x, y, expert_ids_, M, chosen_, rows, x_per_choice);
     };
     record_linear(ctx_, cb, pool, l.router, norm_, router_, M, 0);
     ctx_.compute_barrier(cb);
@@ -541,6 +549,20 @@ void DenseModel::record_back(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t
                  VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
+/* Drivers reset a device whose submission runs too long: two seconds on current Linux kernels for AMD, about as much
+ * on Windows. Prompts start with small pieces, which then grow or shrink with the slowest submission measured. */
+void DenseModel::pace(uint32_t rows, double slowest_ms) {
+    constexpr double aim_ms = 250.0;
+    if (fixed_rows_ || (rows < prompt_rows_ && slowest_ms <= aim_ms)) return; /* a short piece says little about a full one */
+    const double want = std::min({rows * aim_ms / std::max(slowest_ms, 0.01), rows * 4.0, static_cast<double>(cap_)});
+    const uint32_t whole = static_cast<uint32_t>(want) / 4 * 4; /* the matrix shaders take four rows at a time */
+    const uint32_t next = std::min(std::max(whole, 4u), cap_);
+    if (next != prompt_rows_ && env_u64("BE_VULKAN_VERBOSE", 0)) {
+        std::fprintf(stderr, "BloodEngine Vulkan: %u prompt tokens took %.0f ms in the slowest submission, next piece %u\n", rows, slowest_ms, next);
+    }
+    prompt_rows_ = next;
+}
+
 void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t M,
                       const Group* groups, uint32_t ng, uint32_t outputs, bool want_logits) {
     if (M == 0 || M > cap_ || outputs > M || outputs > slots_.size() || ng == 0) throw std::logic_error("bad step size");
@@ -554,7 +576,7 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
         if (rope_local_.buf) fill_rope_row(inv_freq_local_, positions[m], reinterpret_cast<float*>(rope_local_.mapped) + static_cast<size_t>(m) * half * 2, rope_local_scale_);
     }
 
-    const uint32_t sets = sets_fixed_ + 2 * ng * L_;
+    const uint32_t sets = sets_fixed_ + (2 * ng + 1) * L_;
     if (M == 1 && outputs == 1 && replay_) {
         /* Token, position and rotation come from buffers, so one recording serves every later step. */
         Recorded& r = recorded_[groups[0].slot * 2 + (want_logits ? 1 : 0)];
@@ -573,6 +595,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
             ++steps_recorded_;
         } else ++steps_replayed_;
         ctx_.submit_wait(r.cb);
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
         return;
     }
 
@@ -585,14 +609,25 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
     ++steps_recorded_;
     /* One submission per layer when many rows run: a long one can trip a driver's or desktop's time limit. */
     const bool split = M > 1;
+    double slowest_ms = 0;
+    const auto submit = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        ctx_.end_submit_wait(cb_);
+        slowest_ms = std::max(slowest_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    };
     ctx_.begin(cb_, true);
     record_front(cb_, pool_, M);
     for (uint32_t i = 0; i < L_; ++i) {
         record_layer(cb_, pool_, i, M, groups, ng);
-        if (split) { ctx_.end_submit_wait(cb_); ctx_.begin(cb_, true); }
+        if (split) { submit(); ctx_.begin(cb_, true); }
     }
     if (outputs) record_back(cb_, pool_, M, outputs, want_logits);
-    ctx_.end_submit_wait(cb_);
+    submit();
+    if (split && ng == 1) pace(M, slowest_ms);
+    if (outputs) {
+        ctx_.invalidate(out_tok_);
+        if (want_logits) ctx_.invalidate(logits_back_);
+    }
 }
 
 } // namespace bloodengine::vulkan

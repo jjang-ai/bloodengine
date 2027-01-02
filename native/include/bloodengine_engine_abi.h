@@ -116,8 +116,11 @@ extern "C" {
 #define BE_CFG_FLAG_METAL_AOT         (1u << 2)
 #define BE_CFG_FLAG_EMULATE_NO_NAX    (1u << 3)
 #define BE_CFG_FLAG_VISION_ON         (1u << 4)
-#define BE_CFG_FLAG_SPEC_PARITY       (1u << 5)
-#define BE_CFG_FLAG_PURE_SSD_ZERO_RAM (1u << 6)
+#define BE_CFG_FLAG_SPEC_PARITY        (1u << 5)
+#define BE_CFG_FLAG_PURE_SSD_ZERO_RAM  (1u << 6)
+/* Bits 7..8 reserved for CLI_CFG_FLAG_SSD_SYNC_FLUSH / CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2 */
+#define BE_CFG_FLAG_VISION_OFF         (1u << 9)
+#define BE_CFG_FLAG_MAX_BATCH_EXPLICIT (1u << 10)
 
 /* Opaque native engine handle and linear flight/activity tokens */
 typedef struct be_engine_v2_s be_engine_v2_t;
@@ -221,7 +224,7 @@ typedef struct be_runtime_config_v2_t {
     uint64_t prefix_cache_dir_ptr;
     uint64_t expert_ssd_dir_ptr;
     uint64_t engram_dir_ptr;
-    uint64_t reserved_ptrs[3];
+    uint64_t reserved_ptrs[3]; /* CUDA: [0] = peer host string, [1] = prompt tokens per pass (0 = auto) */
 } be_runtime_config_v2_t;
 
 /*
@@ -562,6 +565,31 @@ uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine);
  */
 uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine);
 
+/*
+ * One step for several chats that share a pass, each moving by one or more tokens.
+ * - Tokens: chat b gets 1..min(max_out[b], BE_STEP_BATCH_MAX_TOKENS) greedy tokens at
+ *   out_tokens[b * BE_STEP_BATCH_MAX_TOKENS ...] and their number in out_counts[b].
+ * - Scores, with vocab_cap > 0: last_tokens[b] is read and its scores land at out_logits_f32[b * vocab_cap ...];
+ *   the caller chooses the token. max_out, out_tokens and out_counts are not used.
+ * BE_ERR_UNSUPPORTED, with no chat moved, where the model can't do it: fall back to one chat at a time.
+ * BE_ERR_UNAVAILABLE, with no chat moved, where scores can't be had just now: ask again at the next step.
+ */
+#define BE_STEP_BATCH_MAX_SLOTS  16u
+#define BE_STEP_BATCH_MAX_TOKENS 8u
+int32_t be_engine_v2_step_batch(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+);
+
 /* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
 uint32_t be_metal_v2_batch_slots(uint64_t handle);
 uint32_t be_metal_v2_context_tokens(uint64_t handle);
@@ -571,6 +599,20 @@ int32_t be_metal_v2_prefill_part(
     const int32_t *ids,
     uint32_t n,
     uint32_t end_pos,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_metal_v2_step_batch(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const uint32_t *max_out,
+    int32_t *out_tokens,
+    uint32_t *out_counts,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
     be_session_step_out_v2_t *out_stats
 );
 
@@ -602,6 +644,13 @@ int32_t be_metal_v2_decode_batch_sampled_v2(
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats
 );
+
+/* Spark extends the read-bypass argument without changing the v2 layout.
+ * 1 skips automatic reads, 3 also skips automatic writes. Pass the controls
+ * on the same thread before each prefix operation, including each prompt part.
+ * Explicit keyed saves are managed separately by the server. */
+#define BE_SPARK_PREFIX_BYPASS_READ  1u
+#define BE_SPARK_PREFIX_NO_AUTO_SAVE 2u
 
 /*
  * Configure per-request native prefix cache isolation salt (`cache_salt_hash`, 0 = unsalted)
@@ -691,6 +740,11 @@ int32_t be_metal_v2_set_prefix_save_cutoff(
     uint64_t session_id,
     uint32_t save_token_count
 );
+
+/* Multi-node serve worker entry (Ranks 1..W-1 driven by Rank 0 over RoCEv2).
+ * Also reachable via `be_engine_v2_await_step(eng, BE_SERVE_WORKER_TICKET, ...)` for unified v2 bridges. */
+#define BE_SERVE_WORKER_TICKET 0x574F524B45525632ULL
+int32_t be_engine_v2_run_worker_loop(be_engine_v2_t *engine);
 
 #ifdef __cplusplus
 }

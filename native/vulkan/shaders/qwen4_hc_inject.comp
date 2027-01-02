@@ -1,0 +1,29 @@
+#version 450
+// Adds a sublayer output to every hyper-connection stream with weight 2 * sigmoid(inj_raw * scale).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InOutHyper { float hyper[]; };
+layout(set = 0, binding = 1) readonly buffer InSub { float sub_out[]; };
+layout(set = 0, binding = 2) readonly buffer InInj { float inj_raw[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint hc_count;
+    uint D;
+    float scale;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= p.M || d >= p.D || p.hc_count == 0u) return;
+
+    float sub = sub_out[m * p.D + d];
+    uint hbase = m * p.hc_count * p.D;
+    for (uint s = 0u; s < p.hc_count; ++s) {
+        float x = inj_raw[m * p.hc_count + s] * p.scale;
+        float g = (x >= 0.0) ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+        uint idx = hbase + s * p.D + d;
+        hyper[idx] = fma(sub, 2.0 * g, hyper[idx]);
+    }
+}

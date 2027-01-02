@@ -106,3 +106,9 @@ test "a type named by a reference is checked like one written in place" {
     let circle = "{\"x\":{\"anyOf\":[{\"$$ref\":\"#/properties/x\"},{\"type\":\"string\"}]}}"
     assert arguments_from(circle, json_call("7")).contains("7")
 }
+
+test "a tag-written value with a multi-byte character just after a less-than sign is kept, not a crash" {
+    // A "<" starts the check for a closing tag, which reads twelve bytes. Ten ASCII bytes and then a two-byte
+    // character put the end of those twelve bytes inside the character.
+    assert arguments_of_tag_call("{\"type\":\"string\"}", "<aaaaaaaaaa·") == "{\"x\":\"<aaaaaaaaaa·\"}"
+}

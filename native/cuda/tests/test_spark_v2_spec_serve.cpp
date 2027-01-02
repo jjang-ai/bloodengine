@@ -104,10 +104,12 @@ MockState g_mock;
 
 extern "C" {
 
+uint32_t be_engine_context_tokens(const be_engine_t *eng) { return eng->opts.max_seq_len; }
 int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info) {
     if (!opts || !out_eng) return BE_ERR_INVALID_ARG;
     be_engine *e = new be_engine();
     e->opts = *opts;
+    if (e->opts.max_seq_len == 0u) e->opts.max_seq_len = 9000u; /* what the engine picks itself */
     std::snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", g_mock.arch_name.c_str());
     std::snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "JANG_4M");
     e->info.num_layers = 4u;
@@ -140,6 +142,11 @@ uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *) {
 
 uint32_t be_engine_max_batch_slots(const be_engine_t *) {
     return g_mock.batch_slots;
+}
+
+int32_t be_engine_peek_prefix_key_tokens(be_engine_t *, const char *, uint32_t *found) {
+    *found = g_mock.matched_prefix;
+    return *found ? BE_OK : BE_ERR_UNAVAILABLE;
 }
 
 int32_t be_engine_match_and_restore_prefix_slot(
@@ -599,6 +606,16 @@ static void test_early_stop_prefix_ssd_and_spec_off() {
         be_engine_v2_destroy(eng);
     }
 
+    /* No context named: the engine gets the 0 and picks it, and the server gets what it picked. */
+    {
+        be_engine_v2_t *eng = make_engine("muse_glimmer", 0u, BE_SPEC_MODE_DFLASH2);
+        assert(be_engine_v2_context_tokens(eng) == 9000u);
+        std::vector<int32_t> prompt(8500u, 1);
+        int32_t first_tok = -1;
+        assert(be_engine_v2_prefill_ids(eng, 79u, prompt.data(), 8500u, &first_tok, nullptr) == BE_OK);
+        be_engine_v2_destroy(eng);
+    }
+
     /* 3. Context limit boundary (max_context = 20): burst clamps cleanly and rejects at emitted_pos == max_seq_len */
     {
         be_engine_v2_t *eng = make_engine("muse_glimmer", 20u, BE_SPEC_MODE_DFLASH2);
@@ -719,6 +736,32 @@ static void test_exact_retry() {
     assert(g_mock.retry_pos == 0u);
     g_mock.fail_retry_restore = false;
     prefill(2, false);
+    // A bypass may populate RAM. A no-store request may neither read nor
+    // populate it. Staging the next request must not affect this decode.
+    const uint32_t skip = BE_SPARK_PREFIX_BYPASS_READ | BE_SPARK_PREFIX_NO_AUTO_SAVE;
+    assert(be_engine_v2_set_prefix_controls(e, 0u, skip) == BE_OK);
+    prefill(4, false);
+    prefill(4, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, skip) == BE_OK);
+    prefill(4, false);
+    assert(be_engine_v2_set_prefix_controls(e, 0u, BE_SPARK_PREFIX_BYPASS_READ) == BE_OK);
+    prefill(5, false);
+    step(t, 137u, false);
+    prefill(5, true);
+    assert(be_engine_v2_set_prefix_controls(e, 123u, skip) == BE_OK);
+    step(t, 137u, true);
+    prefill(5, false);
+    prefill(5, true);
+    // HTTP looks up file keys before sending the full prompt. A successful
+    // probe alone must not turn an exact retry into a partial disk read.
+    g_mock.matched_prefix = 136u;
+    for (uint32_t flags : {0u, BE_SPARK_PREFIX_BYPASS_READ, 0u, skip}) {
+        assert(be_engine_v2_load_prefix_ssd(e, sid + 1u, "abcd", &restored, &stats) == BE_OK);
+        assert(restored == 0u && stats.prefix_hit_tokens == 136u);
+        assert(be_engine_v2_set_prefix_controls(e, 0u, flags) == BE_OK);
+        prefill(5, !flags);
+    }
+    g_mock.matched_prefix = 0u;
     for (uint32_t n : {317u, 1025u, 4097u}) {
         ids.resize(n, 0);
         prefill(1, false);

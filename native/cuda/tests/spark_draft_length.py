@@ -9,16 +9,18 @@ struct Case { const char* name; double easy, hard, change; };
 
 int main() {
     using Cost = double (*)(int);
-    /* ms for a check of W rows: as traced on Muse JANG_4M on one Spark, nearly flat, and rising steeply. */
+    /* ms for a check of W rows: as traced on Muse JANG_4M on one Spark, nearly flat, rising steeply, and as timed
+       on dense NVFP4 Muse, where more than 8 rows take a dearer kernel. */
     const Cost costs[] = {
         [](int W) { return 88.0 + 2.5 * (W - 1); },
         [](int W) { return 88.0 * (1.0 + 0.0045 * (W - 1)); },
-        [](int W) { return 88.0 * (1.0 + 0.05 * (W - 1)); }};
+        [](int W) { return 88.0 * (1.0 + 0.05 * (W - 1)); },
+        [](int W) { return W <= 8 ? 75.0 + 1.9 * (W - 1) : 124.0 + 4.1 * (W - 10); }};
     const Case cases[] = {{"prose", .63, .63, 0}, {"mixed prose", .85, .40, .08}, {"code", .87, .87, 0},
                           {"mixed code", .97, .60, .05}, {"copy", .99, .99, 0}, {"hopeless", .1, .1, 0}};
     const double draft_ms = 12.0;
     int bad = 0;
-    for (int c = 0; c < 3; ++c) for (const Case& t : cases) {
+    for (int c = 0; c < 4; ++c) for (const Case& t : cases) {
         auto speed = [&](int fixed) {
             double ms = 0; int tokens = 0;
             for (int seed = 0; seed < 60; ++seed) {

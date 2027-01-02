@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodengine"
+version = "0.1.0b1"
+description = "Native hardware-first LLM & omnimodal inference engine written in Blood (Apple Metal, NVIDIA DGX Spark, Blackwell, Vulkan)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Jinho Jang" },
+  { name = "Blackwellboy" }
+]
+keywords = ["llm", "inference", "metal", "cuda", "blackwell", "vulkan", "gguf", "exl3", "jang", "blood"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://bloodengine.ai"
+Repository = "https://github.com/jjang-ai/bloodengine"
+Documentation = "https://bloodengine.ai/install/"
+Issues = "https://github.com/jjang-ai/bloodengine/issues"
+
+[project.scripts]
+bloodengine = "bloodengine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bloodengine*"]
+
+[tool.setuptools.package-data]
+bloodengine = ["_bin/*", "_bin/**/*"]
