@@ -495,7 +495,7 @@ struct TensorEntry {
     uint64_t byte_len = 0;
 };
 
-struct TensorLoadError { std::string name; };
+struct TensorLoadError { std::string name; std::string shape = ""; }; // shape: why a tensor that is there does not fit
 struct OutOfMemory : TensorLoadError {};
 
 /* What an allocation failed on. A smaller --max-batch or --max-context may be all it takes, so give the numbers. */
@@ -8897,6 +8897,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             parts = e->info.num_kv_heads;
             rank /= ws / parts;
         }
+        const TensorEntry* t = is_gguf ? ts.get(name + ".weight") : nullptr;
+        if (t && t->shape.size() == 2 && (t->shape[0] != n || t->shape[1] != k)) { // GGUF lists the logical shape.
+            throw TensorLoadError{name + ".weight", "[" + std::to_string(t->shape[0]) + ", " + std::to_string(t->shape[1]) +
+                                  "], expected [" + std::to_string(n) + ", " + std::to_string(k) + "]"};
+        }
         const bool ok = load_matrix(ts, name, n, k, split == Columns ? 2 : 1, rank, parts,
                                     is_gguf ? 0u : e->opts.weight_mode, out, tot_bytes, bias, sub, pairs);
         if (!ok && ws > 1) {
@@ -8949,6 +8954,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (arch.empty()) {
             fprintf(stderr, "Spark: GGUF file %s is missing general.architecture\n", mpath.c_str());
             return BE_ERR_IO_FAILED;
+        }
+        if (arch == "gemma4" || arch == "gemma3n") {
+            fprintf(stderr, "Spark: %s GGUF files are not supported yet\n", arch.c_str());
+            return BE_ERR_UNAVAILABLE;
         }
         auto bad_gguf_dim = [&](const std::string& field, uint64_t val) {
             fprintf(stderr, "Spark: invalid %s (%llu) in GGUF %s\n",
@@ -11474,7 +11483,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     fprintf(stderr, "Spark: not enough memory for %s\n", error.name.c_str());
     return BE_ERR_ALLOC_FAILED;
 } catch (const TensorLoadError& error) {
-    fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
+    if (error.shape.empty()) fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
+    else fprintf(stderr, "Spark: tensor %s has the shape %s. This kind of model may not be supported yet\n",
+                 error.name.c_str(), error.shape.c_str());
     return BE_ERR_IO_FAILED;
 }
 
