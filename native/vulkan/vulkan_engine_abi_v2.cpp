@@ -22,11 +22,10 @@
 #include <unistd.h>
 #endif
 
-#if defined(_MSC_VER)
-/* The shared header declares these without dllexport, and adding it here is a linkage error for MSVC: CMake exports them. */
+#if defined(_WIN32)
+/* The shared header declares these without dllexport, and adding it here is an error for MSVC and a warning for
+ * Clang. A DLL without any dllexport gets everything exported: by the linker with MinGW, by CMake with MSVC. */
 #define BE_VK_EXPORT extern "C"
-#elif defined(_WIN32)
-#define BE_VK_EXPORT extern "C" __declspec(dllexport)
 #else
 #define BE_VK_EXPORT extern "C" __attribute__((visibility("default")))
 #endif

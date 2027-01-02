@@ -2,7 +2,7 @@
 
 The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in through the same C ABI v2 (`be_engine_v2_*`) as the CUDA engines.
 
-**Status:** every shader and model check passes on a real NVIDIA GB10 (Linux, driver 580.196.11), with small random models against FP64 references. One published model has run there, Qwen2-0.5B: all 48 words of a greedy reply through `bloodengine run` are the reference's first choice. AMD and Intel cards haven't been tried, and no speed work has been done.
+**Status:** every shader and model check passes on NVIDIA's GB10 (Linux). From testers' reports ([157](https://github.com/jjang-ai/bloodengine/issues/157) and pull request 138): the same on an RTX A4500 (Linux); an AMD BC-250 (Linux) passes every shader check and 34 of 35 model checks, and the one miss is a logit limit with the optional FP16 chat memory (0.0046 where 0.004 was allowed, same words; the software driver goes over that with some random models too, so the limit now comes from the rounding itself); an RX 7900 XTX (Windows 11) passes the shader checks. Qwen2-0.5B, or Qwen2.5-0.5B on the RX 7900 XTX, gives the reference's words on all four. Intel cards haven't been tried, and no speed work has been done.
 
 ## What runs
 
@@ -27,7 +27,7 @@ bloodengine run --backend vulkan --model path/to/model --prompt "Hello"
 
 The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, `native/vulkan/build`, `build`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
 
-Windows: see [On Windows](#on-windows-not-tried-on-a-real-pc-yet). The `bloodengine` program itself hasn't been tried there.
+Windows: see [On Windows](#on-windows). The `bloodengine` program itself hasn't been tried there.
 
 | Variable | Meaning |
 |---|---|
@@ -63,9 +63,9 @@ python3 -m venv /tmp/vk && /tmp/vk/bin/pip install torch transformers safetensor
 
 The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
 
-### On Windows (not tried on a real PC yet)
+### On Windows
 
-What has run so far: the library built for Windows with Clang and the Universal C runtime, under Wine with a software driver. There every shader check passes, and so do all the model checks with Python for Windows, except for the one that reads the engine's log (`restarts`). Visual Studio and a real graphics driver are untested, so the first report is worth a lot, also if it stops at the build.
+A tester has run the engine on Windows 11 with an RX 7900 XTX, built with MinGW: the shader checks pass and Qwen2.5-0.5B gives the reference's words. The Visual Studio steps below haven't been tried. A Clang build also passes the shader checks and all model checks under Wine, except for the one that reads the engine's log (`restarts`).
 
 Install these first, all 64-bit:
 
@@ -89,5 +89,7 @@ py -3.12 -m venv %TEMP%\vk
 %TEMP%\vk\Scripts\pip install torch transformers safetensors numpy
 %TEMP%\vk\Scripts\python native\vulkan\tests\vulkan_models_test.py native\vulkan\build\bloodengine_vulkan.dll
 ```
+
+With MinGW (GCC or Clang) the same two `cmake` lines work in its own shell. The library is then called `libbloodengine_vulkan.dll`, and needs the compiler's runtime DLLs next to it, or `-DCMAKE_SHARED_LINKER_FLAGS=-static` in the first line.
 
 `BE_VULKAN_DEVICE` is the number from `vulkaninfo --summary`. Without `BE_VULKAN_CPU_ONLY=0` the model checks look for a software driver, and Windows has none. To run only some of the checks, put their names at the end, for example `llama qwen3-affine4 sessions`. A useful report has the `vulkaninfo --summary` text, the compiler version and the whole output of the build and both tests.

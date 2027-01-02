@@ -224,9 +224,10 @@ def build(path, overrides, dtype="F32", bits=0, gs=32, shards=1, fp8=None, wrap=
 
 
 def to_fp16(t, toward_zero):
-    n = t.float().half()
+    t = t.float()  # the shader rounds an FP32 value
+    n = t.half()
     if toward_zero:
-        n = torch.where(n.double().abs() > t.abs(), torch.nextafter(n, torch.zeros_like(n)), n)
+        n = torch.where(n.float().abs() > t.abs(), torch.nextafter(n, torch.zeros_like(n)), n)
     return n.double()
 
 
@@ -264,7 +265,7 @@ def check_case(tmp, name):
     how = dict(how)
     kv_fp16 = how.pop("kv_fp16", False)
     model, V = build(tmp / name, overrides, **how)
-    worst, words = 0.0, 0
+    worst, words, limit = 0.0, 0, 2e-3
     lengths = [1, 2, 137, 317] + ([1025] if name in ("llama", "llama-fp16-kv", "mistral-window", "qwen3-affine4") else [])
     if kv_fp16:
         os.environ["BE_VULKAN_KV_FP16"] = "1"
@@ -275,6 +276,11 @@ def check_case(tmp, name):
                 refs = fp16_references(model, ids, 12) if kv_fp16 else [reference(model, ids, 12)]
                 want, rows = refs[0]
                 assert all(words_ == want for words_, _ in refs), f"{name}: the two FP16 roundings give other words, pick another seed"
+                if kv_fp16:
+                    # A value next to a rounding border falls either way, and one such step moves the logits by up to
+                    # 6e-3, also on the software driver. So the two roundings' own distance is the limit here, and
+                    # be_vulkan_ops_test checks the stored bits and the attention that reads them.
+                    limit = max(limit, float(np.abs(rows - refs[1][1]).max()))
                 e.prefill(ids)
                 tok, off = ids[-1], [0.0] * len(refs)
                 for i in range(len(want)):
@@ -287,7 +293,7 @@ def check_case(tmp, name):
     finally:
         if kv_fp16:
             os.environ.pop("BE_VULKAN_KV_FP16", None)
-    assert worst < (4e-3 if kv_fp16 else 2e-3), f"{name}: logits are off by {worst}"
+    assert worst < limit, f"{name}: logits are off by {worst}, the limit is {limit}"
     print(f"ok   {name:26s} {words} words the same, logits within {worst:.1e} (spread {np.ptp(rows[-1]):.0f})", flush=True)
 
 

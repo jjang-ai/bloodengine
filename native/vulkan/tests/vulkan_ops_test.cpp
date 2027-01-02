@@ -222,6 +222,73 @@ static void attention(Bench& t, uint32_t Hq, uint32_t Hkv, uint32_t Hd, uint32_t
     t.clear();
 }
 
+static double from_fp16(uint32_t h) {
+    const int e = int(h >> 10) & 31;
+    const double f = h & 1023u, v = e == 0 ? std::ldexp(f, -24) : std::ldexp(1024.0 + f, e - 25);
+    return (h & 0x8000u) ? -v : v;
+}
+
+/* FP16 chat memory. The driver chooses how a value is rounded, so the line says what this one did: every stored
+ * value has to be a neighbour of the exact one. Then attention reads known FP16 values, which must be exact. */
+static void fp16_memory(Bench& t) {
+    const uint32_t M = 7, H = 2, Hd = 62, n = M * H * Hd;
+    std::vector<float> q(n, 0.0f), k = noise(n, 2.0), v = noise(n);
+    for (uint32_t i = 0; i < n; i += 9) { k[i] *= 1e-5f; v[i] *= 1e-5f; } /* below FP16's normal range */
+    std::vector<uint32_t> rows;
+    std::vector<float> still;                                             /* no rotation, so K is stored as it came */
+    for (uint32_t m = 0; m < M; ++m) { rows.insert(rows.end(), {0u, m, 0u, 0u}); for (uint32_t d = 0; d < Hd / 2; ++d) still.insert(still.end(), {1.0f, 0.0f}); }
+    const Buf bq = t.in(q), bk = t.in(k), bv = t.in(v), br = t.in(rows), bt = t.in(still), bkc = t.out(n * 2), bvc = t.out(n * 2);
+    const uint32_t pc[5] = {M, 0, H, H, Hd};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_ROPE_KV_F16, {&bq, &bk, &bv, &bkc, &bvc, &br, &bt}, pc, sizeof(pc), 2 * H, M); });
+    for (int which = 0; which < 2; ++which) {
+        const std::vector<float> words = t.read(which ? bvc : bkc, n / 2);
+        int both = 0, nearest = 0, zero = 0, flushed = 0, wrong = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t w; std::memcpy(&w, &words[i / 2], 4);
+            const double x = which ? v[i] : k[i], got = from_fp16((i & 1u) ? w >> 16 : w & 0xFFFFu);
+            const double step = std::ldexp(1.0, std::max(x == 0.0 ? -14 : std::ilogb(x), -14) - 10);
+            const bool closest = std::fabs(got - x) <= step / 2;
+            const bool inward = got * x >= 0.0 && std::fabs(got) <= std::fabs(x) && std::fabs(x) - std::fabs(got) < step;
+            if (closest && inward) ++both;
+            else if (closest) ++nearest;
+            else if (inward) ++zero;
+            else if (got == 0.0 && std::fabs(x) < std::ldexp(1.0, -14)) ++flushed;
+            else { if (wrong < 4) std::printf("  %s[%u]: got %.9g for %.9g\n", which ? "V" : "K", i, got, x); ++wrong; }
+        }
+        if (wrong) ++g_failed;
+        std::printf("%s %-34s only nearest %d, only toward zero %d, either %d, small ones dropped %d, wrong %d\n", wrong ? "FAIL" : "ok  ",
+                    which ? "fp16 memory, V rounding" : "fp16 memory, K rounding", nearest, zero, both, flushed, wrong);
+    }
+
+    std::vector<uint32_t> kw(n / 2), vw(n / 2);
+    std::vector<double> ke(n), ve(n);
+    for (uint32_t i = 0; i < n; ++i) { /* any FP16 value between 2^-4 and 2 */
+        const auto any = [&](std::vector<uint32_t>& w, std::vector<double>& exact) {
+            const uint32_t h = (rnd() < 0.0 ? 0x8000u : 0u) | (11u + uint32_t(std::fabs(rnd()) * 4.99)) << 10 | uint32_t(std::fabs(rnd()) * 1023.0);
+            w[i / 2] |= h << (16u * (i & 1u));
+            exact[i] = from_fp16(h);
+        };
+        any(kw, ke); any(vw, ve);
+    }
+    const auto ask = noise(n, 2.0);
+    const Buf ba = t.in(ask), bkw = t.in(kw), bvw = t.in(vw), by = t.out(n * 4);
+    const struct { uint32_t M, row0, Hq, Hkv, Hd, window; float scale; } at{M, 0, H, H, Hd, 0, float(1.0 / std::sqrt(double(Hd)))};
+    t.run([&](auto cb, auto pool) { t.ctx.dispatch(cb, pool, PIPE_SDPA_F16, {&ba, &bkw, &bvw, &by, &br}, &at, sizeof(at), H, M); });
+    std::vector<double> want;
+    for (uint32_t m = 0; m < M; ++m) for (uint32_t h = 0; h < H; ++h) {
+        std::vector<double> w(m + 1, 0.0), y(Hd, 0.0);
+        double sum = 0.0;
+        for (uint32_t p = 0; p <= m; ++p) {
+            for (uint32_t d = 0; d < Hd; ++d) w[p] += ask[(m * H + h) * Hd + d] * ke[(p * H + h) * Hd + d] / std::sqrt(double(Hd));
+            sum += w[p] = std::exp(w[p]);
+        }
+        for (uint32_t p = 0; p <= m; ++p) for (uint32_t d = 0; d < Hd; ++d) y[d] += w[p] / sum * ve[(p * H + h) * Hd + d];
+        want.insert(want.end(), y.begin(), y.end());
+    }
+    check("fp16 memory, attention", t.read(by, n), want, 1e-5);
+    t.clear();
+}
+
 /* All 256 codes of F8_E4M3, one per output row: N=256, K=1, x=1. Each code stands alone, so the two NaN codes can't poison the others. */
 static void fp8_codes(Bench& t) {
     std::vector<uint8_t> w(256);
@@ -294,6 +361,7 @@ int main() {
         attention(t, 3, 1, 62, 1023, 0);
         attention(t, 2, 2, 128, 2100, 0);
         attention(t, 2, 1, 32, 2100, 1025);
+        fp16_memory(t);
         small_ones(t);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

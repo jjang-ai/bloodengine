@@ -44,10 +44,15 @@ if(MSVC)
     target_compile_definitions(bloodengine_vulkan PRIVATE _CRT_SECURE_NO_WARNINGS)
     set_target_properties(bloodengine_vulkan PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 else()
-    target_compile_options(bloodengine_vulkan PRIVATE -O3 -Wall -Wextra -Werror -fvisibility=hidden)
+    target_compile_options(bloodengine_vulkan PRIVATE -O3 -Wall -Wextra -Werror)
+    if(NOT WIN32) # hidden symbols don't get into a MinGW DLL's export table
+        target_compile_options(bloodengine_vulkan PRIVATE -fvisibility=hidden)
+    endif()
 endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(bloodengine_vulkan PRIVATE dl m pthread)
+elseif(WIN32)
+    target_link_libraries(bloodengine_vulkan PRIVATE psapi)
 endif()
 
 # Runs every shader on its own against FP64 arithmetic.
