@@ -1342,6 +1342,14 @@ struct BeMetalDFly2 {
     uint32_t last_h_row = 0u;
     uint32_t last_topk_rows[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
+    void reset_turn_state() {
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            has_last_topk[s] = false;
+            last_topk_rows[s] = 0u;
+        }
+        last_h_row = 0u;
+    }
+
     /* Metal 3.2 pipelines */
     id<MTLComputePipelineState> p_zero_kv_fuse = nil;
     id<MTLComputePipelineState> p_rank128_corr = nil;
