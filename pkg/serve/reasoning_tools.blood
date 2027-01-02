@@ -4689,7 +4689,7 @@ priv fn parse_kimi_k2_section(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
 priv fn starts_with_python_call(text: str) -> bool {
     let bs: [u8] = text
     let i: u64 = 0u64
-    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    while i < bs.len() && (is_ascii_ws(bs[i]) || bs[i] == 44u8) { i += 1u64 }
     let from = i
     while i < bs.len() && (is_ident_byte(bs[i]) || bs[i] == 46u8 || bs[i] == 45u8) { i += 1u64 }
     if i == from { return false }

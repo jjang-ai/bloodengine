@@ -63,6 +63,15 @@ test "cut tool calls: LFM2 keeps a good call behind a broken array entry" {
     assert cut_calls_of(text, 100000u64) == "look {}; REFUSED"
 }
 
+test "cut tool calls: LFM2 keeps a call behind an empty place at the start of the array" {
+    for body in ["[, look()]", "[ ,, look()]", "[look(),, look()]"] {
+        let text = "<|tool_call_start|>${body}<|tool_call_end|>"
+        let want = if body.starts_with("[look") { "look {};look {};" } else { "look {};" }
+        assert cut_calls_of(text, 1u64) == want
+        assert cut_calls_of(text, 100000u64) == want
+    }
+}
+
 test "cut tool calls: Inkling keeps both calls when they come in one piece" {
     check_all_steps(
         "<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{\"x\":1}}<|content_invoke_tool_json|>{\"name\":\"b\",\"args\":{\"y\":2}}<|end_message|>",
