@@ -309,26 +309,33 @@ def check_long(tmp):
 
 
 def check_fast_reading(tmp):
-    """Cooperative matrices, where the card has them: the same words, and many chats in one step don't use them."""
+    """Cooperative matrices, where the card uses them: the same words, and many chats in one step don't use them."""
     before, used = os.environ.get("BE_VULKAN_COOPMAT"), False
+
+    def switch(on):  # "default": as a user gets it, unless the test was started with BE_VULKAN_COOPMAT=1
+        os.environ.pop("BE_VULKAN_COOPMAT", None)
+        if on == "0" or before == "1":
+            os.environ["BE_VULKAN_COOPMAT"] = "0" if on == "0" else "1"
+
     try:
         for name in ("llama", "llama-bf16-sharded", "qwen3-affine4", "qwen2-affine8", "gemma3"):
             model, V = build(tmp / "fast" / name, CASES[name][0], **CASES[name][1])
             for n in (16, 137, 1025):
                 ids, got = prompt(n, V, n), {}
                 want, rows = reference(model, ids, 8)
-                for on in ("0", "1"):
-                    os.environ["BE_VULKAN_COOPMAT"] = on
+                for on in ("0", "default"):
+                    switch(on)
                     with Engine(tmp / "fast" / name, context=2048) as e:
                         e.prefill(ids)
                         got[on] = e.logits(ids[-1], V)
                         assert on == "0" or e.generate(ids, len(want)) == want, f"{name}: other words after a prompt of {n}"
-                used |= not np.array_equal(got["0"], got["1"])
-                off = float(np.abs(got["1"] - rows[0]).max())
+                used |= not np.array_equal(got["0"], got["default"])
+                off = float(np.abs(got["default"] - rows[0]).max())
                 assert off < 0.01 * float(np.ptp(rows[0])), f"{name}: logits are off by {off} after a prompt of {n}"
         prompts, replies = {s: prompt(5 + s, V, s) for s in range(1, 33)}, []
-        for on in ("0", "1"):  # prompts under 16 tokens and 32 chats in one step: no cooperative matrices, so the same bits
-            os.environ["BE_VULKAN_COOPMAT"], os.environ["BE_PREFILL_CHUNK"] = on, "8"
+        for on in ("0", "default"):  # prompts under 16 tokens and 32 chats in one step: no cooperative matrices, so the same bits
+            switch(on)
+            os.environ["BE_PREFILL_CHUNK"] = "8"
             with Engine(tmp / "fast" / name, context=300, batch=32) as e:
                 toks = [e.prefill(p, s) for s, p in prompts.items()]
                 for _ in range(4):
@@ -341,7 +348,7 @@ def check_fast_reading(tmp):
         if before is not None:
             os.environ["BE_VULKAN_COOPMAT"] = before
     print("ok   prompts read with cooperative matrices: the same words" if used else
-          "ok   this device doesn't use cooperative matrices, so nothing changes with them on", flush=True)
+          "ok   this device doesn't use cooperative matrices, so nothing changes", flush=True)
 
 
 def check_sessions(tmp):

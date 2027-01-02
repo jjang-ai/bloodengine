@@ -604,11 +604,6 @@ static void small_ones(Bench& t) {
 
 int main() {
     try {
-#if defined(_WIN32)
-        if (!std::getenv("BE_VULKAN_COOPMAT")) _putenv_s("BE_VULKAN_COOPMAT", "1");
-#else
-        setenv("BE_VULKAN_COOPMAT", "1", 0);
-#endif
         Bench t;
         std::printf("device: %.*s, buffers up to %llu MiB\n", int(t.ctx.info.name_len), reinterpret_cast<const char*>(t.ctx.info.name), static_cast<unsigned long long>(t.ctx.max_buffer >> 20));
         std::printf("caps:   %s\n", t.ctx.caps.summary().c_str());
