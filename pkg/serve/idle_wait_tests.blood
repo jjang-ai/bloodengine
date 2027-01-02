@@ -1,0 +1,43 @@
+namespace bloodengine.serve
+
+test "serve_sleeps_while_a_quiet_client_stays_connected" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live } {
+        let cfg = HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "idle-wait-test",
+            allow_stub_placeholders: true,
+            keepalive_idle_timeout_ms: 450u64,
+        }
+        let state = HttpServerState.new(cfg)
+        let srv = ConcurrentBatchServerLoop.bind(state.config) catch {
+            std.sys.IoError { kind: _, path: _ } => { assert false; return },
+        }
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+            std.sys.IoError { kind: _, path: _ } => { srv.close(); assert false; return },
+        }
+        let wire: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+        let sent = (try std.sys.Net.send(cli, wire)).is_ok()
+
+        // One answer, then the client stays connected and silent until the 450 ms limit closes it.
+        let res = try serve_loop(
+            mut srv,
+            mut state,
+            1u64,
+            { _cmd => .Avail { ok: false } },
+            { mcmd => default_media_runner(mcmd) },
+        )
+        let ok = res.is_ok()
+        let reply = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv(cli, mut reply)
+        let waits = srv.idle_waits
+        std.sys.Net.close_quiet(move cli)
+        srv.close()
+        assert sent
+        assert ok
+        assert std.text.from_utf8_lossy(reply.view_of()).starts_with("HTTP/1.1 200 OK")
+        // It slept, and no more often than every 100 ms or so. Without the sleep the loop runs many thousand times.
+        assert waits >= 1u64
+        assert waits <= 16u64
+    }
+}
