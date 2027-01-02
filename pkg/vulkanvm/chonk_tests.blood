@@ -135,11 +135,11 @@ test "release policy keeps the floor" {
             i += 1
         }
         assert c.check_invariants(true)
-        let released = c.release_empty_blocks(2) catch { NotFound { .. } => 0 }
+        let released = c.release_empty_blocks(2)
         assert released == 3
         assert c.block_count() == 2
         assert c.check_invariants(true)
-        let released_again = c.release_empty_blocks(2) catch { NotFound { .. } => 0 }
+        let released_again = c.release_empty_blocks(2)
         assert released_again == 0
         assert c.block_count() == 2
     }
@@ -285,6 +285,48 @@ test "property: random slab sequences keep invariants" (seed: u64, mut t: std.Ta
         let st = c.stats()
         assert st.allocations == 0
         assert st.live_bytes == 0
+        assert c.check_invariants(true)
+    }
+}
+
+// --- Review regressions (PR #325 feedback).
+test "probe: a live grant survives the release of an earlier empty block" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (a, asz) = must_alloc(mut c, CMB)
+        let (b, bsz) = must_alloc(mut c, CMB)
+        c.free(a, asz)
+        let n = c.release_empty_blocks(1)
+        assert n == 1
+        assert c.block_count() == 1
+        assert c.check_invariants(true)
+        c.free(b, bsz)
+        assert c.stats().live_bytes == 0
+        assert c.block_count() == 1
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: freeing an address that was never handed out is ignored" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 0, 0)
+        let (_a, _s) = must_alloc(mut c, CMB)
+        c.free(Ptr { blk: 0, off: 4096 }, 512)
+        assert c.stats().live_bytes == CMB
+        assert c.check_invariants(true)
+        // The whole block is still occupied: a new request opens a new block.
+        let (_b, _s2) = must_alloc(mut c, CMB)
+        assert c.block_count() == 2
+        assert c.check_invariants(true)
+    }
+}
+
+test "probe: max_blocks holds" {
+    provide { FakeBlocks } {
+        let c = Core.new(0, 1, 0)
+        let (_a, _s) = must_alloc(mut c, CMB)
+        assert c.alloc(CMB) is .None
+        assert c.block_count() == 1
         assert c.check_invariants(true)
     }
 }

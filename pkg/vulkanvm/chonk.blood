@@ -38,6 +38,9 @@ pub struct Ptr {
 /// the opaque token destroy_block gets back.
 pub struct Block {
     priv handle: u64
+    /// 0 marks a released slot (tombstone). Slots are never compacted so
+    /// Ptr { blk, off } stays valid across release_empty_blocks (the C++
+    /// used real pointers, which are stable under vector erase).
     priv size: u64
     priv live_bytes: u64
     /// (offset, size) pairs, sorted strictly by offset (I1).
@@ -157,6 +160,40 @@ fn take_live(mut c: Core, p: Ptr) -> Option<u64> {
 
 fn align_up512(v: u64) -> u64 { ((v + KALIGN - 1) / KALIGN) * KALIGN }
 
+/// Number of live (non-tombstone) blocks.
+fn active_blocks(c: Core) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        if c.blocks[i].size > 0 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Release fully-free blocks while more than `keep_floor` live blocks exist.
+/// Slots become tombstones (size 0) so surviving Ptr.blk values never move.
+fn release_empty_to(mut c: Core, keep_floor: u64) -> u64 needs { BlockProvider } {
+    let active = active_blocks(c)
+    let released: u64 = 0
+    let i: u64 = 0
+    while i < c.blocks.len() {
+        if c.blocks[i].size > 0 && c.blocks[i].live_bytes == 0 && active > keep_floor {
+            BlockProvider.destroy_block(c.blocks[i].handle)
+            c.blocks[i] = Block {
+                handle: 0u64,
+                size: 0u64,
+                live_bytes: 0u64,
+                free_chunks: Vec.new(),
+            }
+            active -= 1
+            released += 1
+        }
+        i += 1
+    }
+    released
+}
+
 /// Allocate `size` bytes (512-aligned). Returns (handle, granted size), or
 /// .None when no block can serve the request (provider failed). Best-fit
 /// across all blocks, alignment-aware: picks the smallest usable free chunk
@@ -208,8 +245,24 @@ pub fn Core.alloc(mut c: Core, size: u64) -> Option<(Ptr, u64)> needs { BlockPro
         }
         return .Some((Ptr { blk: best_blk, off: aligned_off }, aligned))
     }
-    // No fit: ask the provider for a new block.
-    let (handle, bsize) = match BlockProvider.create_block(aligned) {
+    // No fit: ask the provider for a new block. Respect max_blocks (0 =
+    // unlimited); when at the cap first release empty blocks down to the
+    // warm_blocks floor (clamped so at least one slot can open). If the
+    // provider refuses, release empty blocks down to min_blocks_on_oom and
+    // retry once (pressure relief).
+    if c.max_blocks > 0 && active_blocks(c) >= c.max_blocks {
+        let floor = if c.warm_blocks < c.max_blocks { c.warm_blocks } else { c.max_blocks - 1 }
+        let _ = release_empty_to(mut c, floor)
+        if active_blocks(c) >= c.max_blocks { return .None }
+    }
+    let created: Option<(u64, u64)> = match BlockProvider.create_block(aligned) {
+        .Some(m) => .Some(m),
+        .None => {
+            let released = release_empty_to(mut c, c.min_blocks_on_oom)
+            if released > 0 { BlockProvider.create_block(aligned) } else { .None }
+        }
+    }
+    let (handle, bsize) = match created {
         .None => return .None
         .Some(m) => m
     }
@@ -232,17 +285,19 @@ pub fn Core.alloc(mut c: Core, size: u64) -> Option<(Ptr, u64)> needs { BlockPro
     .Some((Ptr { blk: idx, off: 0 }, aligned))
 }
 
-/// Free a handle. `size_hint` is ignored when the live map knows the grant.
-/// Unknown handles are ignored (other allocators may free here). Double
-/// frees are detected by offset coverage and ignored.
+/// Free a handle. `size_hint` is ignored: only grants recorded in the live
+/// map can be freed. Unknown handles (never handed out, double-freed, or
+/// from another allocator) are ignored - the old fallback trusted size_hint
+/// for unknown addresses, which could cut a hole into a live grant.
 pub fn Core.free(mut c: Core, p: Ptr, size_hint: u64) {
-    let sz = size_hint
-    match take_live(mut c, p) {
-        .Some(granted) => sz = granted
-        .None => ()
+    let _ = size_hint
+    let sz = match take_live(mut c, p) {
+        .Some(granted) => granted,
+        .None => return,
     }
     if sz == 0 { return }
     if p.blk >= c.blocks.len() { return }
+    if c.blocks[p.blk].size == 0 { return }
     if p.off + sz > c.blocks[p.blk].size { return }
     let coff = p.off
     let n = c.blocks[p.blk].free_chunks.len()
@@ -279,22 +334,11 @@ pub fn Core.free(mut c: Core, p: Ptr, size_hint: u64) {
     }
 }
 
-/// Release fully-free blocks while more than `keep_floor` blocks exist.
-/// Returns the number of blocks released.
-pub fn Core.release_empty_blocks(mut c: Core, keep_floor: u64) -> u64 needs { BlockProvider } fails { NotFound } {
-    let released: u64 = 0
-    let i: u64 = 0
-    while i < c.blocks.len() {
-        if c.blocks[i].live_bytes == 0 && c.blocks.len() > keep_floor {
-            BlockProvider.destroy_block(c.blocks[i].handle)
-            // i is in bounds; NotFound is unreachable.
-            c.blocks.remove(i)?
-            released += 1
-        } else {
-            i += 1
-        }
-    }
-    released
+/// Release fully-free blocks while more than `keep_floor` live blocks exist.
+/// Returns the number of blocks released. Released slots stay in place as
+/// tombstones, so existing Ptr values keep pointing at the same block.
+pub fn Core.release_empty_blocks(mut c: Core, keep_floor: u64) -> u64 needs { BlockProvider } {
+    release_empty_to(mut c, keep_floor)
 }
 
 /// Verify invariants. I1-I4 (structural) always; I5 (live-map cross-check)
@@ -343,7 +387,7 @@ pub fn Core.check_invariants(c: Core, deep: bool) -> bool {
 
 pub fn Core.stats(c: Core) -> Stats {
     let s = Stats {
-        blocks: c.blocks.len(),
+        blocks: 0,
         allocations: c.live.len(),
         live_bytes: 0,
         free_bytes: 0,
@@ -351,25 +395,30 @@ pub fn Core.stats(c: Core) -> Stats {
     }
     let bi: u64 = 0
     while bi < c.blocks.len() {
-        s.capacity_bytes += c.blocks[bi].size
-        s.live_bytes += c.blocks[bi].live_bytes
-        let ci: u64 = 0
-        while ci < c.blocks[bi].free_chunks.len() {
-            s.free_bytes += c.blocks[bi].free_chunks[ci].1
-            ci += 1
+        if c.blocks[bi].size > 0 {
+            s.blocks += 1
+            s.capacity_bytes += c.blocks[bi].size
+            s.live_bytes += c.blocks[bi].live_bytes
+            let ci: u64 = 0
+            while ci < c.blocks[bi].free_chunks.len() {
+                s.free_bytes += c.blocks[bi].free_chunks[ci].1
+                ci += 1
+            }
         }
         bi += 1
     }
     s
 }
 
-pub fn Core.block_count(c: Core) -> u64 { c.blocks.len() }
+pub fn Core.block_count(c: Core) -> u64 { active_blocks(c) }
 
 /// Destroy every block via the provider and clear bookkeeping.
 pub fn Core.reset(mut c: Core) needs { BlockProvider } {
     let i: u64 = 0
     while i < c.blocks.len() {
-        BlockProvider.destroy_block(c.blocks[i].handle)
+        if c.blocks[i].size > 0 {
+            BlockProvider.destroy_block(c.blocks[i].handle)
+        }
         i += 1
     }
     c.blocks = Vec.new()
