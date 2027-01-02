@@ -7,6 +7,7 @@
  * Licensed under the MIT License.
  */
 #include "dense_model.h"
+#include "gguf_q8_model.h"
 
 #include <cmath>
 
@@ -200,7 +201,7 @@ void DenseModel::release() {
                    &attn_, &o_, &gate_, &up_, &act_, &logits_, &router_, &expert_ids_, &expert_w_}) ctx_.free(*b);
 }
 
-Buf DenseModel::load_vector(SafetensorsModel& st, const std::string& name, uint64_t n) {
+Buf DenseModel::load_vector(TensorModel& st, const std::string& name, uint64_t n) {
     Tensor* t = st.find(name);
     if (!t) refuse("the model has no " + name);
     if (t->shape != std::vector<uint64_t>{n}) refuse(name + " has an unexpected shape");
@@ -234,6 +235,7 @@ struct Source {
     Matrix m; /* the layout only, no parts */
     const uint8_t *w = nullptr, *s = nullptr, *b = nullptr;
     uint64_t w_row = 0, sb_row = 0;
+    bool q8_0 = false; /* signed GGUF blocks are repacked into the established affine layout at upload */
     std::vector<uint8_t> one_scale; /* a per-tensor scale, copied for every row */
 };
 
@@ -244,7 +246,7 @@ std::vector<uint64_t> flat_shape(const Tensor* t) {
     return {t->shape[0] * t->shape[1], t->shape[2]};
 }
 
-Source describe(SafetensorsModel& st, const std::string& base, uint64_t N, uint64_t K) {
+Source describe(TensorModel& st, const std::string& base, uint64_t N, uint64_t K) {
     Tensor* w = st.find(base + ".weight");
     if (!w) refuse("the model has no " + base + ".weight");
     const std::vector<uint64_t> ws = flat_shape(w);
@@ -307,6 +309,17 @@ Source describe(SafetensorsModel& st, const std::string& base, uint64_t N, uint6
             for (uint64_t r = 0; r < N; ++r) std::memcpy(src.one_scale.data() + r * src.sb_row, fs->data, src.sb_row);
             src.s = src.one_scale.data();
         }
+    } else if (w->dtype == "Q8_0") {
+        if (ws[1] != K || K % 32u != 0u) refuse(base + ": Q8_0 needs complete 32-value blocks");
+        src.q8_0 = true;
+        m.fmt = FMT_AFFINE;
+        m.bits = 8;
+        m.gs = 32;
+        m.wpr = static_cast<uint32_t>(K / 4);
+        m.gpr = static_cast<uint32_t>(K / 32);
+        m.sb_fmt = FMT_F32;
+        src.w_row = K;
+        src.sb_row = (K / 32) * sizeof(float);
     } else {
         if (ws[1] != K) refuse(base + ".weight has an unexpected shape");
         if (w->dtype == "BF16") m.fmt = FMT_BF16;
@@ -321,12 +334,12 @@ Source describe(SafetensorsModel& st, const std::string& base, uint64_t N, uint6
 
 } // namespace
 
-Matrix DenseModel::load_matrix(SafetensorsModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias) {
+Matrix DenseModel::load_matrix(TensorModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias) {
     return load_stack(st, {base}, N, K, need_bias);
 }
 
 /* One matrix made of equal ones below each other, as the experts of a layer are. */
-Matrix DenseModel::load_stack(SafetensorsModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias) {
+Matrix DenseModel::load_stack(TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias) {
     std::vector<Source> from;
     from.reserve(bases.size());
     for (const std::string& base : bases) {
@@ -354,9 +367,27 @@ Matrix DenseModel::load_stack(SafetensorsModel& st, const std::vector<std::strin
             for (uint64_t at = r; at < r + n;) {
                 const Source& f = from[at / N];
                 const uint64_t row = at % N, rows = std::min(N - row, r + n - at), to = at - r;
-                ctx_.upload(p.w, to * w_row, f.w + row * w_row, rows * w_row);
-                if (scales) ctx_.upload(p.s, to * sb_row, f.s + row * sb_row, rows * sb_row);
-                if (m.fmt == FMT_AFFINE) ctx_.upload(p.b, to * sb_row, f.b + row * sb_row, rows * sb_row);
+                if (f.q8_0) {
+                    // Keep signed codes and their original half scale, not requantized weights.
+                    // Repack bounded row batches; the original mapped file is never rewritten.
+                    const uint64_t batch = std::min<uint64_t>(rows, std::max<uint64_t>(1, (8u << 20) / (w_row + 2 * sb_row)));
+                    std::vector<uint8_t> codes(batch * w_row);
+                    std::vector<float> scales_fp(batch * m.gpr), biases_fp(batch * m.gpr);
+                    for (uint64_t j = 0; j < rows; j += batch) {
+                        const uint64_t count = std::min(batch, rows - j);
+                        for (uint64_t k = 0; k < count; ++k) {
+                            repack_q8_row(f.w + (row + j + k) * m.gpr * 34u, m.K,
+                                          codes.data() + k * w_row, scales_fp.data() + k * m.gpr, biases_fp.data() + k * m.gpr);
+                        }
+                        ctx_.upload(p.w, (to + j) * w_row, codes.data(), count * w_row);
+                        ctx_.upload(p.s, (to + j) * sb_row, scales_fp.data(), count * sb_row);
+                        ctx_.upload(p.b, (to + j) * sb_row, biases_fp.data(), count * sb_row);
+                    }
+                } else {
+                    ctx_.upload(p.w, to * w_row, f.w + row * w_row, rows * w_row);
+                    if (scales) ctx_.upload(p.s, to * sb_row, f.s + row * sb_row, rows * sb_row);
+                    if (m.fmt == FMT_AFFINE) ctx_.upload(p.b, to * sb_row, f.b + row * sb_row, rows * sb_row);
+                }
                 at += rows;
             }
         }
@@ -369,11 +400,20 @@ Matrix DenseModel::load_stack(SafetensorsModel& st, const std::vector<std::strin
 }
 
 void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max_slots) {
-    std::string text;
-    if (!read_text_file(dir + "/config.json", text)) {
-        refuse("no config.json in " + dir + " (GGUF files aren't supported on Vulkan yet)");
+    std::unique_ptr<TensorModel> weights;
+    Json root;
+    std::string suffix = dir.size() >= 5 ? dir.substr(dir.size() - 5) : "";
+    for (char& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    const bool gguf = suffix == ".gguf";
+    if (gguf) {
+        auto mapped = std::make_unique<GgufQ8Model>(dir);
+        root = mapped->config();
+        weights = std::move(mapped);
+    } else {
+        std::string text;
+        if (!read_text_file(dir + "/config.json", text)) refuse("no config.json in " + dir);
+        root = JsonParser::parse(text.data(), text.size());
     }
-    const Json root = JsonParser::parse(text.data(), text.size());
     std::string type = cfg_str(&root, "model_type", "");
     /* Gemma 3 with pictures keeps the text model's settings in text_config. Only the text model runs here. */
     const Json* inner = type == "gemma3" ? root.get("text_config") : nullptr;
@@ -459,7 +499,8 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
     }
     inv_freq_ = rope_frequencies(cfg, rs, theta, Hd_, rope_scale_);
     const std::vector<uint32_t> windows = layer_windows(cfg, type, L_);
-    SafetensorsModel st(dir);
+    if (!weights) weights = std::make_unique<SafetensorsModel>(dir);
+    TensorModel& st = *weights;
 
     kv_fp16_ = env_u64("BE_VULKAN_KV_FP16", 0) != 0;
 
@@ -582,7 +623,7 @@ void DenseModel::load(const std::string& dir, uint32_t max_context, uint32_t max
 
     cb_ = ctx_.new_cmd();
     std::fprintf(stderr, "BloodEngine Vulkan: %s, %s on %.*s, context %u, %s chat memory, %.2f GiB in device memory%s\n",
-                 type.c_str(), layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
+                 type.c_str(), gguf ? "GGUF Q8_0 (affine repack)" : layers_[0].q.fmt == FMT_AFFINE ? (std::to_string(layers_[0].q.bits) + "-bit affine").c_str()
                      : layers_[0].q.fmt == FMT_BF16 ? "BF16" : layers_[0].q.fmt == FMT_F16 ? "FP16" : layers_[0].q.fmt == FMT_FP8 ? "FP8" : "FP32",
                  static_cast<int>(ctx_.info.name_len), reinterpret_cast<const char*>(ctx_.info.name), max_seq_,
                  kv_fp16_ ? "FP16" : "FP32",

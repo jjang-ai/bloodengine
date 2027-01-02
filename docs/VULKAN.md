@@ -8,12 +8,14 @@ The fourth engine, for graphics cards that have a Vulkan 1.1 driver. It plugs in
 
 | | Supported | Refused with a message |
 |---|---|---|
-| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files) | every other `model_type`, GGUF |
-| Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits | block FP8 scales, other quantizations |
+| Models | Llama, Mistral, Qwen2, Qwen3, OLMo 2, Granite, the text part of Gemma 3, Qwen3 expert models with all experts in device memory (safetensors, one or more files); dense Qwen3 Q8_0 (single GGUF v3 file) | other GGUF architectures or quantizations; every other `model_type` |
+| Weights | BF16, FP16, FP32, FP8 (E4M3, one per-tensor or per-row weight scale), affine 2, 3, 4, 5, 6 and 8 bits; Q8_0 GGUF for dense Qwen3 | block FP8 scales, other quantizations |
 | Positions | default, `linear`, `llama3` and `yarn` rope, sliding windows | other rope types |
 | Running | `run`, `serve`, up to 64 chats, greedy and temperature / top-k / top-p, prompt reuse within a chat | draft models (ignored), SSD prefix cache |
 
 The chat memory is FP32, or FP16 with `BE_VULKAN_KV_FP16=1`: half the memory and twice the context a buffer can hold, for small differences in the logits. A model that has tensors the engine doesn't know is refused, because skipping them gives wrong text.
+
+The first V4 GGUF path ([#175](https://github.com/jjang-ai/bloodengine/issues/175)) reads a single dense Qwen3 Q8_0 file. The original signed bytes and FP16 block scale are losslessly repacked into the existing 8-bit affine shader layout (32 code bytes and two FP32 values per 32 weights, instead of the GGUF's 34 bytes). This is a correctness-first implementation, not the final compact or fast kernel. Other GGUF formats, split files, partial RoPE, and sparse or sliding-window Qwen3 are rejected rather than guessed.
 
 ## Build and use
 
@@ -41,10 +43,13 @@ Windows: see [On Windows](#on-windows). The `bloodengine` program itself hasn't 
 ## Tests
 
 ```sh
-ctest --test-dir native/vulkan/build -R be_vulkan_config_test --output-on-failure  # no GPU or model needed
+ctest --test-dir native/vulkan/build --output-on-failure     # config and GGUF Q8_0 CPU-only checks
 native/vulkan/build/be_vulkan_ops_test                      # every shader against FP64, under a second
 cd native/vulkan/tests
 python3 vulkan_models_test.py ../build/libbloodengine_vulkan.so   # needs torch and transformers
+python3 vulkan_gguf_q8_models_test.py ../build/libbloodengine_vulkan.so   # synthetic Q8_0, FP64 parity
+# Optional pinned published-model test (uses a real Vulkan GPU, no download):
+python3 vulkan_gguf_q8_live.py --model /path/to/Qwen3-0.6B-Q8_0.gguf --library ../build/libbloodengine_vulkan.so --device 0
 python3 vulkan_cli_test.py path/to/bloodengine ../build/libbloodengine_vulkan.so
 ```
 

@@ -96,9 +96,9 @@ private:
 
     void release();
     void load(const std::string& dir, uint32_t max_context, uint32_t max_slots);
-    Matrix load_matrix(SafetensorsModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias);
-    Matrix load_stack(SafetensorsModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias);
-    Buf load_vector(SafetensorsModel& st, const std::string& name, uint64_t n);
+    Matrix load_matrix(TensorModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias);
+    Matrix load_stack(TensorModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias);
+    Buf load_vector(TensorModel& st, const std::string& name, uint64_t n);
     void open_slot(uint32_t slot);
     void record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M);
     void record_front(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t M);
