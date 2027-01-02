@@ -299,8 +299,13 @@ int main(int argc, char** argv) {
     flags = ["-Werror", *("-I" + str(d) for d in includes)]
     (tmp / "loader.cpp").write_text(instrument(source) if instrument else source)
     subprocess.run(["cc", *flags, "-c", spark / "spark_io_uring.c", "-o", tmp / "io.o"], check=True)
-    subprocess.run(["c++", "-std=c++17", *flags, tmp / "loader.cpp", tmp / "io.o",
-                    "-o", tmp / "loader"], check=True)
+    # -luring only links where liburing is installed; fall back when it isn't.
+    link = ["c++", "-std=c++17", *flags, tmp / "loader.cpp", tmp / "io.o", "-o", tmp / "loader"]
+    result = subprocess.run([*link, "-luring"], capture_output=True, text=True)
+    if result.returncode != 0:
+        result = subprocess.run(link, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr)
 
 
 def forward_source(launch="(void)0;"):
@@ -359,11 +364,11 @@ def shard(path, shapes, value=0.25, cut=0):
     path.write_bytes(struct.pack("<Q", len(text)) + text + data[:len(data) - cut])
 
 
-def load(tmp, path, error=None):
+def load(tmp, path, error=None, rc=1):
     results = []
     for args in ([], ["buffered"]):
         p = subprocess.run([tmp / "loader", path, *args], capture_output=True, text=True)
-        assert p.returncode == (1 if error else 0), (error, p.returncode, p.stderr)
+        assert p.returncode == (rc if error else 0), (error, p.returncode, p.stderr)
         if error:
             assert error in p.stderr, (error, p.stderr)
         results.append(p)
@@ -386,7 +391,7 @@ def dense(layers=1):
     return cfg, weights
 
 
-def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, **metadata):
+def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, bare=None, blobs=None, **metadata):
     def string(s):
         return pack("<Q", len(s)) + s.encode()
 
@@ -416,16 +421,27 @@ def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=No
     header = pack("<4sIQQ", b"GGUF", 3, len(tensors), len(fields))
     header += b"".join(string(key) + data for key, data in fields.items())
     data = bytearray()
+    bare_names = set(bare or ())
     for name, dims in tensors.items():
         kind = (kinds or {}).get(name, 0)
-        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, kind, len(data))
+        tname = name if name in bare_names else name + ".weight"
+        header += string(tname) + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, kind, len(data))
         if name == "rope_freqs":
             data.extend(pack(f"<{len(rope_freqs)}f", *rope_freqs))
+        elif blobs and name in blobs:
+            data.extend(blobs[name])          # pre-encoded tensor bytes (e.g. quantized blocks)
+            data.extend(bytes(-len(data) % 32))
         elif kind:  # F16 or BF16
             data.extend(bytes(2 * math.prod(dims)))
             data.extend(bytes(-len(data) % 32))
         else:
-            data.extend(pack("<f", (norms or {}).get(name, 0)) * math.prod(dims))
+            val = (norms or {}).get(name, 0)
+            n_el = math.prod(dims)
+            if isinstance(val, (list, tuple)):
+                vals = list(val)
+                data.extend(b"".join(pack("<f", vals[i % len(vals)]) for i in range(n_el)))
+            else:
+                data.extend(pack("<f", val) * n_el)
     path.write_bytes(header + bytes(-len(header) % 32) + data)
 
 

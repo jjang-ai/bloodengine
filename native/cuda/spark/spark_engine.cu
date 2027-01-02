@@ -19,6 +19,7 @@
  */
 #include "spark_engine.h"
 #include "../../common/be_ct_scales.h"
+#include "../../common/be_gguf_iq_grids.h"
 #include "bloodengine_abi.h"
 #include "spark_seat_plan.h"
 #include "be_ssd_cache.h"
@@ -1406,7 +1407,251 @@ struct GgufPairedRows {
     uint32_t heads;
     bool bias;
     uint32_t rotated; // Leading rows of each head that hold pairs. 0 means all of them.
+    /* GDN value heads arrive tiled over key heads (value head v pairs with key head
+     * v % HK); regroup them into the grouped order the kernels expect, where value
+     * head v pairs with key head v / (HV/HK). gdn_hk == 0 disables the regrouping.
+     * gdn_per is the value rows (rows mode) or columns (gdn_cols) per head; the value
+     * block is the last gdn_hv*gdn_per rows/columns of the tensor. */
+    uint32_t gdn_hk = 0u, gdn_hv = 0u, gdn_per = 0u;
+    bool gdn_cols = false;
 };
+
+/* Grouped slot of a tiled GDN value head v: grouped[k*G + j] = tiled[k + j*HK] with
+ * G = HV/HK, i.e. slot(v) = (v % HK) * G + (v / HK). Identity when HV == HK. hk > 0. */
+static inline uint32_t gdn_grouped_slot(uint32_t v, uint32_t hk, uint32_t hv) {
+    return (v % hk) * (hv / hk) + (v / hk);
+}
+
+/* Regroup the value-head slots of a GDN weight vector on the host: download `len`
+ * floats, move the value region (the first hv*per floats when value_first, else the
+ * last hv*per) from tiled to grouped order, and re-upload. sign_a converts
+ * ssm_a = -exp(A_log) into A_log = log(max(-x, 1e-30)). Geometries that cannot be
+ * regrouped throw a TensorLoadError naming `name` instead of silently skipping the
+ * permutation; callers pass "<layer>.<tensor>" for a diagnosable message. */
+static void gdn_regroup_value_vec(float* d, uint32_t len, uint32_t hk, uint32_t hv,
+                                  uint32_t per, bool value_first, bool sign_a,
+                                  const std::string& name = "gdn") {
+    if (!d || !len || !hk || !hv || !per) return;   // nothing loaded or regrouping not requested
+    if (hv % hk != 0u) throw TensorLoadError{name, "value heads must be a positive multiple of key heads"};
+    if (per > len)     throw TensorLoadError{name, "value-head width exceeds the vector length"};
+    const uint32_t nv = std::min(hv, len / per);          // whole value heads that fit
+    const uint32_t vlen = nv * per;
+    const uint32_t base = value_first ? 0u : len - vlen;
+    std::vector<float> src(len), dst(len);
+    cudaMemcpy(src.data(), d, size_t(len) * 4, cudaMemcpyDeviceToHost);
+    memcpy(dst.data(), src.data(), size_t(len) * 4);
+    for (uint32_t v = 0; v < nv; ++v) {
+        const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+        float* out = dst.data() + base + slot * per;
+        const float* in = src.data() + base + v * per;
+        for (uint32_t j = 0; j < per; ++j)
+            out[j] = sign_a ? std::log(std::max(-in[j], 1e-30f)) : in[j];
+    }
+    cudaMemcpy(d, dst.data(), size_t(len) * 4, cudaMemcpyHostToDevice);
+}
+
+/* K-quant family scale/min unpack shared by the Q4_K and Q5_K decoders below;
+ * mirrors k_eng_gemv_gguf_q4_k/q5_k: sub-block fields 0..3 pack into scales[is] and
+ * scales[is+4] (6 bits each), fields 4..7 spread 4+2 bits across two bytes. */
+static inline void gguf_k_scale_fields(const uint8_t* sc, uint32_t is0,
+                                       uint8_t& s0, uint8_t& m0, uint8_t& s1, uint8_t& m1) {
+    const uint32_t is1 = is0 + 1u;
+    if (is0 < 4u) { s0 = static_cast<uint8_t>(sc[is0] & 63u);     m0 = static_cast<uint8_t>(sc[is0 + 4u] & 63u); }
+    else          { s0 = static_cast<uint8_t>((sc[is0 + 4u] & 15u) | ((sc[is0 - 4u] >> 6u) << 4u));
+                    m0 = static_cast<uint8_t>((sc[is0 + 4u] >> 4u) | ((sc[is0      ] >> 6u) << 4u)); }
+    if (is1 < 4u) { s1 = static_cast<uint8_t>(sc[is1] & 63u);     m1 = static_cast<uint8_t>(sc[is1 + 4u] & 63u); }
+    else          { s1 = static_cast<uint8_t>((sc[is1 + 4u] & 15u) | ((sc[is1 - 4u] >> 6u) << 4u));
+                    m1 = static_cast<uint8_t>((sc[is1 + 4u] >> 4u) | ((sc[is1     ] >> 6u) << 4u)); }
+}
+
+/* Host mirror of the engine's __device__ kEngIq4NlLut (spark_engine_kernels.cuh); keep in sync. */
+static const float kHostIq4NlLut[16] = {
+    -127.f, -104.f,  -83.f,  -65.f,  -49.f,  -35.f,  -22.f,  -10.f,
+       1.f,   13.f,   25.f,   38.f,   53.f,   69.f,   89.f,  113.f
+};
+
+/* Decode packed GGUF quantized rows to F32 on the host. Mirrors the EngGguf* block
+ * layouts and GEMV decodes in spark_engine_kernels.cuh so a quantized tensor can be
+ * regrouped (see reorder_gdn_value_heads) without touching its kernels: when a GDN
+ * value-head width is not a whole number of quant blocks, byte-level column moves
+ * would split shared scales from their values. Columns past the last whole block stay
+ * zero; MAT_GGUF_EXT delegates to be_dequant_gguf_ext_row (be_gguf_iq_grids.h). */
+static void host_gguf_decode_rows(MatKind kind, uint32_t ext_gtype, const uint8_t* w,
+                                  uint32_t n_rows, uint32_t k, std::vector<float>& out,
+                                  const std::string& name = "gguf") {
+    out.assign(static_cast<size_t>(n_rows) * k, 0.0f);
+    if (!w || !n_rows || !k) return;
+    auto h2f = [](uint16_t bits) -> float { __half h; memcpy(&h, &bits, sizeof(h)); return __half2float(h); };
+    uint32_t qblk = 32u, bsz = 0u;
+    switch (kind) {
+        case MAT_GGUF_Q4_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ40)); break;
+        case MAT_GGUF_Q4_1:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ41)); break;
+        case MAT_GGUF_Q5_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ50)); break;
+        case MAT_GGUF_Q5_1:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ51)); break;
+        case MAT_GGUF_Q8_0:   bsz = static_cast<uint32_t>(sizeof(EngGgufQ80)); break;
+        case MAT_GGUF_IQ4_NL: bsz = static_cast<uint32_t>(sizeof(EngGgufIQ4NL)); break;
+        case MAT_GGUF_Q2_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ2K)); break;
+        case MAT_GGUF_Q3_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ3K)); break;
+        case MAT_GGUF_Q4_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ4K)); break;
+        case MAT_GGUF_Q5_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ5K)); break;
+        case MAT_GGUF_Q6_K:   qblk = 256u; bsz = static_cast<uint32_t>(sizeof(EngGgufQ6K)); break;
+        case MAT_GGUF_EXT: {
+            uint32_t qk32 = 0u, b32 = 0u;
+            if (!be_gguf_ext_geom(ext_gtype, &qk32, &b32) || qk32 == 0u)
+                throw TensorLoadError{name, "unknown GGUF EXT quantization type"};
+            qblk = qk32; bsz = b32;
+            break;
+        }
+        default: throw TensorLoadError{name, "unsupported GGUF quantization kind"};
+    }
+    const uint64_t row_bytes = (static_cast<uint64_t>(k) / qblk) * bsz;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        const uint8_t* src_row = w + static_cast<size_t>(r) * row_bytes;
+        float* dst = out.data() + static_cast<size_t>(r) * k;
+        if (kind == MAT_GGUF_EXT) {          // decodes whole rows, blocks handled inside
+            be_dequant_gguf_ext_row(ext_gtype, src_row, k, dst);
+            continue;
+        }
+        for (uint32_t b = 0; b < k / qblk; ++b) {
+            const uint8_t* bk = src_row + static_cast<size_t>(b) * bsz;
+            float* o = dst + static_cast<size_t>(b) * qblk;
+            switch (kind) {
+                case MAT_GGUF_Q4_0: {
+                    const EngGgufQ40* p = reinterpret_cast<const EngGgufQ40*>(bk);
+                    const float d = h2f(p->d);   // symmetric, signed nibbles centered at -8
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>(static_cast<int32_t>(p->qs[c] & 15u) - 8);
+                        o[16u + c] = d * static_cast<float>(static_cast<int32_t>(p->qs[c] >> 4)   - 8);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q4_1: {
+                    const EngGgufQ41* p = reinterpret_cast<const EngGgufQ41*>(bk);
+                    const float d = h2f(p->d), m = h2f(p->m);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>(p->qs[c] & 15u) + m;
+                        o[16u + c] = d * static_cast<float>(p->qs[c] >> 4)   + m;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_0: {   // mirrors k_eng_gemv_gguf_q5_0: nibble + high bit from qh, centered at -16
+                    const EngGgufQ50* p = reinterpret_cast<const EngGgufQ50*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>(static_cast<int32_t>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) - 16);
+                        o[16u + c] = d * static_cast<float>(static_cast<int32_t>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) - 16);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_1: {   // mirrors k_eng_gemv_gguf_q5_1: nibble + high bit from qh, plus min
+                    const EngGgufQ51* p = reinterpret_cast<const EngGgufQ51*>(bk);
+                    const float d = h2f(p->d), m = h2f(p->m);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = d * static_cast<float>((p->qs[c] & 15u) + ((p->qh[c >> 3] >> (c & 7)) & 1u) * 16u) + m;
+                        o[16u + c] = d * static_cast<float>((p->qs[c] >> 4)   + ((p->qh[(c + 16u) >> 3] >> ((c + 16u) & 7)) & 1u) * 16u) + m;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q8_0: {
+                    const EngGgufQ80* p = reinterpret_cast<const EngGgufQ80*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 32u; ++c) o[c] = d * static_cast<float>(p->qs[c]);
+                    break;
+                }
+                case MAT_GGUF_IQ4_NL: {
+                    const EngGgufIQ4NL* p = reinterpret_cast<const EngGgufIQ4NL*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        o[c]       = kHostIq4NlLut[p->qs[c] & 15u] * d;
+                        o[16u + c] = kHostIq4NlLut[p->qs[c] >> 4]   * d;
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q2_K: {
+                    const EngGgufQ2K* p = reinterpret_cast<const EngGgufQ2K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t c = 0; c < 256u; ++c) {   // k_eng_gemv_gguf_q2_k: b*256 + g*128 + s*32 + lane
+                        const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
+                        const uint8_t sc = p->scales[g * 8u + 2u * s + (l >> 4u)];
+                        const uint32_t q = (p->qs[g * 32u + l] >> (2u * s)) & 3u;
+                        o[c] = d * static_cast<float>(sc & 15u) * static_cast<float>(q)
+                             - dmin * static_cast<float>(sc >> 4);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q3_K: {
+                    const EngGgufQ3K* p = reinterpret_cast<const EngGgufQ3K*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t c = 0; c < 256u; ++c) {   // k_eng_gemv_gguf_q3_k: b*256 + g*128 + s*32 + lane
+                        const uint32_t g = c >> 7u, i = c & 127u, s = i >> 5u, l = i & 31u;
+                        const uint32_t is = g * 8u + 2u * s + (l >> 4u);
+                        const uint32_t low4 = (is < 8u) ? (p->scales[is] & 15u)
+                                                        : ((p->scales[is - 8u] >> 4u) & 15u);
+                        const uint32_t hi2  = (p->scales[8u + (is & 3u)] >> (2u * (is >> 2u))) & 3u;
+                        const int32_t sc6 = static_cast<int32_t>(low4 | (hi2 << 4)) - 32;
+                        const uint8_t hm = p->hmask[l];
+                        // Signed like the kernel: cast BEFORE subtracting so negative levels stay negative.
+                        const int32_t q = static_cast<int32_t>(((p->qs[g * 32u + l] >> (2u * s)) & 3u)
+                                                             | (((hm >> (4u * g + s)) & 1u) << 2u)) - 4;
+                        o[c] = d * static_cast<float>(sc6) * static_cast<float>(q);
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q4_K: {
+                    const EngGgufQ4K* p = reinterpret_cast<const EngGgufQ4K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t grp = 0u; grp < 4u; ++grp) {
+                        uint8_t s0, m0, s1, m1;
+                        gguf_k_scale_fields(p->scales, grp * 2u, s0, m0, s1, m1);
+                        const uint32_t base = grp * 64u;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            const uint8_t qb = p->qs[grp * 32u + l];
+                            o[base + l]      = d * static_cast<float>(s0) * static_cast<float>(qb & 15u) - dmin * static_cast<float>(m0);
+                            o[base + 32u + l] = d * static_cast<float>(s1) * static_cast<float>(qb >> 4)   - dmin * static_cast<float>(m1);
+                        }
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q5_K: {
+                    const EngGgufQ5K* p = reinterpret_cast<const EngGgufQ5K*>(bk);
+                    const float d = h2f(p->d), dmin = h2f(p->dmin);
+                    for (uint32_t grp = 0u; grp < 4u; ++grp) {
+                        uint8_t s0, m0, s1, m1;
+                        gguf_k_scale_fields(p->scales, grp * 2u, s0, m0, s1, m1);
+                        const uint32_t base = grp * 64u;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            const uint8_t qb = p->qs[grp * 32u + l];
+                            const uint32_t q0 = static_cast<uint32_t>(qb & 15u)
+                                              + (((p->qh[l] >> (2u * grp)) & 1u) << 4u);
+                            const uint32_t q1 = static_cast<uint32_t>(qb >> 4)
+                                              + (((p->qh[l] >> (2u * grp + 1u)) & 1u) << 4u);
+                            o[base + l]       = d * static_cast<float>(s0) * static_cast<float>(q0) - dmin * static_cast<float>(m0);
+                            o[base + 32u + l] = d * static_cast<float>(s1) * static_cast<float>(q1) - dmin * static_cast<float>(m1);
+                        }
+                    }
+                    break;
+                }
+                case MAT_GGUF_Q6_K: {
+                    const EngGgufQ6K* p = reinterpret_cast<const EngGgufQ6K*>(bk);
+                    const float d = h2f(p->d);
+                    for (uint32_t h = 0u; h < 2u; ++h) {          // two 128-value halves per block
+                        for (uint32_t l = 0u; l < 32u; ++l) {     // four 6-bit strips per half
+                            const uint32_t is = l >> 4u, hb = h * 32u + l, b64 = h * 64u + l;
+                            // Strips 1/3 read ql[b64] (low/high nibble), strips 2/4 read ql[b64+32],
+                            // exactly like q1..q4 in k_eng_gemv_gguf_q6_k.
+                            o[h * 128u + l]       = d * static_cast<float>(p->scales[h * 8u + is])      * static_cast<float>((int32_t)((p->ql[b64]       & 15u) | (((p->qh[hb] >> 0) & 3u) << 4)) - 32);
+                            o[h * 128u + 32u + l] = d * static_cast<float>(p->scales[h * 8u + is + 2u]) * static_cast<float>((int32_t)((p->ql[b64 + 32u] & 15u) | (((p->qh[hb] >> 2) & 3u) << 4)) - 32);
+                            o[h * 128u + 64u + l] = d * static_cast<float>(p->scales[h * 8u + is + 4u]) * static_cast<float>((int32_t)((p->ql[b64]       >> 4)   | (((p->qh[hb] >> 4) & 3u) << 4)) - 32);
+                            o[h * 128u + 96u + l] = d * static_cast<float>(p->scales[h * 8u + is + 6u]) * static_cast<float>((int32_t)((p->ql[b64 + 32u] >> 4)   | (((p->qh[hb] >> 6) & 3u) << 4)) - 32);
+                        }
+                    }
+                    break;
+                }
+                default: break;   // unreachable: filtered by the outer switch
+            }
+        }
+    }
+}
 
 /* Load matrix with optional tensor parallel sharding:
  *   shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols, 3=Block-16 cyclic row shard (lm_head!)
@@ -1479,6 +1724,55 @@ static bool read_matrix(
             const uint32_t to = r - lane + lane / 2u + (lane % 2u) * (paired_rows / 2u);
             memcpy(rows.data() + to * width, file.data() + r * width, width);
         }
+    };
+
+    // GDN value heads arrive tiled over key heads: tiled value head v pairs with key
+    // head v % HK. The kernels expect grouped order, value head v paired with key head
+    // v / (HV/HK). Regroup the value dimension of a row-major host buffer in place:
+    // grouped[k*G + j] = tiled[k + j*HK] with G = HV/HK; identity when HV == HK.
+    // Rows mode permutes the last hv*per rows (the value region of attn_qkv, attn_gate,
+    // ssm_alpha/ssm_beta); columns mode regroups per-column groups of every row
+    // (ssm_out). Geometry that cannot be regrouped throws a TensorLoadError instead of
+    // silently skipping; the GGUF quantized branch decodes K-quant families to BF16
+    // first when a value-head width is not a whole number of blocks, so uniform-width
+    // rows reach this lambda for every codec.
+    auto reorder_gdn_value_heads = [&](void* rows, size_t bytes) {
+        const uint32_t hk = pairs.gdn_hk, hv = pairs.gdn_hv, per = pairs.gdn_per;
+        if (!hk || !hv || !per || !n_loc || !bytes) return;   // regrouping disabled or empty tensor
+        if (hv % hk != 0u) throw TensorLoadError{prefix, "hv must be a positive multiple of hk"};
+        const size_t width = bytes / n_loc;                 // bytes per row, any codec
+        std::vector<uint8_t> out(bytes);
+        uint8_t* src = static_cast<uint8_t*>(rows);
+        uint8_t* dst = out.data();
+        if (pairs.gdn_cols) {
+            // ssm_out [H, v_dim]: value heads span the columns, `per` per head.
+            if (k_loc % per || per * hv != k_loc)
+                throw TensorLoadError{prefix, "columns must tile into hv equal value-head groups"};
+            if ((width * per) % k_loc)
+                throw TensorLoadError{prefix, "encoded row width does not divide by the value heads"};
+            const size_t chunk = (width * per) / k_loc;     // bytes per value-head column group
+            for (uint32_t r = 0; r < n_loc; ++r) {
+                for (uint32_t v = 0; v < hv; ++v) {
+                    const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+                    memcpy(dst + (size_t(r) * hv + slot) * chunk,
+                           src + (size_t(r) * hv + v) * chunk, chunk);
+                }
+            }
+        } else {
+            // Value heads span rows, `per` rows each; the value region is the last
+            // hv*per rows of the local shard (TP row sharding assumes value-head
+            // blocks align with shard boundaries).
+            if (n_loc < hv * per)
+                throw TensorLoadError{prefix, "rows must cover hv * per value-head rows"};
+            const uint32_t base = n_loc - hv * per;
+            memcpy(dst, src, size_t(base) * width);
+            for (uint32_t v = 0; v < hv; ++v) {
+                const uint32_t slot = gdn_grouped_slot(v, hk, hv);
+                memcpy(dst + size_t(base + slot * per) * width,
+                       src + size_t(base + v * per) * width, size_t(per) * width);
+            }
+        }
+        memcpy(rows, dst, bytes);
     };
 
     // A partial index can omit an entire shard. Only rescan on a missing
@@ -2262,6 +2556,25 @@ static bool read_matrix(
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
         if (!read_rows(pw, row_bytes, (c0 / qblk) * bsz, (k_loc / qblk) * bsz, hw.data())) return false;
         unpair_rows(hw);
+        /* GDN column regrouping with a value-head width that is not a whole number of
+         * quant blocks (e.g. DV=128 inside 256-column K-quant blocks): byte-level moves
+         * would split shared scales from their values, so decode to BF16 first and let
+         * reorder_gdn_value_heads permute uniform-width rows instead. */
+        if (pairs.gdn_cols && pairs.gdn_per && (pairs.gdn_per % qblk) != 0u) {
+            std::vector<float> dec(static_cast<size_t>(n_loc) * k_loc);
+            host_gguf_decode_rows(out.kind, out.bits, hw.data(), n_loc, k_loc, dec, prefix);
+            reorder_gdn_value_heads(dec.data(), dec.size() * sizeof(float));
+            std::vector<uint16_t> bf16(dec.size());
+            for (size_t i = 0; i < dec.size(); ++i) bf16[i] = host_f32_to_bf16(dec[i]);
+            out.kind = MAT_BF16;
+            out.N = n_loc; out.K = k_loc;
+            cudaMalloc(&out.d_w, bf16.size() * 2);
+            cudaMemcpy(out.d_w, bf16.data(), bf16.size() * 2, cudaMemcpyHostToDevice);
+            out.bytes = bf16.size() * 2; total_bytes += out.bytes;
+            attach_optional_bias();
+            return true;
+        }
+        reorder_gdn_value_heads(hw.data(), hw.size());
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
@@ -2282,6 +2595,7 @@ static bool read_matrix(
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         uint8_t* du8 = reinterpret_cast<uint8_t*>(hw.data());
         for (size_t i = 0; i < ri8.size(); ++i) du8[i] = static_cast<uint8_t>(static_cast<int>(ri8[i]) + 128);
+        reorder_gdn_value_heads(hw.data(), hw.size() * 4);
         std::vector<uint16_t> hs, hb;
         ct_scales(ps, static_cast<uint64_t>(pw->shape[0]), 8u, gs, hs, hb);
         out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = 8u; out.gs = gs; out.wpr = loc_words;
@@ -2313,6 +2627,7 @@ static bool read_matrix(
 
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
         if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
+        reorder_gdn_value_heads(hw.data(), hw.size());
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
         uint32_t sn_loc = (n_loc + sub_n - 1u) / sub_n, sk_loc = (k_loc + sub_k - 1u) / sub_k;
@@ -2361,6 +2676,7 @@ static bool read_matrix(
     std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * loc_rb);
     if (!read_rows(pw, row_bytes, size_t(c0) * elem_sz, loc_rb, hw.data())) return false;
     unpair_rows(hw);
+    reorder_gdn_value_heads(hw.data(), hw.size());
     out.N = n_loc; out.K = k_loc;
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
         __nv_bfloat16* d_tmp = nullptr;
@@ -8966,7 +9282,40 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
         uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
-        const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
+        // Some converters emit only expert-specific FFN keys. Fall back from the
+        // generic key to the shared-expert (closest dense-FFN analogue) and then
+        // to the per-expert FFN length before giving up. A key may also arrive as
+        // a per-layer list (array); its first entry stands for the whole model.
+        uint64_t g_inter = 0ULL;
+        std::string g_inter_key;
+        auto ffl_lookup = [&](const std::string& key) -> uint64_t {
+            const auto ffl_it = ts.gguf_u64_kv.find(key);
+            if (ffl_it != ts.gguf_u64_kv.end() && ffl_it->second > 0ULL) return ffl_it->second;
+            const auto ffl_ar = ts.gguf_u64_arr_kv.find(key);
+            if (ffl_ar != ts.gguf_u64_arr_kv.end() && !ffl_ar->second.empty() && ffl_ar->second.front() > 0ULL) {
+                // A per-layer list stands for the whole model only when all its
+                // entries agree; the loader picks one intermediate_size for all layers.
+                for (uint64_t v : ffl_ar->second) {
+                    if (v != ffl_ar->second.front()) {
+                        fprintf(stderr, "Spark: %s in GGUF %s is a per-layer list with differing entries; all entries must be equal\n",
+                                key.c_str(), mpath.c_str());
+                        throw TensorLoadError{key, "per-layer entries differ"};
+                    }
+                }
+                return ffl_ar->second.front();
+            }
+            return 0ULL;
+        };
+        for (const std::string& ffl_key : {arch + ".feed_forward_length",
+                                           arch + ".expert_shared_feed_forward_length",
+                                           arch + ".expert_feed_forward_length"}) {
+            const uint64_t v = ffl_lookup(ffl_key);
+            if (v > 0ULL) {
+                g_inter = v;
+                g_inter_key = ffl_key;
+                break;
+            }
+        }
         const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
         if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
         /* Draft blocks are counted in block_count, but aren't layers of the model. */
@@ -8974,7 +9323,26 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (g_draft != 0ULL && g_draft < g_layers) g_layers -= g_draft;
         while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
-        if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
+        if (g_inter == 0ULL || g_inter > (1ULL << 24)) {
+            return bad_gguf_dim(g_inter_key.empty() ? arch + ".feed_forward_length" : g_inter_key, g_inter);
+        }
+        if (g_inter_key != arch + ".feed_forward_length") {
+            fprintf(stderr, "Spark: %s missing in GGUF %s, using %s = %llu for intermediate_size\n",
+                    (arch + ".feed_forward_length").c_str(), mpath.c_str(),
+                    g_inter_key.c_str(), static_cast<unsigned long long>(g_inter));
+            // Guard: when the size came from a fallback key, every dense FFN layer
+            // must agree with it. All-expert models have no ffn_gate.weight and skip this.
+            for (uint64_t b = 0ULL; b < g_layers; ++b) {
+                const TensorEntry* gate = ts.get("blk." + std::to_string(b) + ".ffn_gate.weight");
+                if (!gate || gate->shape.empty()) continue;
+                if (gate->shape[0] != g_inter) {
+                    fprintf(stderr, "Spark: blk.%llu.ffn_gate.weight has %llu rows but fallback %s gives intermediate_size %llu in GGUF %s\n",
+                            static_cast<unsigned long long>(b), static_cast<unsigned long long>(gate->shape[0]),
+                            g_inter_key.c_str(), static_cast<unsigned long long>(g_inter), mpath.c_str());
+                    return BE_ERR_INVALID_ARG;
+                }
+            }
+        }
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
         e->info.num_layers        = static_cast<uint32_t>(g_layers);
         e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
@@ -9088,6 +9456,31 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (e->info.num_layers == (arch == "gemma2" ? 46u : 62u))
                 e->attn_scale_mult = sqrtf(static_cast<float>(e->info.head_dim) * e->info.num_q_heads / e->info.hidden_size);
         }
+        const bool is_gguf_q35 = (arch == "qwen3_5" || arch == "qwen3_5_text" || arch == "qwen3_5_moe" ||
+                                  arch == "qwen3_5_moe_text" || arch == "qwen35moe" ||
+                                  arch == "qwen35" || arch == "qwen3.5" || arch == "qwen3_5_moe_text_v2");
+        if (is_gguf_q35) {
+            /* Data-driven like the Muse path: GGUF norm weights are usually stored as-is
+             * (mean ~1); only a conversion shifted by -1 (mean <= 0.85) needs the +1 offset. */
+            e->rmsnorm_unit_offset = false;
+            if (const TensorEntry* ne = ts.get("blk.0.attn_norm.weight")) {
+                std::vector<uint8_t> rn;
+                if (ts.read_tensor_host("blk.0.attn_norm.weight", rn) && !ne->shape.empty()) {
+                    size_t cnt = static_cast<size_t>(ne->shape[0]);
+                    double s = 0.0;
+                    for (size_t i = 0; i < cnt; ++i) s += static_cast<double>(host_elem_to_f32(rn.data(), ne->dtype, i));
+                    e->rmsnorm_unit_offset = ((s / static_cast<double>(cnt)) <= 0.85);
+                }
+            }
+        }
+
+        /* Partial RoPE: some GGUFs (e.g. Qwen3.5/3.6 hybrids) rotate only the first
+         * <arch>.rope.dimension_count dims of each head instead of the full head_dim. */
+        const auto rope_dim_kv = ts.gguf_u64_kv.find(arch + ".rope.dimension_count");
+        if (rope_dim_kv != ts.gguf_u64_kv.end() && rope_dim_kv->second > 0ULL && rope_dim_kv->second <= e->info.head_dim) {
+            e->rope_dim = static_cast<uint32_t>(rope_dim_kv->second);
+        }
+
         if (is_gguf_muse) {
             e->embed_rmsnorm = true; e->has_sandwich_norm = true; e->has_attn_gate = true; e->has_qk_norm = true;
             e->post_norm_eps = 1e-8f;
@@ -9403,11 +9796,86 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     throw OutOfMemory{"model.conv_state"};
                 }
                 cudaMemset(L.d_sc_state, 0, sc_bytes);
+            } else if (ts.has(lp + ".ssm_alpha.weight") || ts.has(lp + ".ssm_conv1d.weight")) {
+                /* GDN / Gated DeltaNet hybrid block (e.g. Qwen3.5/3.6-MoE):
+                 * dims from <arch>.ssm.* metadata; fused attn_qkv/attn_gate plus ssm_* tensors. */
+                L.kind = LAYER_GDN;
+                L.o_needs_allreduce = false;
+                const uint32_t H = e->info.hidden_size;
+                const uint32_t gdn_slots = std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u),
+                                                              be_engine::kMaxSparkBatchSlots);
+                L.gdn_state_slots = gdn_slots;
+                auto gdn_dim = [&](const char* suffix, uint32_t dflt) -> uint32_t {
+                    const auto it = ts.gguf_u64_kv.find(arch + ".ssm." + suffix);
+                    return (it != ts.gguf_u64_kv.end() && it->second > 0ULL)
+                        ? static_cast<uint32_t>(it->second) : dflt;
+                };
+                L.gdn_hk     = gdn_dim("group_count", 16u);
+                L.gdn_hv     = gdn_dim("time_step_rank", 16u);
+                L.gdn_dk     = gdn_dim("state_size", 128u);
+                L.gdn_dv     = gdn_dim("state_size", 128u);
+                L.gdn_conv_k = gdn_dim("conv_kernel", 4u);
+                const uint32_t conv_dim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+                const uint32_t v_dim    = L.gdn_hv * L.gdn_dv;
+                if (L.gdn_hk == 0u || L.gdn_hv == 0u || (L.gdn_hv % L.gdn_hk) != 0u) {
+                    fprintf(stderr, "Spark: GDN head config hk=%u hv=%u for %s: hv must be a positive multiple of hk\n",
+                            L.gdn_hk, L.gdn_hv, lp.c_str());
+                    throw TensorLoadError{lp + ".ssm_alpha.weight", "hv must be a positive multiple of hk"};
+                }
+                // GGUF tiles value heads over key heads (value head v pairs with key
+                // head v % HK); regroup them into the grouped order the kernels expect.
+                auto gdn_pairs = [&](uint32_t per, bool cols) {
+                    GgufPairedRows p{};
+                    p.gdn_hk = L.gdn_hk; p.gdn_hv = L.gdn_hv; p.gdn_per = per; p.gdn_cols = cols;
+                    return p;
+                };
+                load_shard(lp + ".attn_qkv", conv_dim, H, Rows, L.gdn_qkv, true, 0u, gdn_pairs(L.gdn_dv, false));
+                load_shard(lp + ".attn_gate", v_dim,  H, Rows, L.gdn_z,   true, 0u, gdn_pairs(L.gdn_dv, false));
+                load_shard(lp + ".ssm_alpha", L.gdn_hv, H, Rows, L.gdn_a, true, 0u, gdn_pairs(1u, false));
+                load_shard(lp + ".ssm_beta",  L.gdn_hv, H, Rows, L.gdn_b, true, 0u, gdn_pairs(1u, false));
+                load_shard(lp + ".ssm_out",   H, v_dim, Rows, L.gdn_out, true, 0u, gdn_pairs(L.gdn_dv, true));
+                uint32_t gdn_conv_len = 0, gdn_a_len = 0, gdn_dtb_len = 0;
+                load_vec_f32(ts, lp + ".ssm_conv1d.weight", &L.d_gdn_conv_w,  &gdn_conv_len, &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_a",             &L.d_gdn_a_log,   &gdn_a_len,    &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_dt.bias",       &L.d_gdn_dt_bias, &gdn_dtb_len,  &tot_bytes);
+                load_vec_f32(ts, lp + ".ssm_norm.weight",   &L.d_gdn_norm_w,  nullptr,       &tot_bytes);
+                /* Regroup the value heads of the GDN weight vectors from tiled to grouped
+                 * order. ssm_a stores -exp(A_log); the kernels take A_log and apply exp
+                 * themselves, so convert back with A_log = log(max(-x, 1e-30)). */
+                gdn_regroup_value_vec(L.d_gdn_a_log,   gdn_a_len,   L.gdn_hk, L.gdn_hv, 1u, true, true,
+                                      lp + ".ssm_a");
+                gdn_regroup_value_vec(L.d_gdn_dt_bias, gdn_dtb_len, L.gdn_hk, L.gdn_hv, 1u, true, false,
+                                      lp + ".ssm_dt.bias");
+                gdn_regroup_value_vec(L.d_gdn_conv_w,  gdn_conv_len, L.gdn_hk, L.gdn_hv,
+                                      L.gdn_dv * L.gdn_conv_k, false, false, lp + ".ssm_conv1d.weight");
+                const size_t gc_bytes = static_cast<size_t>(gdn_slots) * conv_dim * (L.gdn_conv_k - 1u) * 4;
+                const size_t gs_bytes = static_cast<size_t>(gdn_slots) * L.gdn_hv * L.gdn_dk * L.gdn_dv * 4;
+                if ((gc_bytes && (cudaMalloc(&L.d_gdn_conv_st, gc_bytes) != cudaSuccess || !L.d_gdn_conv_st)) ||
+                    (gs_bytes && (cudaMalloc(&L.d_gdn_ssm_st, gs_bytes) != cudaSuccess || !L.d_gdn_ssm_st))) {
+                    throw OutOfMemory{"model.gdn_state"};
+                }
+                cudaMemset(L.d_gdn_conv_st, 0, gc_bytes);
+                cudaMemset(L.d_gdn_ssm_st, 0, gs_bytes);
             } else {
                 const bool l_paired_qk = paired_qk && (!is_gguf_muse || L.rope_theta > 0.0f);
                 load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
                 load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
-                load_shard(lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.q_proj, true, 0u, {l_paired_qk ? e->info.num_q_heads : 0u, paired_bias});
+                // Qwen3.5/4 full-attn: q_proj packs [Q, gate] = 2 * q_dim rows.
+                uint32_t q_full = e->info.num_q_heads * e->info.head_dim;
+                bool l_fused_q = false;
+                if (const TensorEntry* qte = ts.get(lp + ".attn_q.weight")) {
+                    if (!qte->shape.empty() && qte->shape[0] == static_cast<uint64_t>(q_full) * 2ULL) {
+                        L.fused_q_gate = true;
+                        l_fused_q = true;
+                        q_full *= 2u;
+                    }
+                }
+                GgufPairedRows q_pairs;
+                q_pairs.heads = (l_paired_qk && !l_fused_q) ? e->info.num_q_heads : 0u;
+                q_pairs.bias = paired_bias;
+                // Fused Q+gate rows load as-is: HuggingFace emits per-head
+                // [q_h, gate_h] blocks, which the fused kernels consume directly.
+                load_shard(lp + ".attn_q", q_full, e->info.hidden_size, Rows, L.q_proj, true, 0u, q_pairs);
                 load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {l_paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
                 load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
                 if (ts.has(lp + ".attn_gate.weight")) {
@@ -10155,6 +10623,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             }
                         }
                         GgufPairedRows q_pairs = {}, k_pairs = {};
+                        // Fused Q+gate rows load as-is; L.fused_q_gate stays the kernel switch.
                         if (mt == "glm4") {
                             // GLM-4-0414 rotates adjacent channels. Reorder plain Q and K rows so the
                             // fused kernels can pair halves. Packed rows stay in place and use the slower path.
@@ -10163,7 +10632,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 return t && (t->dtype == "BF16" || t->dtype == "F16" || t->dtype == "F32");
                             };
                             L.interleaved_rope = !plain(".q_proj.weight") || !plain(".k_proj.weight");
-                            if (!L.interleaved_rope) {
+                            if (!L.interleaved_rope && !L.fused_q_gate) {
                                 q_pairs = {e->info.num_q_heads, true, e->rope_dim};
                                 k_pairs = {e->info.num_kv_heads, true, e->rope_dim};
                             }
@@ -10719,6 +11188,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         ? std::max(e->mla_kv_lora + e->mla_pe_dim, e->q_heads_loc * (e->mla_nope_dim + e->mla_v_dim)) : 0u;
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), std::max(e->vis_hidden, max_mla));
+    /* GDN layers emit conv_dim-wide QKV activations; keep scratch wide enough
+     * for any GDN geometry (also feeds max_i via the max_q term below). */
+    for (const auto& L : e->layers) {
+        if (L.kind == LAYER_GDN) {
+            max_q = std::max(max_q, L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv);
+        }
+    }
     uint32_t max_i = (e->frontier_kind >= 4u)
         ? std::max(std::max(e->inter_loc, std::max(max_h, e->vis_inter)), max_moe_act)
         : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
