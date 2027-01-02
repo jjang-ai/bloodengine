@@ -4339,7 +4339,7 @@ struct BeMetalDFlash2Drafter {
         return true;
     }
 
-    void add_to_rset(id<MTLResidencySet> rset) API_AVAILABLE(macos(15.0)) {
+    void add_to_rset(id<MTLResidencySet> rset) API_AVAILABLE(macos(15.0), ios(18.0)) {
         if (!loaded || !rset) return;
         auto ab = [&](id<MTLBuffer> b) { if (b) [rset addAllocation:b]; };
         auto am = [&](const MetalMatrix& m) { ab(m.w); ab(m.s); ab(m.b); ab(m.b_eff); ab(m.bias); };

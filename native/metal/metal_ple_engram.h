@@ -1829,13 +1829,25 @@ private:
         MTLCompileOptions* opts = [MTLCompileOptions new];
 #if defined(__MAC_26_0) || defined(MTL_LANGUAGE_VERSION_4_0)
         if (use_metal4) {
-            opts.languageVersion = MTLLanguageVersion4_0;
-        } else {
+            if (@available(macOS 26.0, iOS 26.0, *)) {
+                opts.languageVersion = MTLLanguageVersion4_0;
+            } else if (@available(macOS 15.0, iOS 18.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_2;
+            } else {
+                opts.languageVersion = MTLLanguageVersion3_1;
+            }
+        } else if (@available(macOS 15.0, iOS 18.0, *)) {
             opts.languageVersion = MTLLanguageVersion3_2;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_1;
         }
 #else
         (void)use_metal4;
-        opts.languageVersion = MTLLanguageVersion3_2;
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
 #endif
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:kMetalPleEngramMSL];

@@ -12998,7 +12998,11 @@ struct BeMetalDS41 {
         }
         if (!lib3) {
             MTLCompileOptions *opt3 = [MTLCompileOptions new];
-            opt3.languageVersion = MTLLanguageVersion3_2;
+            if (@available(macOS 15.0, iOS 18.0, *)) {
+                opt3.languageVersion = MTLLanguageVersion3_2;
+            } else {
+                opt3.languageVersion = MTLLanguageVersion3_1;
+            }
             lib3 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDS41M3MSL]
                                      options:opt3 error:&err];
         }
