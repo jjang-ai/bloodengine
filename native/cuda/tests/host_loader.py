@@ -57,6 +57,11 @@ static inline void launch_gguf_dp4a_q6_k(...) {}
 static inline void launch_gguf_dp4a_q4_0(...) {}
 static inline void launch_gguf_dp4a_q8_0(...) {}
 static inline void launch_gguf_dp4a_iq4_nl(...) {}
+static inline void launch_gguf_dp4a_q2_k(...) {}
+static inline void launch_gguf_dp4a_q3_k(...) {}
+static inline void launch_gguf_dp4a_q4_1(...) {}
+static inline void launch_gguf_dp4a_q5_0(...) {}
+static inline void launch_gguf_dp4a_q5_1(...) {}
 static inline void launch_gguf_dp4a_fused_gu_swiglu_q4_k(...) {}
 static inline void launch_gguf_dp4a_fused_gu_swiglu_q6_k(...) {}
 }
@@ -120,9 +125,14 @@ struct Qwen4Runtime {
     template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
 };
 struct Hy41Runtime {
+    bool loaded = false;
+    bool supports_multi_slot() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dfly_propose(A&&...) { return false; }

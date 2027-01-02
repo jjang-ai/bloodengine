@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include "be_quant_math.cuh"
 #include <chrono>
+#include <unordered_map>
 
 namespace bloodengine::spark::audio {
 
@@ -426,11 +427,77 @@ struct AudioCublasLt {
                                               const void*, const void*, cublasLtMatrixLayout_t, void*, cublasLtMatrixLayout_t,
                                               const cublasLtMatmulAlgo_t*, void*, size_t, cudaStream_t);
 
+    struct AudioLtAlgoKey {
+        uint32_t m_bucket;
+        uint32_t n;
+        uint32_t k;
+        uint32_t dtype_tag; /* encodes (A,B,C dtype) + M alignment class */
+        bool operator==(const AudioLtAlgoKey& o) const noexcept {
+            return m_bucket == o.m_bucket && n == o.n && k == o.k && dtype_tag == o.dtype_tag;
+        }
+    };
+    struct AudioLtAlgoKeyHash {
+        size_t operator()(const AudioLtAlgoKey& x) const noexcept {
+            uint64_t h = static_cast<uint64_t>(x.m_bucket) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<uint64_t>(x.n) * 0xBF58476D1CE4E5B9ULL;
+            h ^= static_cast<uint64_t>(x.k) * 0x94D049BB133111EBULL;
+            h ^= static_cast<uint64_t>(x.dtype_tag) * 0xD6E8FEB86659FD93ULL;
+            return static_cast<size_t>(h ^ (h >> 30u));
+        }
+    };
+    struct AudioLtLayoutKey {
+        uint32_t dtype;
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t ld;
+        bool operator==(const AudioLtLayoutKey& o) const noexcept {
+            return dtype == o.dtype && rows == o.rows && cols == o.cols && ld == o.ld;
+        }
+    };
+    struct AudioLtLayoutKeyHash {
+        size_t operator()(const AudioLtLayoutKey& x) const noexcept {
+            uint64_t h = static_cast<uint64_t>(x.dtype) * 0x9E3779B97F4A7C15ULL;
+            h ^= (static_cast<uint64_t>(x.rows) << 32u) | static_cast<uint64_t>(x.cols);
+            h ^= static_cast<uint64_t>(x.ld) * 0x94D049BB133111EBULL;
+            return static_cast<size_t>(h ^ (h >> 29u));
+        }
+    };
+    struct AudioLtAlgoEntry {
+        cublasLtMatmulAlgo_t algo{};
+        bool valid = false;
+    };
+
+    static inline uint32_t lt_m_bucket(uint32_t M) noexcept {
+        if (M <= 16u)   return 16u;
+        if (M <= 32u)   return 32u;
+        if (M <= 64u)   return 64u;
+        if (M <= 128u)  return 128u;
+        if (M <= 256u)  return 256u;
+        if (M <= 512u)  return 512u;
+        if (M <= 1024u) return 1024u;
+        if (M <= 2048u) return 2048u;
+        if (M <= 4096u) return 4096u;
+        return (M + 4095u) & ~4095u;
+    }
+
+    static inline uint32_t lt_m_align_class(uint32_t M) noexcept {
+        if ((M & 7u) == 0u) return 8u;
+        if ((M & 3u) == 0u) return 4u;
+        if ((M & 1u) == 0u) return 2u;
+        return 1u;
+    }
+
     void* dl = nullptr;
     cublasLtHandle_t handle = nullptr;
     void* ws = nullptr;
     size_t ws_bytes = 32ULL << 20;
     bool ok = false;
+    cublasLtMatmulDesc_t       cached_op   = nullptr;
+    cublasLtMatmulPreference_t cached_pref = nullptr;
+    mutable std::unordered_map<AudioLtAlgoKey, AudioLtAlgoEntry, AudioLtAlgoKeyHash>        algo_cache;
+    mutable std::unordered_map<AudioLtLayoutKey, cublasLtMatrixLayout_t, AudioLtLayoutKeyHash> layout_cache;
+    mutable uint64_t cache_hits   = 0ULL;
+    mutable uint64_t cache_misses = 0ULL;
 
     fn_create_t    p_create    = nullptr;
     fn_destroy_t   p_destroy   = nullptr;
@@ -444,6 +511,22 @@ struct AudioCublasLt {
     fn_pr_set_t    p_pr_set    = nullptr;
     fn_heur_t      p_heur      = nullptr;
     fn_matmul_t    p_matmul    = nullptr;
+
+    cublasLtMatrixLayout_t get_or_create_layout(cudaDataType_t dtype, uint32_t rows, uint32_t cols, uint32_t ld) const {
+        const AudioLtLayoutKey lk{static_cast<uint32_t>(dtype), rows, cols, ld};
+        auto it = layout_cache.find(lk);
+        if (it != layout_cache.end()) return it->second;
+        if (layout_cache.size() >= 256u) {
+            for (auto& kv : layout_cache) {
+                if (kv.second && p_ml_dest) p_ml_dest(kv.second);
+            }
+            layout_cache.clear();
+        }
+        cublasLtMatrixLayout_t desc = nullptr;
+        if (p_ml_create(&desc, dtype, rows, cols, ld) != CUBLAS_STATUS_SUCCESS || !desc) return nullptr;
+        layout_cache.emplace(lk, desc);
+        return desc;
+    }
 
     void init() {
         if (const char* dis = std::getenv("BE_AUDIO_NO_CUBLASLT"); dis != nullptr && dis[0] != '\0' && dis[0] != '0') {
@@ -483,10 +566,23 @@ struct AudioCublasLt {
             ws = nullptr;
             ws_bytes = 0;
         }
+        cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
+        if (p_md_create(&cached_op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS || !cached_op) return;
+        p_md_set(cached_op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+        p_md_set(cached_op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+        if (p_pr_create(&cached_pref) != CUBLAS_STATUS_SUCCESS || !cached_pref) return;
+        p_pr_set(cached_pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
         ok = true;
     }
 
     ~AudioCublasLt() {
+        for (auto& kv : layout_cache) {
+            if (kv.second && p_ml_dest) p_ml_dest(kv.second);
+        }
+        layout_cache.clear();
+        algo_cache.clear();
+        if (cached_pref && p_pr_dest) p_pr_dest(cached_pref);
+        if (cached_op && p_md_dest)   p_md_dest(cached_op);
         if (ws) cudaFree(ws);
         if (handle && p_destroy) p_destroy(handle);
         if (dl) dlclose(dl);
@@ -496,34 +592,47 @@ struct AudioCublasLt {
         const __nv_bfloat16* w_nk, const __nv_bfloat16* x_mk, float* y_mn,
         uint32_t M, uint32_t N, uint32_t K, float alpha, float beta, cudaStream_t stream) const
     {
-        if (!ok || M == 0u || N == 0u || K == 0u) return false;
-        cublasLtMatmulDesc_t op = nullptr;
-        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-        cublasLtMatmulPreference_t pref = nullptr;
-        cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
-        if (p_md_create(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
-        p_md_set(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-        p_md_set(op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
-        p_ml_create(&a_desc, CUDA_R_16BF, K, N, K);
-        p_ml_create(&b_desc, CUDA_R_16BF, K, M, K);
-        p_ml_create(&c_desc, CUDA_R_32F,  N, M, N);
-        p_pr_create(&pref);
-        p_pr_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-        cublasLtMatmulHeuristicResult_t heur{};
-        int ret_cnt = 0;
-        cublasStatus_t st = p_heur(handle, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &ret_cnt);
-        bool ran = false;
-        if (st == CUBLAS_STATUS_SUCCESS && ret_cnt > 0) {
-            st = p_matmul(handle, op, &alpha, w_nk, a_desc, x_mk, b_desc, &beta,
-                          y_mn, c_desc, y_mn, c_desc, &heur.algo, ws, ws_bytes, stream);
-            ran = (st == CUBLAS_STATUS_SUCCESS);
+        if (!ok || !cached_op || !cached_pref || M == 0u || N == 0u || K == 0u) return false;
+        cublasLtMatrixLayout_t a_desc = get_or_create_layout(CUDA_R_16BF, K, N, K);
+        cublasLtMatrixLayout_t b_desc = get_or_create_layout(CUDA_R_16BF, K, M, K);
+        cublasLtMatrixLayout_t c_desc = get_or_create_layout(CUDA_R_32F,  N, M, N);
+        if (!a_desc || !b_desc || !c_desc) return false;
+
+        constexpr uint32_t kDtypeBf16F32 = 1u;
+        const AudioLtAlgoKey akey{
+            lt_m_bucket(M), N, K, (kDtypeBf16F32 << 4u) | lt_m_align_class(M)
+        };
+        auto it = algo_cache.find(akey);
+        bool found = (it != algo_cache.end() && it->second.valid);
+        cublasLtMatmulAlgo_t algo{};
+        if (found) {
+            algo = it->second.algo;
+            ++cache_hits;
+        } else {
+            ++cache_misses;
+            cublasLtMatmulHeuristicResult_t heur{};
+            int ret_cnt = 0;
+            const cublasStatus_t hst = p_heur(handle, cached_op, a_desc, b_desc, c_desc, c_desc,
+                                              cached_pref, 1, &heur, &ret_cnt);
+            if (hst != CUBLAS_STATUS_SUCCESS || ret_cnt <= 0) return false;
+            algo = heur.algo;
+            if (algo_cache.size() >= 256u) algo_cache.clear();
+            algo_cache[akey] = AudioLtAlgoEntry{algo, true};
         }
-        p_pr_dest(pref);
-        p_ml_dest(a_desc);
-        p_ml_dest(b_desc);
-        p_ml_dest(c_desc);
-        p_md_dest(op);
-        return ran;
+
+        cublasStatus_t st = p_matmul(handle, cached_op, &alpha, w_nk, a_desc, x_mk, b_desc, &beta,
+                                     y_mn, c_desc, y_mn, c_desc, &algo, ws, ws_bytes, stream);
+        if (st != CUBLAS_STATUS_SUCCESS && found) {
+            cublasLtMatmulHeuristicResult_t heur{};
+            int ret_cnt = 0;
+            if (p_heur(handle, cached_op, a_desc, b_desc, c_desc, c_desc,
+                       cached_pref, 1, &heur, &ret_cnt) == CUBLAS_STATUS_SUCCESS && ret_cnt > 0) {
+                algo_cache[akey] = AudioLtAlgoEntry{heur.algo, true};
+                st = p_matmul(handle, cached_op, &alpha, w_nk, a_desc, x_mk, b_desc, &beta,
+                              y_mn, c_desc, y_mn, c_desc, &heur.algo, ws, ws_bytes, stream);
+            }
+        }
+        return (st == CUBLAS_STATUS_SUCCESS);
     }
 };
 

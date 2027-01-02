@@ -390,8 +390,8 @@ static __device__ __forceinline__ float4 diff_ld_f4_stream(const float* base, si
 static __device__ __forceinline__ uint4 diff_ld_u4_ef(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 v;
-    asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    asm("ld.global.nc.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
     return v;
 #else
     return __ldg(reinterpret_cast<const uint4*>(ptr));
@@ -401,7 +401,7 @@ static __device__ __forceinline__ uint4 diff_ld_u4_ef(const void* ptr) {
 static __device__ __forceinline__ uint32_t diff_ld_u32_ef(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;
-    asm volatile("ld.global.nc.L1::evict_first.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    asm("ld.global.nc.L1::evict_first.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
     return v;
 #else
     return __ldg(reinterpret_cast<const uint32_t*>(ptr));

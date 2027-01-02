@@ -466,6 +466,91 @@ struct Hy41Runtime {
     bool     use_hy41_graphs = true;  /* Wave 10A Target + DFly2.1 CUDA Graphs (BE_HY41_GRAPH=0 disables) */
     bool     graph_in_prof   = false; /* BE_HY41_GRAPH_IN_PROF=1 forces AR CUDA Graphs even under --profile-ms */
     bool     use_bf16_act    = false; /* Wave 10E End-to-End BF16 activation megakernel path (BE_HY41_F32_ACT=1 disables) */
+    bool     loaded          = false;
+    bool     cert_head_checked = false;
+    std::vector<uint8_t> h_row_image_mask;
+
+    bool supports_multi_slot() const noexcept {
+        return loaded && use_bf16_act && (tp_ws == 1u);
+    }
+
+    static inline uint64_t hy41_host_avail_bytes() noexcept {
+#if defined(__linux__)
+        FILE* fp = std::fopen("/proc/meminfo", "r");
+        if (!fp) return 0ULL;
+        char line[256];
+        uint64_t kb = 0ULL;
+        while (std::fgets(line, sizeof(line), fp)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                unsigned long long v = 0ULL;
+                if (std::sscanf(line + 13, "%llu", &v) == 1) kb = static_cast<uint64_t>(v);
+                break;
+            }
+        }
+        std::fclose(fp);
+        return kb * 1024ULL;
+#else
+        return 0ULL;
+#endif
+    }
+
+    /* Wire 0-ULP SparkCertifiedLmHead (BF16 / 6-bit & 8-bit Affine) on V >= 32K LM heads,
+     * strictly respecting !e->need_all_logits and TargetGraphKey::cert_head! */
+    void ensure_hy41_cert_head(be_engine* e) {
+        if (cert_head_checked || !e || e->cert_head_ready || e->need_all_logits || e->output_mult <= 0.0f) return;
+        cert_head_checked = true;
+        const char* ch_env = std::getenv("BE_CERT_HEAD");
+        if (ch_env && ch_env[0] == '0') return;
+        const bool ch_force = (ch_env && ch_env[0] == '1');
+        const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+        if (head.d_w == nullptr || head.d_bias != nullptr || head.d_signs != nullptr ||
+            head.N < 32768u || (head.K & 31u) != 0u) {
+            return;
+        }
+        const uint64_t avail_b = hy41_host_avail_bytes();
+        if (head.kind == MAT_BF16) {
+            const uint64_t need_b = static_cast<uint64_t>(head.N) * (head.K >> 1u) +
+                                    static_cast<uint64_t>(head.N) * (head.K >> 4u);
+            if (ch_force || avail_b == 0ULL || avail_b >= need_b + (512ULL << 20)) {
+                if (e->cert_head.build_bf16(
+                        reinterpret_cast<const __nv_bfloat16*>(head.d_w), head.N, head.K, e->stream) == cudaSuccess) {
+                    cudaStreamSynchronize(e->stream);
+                    e->cert_head_ready = true;
+                }
+            }
+        } else if (head.kind == MAT_JANG_AFFINE &&
+                   (head.bits == 6u || head.bits == 8u || (ch_force && head.bits == 4u)) &&
+                   head.d_s != nullptr && head.d_b != nullptr &&
+                   head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
+            const bool auto_ok = (head.bits == 8u && (avail_b == 0ULL || avail_b >= (1536ULL << 20))) ||
+                                 (head.bits == 6u && (avail_b == 0ULL || avail_b >= (2048ULL << 20)));
+            if (ch_force || auto_ok) {
+                if (e->cert_head.build_affine(
+                        reinterpret_cast<const uint32_t*>(head.d_w),
+                        reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                        reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                        head.N, head.K, head.bits, head.gs, head.wpr, e->stream) == cudaSuccess) {
+                    cudaStreamSynchronize(e->stream);
+                    e->cert_head_ready = true;
+                }
+            }
+        }
+    }
+
+    const uint8_t* build_row_image_mask(const int32_t* ids, uint32_t M, const uint8_t* ext_mask = nullptr) {
+        namespace hy = bloodengine::spark::hy41;
+        if (M == 0u) return nullptr;
+        if (ext_mask != nullptr) return ext_mask;
+        if (ids == nullptr) return nullptr;
+        bool any_img = false;
+        if (h_row_image_mask.size() < M) h_row_image_mask.resize(M);
+        for (uint32_t t = 0u; t < M; ++t) {
+            const bool is_img = (ids[t] == hy::kImageTokId || ids[t] == hy::kVideoTokId);
+            h_row_image_mask[t] = is_img ? 1u : 0u;
+            if (is_img) any_img = true;
+        }
+        return any_img ? h_row_image_mask.data() : nullptr;
+    }
     __nv_bfloat16* d_final_norm_bf16   = nullptr; /* [D] BF16 final norm */
     __nv_bfloat16* d_branch_local_bf16 = nullptr; /* [M_pad, D] non-aliasing local pre-AllReduce BF16 buffer */
     int      eng_owner[4]    = {-1, -1, -1, -1};  /* Partial-RAM Engram owner rank per slot (-1 = SSD/VRAM) */
@@ -969,6 +1054,28 @@ struct Hy41Runtime {
     std::vector<uint32_t> h_eng_rows[4];
     std::vector<uint8_t>  h_eng_mask;
     uint16_t*      h_eng_bf16_pin[4]{}; /* pinned host staging [M, 1536] per Engram slot */
+
+    /* A long prompt is read in parts without a wait between them. The GPU copies pinned staging only when it gets
+     * there, so the host must not write it again before that copy is done. */
+    struct StagingUse {
+        cudaEvent_t done    = nullptr;
+        bool        pending = false;
+        void copied(cudaStream_t stream) {
+            if (!done && cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) done = nullptr;
+            pending = done && cudaEventRecord(done, stream) == cudaSuccess;
+            if (!pending) cudaStreamSynchronize(stream);
+        }
+        void wait() {
+            if (pending) cudaEventSynchronize(done);
+            pending = false;
+        }
+        void free() {
+            wait();
+            if (done) cudaEventDestroy(done);
+            done = nullptr;
+        }
+    };
+    StagingUse eng_staging_use[4]; /* h_eng_bf16_pin */
     std::vector<int32_t>  h_ids_fallback;
 
     /* 3D MoE scratch (owned and freed via `frontier_free_moe3d_scratch`) */
@@ -2995,6 +3102,7 @@ struct Hy41Runtime {
         if (d_eng_mask) cudaFree(d_eng_mask);
         if (d_eng_bf16) cudaFree(d_eng_bf16);
         for (uint32_t s = 0u; s < 4u; ++s) {
+            eng_staging_use[s].wait();
             if (h_eng_bf16_pin[s]) { cudaFreeHost(h_eng_bf16_pin[s]); h_eng_bf16_pin[s] = nullptr; }
         }
         cudaMalloc(&d_eng_rows, static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramHeads * sizeof(uint32_t));
@@ -4090,6 +4198,8 @@ struct Hy41Runtime {
             use_hy41_graphs = false;
             fprintf(stderr, "[Hy41] EXL3 graph scratch unavailable, using eager steps\n");
         }
+        ensure_hy41_cert_head(e);
+        loaded = true;
         return true;
     }
 
@@ -4559,6 +4669,7 @@ struct Hy41Runtime {
                 } else if (eng_owner[eslot] >= 0) {
                     if (eng_owner[eslot] == static_cast<int>(tp_rank)) {
                         if (eng_slot_ram[eslot]) {
+                            eng_staging_use[eslot].wait();
                             ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
                                                      h_eng_bf16_pin[eslot]);
                         } else if (eng_async_inflight && eng_async_inflight[eslot]) {
@@ -4568,6 +4679,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[eslot].copied(e->stream);
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
                             e->roce, d_eng_bf16, static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
@@ -4589,6 +4701,7 @@ struct Hy41Runtime {
                                         h_eng_bf16_pin[eslot] + static_cast<size_t>(m_beg) * hy::kEngramDim,
                                         static_cast<size_t>(valid_loc) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[eslot].copied(e->stream);
                         hy::launch_hy41_engram_per_head_norm_bf16(
                             d_eng_bf16, ES.d_head_norms, d_eng_norm_b, valid_loc, e->stream);
                         e->cur_launches++;
@@ -6671,11 +6784,13 @@ struct Hy41Runtime {
                     if (!graph_capturing && eng_owner[eslot] == static_cast<int>(tp_rank)) {
                         if (eng_slot_ram[eslot]) {
                             if (M > 16u) {
+                                eng_staging_use[eslot].wait();
                                 ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
                                                          h_eng_bf16_pin[eslot]);
                                 cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                                 static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                                 cudaMemcpyHostToDevice, e->stream);
+                                eng_staging_use[eslot].copied(e->stream);
                             }
                         } else {
                             if (eng_async_inflight && eng_async_inflight[eslot]) {
@@ -6685,6 +6800,7 @@ struct Hy41Runtime {
                             cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                             static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, e->stream);
+                            eng_staging_use[eslot].copied(e->stream);
                         }
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
@@ -6704,6 +6820,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[eslot].copied(e->stream);
                     }
                     hy::launch_hy41_engram_per_head_norm_bf16(
                         d_eng_bf16, ES.d_head_norms, d_eng_norm_b, M, e->stream);
@@ -7325,11 +7442,13 @@ struct Hy41Runtime {
                     if (!graph_capturing && eng_owner[eslot] == static_cast<int>(tp_rank)) {
                         if (eng_slot_ram[eslot]) {
                             if (M > 16u) {
+                                eng_staging_use[eslot].wait();
                                 ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
                                                          h_eng_bf16_pin[eslot]);
                                 cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                                 static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                                 cudaMemcpyHostToDevice, e->stream);
+                                eng_staging_use[eslot].copied(e->stream);
                             }
                         } else {
                             if (eng_async_inflight && eng_async_inflight[eslot]) {
@@ -7339,6 +7458,7 @@ struct Hy41Runtime {
                             cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                             static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, e->stream);
+                            eng_staging_use[eslot].copied(e->stream);
                         }
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
@@ -7357,6 +7477,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[eslot].copied(e->stream);
                     }
                     hy::launch_hy41_engram_per_head_norm(d_eng_bf16, ES.d_head_norms, d_eng_norm, M, e->stream);
                     e->cur_launches++;
@@ -8197,6 +8318,7 @@ struct Hy41Runtime {
         uint8_t ssd_engram_mask = 0u;
         if (any_engram_active) {
             ensure_engram_scratch(M);
+            const uint8_t* row_image_mask = build_row_image_mask(ids_host, M);
             bool mask_written = false;
             for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
                 if (!engram[s].active) continue;
@@ -8207,7 +8329,7 @@ struct Hy41Runtime {
                     engram_lookup.empty() ? nullptr : engram_lookup.data(),
                     static_cast<uint32_t>(engram_lookup.size()),
                     engram[s].primes, eng_prev_tail,
-                    rows_dst, mask_written ? nullptr : mask_dst, nullptr, nullptr);
+                    rows_dst, mask_written ? nullptr : mask_dst, nullptr, nullptr, row_image_mask);
                 if (rows_dst == h_eng_rows_pin[s]) {
                     std::memcpy(h_eng_rows[s].data(), rows_dst, static_cast<size_t>(M) * hy::kEngramHeads * sizeof(uint32_t));
                 }
@@ -8217,14 +8339,17 @@ struct Hy41Runtime {
                 } else if (eng_slot_ram[s]) {
                     /* Partial-RAM pinned on eng_owner[s]: pre-gather into d_eng_slot_bf16[s] on owner rank -> zero graph split! */
                     if (M <= 16u && eng_owner[s] == static_cast<int>(tp_rank)) {
+                        eng_staging_use[s].wait();
                         engram[s].reader.read_rows_bf16(rows_dst, static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s]);
                         cudaMemcpyAsync(d_eng_slot_bf16[s], h_eng_bf16_pin[s],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[s].copied(e->stream);
                     }
                 } else {
                     ssd_engram_mask |= static_cast<uint8_t>(1u << s);
                     if (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank)) {
+                        eng_staging_use[s].wait();
                         engram_pool.submit(s, &engram[s].reader, rows_dst,
                                            static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s]);
                         eng_async_inflight[s] = true;
@@ -8398,6 +8523,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[s].copied(e->stream);
                     }
                     cudaGraphLaunch(B.execs[seg], e->stream);
                     e->cur_launches += 1u;
@@ -9588,6 +9714,72 @@ struct Hy41Runtime {
         return true;
     }
 
+    void reset_slot_state(uint32_t slot) {
+        if (slot < BatchState::kMaxSlots) {
+            batch.slot_hist[slot].clear();
+            batch.slot_len[slot] = 0u;
+        }
+    }
+
+    bool sync_slot_kv_from_solo(
+        be_engine* e,
+        uint32_t slot,
+        uint32_t start_pos,
+        uint32_t n_toks,
+        const int32_t* h_tokens)
+    {
+        namespace hy = bloodengine::spark::hy41;
+        if (!e || !supports_multi_slot() || slot >= BatchState::kMaxSlots || n_toks == 0u) return false;
+        const uint32_t req_slots = std::min<uint32_t>(
+            std::max<uint32_t>(e->opts.max_batch_size, slot + 1u), BatchState::kMaxSlots);
+        const uint32_t req_seq = std::min<uint32_t>(
+            std::max<uint32_t>(max_seq, start_pos + n_toks + 16u), hy::kIdxTopK);
+        if (start_pos + n_toks > req_seq) return false;
+        if (!ensure_batch_slots(req_slots, req_seq)) return false;
+        const size_t dst_row = static_cast<size_t>(slot) * batch.slot_row_cap + start_pos;
+        const size_t src_row = static_cast<size_t>(start_pos);
+        for (uint32_t li = 0u; li < num_layers; ++li) {
+            const Layer& L = layers[li];
+            if (kv_mode == hy::kKvModeFp8G32) {
+                cudaMemcpyAsync(reinterpret_cast<uint8_t*>(batch.d_ckv[li]) + dst_row * hy::kKvLoraRank,
+                                reinterpret_cast<const uint8_t*>(L.d_ckv_cache) + src_row * hy::kKvLoraRank,
+                                static_cast<size_t>(n_toks) * hy::kKvLoraRank,
+                                cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(batch.d_ckv_sc[li] + dst_row * 16ULL,
+                                L.d_ckv_scale + src_row * 16ULL,
+                                static_cast<size_t>(n_toks) * 16ULL * sizeof(float),
+                                cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(reinterpret_cast<uint8_t*>(batch.d_kpe[li]) + dst_row * hy::kQkRopeDim,
+                                reinterpret_cast<const uint8_t*>(L.d_kpe_cache) + src_row * hy::kQkRopeDim,
+                                static_cast<size_t>(n_toks) * hy::kQkRopeDim,
+                                cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(batch.d_kpe_sc[li] + dst_row * 2ULL,
+                                L.d_kpe_scale + src_row * 2ULL,
+                                static_cast<size_t>(n_toks) * 2ULL * sizeof(float),
+                                cudaMemcpyDeviceToDevice, e->stream);
+            } else {
+                cudaMemcpyAsync(reinterpret_cast<__nv_bfloat16*>(batch.d_ckv[li]) + dst_row * hy::kKvLoraRank,
+                                reinterpret_cast<const __nv_bfloat16*>(L.d_ckv_cache) + src_row * hy::kKvLoraRank,
+                                static_cast<size_t>(n_toks) * hy::kKvLoraRank * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(reinterpret_cast<__nv_bfloat16*>(batch.d_kpe[li]) + dst_row * hy::kQkRopeDim,
+                                reinterpret_cast<const __nv_bfloat16*>(L.d_kpe_cache) + src_row * hy::kQkRopeDim,
+                                static_cast<size_t>(n_toks) * hy::kQkRopeDim * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, e->stream);
+            }
+        }
+        if (h_tokens != nullptr) {
+            if (batch.slot_hist[slot].size() > start_pos) {
+                batch.slot_hist[slot].resize(start_pos);
+            } else if (batch.slot_hist[slot].size() < start_pos) {
+                batch.slot_hist[slot].resize(start_pos, hy::kEngramPadId);
+            }
+            batch.slot_hist[slot].insert(batch.slot_hist[slot].end(), h_tokens, h_tokens + n_toks);
+        }
+        batch.slot_len[slot] = start_pos + n_toks;
+        return true;
+    }
+
     bool emit_batch_decode_segment_bf16(
         be_engine* e,
         uint32_t B,
@@ -9597,7 +9789,8 @@ struct Hy41Runtime {
         bool flush_post_at_end,
         bool do_tail,
         bool graph_capturing,
-        bool* eng_async_inflight)
+        bool* eng_async_inflight,
+        bool run_argmax = true)
     {
         namespace hy = bloodengine::spark::hy41;
         const uint32_t D     = hidden_size;
@@ -9682,6 +9875,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
                                         static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[eslot].copied(e->stream);
                     }
                     hy::launch_hy41_engram_per_head_norm_bf16(d_eng_bf16, ES.d_head_norms, d_eng_norm_b, B, e->stream);
                 }
@@ -9770,11 +9964,204 @@ struct Hy41Runtime {
             has_pending_post = false;
         }
         if (do_tail) {
+            float* const tail_dst = run_argmax ? e->d_x : e->d_norm;
             (void)hy::launch_hy41_ihc_fast_bf16<true, 4u, float>(
                 d_H, d_branch_b, cur_post,
                 d_hc_head_fn_bf16, d_hc_head_base, d_hc_head_scale, d_final_norm_bf16,
-                e->d_x, nullptr, d_ihc_partial, d_ihc_done, B, D, rms_eps, hy::kHcEps, e->stream);
-            run_lm_head_argmax(e, e->d_x, B);
+                tail_dst, nullptr, d_ihc_partial, d_ihc_done, B, D, rms_eps, hy::kHcEps, e->stream);
+            if (run_argmax) run_lm_head_argmax(e, e->d_x, B);
+        }
+        return true;
+    }
+
+    /* Engine-integrated Multi-Slot Ragged-KV Batched Decode (`B = 1..16`, writes post-final-norm
+     * hidden states into `e->d_norm [B, D]` so callers can run batched argmax OR GPU sampling!). */
+    bool forward_batched_decode_slots(
+        be_engine* e,
+        const uint32_t* slot_ids,
+        const uint32_t* seq_lens,
+        const int32_t* d_toks,
+        const int32_t* h_toks,
+        uint32_t B,
+        bool compute_final_norm)
+    {
+        namespace hy = bloodengine::spark::hy41;
+        if (!e || !supports_multi_slot() || !seq_lens || B == 0u || B > BatchState::kMaxSlots) return false;
+        uint32_t max_slot = 0u;
+        uint32_t max_pos  = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = slot_ids ? slot_ids[b] : b;
+            if (sid >= BatchState::kMaxSlots) return false;
+            if (sid > max_slot) max_slot = sid;
+            if (seq_lens[b] > max_pos) max_pos = seq_lens[b];
+        }
+        const uint32_t need_slots = std::min<uint32_t>(
+            std::max<uint32_t>(e->opts.max_batch_size, max_slot + 1u), BatchState::kMaxSlots);
+        const uint32_t need_seq = std::min<uint32_t>(
+            std::max<uint32_t>(max_seq, max_pos + 16u), hy::kIdxTopK);
+        if (max_pos >= need_seq) return false;
+        if (!ensure_batch_slots(need_slots, need_seq)) return false;
+        if (!ensure_scratch(B)) return false;
+
+        if (h_toks == nullptr) return false;
+        const int32_t* toks_host = h_toks;
+        (void)d_toks;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = slot_ids ? slot_ids[b] : b;
+            if (sid >= batch.slot_cap || seq_lens[b] >= batch.slot_row_cap) return false;
+            batch.h_ids_pin[b]   = toks_host[b];
+            batch.h_pos_pin[b]   = static_cast<int32_t>(seq_lens[b]);
+            batch.h_slots_pin[b] = static_cast<int32_t>(sid);
+        }
+
+        bool eng_async_inflight[4] = {false, false, false, false};
+        struct EngGuardF {
+            hy::Hy41EngramAsyncPool* pool;
+            bool* inflight;
+            ~EngGuardF() { for (uint32_t s = 0u; s < 4u; ++s) if (inflight[s]) { pool->wait(s); inflight[s] = false; } }
+        } eng_guard{&engram_pool, eng_async_inflight};
+
+        uint8_t ssd_engram_mask = 0u;
+        if (any_engram_active) {
+            ensure_engram_scratch(B);
+            const uint8_t* row_image_mask = build_row_image_mask(toks_host, B);
+            auto compress_id = [&](int32_t tok) -> int64_t {
+                if (!engram_lookup.empty() && tok >= 0 && static_cast<uint32_t>(tok) < engram_lookup.size()) {
+                    return static_cast<int64_t>(engram_lookup[static_cast<size_t>(tok)]);
+                }
+                if (!engram_lookup.empty() && static_cast<uint32_t>(hy::kEngramPadId) < engram_lookup.size()) {
+                    return static_cast<int64_t>(engram_lookup[static_cast<size_t>(hy::kEngramPadId)]);
+                }
+                return static_cast<int64_t>(tok);
+            };
+            bool mask_written = false;
+            for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                if (!engram[s].active) continue;
+                uint32_t* rows_dst = h_eng_rows_pin[s] ? h_eng_rows_pin[s] : h_eng_rows[s].data();
+                uint8_t*  mask_dst = h_eng_mask_pin    ? h_eng_mask_pin    : h_eng_mask.data();
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t sid = static_cast<uint32_t>(batch.h_slots_pin[b]);
+                    const uint32_t cur_len = seq_lens[b];
+                    if (batch.slot_hist[sid].size() > cur_len) batch.slot_hist[sid].resize(cur_len);
+                    else if (batch.slot_hist[sid].size() < cur_len) batch.slot_hist[sid].resize(cur_len, hy::kEngramPadId);
+                    const int32_t t_m2 = (cur_len >= 2u) ? batch.slot_hist[sid][cur_len - 2u] : hy::kEngramPadId;
+                    const int32_t t_m1 = (cur_len >= 1u) ? batch.slot_hist[sid][cur_len - 1u] : hy::kEngramPadId;
+                    const Hy41EngramTail tail_b{{compress_id(t_m2), compress_id(t_m1)}};
+                    const uint8_t img_b = (row_image_mask != nullptr) ? row_image_mask[b] : 0u;
+                    hy::hy41_engram_compute_rows(
+                        static_cast<int>(s), &toks_host[b], 1u,
+                        engram_lookup.empty() ? nullptr : engram_lookup.data(),
+                        static_cast<uint32_t>(engram_lookup.size()),
+                        engram[s].primes, tail_b,
+                        rows_dst + static_cast<size_t>(b) * hy::kEngramHeads,
+                        mask_written ? nullptr : (mask_dst + b), nullptr, nullptr,
+                        (row_image_mask != nullptr) ? &img_b : nullptr);
+                }
+                if (rows_dst == h_eng_rows_pin[s]) {
+                    std::memcpy(h_eng_rows[s].data(), rows_dst, static_cast<size_t>(B) * hy::kEngramHeads * sizeof(uint32_t));
+                }
+                mask_written = true;
+                if (engram[s].reader.d_vram != nullptr) {
+                    cudaMemcpyAsync(d_eng_rows_slot[s], rows_dst,
+                                    static_cast<size_t>(B) * hy::kEngramHeads * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, e->stream);
+                } else {
+                    ssd_engram_mask |= static_cast<uint8_t>(1u << s);
+                    engram_pool.submit(s, &engram[s].reader, rows_dst,
+                                       static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s]);
+                    eng_async_inflight[s] = true;
+                }
+            }
+            if (mask_written) {
+                const uint8_t* mask_src = h_eng_mask_pin ? h_eng_mask_pin : h_eng_mask.data();
+                cudaMemcpyAsync(d_eng_mask, mask_src, static_cast<size_t>(B), cudaMemcpyHostToDevice, e->stream);
+            }
+        }
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = static_cast<uint32_t>(batch.h_slots_pin[b]);
+            const uint32_t cur_len = seq_lens[b];
+            if (batch.slot_hist[sid].size() > cur_len) batch.slot_hist[sid].resize(cur_len);
+            else if (batch.slot_hist[sid].size() < cur_len) batch.slot_hist[sid].resize(cur_len, hy::kEngramPadId);
+            batch.slot_hist[sid].push_back(toks_host[b]);
+            batch.slot_len[sid] = cur_len + 1u;
+        }
+
+        cudaMemcpyAsync(batch.d_ids,   batch.h_ids_pin,   static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(batch.d_pos,   batch.h_pos_pin,   static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(batch.d_slots, batch.h_slots_pin, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+        for (const auto& L : layers) {
+            if (L.is_moe && L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
+                nvfp4_sc.ensure(16u, L.moe_gate.N);
+                break;
+            }
+        }
+
+        const bool want_graph = use_hy41_graphs && (e->opts.use_cuda_graph != 0) &&
+                                compute_final_norm &&
+                                (num_layers == hy::kNumLayers || ssd_engram_mask == 0u);
+        bool ran_graph = false;
+        if (want_graph) {
+            const uint32_t gkey = (B << 9u) | (static_cast<uint32_t>(ssd_engram_mask) << 2u) | 0u; /* run_argmax = false */
+            auto it = batch.graphs.find(gkey);
+            if (it == batch.graphs.end()) {
+                TargetGraphBundle bundle{};
+                uint32_t seg_bounds[6]{};
+                uint32_t nsegs = 0u;
+                seg_bounds[0] = 0u;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    if ((ssd_engram_mask & (1u << s)) != 0u) {
+                        bundle.split_slots[nsegs] = static_cast<int32_t>(s);
+                        seg_bounds[++nsegs] = hy::kEngramLayerIds[s];
+                    }
+                }
+                seg_bounds[++nsegs] = num_layers;
+                bool ok_all = true;
+                for (uint32_t seg = 0u; seg < nsegs; ++seg) {
+                    const uint32_t lb = seg_bounds[seg];
+                    const uint32_t le = seg_bounds[seg + 1u];
+                    const bool is_first = (seg == 0u);
+                    const bool is_last  = (seg + 1u == nsegs);
+                    cudaGraph_t gr = nullptr;
+                    if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) { ok_all = false; break; }
+                    const bool em_ok = emit_batch_decode_segment_bf16(
+                        e, B, lb, le, is_first, !is_last, is_last, true, nullptr, /*run_argmax=*/false);
+                    cudaError_t end_st = cudaStreamEndCapture(e->stream, &gr);
+                    if (!em_ok || end_st != cudaSuccess || !gr) { if (gr) cudaGraphDestroy(gr); ok_all = false; break; }
+                    cudaError_t inst_st = cudaGraphInstantiate(&bundle.execs[seg], gr, nullptr, nullptr, 0);
+                    cudaGraphDestroy(gr);
+                    if (inst_st != cudaSuccess || !bundle.execs[seg]) { ok_all = false; break; }
+                    bundle.num_segs = seg + 1u;
+                }
+                if (ok_all) {
+                    it = batch.graphs.emplace(gkey, bundle).first;
+                } else {
+                    for (uint32_t s = 0u; s < bundle.num_segs; ++s) if (bundle.execs[s]) cudaGraphExecDestroy(bundle.execs[s]);
+                }
+            }
+            if (it != batch.graphs.end()) {
+                const TargetGraphBundle& BG = it->second;
+                cudaGraphLaunch(BG.execs[0], e->stream);
+                for (uint32_t seg = 1u; seg < BG.num_segs; ++seg) {
+                    const int32_t s = BG.split_slots[seg - 1u];
+                    if (s >= 0 && s < 4) {
+                        if (eng_async_inflight[s]) { engram_pool.wait(static_cast<uint32_t>(s)); eng_async_inflight[s] = false; }
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
+                                        static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
+                                        cudaMemcpyHostToDevice, e->stream);
+                    }
+                    cudaGraphLaunch(BG.execs[seg], e->stream);
+                }
+                ran_graph = true;
+            }
+        }
+        if (!ran_graph) {
+            if (!emit_batch_decode_segment_bf16(
+                    e, B, 0u, num_layers, true, !compute_final_norm, compute_final_norm,
+                    false, eng_async_inflight, /*run_argmax=*/false)) {
+                return false;
+            }
         }
         return true;
     }
@@ -9809,6 +10196,7 @@ struct Hy41Runtime {
         uint8_t ssd_engram_mask = 0u;
         if (any_engram_active) {
             ensure_engram_scratch(B);
+            const uint8_t* row_image_mask = build_row_image_mask(h_toks, B);
             auto compress_id = [&](int32_t tok) -> int64_t {
                 if (!engram_lookup.empty() && tok >= 0 && static_cast<uint32_t>(tok) < engram_lookup.size()) {
                     return static_cast<int64_t>(engram_lookup[static_cast<size_t>(tok)]);
@@ -9829,13 +10217,15 @@ struct Hy41Runtime {
                     const int32_t t_m2 = (cur_len >= 2u) ? batch.slot_hist[sid][cur_len - 2u] : hy::kEngramPadId;
                     const int32_t t_m1 = (cur_len >= 1u) ? batch.slot_hist[sid][cur_len - 1u] : hy::kEngramPadId;
                     const Hy41EngramTail tail_b{{compress_id(t_m2), compress_id(t_m1)}};
+                    const uint8_t img_b = (row_image_mask != nullptr) ? row_image_mask[b] : 0u;
                     hy::hy41_engram_compute_rows(
                         static_cast<int>(s), &h_toks[b], 1u,
                         engram_lookup.empty() ? nullptr : engram_lookup.data(),
                         static_cast<uint32_t>(engram_lookup.size()),
                         engram[s].primes, tail_b,
                         rows_dst + static_cast<size_t>(b) * hy::kEngramHeads,
-                        mask_written ? nullptr : (mask_dst + b), nullptr, nullptr);
+                        mask_written ? nullptr : (mask_dst + b), nullptr, nullptr,
+                        (row_image_mask != nullptr) ? &img_b : nullptr);
                 }
                 if (rows_dst == h_eng_rows_pin[s]) {
                     std::memcpy(h_eng_rows[s].data(), rows_dst, static_cast<size_t>(B) * hy::kEngramHeads * sizeof(uint32_t));
@@ -9847,6 +10237,7 @@ struct Hy41Runtime {
                                     cudaMemcpyHostToDevice, e->stream);
                 } else {
                     ssd_engram_mask |= static_cast<uint8_t>(1u << s);
+                    eng_staging_use[s].wait();
                     engram_pool.submit(s, &engram[s].reader, rows_dst,
                                        static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s]);
                     eng_async_inflight[s] = true;
@@ -9879,7 +10270,8 @@ struct Hy41Runtime {
                                 (num_layers == hy::kNumLayers || ssd_engram_mask == 0u);
         bool ran_graph = false;
         if (want_graph) {
-            const uint32_t gkey = (B << 8u) | (static_cast<uint32_t>(ssd_engram_mask) << 1u) | (e->cert_head_ready ? 1u : 0u);
+            const uint32_t gkey = (B << 9u) | (static_cast<uint32_t>(ssd_engram_mask) << 2u) | 2u |
+                                  ((e->cert_head_ready && !e->need_all_logits) ? 1u : 0u);
             auto it = batch.graphs.find(gkey);
             if (it == batch.graphs.end()) {
                 TargetGraphBundle bundle{};
@@ -9925,6 +10317,7 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
                                         static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[s].copied(e->stream);
                     }
                     cudaGraphLaunch(BG.execs[seg], e->stream);
                 }
@@ -10063,6 +10456,9 @@ struct Hy41Runtime {
             eng_slot_ram[s] = false;
         }
         use_bf16_act = false;
+        loaded = false;
+        cert_head_checked = false;
+        h_row_image_mask.clear();
         freehp(h_rb_descs_pin); freep(d_rb_descs);
 
         freep(d_q_ix); freep(d_w_ix); freep(d_topk_toks); freep(d_dsa_scores);
@@ -10072,6 +10468,7 @@ struct Hy41Runtime {
         eng_m_cap = 0u;
         for (uint32_t s = 0u; s < 4u; ++s) {
             h_eng_rows[s].clear();
+            eng_staging_use[s].free();
             if (h_eng_bf16_pin[s]) { cudaFreeHost(h_eng_bf16_pin[s]); h_eng_bf16_pin[s] = nullptr; }
         }
         h_eng_mask.clear(); h_ids_fallback.clear();

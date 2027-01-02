@@ -80,6 +80,7 @@ struct Qwen4Runtime {
     }
     void free_gpu() { free_snap_gpu(); }
     bool has_native_spec() const { return mtp.loaded; }
+    template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
     int predict(int token, unsigned pos) {
         if (getenv("STOP") && pos==unsigned(atoi(getenv("PROMPT")))) return 136;
         return (token+int(state+conv+tail+last)+ple.hist.prev2+ple.hist.prev1+pos)%136;

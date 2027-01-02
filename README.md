@@ -222,7 +222,13 @@ cmake -S native/cuda -B native/cuda/build \
   -DBE_SPARK_ARCHS="121a" \
   -DBE_BLACKWELL_ARCHS="100a;103a;103f;120a"
 cmake --build native/cuda/build -j
+
+# One desktop card only (GeForce RTX 50 series, sm_120a)
+cmake -S native/cuda -B native/cuda/build -DBE_SPARK_ARCHS="120a" -DBE_BLACKWELL_ARCHS="120a"
+cmake --build native/cuda/build -j
 ```
+
+`run` and `serve` load the engine from `libbloodengine_cuda_spark.so` on every CUDA card, not only on a DGX Spark. `libbloodengine_cuda_blackwell.so` holds kernels for it and has to stay in the same folder.
 
 ### 3. Run or Serve Any Model
 

@@ -175,6 +175,7 @@ struct Qwen4Runtime {
     void reset_state(be_engine*) {}
     void free_gpu() { loaded = false; }
     bool has_native_spec() const { return loaded && mtp.loaded; }
+    template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
     bool snapshot_state(be_engine*) { return true; }
     bool restore_state(be_engine*) { if (snap_valid) last_h4_pos = snap_last_h4_pos; return true; }
 

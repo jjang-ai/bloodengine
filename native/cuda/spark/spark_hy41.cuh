@@ -5095,7 +5095,8 @@ inline void hy41_engram_compute_rows(
     uint32_t* out_rows,             /* [M * 16] output row indices */
     uint8_t*  out_mask = nullptr,   /* optional [M] valid mask (1=active, 0=pad/img/vid) */
     Hy41EngramTail* out_new_tail = nullptr,
-    Hy41EngramTail* out_tails_per_step = nullptr) noexcept /* optional [M+1] for DFly2.1 rollback */
+    Hy41EngramTail* out_tails_per_step = nullptr, /* optional [M+1] for DFly2.1 rollback */
+    const uint8_t* row_image_mask = nullptr) noexcept /* optional [M]: 1 = VL image/video token */
 {
     int slot = engram_slot;
     if (slot == 11) slot = 1;
@@ -5125,11 +5126,13 @@ inline void hy41_engram_compute_rows(
 
     for (uint32_t t = 0u; t < M; ++t) {
         const int32_t tok = tok_ids[t];
-        const int64_t c = (lookup_table && tok >= 0 && static_cast<uint32_t>(tok) < lookup_len)
+        const bool is_img_row = (row_image_mask != nullptr && row_image_mask[t] != 0u);
+        const bool is_media = is_img_row || (tok == kImageTokId) || (tok == kVideoTokId);
+        const int64_t c = (!is_media && lookup_table && tok >= 0 && static_cast<uint32_t>(tok) < lookup_len)
                               ? static_cast<int64_t>(lookup_table[tok])
                               : pad_c;
         if (out_mask) {
-            out_mask[t] = (tok != kEngramPadId && tok != kImageTokId && tok != kVideoTokId) ? 1u : 0u;
+            out_mask[t] = (tok != kEngramPadId && !is_media) ? 1u : 0u;
         }
         const int64_t z2 = static_cast<int64_t>(
             (static_cast<uint64_t>(c) * static_cast<uint64_t>(m0)) ^
@@ -21992,7 +21995,7 @@ static __device__ __forceinline__ void hy41_fp8_compute_bn64_wsc(
 static __device__ __forceinline__ uint32_t hy41_ld_na_u32(const uint32_t* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
     return v;
 #else
     return __ldg(p);

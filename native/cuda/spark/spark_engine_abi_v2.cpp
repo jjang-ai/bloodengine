@@ -441,8 +441,18 @@ namespace {
 
 constexpr uint32_t kSparkOverlapSlots     = 3u;
 constexpr uint32_t kSparkDmaSlots         = 64u;
-constexpr uint32_t kSparkMaxBatchV2       = 64u;
-constexpr uint32_t kSparkEngineMaxBatch   = 64u;
+constexpr uint32_t kSparkMaxBatchV2       = 128u;
+constexpr uint32_t kSparkEngineMaxBatch   = 128u;
+
+struct SlotMask128 {
+    uint64_t w[2] = { 0ULL, 0ULL };
+    bool test(uint32_t s) const noexcept {
+        return (s < kSparkMaxBatchV2) && (((w[s >> 6u] >> (s & 63u)) & 1ULL) != 0ULL);
+    }
+    void set(uint32_t s) noexcept {
+        if (s < kSparkMaxBatchV2) w[s >> 6u] |= (1ULL << (s & 63u));
+    }
+};
 constexpr uint32_t kSparkBurstBufCap      = 32u;
 constexpr uint32_t kSparkMaxSpecBurst     = 16u;
 constexpr size_t   kSparkMaxKeyTokenIndex = 512u;
@@ -767,7 +777,7 @@ struct be_engine_v2_s {
      * wiping active peer slots (`pinned_slot_mask` protects slots participating in the current batch!). */
     int32_t acquire_session_slot(
         uint64_t session_id,
-        uint64_t pinned_slot_mask,
+        const SlotMask128 &pinned_slot_mask,
         SessionRecord **out_rec,
         bool *out_fresh_slot)
     {
@@ -784,7 +794,7 @@ struct be_engine_v2_s {
 
         uint32_t chosen = num_batch_slots;
         for (uint32_t s = 0u; s < num_batch_slots; ++s) {
-            if (!slot_occupied[s] && ((pinned_slot_mask >> s) & 1ULL) == 0ULL && !is_slot_in_flight(s)) {
+            if (!slot_occupied[s] && !pinned_slot_mask.test(s) && !is_slot_in_flight(s)) {
                 chosen = s;
                 break;
             }
@@ -794,7 +804,7 @@ struct be_engine_v2_s {
             /* Evict oldest LRU unpinned, non-in-flight session slot. */
             uint64_t best_tick = UINT64_MAX;
             for (uint32_t s = 0u; s < num_batch_slots; ++s) {
-                if (((pinned_slot_mask >> s) & 1ULL) != 0ULL || is_slot_in_flight(s)) continue;
+                if (pinned_slot_mask.test(s) || is_slot_in_flight(s)) continue;
                 const uint64_t owner = slot_owners[s];
                 auto oit = sessions.find(owner);
                 const uint64_t tick = (oit != sessions.end()) ? oit->second.lru_tick : 0ULL;
@@ -918,7 +928,7 @@ static int32_t prefill_session_locked(
 
     SessionRecord *rec_ptr = nullptr;
     bool fresh_slot = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, 0ULL, &rec_ptr, &fresh_slot);
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec_ptr, &fresh_slot);
     if (arc != BE_OK || !rec_ptr) {
         const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
         if (out_stats) out_stats->status_code = err;
@@ -1958,7 +1968,7 @@ int32_t be_engine_v2_submit_step(
         }
 
         /* Ensure every slot in the batch has a distinct `session_id` and distinct hardware `slot_idx`. */
-        uint64_t pinned_mask = 0ULL;
+        SlotMask128 pinned_mask{};
         uint64_t seen_sids[kSparkMaxBatchV2]{};
         std::vector<be_spark_batch_slot_req_t> reqs(desc->active_slots);
         slot.commits.resize(desc->active_slots);
@@ -1984,7 +1994,7 @@ int32_t be_engine_v2_submit_step(
                 slot.bound_io = BoundRingSlotIo{};
                 return (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
             }
-            pinned_mask |= (1ULL << rec->slot_idx);
+            pinned_mask.set(rec->slot_idx);
 
             const uint32_t start_pos = explicit_pos ? explicit_pos[b] : rec->emitted_pos;
             const uint32_t cnt = slot_tok_counts[b];
@@ -2277,7 +2287,7 @@ int32_t be_engine_v2_set_session_sampling(
 
     SessionRecord *rec = nullptr;
     bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, 0ULL, &rec, &fresh);
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
     if (arc != BE_OK || !rec) return (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
     (void)fresh;
 
@@ -2555,7 +2565,7 @@ int32_t be_engine_v2_match_and_restore_prefix(
 
     SessionRecord *rec = nullptr;
     bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, 0ULL, &rec, &fresh);
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
     if (arc != BE_OK || !rec) {
         const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
         if (out_stats) out_stats->status_code = err;
@@ -2792,7 +2802,7 @@ int32_t be_engine_v2_load_prefix_ssd(
 
     SessionRecord *rec = nullptr;
     bool fresh = false;
-    const int32_t arc = engine->acquire_session_slot(session_id, 0ULL, &rec, &fresh);
+    const int32_t arc = engine->acquire_session_slot(session_id, SlotMask128{}, &rec, &fresh);
     if (arc != BE_OK || !rec) {
         const int32_t err = (arc != BE_OK) ? arc : BE_ERR_DISPATCH_FAILED;
         if (out_stats) out_stats->status_code = err;
@@ -2943,7 +2953,7 @@ int32_t be_engine_v2_eval_logits(
     auto sit = engine->sessions.find(norm_sid);
     if (sit == engine->sessions.end()) {
         bool evicted = false;
-        const int32_t arc = engine->acquire_session_slot(norm_sid, 0ULL, &rec_ptr, &evicted);
+        const int32_t arc = engine->acquire_session_slot(norm_sid, SlotMask128{}, &rec_ptr, &evicted);
         if (arc != BE_OK || !rec_ptr) {
             const int32_t err = (arc != BE_OK) ? arc : BE_ERR_UNAVAILABLE;
             if (out_stats) out_stats->status_code = err;

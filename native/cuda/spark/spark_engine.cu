@@ -4096,9 +4096,9 @@ struct be_engine {
     float vis_norm_eps = 1e-6f;
     std::vector<VisionLayer> vis_layers;
 
-    /* Scratch buffers (Zero-Copy M_PAD=16 aligned; chunk 2048 TP=1 / 4096 TP=2 / 8192 TP=4!) */
-    uint32_t max_m = 2048;
-    uint32_t alloc_m_rows = 2048;
+    /* Scratch buffers (Zero-Copy M_PAD=16 aligned; chunk 4096 TP=1..2 / 8192 TP=3..4!) */
+    uint32_t max_m = 4096;
+    uint32_t alloc_m_rows = 4096;
     int32_t* d_tok_in = nullptr;
     int32_t* d_pos_dev = nullptr;
     int32_t* d_argmax = nullptr;
@@ -4188,8 +4188,8 @@ struct be_engine {
     be_ssd_cache_t ssd_cache{};
     BeAsyncSsdFlusher ssd_flusher;
 
-    /* Multi-slot (`B = 1..64`) recurrent offset verification, warm DFlash2 anchor, & cancel hook */
-    static constexpr uint32_t kMaxSparkBatchSlots = 64u;
+    /* Multi-slot (`B = 1..128`) recurrent offset verification, warm DFlash2 anchor, & cancel hook */
+    static constexpr uint32_t kMaxSparkBatchSlots = 128u;
     uint32_t slot_recurrent_pos[kMaxSparkBatchSlots]{};
     uint32_t df2_restored_pos = 0u;
     be_cancel_cb_t cancel_cb = nullptr;
@@ -4434,15 +4434,21 @@ static inline bool dp4a_mlp_block_mode(const CausalLayer& L, bool& out_h32) {
 
 static inline bool gguf_dp4a_ok(const BeMatrix& m) {
     if (m.d_signs != nullptr) return false;
-    if (m.kind == MAT_GGUF_Q4_K || m.kind == MAT_GGUF_Q5_K || m.kind == MAT_GGUF_Q6_K) {
+    if (m.kind == MAT_GGUF_Q2_K || m.kind == MAT_GGUF_Q3_K ||
+        m.kind == MAT_GGUF_Q4_K || m.kind == MAT_GGUF_Q5_K || m.kind == MAT_GGUF_Q6_K) {
         return (m.K & 255u) == 0u;
     }
-    if (m.kind == MAT_GGUF_Q4_0 || m.kind == MAT_GGUF_Q8_0 || m.kind == MAT_GGUF_IQ4_NL) {
+    if (m.kind == MAT_GGUF_Q4_0 || m.kind == MAT_GGUF_Q4_1 ||
+        m.kind == MAT_GGUF_Q5_0 || m.kind == MAT_GGUF_Q5_1 ||
+        m.kind == MAT_GGUF_Q8_0 || m.kind == MAT_GGUF_IQ4_NL) {
         return (m.K & 31u) == 0u;
     }
 #if defined(__CUDACC__)
-    if (m.kind == MAT_GGUF_EXT && m.bits == 23u) {
+    if (m.kind == MAT_GGUF_EXT && (m.bits == 21u || m.bits == 23u)) {
         return (m.K & 255u) == 0u;
+    }
+    if (m.kind == MAT_GGUF_EXT && m.bits == 39u) {
+        return (m.K & 31u) == 0u;
     }
 #endif
     return false;
@@ -4514,6 +4520,16 @@ static void run_linear(
     bool add_bias = true, const BeMatrix* next_prefetch_w = nullptr, bool x_is_pre_fwht32 = false)
 {
     if (w.kind == MAT_NONE || M == 0) return;
+
+    /* Exact mode: the GGUF DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
+     * (a batched decode of 17+ chats) in pieces of 16, so a row's output doesn't depend on how many others ride along. */
+    if (e->exact_prefill_parity && M > 16u && gguf_dp4a_ok(w) && e->d_xq8 && w.K <= e->xq8_max_k) {
+        for (uint32_t r = 0u; r < M; r += 16u) {
+            run_linear(e, w, d_x + static_cast<size_t>(r) * w.K, d_y + static_cast<size_t>(r) * w.N,
+                       std::min<uint32_t>(16u, M - r), add_bias, next_prefetch_w, x_is_pre_fwht32);
+        }
+        return;
+    }
 
     if (w.d_signs != nullptr && w.kind != MAT_JANGT && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
         k_eng_prism_fwht_rows<<<dim3(w.K / w.had_block, M), 256, 0, e->stream>>>(
@@ -4809,9 +4825,17 @@ static void run_linear(
             break;
         case MAT_GGUF_EXT:
 #if defined(__CUDACC__)
-            if (w.bits == 23u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+            if (w.bits == 21u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq3_s(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (w.bits == 23u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
                 bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
                 bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (w.bits == 39u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_mxfp4(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
                 e->cur_launches++;
             } else
 #endif
@@ -4831,13 +4855,31 @@ static void run_linear(
             }
             break;
         case MAT_GGUF_Q4_1:
-            k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_1(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q5_0:
-            k_eng_gemv_gguf_q5_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ50*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_0(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q5_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ50*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q5_1:
-            k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_1(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q8_0:
             if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
@@ -4858,10 +4900,22 @@ static void run_linear(
             }
             break;
         case MAT_GGUF_Q2_K:
-            k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q2_k(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q3_K:
-            k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q3_k(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q4_K:
             if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
@@ -5637,7 +5691,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 
 /* Shared 0-ULP Certified Shortlist / Full-Vocab LM-Head Argmax (W in [1..16], TP=1..4, CUDA-Graph safe!) */
 static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
-    if (e->cert_head_ready && W >= 1u && W <= 16u) {
+    if (e->cert_head_ready && !e->need_all_logits && W >= 1u && W <= 16u) {
         if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
             e->cert_head.run_argmax_sharded_b16(
                 head_in, W, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs, e->stream);
@@ -5910,6 +5964,12 @@ static inline bool launch_gguf_dp4a_linear(
 {
     if (!gguf_dp4a_ok(w)) return false;
     switch (w.kind) {
+        case MAT_GGUF_Q2_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q2_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q3_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q3_k(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
         case MAT_GGUF_Q4_K:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
             break;
@@ -5922,6 +5982,15 @@ static inline bool launch_gguf_dp4a_linear(
         case MAT_GGUF_Q4_0:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_0(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
             break;
+        case MAT_GGUF_Q4_1:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_1(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q5_0:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_0(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q5_1:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_1(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
         case MAT_GGUF_Q8_0:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q8_0(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
             break;
@@ -5930,8 +5999,15 @@ static inline bool launch_gguf_dp4a_linear(
             break;
 #if defined(__CUDACC__)
         case MAT_GGUF_EXT:
-            if (w.bits != 23u) return false;
-            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            if (w.bits == 21u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq3_s(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else if (w.bits == 23u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else if (w.bits == 39u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_mxfp4(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else {
+                return false;
+            }
             break;
 #endif
         default: return false;
@@ -6332,6 +6408,9 @@ static bool forward_causal_internal(
             ok_f = e->qwen4_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 2u && e->hy41_rt) {
             ok_f = e->hy41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+            if (ok_f && !d_start_pos && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
+                (void)e->hy41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
+            }
         } else if (e->frontier_kind == 3u && e->ling33_rt) {
             ok_f = e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
@@ -6347,6 +6426,11 @@ static bool forward_causal_internal(
         }
         if (ok_f && !d_start_pos && slot < be_engine::kMaxSparkBatchSlots) {
             e->slot_recurrent_pos[slot] = start_pos + M;
+        }
+        // Short rows run as a graph that takes its position from one pinned buffer. Exact prefill chains such steps
+        // without reading anything back, so wait here: the next step would overwrite a position still to be copied.
+        if (ok_f && !d_start_pos && M <= 16u && !compute_logits && e->exact_prefill_parity) {
+            ok_f = cudaStreamSynchronize(e->stream) == cudaSuccess;
         }
         return ok_f;
     }
@@ -7514,60 +7598,86 @@ static bool forward_causal_internal(
             if (ran_grouped_moe) {
                 /* 100% GPU-Resident Zero-Sync Expert-Grouped FP8 TC MoE Prefill completed! */
             } else if (gpu_moe_dense || gpu_moe_affine) {
-                /* Zero-Host-Sync GPU-Resident Sparse MoE (100% CUDA-Graph-Capturable! 3 launches/layer total!) */
-                uint32_t ei = L.moe_inter_loc;
-                dim3 g_gu((ei + 3u) / 4u, e->info.top_k);
-                uint32_t g_dn = (H + 3u) / 4u;
+                /* Batched M-Row Zero-Host-Sync GPU-Resident Sparse MoE (CUDA-Graph safe, 3 launches/layer total!) */
+                const uint32_t ei = L.moe_inter_loc;
+                const dim3 g_gu((ei + 3u) / 4u, e->info.top_k, M);
+                const dim3 g_dn((H + 3u) / 4u, M);
                 const bool can_fuse_router =
                     (e->info.num_experts <= 512u) && (e->info.top_k <= 32u) &&
                     (L.moe_router.kind == MAT_BF16 || L.moe_router.kind == MAT_BF12 || L.moe_router.kind == MAT_F32);
-                for (uint32_t m = 0; m < M; ++m) {
-                    const float* xm = e->d_norm + static_cast<size_t>(m) * H;
-                    float* ym = e->d_down + static_cast<size_t>(m) * H;
-                    if (can_fuse_router) {
-                        uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
-                        k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
-                            L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, H, e->info.top_k,
-                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
-                        e->cur_launches++;
-                    } else {
-                        run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
-                        k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
-                            e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
-                        });
-                        e->cur_launches++;
-                    }
-                    if (gpu_moe_affine) {
-                        k_eng_moe_fused_gate_up_act_affine<<<g_gu, 128, 0, e->stream>>>(
-                            L.d_moe_gate_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_b),
-                            L.d_moe_up_q,   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_s),   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_b),
-                            e->d_moe_ids, xm, e->d_act, e->info.top_k, ei, H,
-                            L.moe_bits, L.moe_gs, L.moe_gu_wpr, e->mlp_act, 10.0f);
-                        k_eng_moe_down_weighted_affine<<<g_dn, 128, 0, e->stream>>>(
-                            L.d_moe_down_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_b),
-                            e->d_moe_ids, e->d_moe_w, e->d_act, ym, e->info.top_k, H, ei,
-                            L.moe_bits, L.moe_gs, L.moe_dn_wpr);
-                    } else if (L.moe_exp_kind == MAT_BF12) {
-                        k_eng_moe_fused_gate_up_act_bf12<<<g_gu, 128, 0, e->stream>>>(
-                            L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, xm, e->d_act,
-                            e->info.top_k, ei, H, e->mlp_act, 10.0f);
-                        k_eng_moe_down_weighted_bf12<<<g_dn, 128, 0, e->stream>>>(
-                            L.d_exp_down_w, e->d_moe_ids, e->d_moe_w, e->d_act, ym,
-                            e->info.top_k, H, ei);
-                    } else {
-                        k_eng_moe_fused_gate_up_act_bf16<<<g_gu, 128, 0, e->stream>>>(
-                            L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, xm, e->d_act,
-                            e->info.top_k, ei, H, e->mlp_act, 10.0f);
-                        k_eng_moe_down_weighted_bf16<<<g_dn, 128, 0, e->stream>>>(
-                            L.d_exp_down_w, e->d_moe_ids, e->d_moe_w, e->d_act, ym,
-                            e->info.top_k, H, ei);
-                    }
-                    e->cur_launches += 2u;
+                if (can_fuse_router) {
+                    const uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
+                    k_eng_moe_fused_router_topk<<<M, 256, 0, e->stream>>>(
+                        L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, e->d_norm, e->d_moe_ids, e->d_moe_w,
+                        e->info.num_experts, H, e->info.top_k,
+                        rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
+                    e->cur_launches++;
+                } else {
+                    run_linear(e, L.moe_router, e->d_norm, e->d_moe_logits, M);
+                    k_eng_moe_route_batch<<<M, 256, 0, e->stream>>>(
+                        e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+                        M, e->info.num_experts, e->info.top_k,
+                        L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups);
+                    e->cur_launches++;
                 }
-            } else if (M >= 17u && e->info.num_experts <= 512u && !L.exp_gate.empty()) {
-                /* High-Speed Expert-Grouped Batch Prefill for GGUF / Heterogeneous MoE (1 sync/layer, FP8 TC!) */
+                if (gpu_moe_affine) {
+                    k_eng_moe_fused_gate_up_act_affine<<<g_gu, 128, 0, e->stream>>>(
+                        L.d_moe_gate_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_b),
+                        L.d_moe_up_q,   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_s),   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_b),
+                        e->d_moe_ids, e->d_norm, e->d_act, e->info.top_k, ei, H,
+                        L.moe_bits, L.moe_gs, L.moe_gu_wpr, e->mlp_act, 10.0f);
+                    k_eng_moe_down_weighted_affine<<<g_dn, 128, 0, e->stream>>>(
+                        L.d_moe_down_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_b),
+                        e->d_moe_ids, e->d_moe_w, e->d_act, e->d_down, e->info.top_k, H, ei,
+                        L.moe_bits, L.moe_gs, L.moe_dn_wpr);
+                } else if (L.moe_exp_kind == MAT_BF12) {
+                    k_eng_moe_fused_gate_up_act_bf12<<<g_gu, 128, 0, e->stream>>>(
+                        L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, e->d_norm, e->d_act,
+                        e->info.top_k, ei, H, e->mlp_act, 10.0f);
+                    k_eng_moe_down_weighted_bf12<<<g_dn, 128, 0, e->stream>>>(
+                        L.d_exp_down_w, e->d_moe_ids, e->d_moe_w, e->d_act, e->d_down,
+                        e->info.top_k, H, ei);
+                } else {
+                    k_eng_moe_fused_gate_up_act_bf16<<<g_gu, 128, 0, e->stream>>>(
+                        L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, e->d_norm, e->d_act,
+                        e->info.top_k, ei, H, e->mlp_act, 10.0f);
+                    k_eng_moe_down_weighted_bf16<<<g_dn, 128, 0, e->stream>>>(
+                        L.d_exp_down_w, e->d_moe_ids, e->d_moe_w, e->d_act, e->d_down,
+                        e->info.top_k, H, ei);
+                }
+                e->cur_launches += 2u;
+            } else if (M <= 16u && gpu_moe_gguf_ok) {
+                /* Batched M-Row Zero-Host-Sync GPU-Indexed GGUF / Heterogeneous MoE (0 sync, CUDA-Graph safe!) */
+                const uint32_t ei = L.moe_inter_loc;
+                const dim3 g_gu((ei + 3u) / 4u, e->info.top_k, M);
+                const dim3 g_dn((H + 3u) / 4u, M);
+                const bool can_fuse_router =
+                    (e->info.num_experts <= 512u) && (e->info.top_k <= 32u) &&
+                    (L.moe_router.kind == MAT_BF16 || L.moe_router.kind == MAT_BF12 || L.moe_router.kind == MAT_F32);
+                if (can_fuse_router) {
+                    const uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
+                    k_eng_moe_fused_router_topk<<<M, 256, 0, e->stream>>>(
+                        L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, e->d_norm, e->d_moe_ids, e->d_moe_w,
+                        e->info.num_experts, H, e->info.top_k,
+                        rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
+                    e->cur_launches++;
+                } else {
+                    run_linear(e, L.moe_router, e->d_norm, e->d_moe_logits, M);
+                    k_eng_moe_route_batch<<<M, 256, 0, e->stream>>>(
+                        e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+                        M, e->info.num_experts, e->info.top_k,
+                        L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups);
+                    e->cur_launches++;
+                }
+                k_eng_moe_gguf_gate_up_act<<<g_gu, 128, 0, e->stream>>>(
+                    L.d_exp_gate_w, L.d_exp_gate_fmt, L.d_exp_up_w, L.d_exp_up_fmt,
+                    e->d_moe_ids, e->d_norm, e->d_act, e->info.top_k, ei, H, e->mlp_act, 10.0f);
+                k_eng_moe_gguf_down_weighted<<<g_dn, 128, 0, e->stream>>>(
+                    L.d_exp_down_w, L.d_exp_down_fmt, e->d_moe_ids, e->d_moe_w,
+                    e->d_act, e->d_down, e->info.top_k, H, ei);
+                e->cur_launches += 2u;
+            } else if (M >= 2u && !L.exp_gate.empty()) {
+                /* High-Speed Expert-Grouped Batch Prefill for GGUF / Exotic / Large-E MoE (1 sync/layer, FP8 TC!) */
                 const uint32_t E = e->info.num_experts;
                 const uint32_t K_top = e->info.top_k;
                 const size_t need_x = static_cast<size_t>(M) * H;
@@ -7583,7 +7693,8 @@ static bool forward_causal_internal(
                     cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
                     e->moe_grp_logits_cap = need_lg;
                 }
-                if (need_mk > e->moe_grp_mk_cap) {
+                if (need_mk > e->moe_grp_mk_cap || !e->d_moe_grp_ids || !e->d_moe_grp_wts ||
+                    !e->d_moe_grp_toks || !e->d_moe_grp_ewts) {
                     if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
                     if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
                     if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
@@ -7656,99 +7767,76 @@ static bool forward_causal_internal(
                         e->d_o, e->d_moe_grp_toks + off, e->d_moe_grp_ewts + off, e->d_down, me, H);
                     e->cur_launches++;
                 }
-            } else if (M <= 16u && gpu_moe_gguf_ok) {
-                /* Zero-Host-Sync GPU-Indexed GGUF / Heterogeneous MoE Decode (0 cudaMemcpy, 0 stream sync, CUDA-Graph safe!) */
-                const uint32_t ei = L.moe_inter_loc;
-                const dim3 g_gu((ei + 3u) / 4u, e->info.top_k);
-                const uint32_t g_dn = (H + 3u) / 4u;
-                const bool can_fuse_router =
+            } else if (!L.exp_gate.empty()) {
+                /* M == 1 exotic biased/Hadamard MoE decode path (single fused/batched router, DP4A fast path) */
+                cudaMemsetAsync(e->d_down, 0, static_cast<size_t>(H) * sizeof(float), e->stream);
+                const float* xm = e->d_norm;
+                const bool can_fuse_r1 =
                     (e->info.num_experts <= 512u) && (e->info.top_k <= 32u) &&
                     (L.moe_router.kind == MAT_BF16 || L.moe_router.kind == MAT_BF12 || L.moe_router.kind == MAT_F32);
-                for (uint32_t m = 0u; m < M; ++m) {
-                    const float* xm = e->d_norm + static_cast<size_t>(m) * H;
-                    float* ym = e->d_down + static_cast<size_t>(m) * H;
-                    if (can_fuse_router) {
-                        const uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
-                        k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
-                            L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, H, e->info.top_k,
-                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
-                        e->cur_launches++;
-                    } else {
-                        run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
-                        k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
-                            e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
-                        });
-                        e->cur_launches++;
-                    }
-                    k_eng_moe_gguf_gate_up_act<<<g_gu, 128, 0, e->stream>>>(
-                        L.d_exp_gate_w, L.d_exp_gate_fmt, L.d_exp_up_w, L.d_exp_up_fmt,
-                        e->d_moe_ids, xm, e->d_act, e->info.top_k, ei, H, e->mlp_act, 10.0f);
-                    k_eng_moe_gguf_down_weighted<<<g_dn, 128, 0, e->stream>>>(
-                        L.d_exp_down_w, L.d_exp_down_fmt, e->d_moe_ids, e->d_moe_w,
-                        e->d_act, ym, e->info.top_k, H, ei);
-                    e->cur_launches += 2u;
-                }
-            } else {
-                /* Generic fallback for exotic biased/Hadamard MoE experts */
-                cudaMemsetAsync(e->d_down, 0, static_cast<size_t>(M) * H * 4, e->stream);
-                for (uint32_t m = 0; m < M; ++m) {
-                    const float* xm = e->d_norm + static_cast<size_t>(m) * H;
+                if (can_fuse_r1) {
+                    const uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
+                    k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
+                        L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
+                        e->info.num_experts, H, e->info.top_k,
+                        rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
+                    e->cur_launches++;
+                } else {
                     run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
-                    k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
+                    k_eng_moe_route_batch<<<1, 256, 0, e->stream>>>(
                         e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                        e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
-                    });
-                    int32_t h_ids[32]; float h_wts[32];
-                    cudaStreamSynchronize(e->stream);
-                    cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
-                    cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
-                    bool moe_q8_ready = false;
-                    for (uint32_t k = 0; k < e->info.top_k; ++k) {
-                        int32_t eid = h_ids[k];
-                        uint32_t ei = L.exp_gate[eid].N;
-                        if (!moe_q8_ready && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
-                            bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
-                                xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
-                            e->cur_launches++;
-                            moe_q8_ready = true;
-                        }
-                        const bool can_fuse_q4k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
-                            (L.exp_gate[eid].kind == MAT_GGUF_Q4_K && L.exp_up[eid].kind == MAT_GGUF_Q4_K) &&
-                            !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
-                        const bool can_fuse_q6k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
-                            (L.exp_gate[eid].kind == MAT_GGUF_Q6_K && L.exp_up[eid].kind == MAT_GGUF_Q6_K) &&
-                            !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
-                        if (can_fuse_q4k && gguf_dp4a_ok(L.exp_down[eid])) {
-                            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q4_k(
-                                L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
-                                e->d_xq8, e->d_xsc, e->d_xsum,
-                                nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
-                            e->cur_launches++;
-                            launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
-                        } else if (can_fuse_q6k && gguf_dp4a_ok(L.exp_down[eid])) {
-                            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q6_k(
-                                L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
-                                e->d_xq8, e->d_xsc,
-                                nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
-                            e->cur_launches++;
-                            launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
-                        } else {
-                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
-                                launch_gguf_dp4a_linear(e, L.exp_gate[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_gate, 1u, true);
-                                launch_gguf_dp4a_linear(e, L.exp_up[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_up, 1u, true);
-                            } else {
-                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
-                                run_linear(e, L.exp_up[eid], xm, e->d_up, 1u);
-                            }
-                            k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
-                            run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
-                            moe_q8_ready = false;  // run_linear quantizes its own input into d_xq8
-                        }
-                        k_eng_scale_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_o, h_wts[k], H);
-                        k_eng_add_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_down + static_cast<size_t>(m) * H, e->d_o, H);
+                        1u, e->info.num_experts, e->info.top_k,
+                        L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups);
+                    e->cur_launches++;
+                }
+                int32_t h_ids[32]; float h_wts[32];
+                cudaStreamSynchronize(e->stream);
+                cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
+                bool moe_q8_ready = false;
+                for (uint32_t k = 0; k < e->info.top_k; ++k) {
+                    int32_t eid = h_ids[k];
+                    uint32_t ei = L.exp_gate[eid].N;
+                    if (!moe_q8_ready && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
+                        bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                            xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
+                        e->cur_launches++;
+                        moe_q8_ready = true;
                     }
+                    const bool can_fuse_q4k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
+                        (L.exp_gate[eid].kind == MAT_GGUF_Q4_K && L.exp_up[eid].kind == MAT_GGUF_Q4_K) &&
+                        !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
+                    const bool can_fuse_q6k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
+                        (L.exp_gate[eid].kind == MAT_GGUF_Q6_K && L.exp_up[eid].kind == MAT_GGUF_Q6_K) &&
+                        !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
+                    if (can_fuse_q4k && gguf_dp4a_ok(L.exp_down[eid])) {
+                        bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q4_k(
+                            L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
+                            e->d_xq8, e->d_xsc, e->d_xsum,
+                            nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
+                        e->cur_launches++;
+                        launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
+                    } else if (can_fuse_q6k && gguf_dp4a_ok(L.exp_down[eid])) {
+                        bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q6_k(
+                            L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
+                            e->d_xq8, e->d_xsc,
+                            nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
+                        e->cur_launches++;
+                        launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
+                    } else {
+                        if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
+                            launch_gguf_dp4a_linear(e, L.exp_gate[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_gate, 1u, true);
+                            launch_gguf_dp4a_linear(e, L.exp_up[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_up, 1u, true);
+                        } else {
+                            run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
+                            run_linear(e, L.exp_up[eid], xm, e->d_up, 1u);
+                        }
+                        k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
+                        run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
+                        moe_q8_ready = false;  // run_linear quantizes its own input into d_xq8
+                    }
+                    k_eng_scale_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_o, h_wts[k], H);
+                    k_eng_add_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_down, e->d_o, H);
                 }
             }
             if (e->routed_scaling_factor != 1.0f) {
@@ -8284,7 +8372,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         };
     }
 #endif
-    uint32_t target_chunk = (e->opts.tp_world_size >= 3u) ? 8192u : ((e->opts.tp_world_size == 2u) ? 4096u : 2048u);
+    uint32_t target_chunk = (e->opts.tp_world_size >= 3u) ? 8192u : 4096u;
     if (const char* v = std::getenv("BE_ATTN_TILES"); v && v[0]) e->attn_tiles = strcmp(v, "0") != 0;
     if (const char* ep = std::getenv("BE_EXACT_PREFILL"); ep && ep[0]) {
         e->exact_prefill_parity = (strcmp(ep, "0") != 0 && strcmp(ep, "false") != 0 && strcmp(ep, "FALSE") != 0);
@@ -10065,10 +10153,6 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             throw OutOfMemory{"scratch buffers"};
         }
     };
-    if (e->frontier_kind >= 5u && !std::getenv("BE_PREFILL_CHUNK") && e->max_m > 2048u) {
-        /* 400B+ Frontier models (GLM-5.4, Kimi-K3.1) saturate GB10 TC at M=2048; cap scratch to save ~3-6 GiB UMA! */
-        e->max_m = 2048u;
-    }
     uint32_t max_moe_act = 0;
     for (const auto& L : e->layers) {
         if (L.is_moe) max_moe_act = std::max(max_moe_act, std::max(e->info.top_k, 1u) * L.moe_inter_loc);
@@ -10081,12 +10165,22 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     uint32_t max_i = (e->frontier_kind >= 5u)
         ? std::max(std::max(e->inter_loc, std::max(max_h, e->vis_inter)), max_moe_act)
         : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
+    if (!std::getenv("BE_PREFILL_CHUNK") && e->max_m > 2048u) {
+        /* Advisory UMA scratch headroom check: keep 4096..8192 chunks when memory fits,
+         * and gracefully trim only if host MemAvailable is tight relative to scratch size! */
+        const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+        const uint64_t est_scratch_b = static_cast<uint64_t>(e->max_m) *
+            (static_cast<uint64_t>(max_i) * 16ULL + static_cast<uint64_t>(max_h) * 24ULL);
+        const uint32_t cap_m = (avail_b > 0ULL && avail_b < est_scratch_b + (6ULL << 30))
+            ? 2048u : ((e->frontier_kind >= 5u) ? 4096u : e->max_m);
+        if (e->max_m > cap_m) e->max_m = cap_m;
+    }
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     e->alloc_m_rows = alloc_m;
     alloc_scratch(&e->d_tok_in, alloc_m * 4);
     alloc_scratch(&e->d_pos_dev, 4);
-    alloc_scratch(&e->d_argmax, 32u * 4);
-    alloc_scratch(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
+    alloc_scratch(&e->d_argmax, be_engine::kMaxSparkBatchSlots * 4);
+    alloc_scratch(&e->d_argmax_pairs, be_engine::kMaxSparkBatchSlots * sizeof(uint64_t));
     alloc_scratch(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
     alloc_scratch(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
     if (e->frontier_kind < 5u || !e->vis_layers.empty()) {
@@ -10135,9 +10229,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             alloc_scratch(&e->d_exl3_yh, e->exl3_yh_cap * sizeof(float));
         }
     }
-    alloc_host_pin(&e->h_tok_pin, 32u * sizeof(int32_t));
+    alloc_host_pin(&e->h_tok_pin, be_engine::kMaxSparkBatchSlots * sizeof(int32_t));
     alloc_host_pin(&e->h_pos_pin, 4u  * sizeof(int32_t));
-    alloc_host_pin(&e->h_out_pin, 32u * sizeof(int32_t));
+    alloc_host_pin(&e->h_out_pin, be_engine::kMaxSparkBatchSlots * sizeof(int32_t));
+    {
+        const size_t init_batch_cap = std::max<size_t>(256ULL, static_cast<size_t>(be_engine::kMaxSparkBatchSlots));
+        alloc_host_pin(&e->h_batch_tok_pin, init_batch_cap * sizeof(int32_t));
+        e->batch_tok_pin_cap = init_batch_cap;
+        alloc_scratch(&e->d_batch_tok_in, init_batch_cap * sizeof(int32_t));
+        e->d_batch_tok_cap = init_batch_cap;
+        alloc_host_pin(&e->h_batch_out_pin, static_cast<size_t>(be_engine::kMaxSparkBatchSlots) * sizeof(int32_t));
+        if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u && e->info.vocab_size > 0u) {
+            alloc_scratch(&e->d_logits_full_tp, static_cast<size_t>(e->info.vocab_size) * sizeof(float));
+            e->logits_full_tp_cap = e->info.vocab_size;
+        }
+    }
     alloc_scratch(&e->d_iq_grids, sizeof(BeIqGrids));
     cudaMemcpy(e->d_iq_grids, &kBeHostIqGrids, sizeof(BeIqGrids), cudaMemcpyHostToDevice);
 #ifdef BE_HAS_CUBLASLT
@@ -10868,10 +10974,25 @@ extern "C" void be_engine_free(be_engine_t *e) {
     delete e;
 }
 
+static inline uint32_t spark_frontier_max_batch_slots(const be_engine* e) noexcept {
+    if (!e) return 0u;
+    switch (e->frontier_kind) {
+        case 0u:
+            return be_engine::kMaxSparkBatchSlots;
+        case 2u:
+            if (e->hy41_rt && e->hy41_rt->loaded && e->hy41_rt->supports_multi_slot()) {
+                return 16u;
+            }
+            return 1u;
+        default:
+            return 1u;
+    }
+}
+
 extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
     if (!e) return 0u;
-    if (e->frontier_kind != 0u) return 1u;  // These models keep all reply state in one shared runtime.
-    return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), be_engine::kMaxSparkBatchSlots);
+    const uint32_t cap = spark_frontier_max_batch_slots(e);
+    return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), cap);
 }
 
 extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
@@ -10914,6 +11035,11 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
 extern "C" int32_t be_engine_reset_slot_state(be_engine_t *e, uint32_t slot_idx) {
     if (!e || slot_idx >= be_engine_max_batch_slots(e)) {
         return BE_ERR_INVALID_ARG;
+    }
+    if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
+        e->hy41_rt->reset_slot_state(slot_idx);
+        e->slot_recurrent_pos[slot_idx] = 0u;
+        return BE_OK;
     }
     if (e->opts.max_batch_size <= 1u || e->frontier_kind != 0u) {
         return be_engine_reset_state(e);
@@ -16142,6 +16268,48 @@ extern "C" int32_t be_engine_decode_sampled_slot(
     return BE_OK;
 }
 
+static bool spark_ensure_batch_io_scratch(be_engine* e, size_t total_in_toks, bool need_full_tp) {
+    if (total_in_toks > e->batch_tok_pin_cap) {
+        if (e->h_batch_tok_pin) cudaFreeHost(e->h_batch_tok_pin);
+        const size_t cap = std::max<size_t>(total_in_toks, 256ULL);
+        if (cudaHostAlloc(&e->h_batch_tok_pin, cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            e->h_batch_tok_pin = nullptr;
+            e->batch_tok_pin_cap = 0u;
+            return false;
+        }
+        e->batch_tok_pin_cap = cap;
+    }
+    if (total_in_toks > e->d_batch_tok_cap) {
+        if (e->d_batch_tok_in) cudaFree(e->d_batch_tok_in);
+        const size_t cap = std::max<size_t>(total_in_toks, 256ULL);
+        if (cudaMalloc(&e->d_batch_tok_in, cap * sizeof(int32_t)) != cudaSuccess) {
+            e->d_batch_tok_in = nullptr;
+            e->d_batch_tok_cap = 0u;
+            return false;
+        }
+        e->d_batch_tok_cap = cap;
+    }
+    if (!e->h_batch_out_pin) {
+        if (cudaHostAlloc(&e->h_batch_out_pin,
+                          static_cast<size_t>(be_engine::kMaxSparkBatchSlots) * sizeof(int32_t),
+                          cudaHostAllocDefault) != cudaSuccess) {
+            e->h_batch_out_pin = nullptr;
+            return false;
+        }
+    }
+    if (need_full_tp && (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size)) {
+        if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
+        if (cudaMalloc(&e->d_logits_full_tp,
+                       static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
+            e->d_logits_full_tp = nullptr;
+            e->logits_full_tp_cap = 0u;
+            return false;
+        }
+        e->logits_full_tp_cap = e->info.vocab_size;
+    }
+    return true;
+}
+
 extern "C" int32_t be_engine_step_multi_slot_async(
     be_engine_t *e,
     const be_spark_batch_slot_req_t *reqs,
@@ -16150,13 +16318,14 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     int32_t *out_tokens_pinned,
     float *out_logprobs_pinned)
 {
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
     if (!e || e->is_bert || !reqs || num_reqs == 0u ||
         num_reqs > be_engine::kMaxSparkBatchSlots ||
-        num_reqs > be_engine_max_batch_slots(e) ||
+        num_reqs > max_slots ||
         !out_tokens_pinned) {
         return BE_ERR_INVALID_ARG;
     }
-    if (num_reqs > 1u && e->frontier_kind != 0u) {
+    if (num_reqs > 1u && spark_frontier_max_batch_slots(e) <= 1u) {
         return BE_ERR_UNAVAILABLE;
     }
 
@@ -16164,7 +16333,7 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     for (uint32_t b = 0u; b < num_reqs; ++b) {
         const auto& r = reqs[b];
         if (!r.tokens || r.token_count == 0u ||
-            r.slot_idx >= be_engine_max_batch_slots(e) ||
+            r.slot_idx >= max_slots ||
             r.slot_idx >= be_engine::kMaxSparkBatchSlots ||
             r.start_pos >= e->opts.max_seq_len ||
             r.token_count > e->opts.max_seq_len - r.start_pos) {
@@ -16181,25 +16350,9 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     e->roce_fault = false;
     if (!check_roce_synced(e, "multi_slot_step_entry")) return BE_ERR_COMM_FAILED;
 
-    if (total_in_toks > e->batch_tok_pin_cap) {
-        if (e->h_batch_tok_pin) cudaFreeHost(e->h_batch_tok_pin);
-        const size_t cap = std::max<size_t>(total_in_toks, 256ULL);
-        if (cudaHostAlloc(&e->h_batch_tok_pin, cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-            e->h_batch_tok_pin = nullptr;
-            e->batch_tok_pin_cap = 0u;
-            return BE_ERR_ALLOC_FAILED;
-        }
-        e->batch_tok_pin_cap = cap;
-    }
-    if (total_in_toks > e->d_batch_tok_cap) {
-        if (e->d_batch_tok_in) cudaFree(e->d_batch_tok_in);
-        const size_t cap = std::max<size_t>(total_in_toks, 256ULL);
-        if (cudaMalloc(&e->d_batch_tok_in, cap * sizeof(int32_t)) != cudaSuccess) {
-            e->d_batch_tok_in = nullptr;
-            e->d_batch_tok_cap = 0u;
-            return BE_ERR_ALLOC_FAILED;
-        }
-        e->d_batch_tok_cap = cap;
+    const bool need_full_tp = e->lm_head_sharded_b16 && (e->opts.tp_world_size > 1u);
+    if (!spark_ensure_batch_io_scratch(e, total_in_toks, need_full_tp)) {
+        return BE_ERR_ALLOC_FAILED;
     }
 
     size_t flat_off = 0u;
@@ -16213,19 +16366,24 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     }
 
 #if defined(__CUDACC__)
-    /* True Batched Continuous Decode Fast Path (`B = 1..64`, ragged arbitrary `slot_idx` & `start_pos`):
-     * Reads model weights ONCE across all `B` concurrent slots (~7-9x speedup over serial `M=1` loop!)
-     * with shared batched `lm_head`, strict `B=1..16` 0-ULP parity, and full GPU argmax / sampler support. */
-    bool can_batched_decode = (num_reqs >= 1u) && batch_decode_covers(e) &&
-                              (e->opts.kv_mode == BE_KV_FP8_DEFAULT) &&
-                              (num_reqs <= e->alloc_m_rows);
+    /* True Batched Continuous Decode Fast Path (`B = 1..128`, ragged arbitrary `slot_idx` & `start_pos`,
+     * covering generic dense models AND Hy4.1-Flash `B = 1..16` ragged MLA+NVFP4!):
+     * Reads model weights ONCE across all `B` concurrent slots with shared batched `lm_head`,
+     * single-launch batched argmax + coalesced D2H DMA, and full GPU sampler support. */
+    const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
+                                  e->hy41_rt->supports_multi_slot() &&
+                                  num_reqs <= 16u);
+    bool can_batched_decode = (num_reqs >= 1u) && (num_reqs <= e->alloc_m_rows) &&
+                              (hy41_batched_ok ||
+                               (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
-        uint64_t slot_mask = 0ULL;
+        uint64_t slot_mask[2] = { 0ULL, 0ULL };
         for (uint32_t b = 0u; b < num_reqs; ++b) {
             if (reqs[b].token_count != 1u) { can_batched_decode = false; break; }
-            const uint64_t bit = 1ULL << reqs[b].slot_idx;
-            if ((slot_mask & bit) != 0ULL) { can_batched_decode = false; break; }
-            slot_mask |= bit;
+            const uint32_t sid = reqs[b].slot_idx;
+            const uint64_t bit = 1ULL << (sid & 63u);
+            if ((slot_mask[sid >> 6u] & bit) != 0ULL) { can_batched_decode = false; break; }
+            slot_mask[sid >> 6u] |= bit;
         }
     }
     if (can_batched_decode) {
@@ -16252,7 +16410,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
             if (!is_greedy[b]) all_greedy = false;
         }
 
-        if (!forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true)) {
+        const bool fwd_ok = hy41_batched_ok
+            ? e->hy41_rt->forward_batched_decode_slots(
+                  e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_reqs, true)
+            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true);
+        if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
 
@@ -16285,79 +16447,80 @@ extern "C" int32_t be_engine_step_multi_slot_async(
                     k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
                         e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
                 }
+                bool chunk_has_greedy = false;
+                for (uint32_t bi = 0u; bi < wb; ++bi) {
+                    if (is_greedy[b0 + bi]) { chunk_has_greedy = true; break; }
+                }
+                if (chunk_has_greedy) {
+                    if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+                        k_eng_argmax_sharded_b16_u64<<<wb, 256, 0, e->stream>>>(
+                            e->d_logits, wb, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs);
+                        if (!check_roce_rc(e, be_roce_argmax_allgather_u64(
+                                e->roce, e->d_argmax_pairs, e->d_argmax, wb, e->stream), "batch_lm_argmax")) {
+                            return BE_ERR_COMM_FAILED;
+                        }
+                    } else {
+                        k_eng_argmax_rows_f32<<<wb, 256, 0, e->stream>>>(e->d_logits, wb, v_loc, e->d_argmax);
+                    }
+                    if (cudaMemcpyAsync(&out_tokens_pinned[b0], e->d_argmax,
+                                        static_cast<size_t>(wb) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                }
                 for (uint32_t bi = 0u; bi < wb; ++bi) {
                     const uint32_t b = b0 + bi;
+                    if (is_greedy[b]) {
+                        if (out_logprobs_pinned) out_logprobs_pinned[b] = 0.0f;
+                        continue;
+                    }
                     const auto& r = reqs[b];
                     const float* row_logits = e->d_logits + static_cast<size_t>(bi) * v_loc;
-                    if (is_greedy[b]) {
-                        if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
-                            k_eng_argmax_sharded_b16_u64<<<1, 256, 0, e->stream>>>(
-                                row_logits, 1u, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs + bi);
-                            if (!check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs + bi, e->d_argmax + bi, 1u, e->stream), "batch_lm_argmax")) {
-                                return BE_ERR_COMM_FAILED;
-                            }
-                        } else {
-                            k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(row_logits, v_loc, e->d_argmax + bi);
+                    const float* d_src_logits = row_logits;
+                    if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+                        const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
+                        bloodengine::spark::sampling::samp_launch_pdl(
+                            e->stream, dim3(ctas), dim3(256u), true,
+                            k_spark_unshuffle_b16_logits,
+                            row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
+                            e->opts.tp_rank, e->opts.tp_world_size);
+                        if (!e->roce || !check_roce_rc(e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream), "tp_batch_logits")) {
+                            return BE_ERR_COMM_FAILED;
                         }
-                        if (cudaMemcpyAsync(&out_tokens_pinned[b], e->d_argmax + bi, sizeof(int32_t),
-                                            cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        d_src_logits = e->d_logits_full_tp;
+                    }
+                    const uint64_t step_pos = static_cast<uint64_t>(r.start_pos);
+                    const int32_t* d_tok_p = nullptr;
+                    const float*   d_lp_p  = nullptr;
+                    const be_token_logprob_v2_t* d_top_p = nullptr;
+                    if (spark_enqueue_gpu_sample(
+                            e, d_src_logits, e->info.vocab_size, eff_samps[b],
+                            r.gen_hist, r.gen_hist_len, step_pos,
+                            nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
+                            &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
+                                        sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (out_logprobs_pinned) {
+                        if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
+                                            sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
                             return BE_ERR_DISPATCH_FAILED;
                         }
-                        if (out_logprobs_pinned) out_logprobs_pinned[b] = 0.0f;
-                    } else {
-                        const float* d_src_logits = row_logits;
-                        if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
-                            if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
-                                if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
-                                if (cudaMalloc(&e->d_logits_full_tp, static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
-                                    return BE_ERR_ALLOC_FAILED;
-                                }
-                                e->logits_full_tp_cap = e->info.vocab_size;
-                            }
-                            const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
-                            bloodengine::spark::sampling::samp_launch_pdl(
-                                e->stream, dim3(ctas), dim3(256u), true,
-                                k_spark_unshuffle_b16_logits,
-                                row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
-                                e->opts.tp_rank, e->opts.tp_world_size);
-                            if (!e->roce || !check_roce_rc(e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream), "tp_batch_logits")) {
-                                return BE_ERR_COMM_FAILED;
-                            }
-                            d_src_logits = e->d_logits_full_tp;
-                        }
-                        const uint64_t step_pos = static_cast<uint64_t>(r.start_pos);
-                        const int32_t* d_tok_p = nullptr;
-                        const float*   d_lp_p  = nullptr;
-                        const be_token_logprob_v2_t* d_top_p = nullptr;
-                        if (spark_enqueue_gpu_sample(
-                                e, d_src_logits, e->info.vocab_size, eff_samps[b],
-                                r.gen_hist, r.gen_hist_len, step_pos,
-                                nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
-                                &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
-                            return BE_ERR_DISPATCH_FAILED;
-                        }
-                        if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
-                                            sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
-                            return BE_ERR_DISPATCH_FAILED;
-                        }
-                        if (out_logprobs_pinned) {
-                            if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
-                                                sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
-                                return BE_ERR_DISPATCH_FAILED;
-                            }
-                        }
-                        if (eff_samps[b] && eff_samps[b]->want_logprobs != 0u && eff_samps[b]->out_sampled_logprobs_ptr != 0ULL) {
-                            float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samps[b]->out_sampled_logprobs_ptr));
-                            (void)cudaMemcpyAsync(dst_lp, d_lp_p,
-                                                  sizeof(float), cudaMemcpyDeviceToHost, e->stream);
-                        }
-                        if (eff_samps[b] && eff_samps[b]->top_logprobs > 0u && eff_samps[b]->out_top_logprobs_ptr != 0ULL) {
-                            const uint32_t k = std::min<uint32_t>(eff_samps[b]->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
-                            auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samps[b]->out_top_logprobs_ptr));
-                            (void)cudaMemcpyAsync(dst_top, d_top_p,
-                                                  static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
-                                                  cudaMemcpyDeviceToHost, e->stream);
-                        }
+                    }
+                    if (eff_samps[b] && eff_samps[b]->want_logprobs != 0u && eff_samps[b]->out_sampled_logprobs_ptr != 0ULL) {
+                        float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samps[b]->out_sampled_logprobs_ptr));
+                        (void)cudaMemcpyAsync(dst_lp, d_lp_p,
+                                              sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+                    }
+                    if (eff_samps[b] && eff_samps[b]->top_logprobs > 0u && eff_samps[b]->out_top_logprobs_ptr != 0ULL) {
+                        const uint32_t k = std::min<uint32_t>(eff_samps[b]->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
+                        auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samps[b]->out_top_logprobs_ptr));
+                        (void)cudaMemcpyAsync(dst_top, d_top_p,
+                                              static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
+                                              cudaMemcpyDeviceToHost, e->stream);
                     }
                 }
             }
@@ -16427,13 +16590,6 @@ extern "C" int32_t be_engine_step_multi_slot_async(
 
             const float* d_src_logits = e->d_logits;
             if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
-                if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
-                    if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
-                    if (cudaMalloc(&e->d_logits_full_tp, static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
-                        return BE_ERR_ALLOC_FAILED;
-                    }
-                    e->logits_full_tp_cap = e->info.vocab_size;
-                }
                 const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
                 bloodengine::spark::sampling::samp_launch_pdl(
                     e->stream, dim3(ctas), dim3(256u), true,
@@ -16513,33 +16669,34 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
 {
     using namespace bloodengine::spark::certified_sampler;
 
+    const uint32_t max_slots = be_engine_max_batch_slots(e);
     if (!e || e->is_bert || !slots || num_slots == 0u ||
         num_slots > be_engine::kMaxSparkBatchSlots ||
-        num_slots > be_engine_max_batch_slots(e) ||
+        num_slots > max_slots ||
         !out_tokens) {
         return BE_ERR_INVALID_ARG;
     }
-    if (num_slots > 1u && e->frontier_kind != 0u) {
+    if (num_slots > 1u && spark_frontier_max_batch_slots(e) <= 1u) {
         return BE_ERR_UNAVAILABLE;
     }
 
-    uint64_t slot_mask = 0ULL;
+    uint64_t slot_mask[2] = { 0ULL, 0ULL };
     bool is_greedy[be_engine::kMaxSparkBatchSlots]{};
     bool all_greedy = true;
 
     for (uint32_t b = 0u; b < num_slots; ++b) {
         const auto& s = slots[b];
-        if (s.slot_idx >= be_engine_max_batch_slots(e) ||
+        if (s.slot_idx >= max_slots ||
             s.slot_idx >= be_engine::kMaxSparkBatchSlots ||
             s.start_pos >= e->opts.max_seq_len ||
             s.token_id < 0 || static_cast<uint32_t>(s.token_id) >= e->info.vocab_size) {
             return BE_ERR_INVALID_ARG;
         }
-        const uint64_t bit = 1ULL << s.slot_idx;
-        if ((slot_mask & bit) != 0ULL) {
+        const uint64_t bit = 1ULL << (s.slot_idx & 63u);
+        if ((slot_mask[s.slot_idx >> 6u] & bit) != 0ULL) {
             return BE_ERR_INVALID_ARG;
         }
-        slot_mask |= bit;
+        slot_mask[s.slot_idx >> 6u] |= bit;
 
         if (!std::isfinite(s.temperature) || s.temperature < 0.0f) return BE_ERR_INVALID_ARG;
         const float eff_top_p = (s.temperature <= 0.0f && s.top_p == 0.0f) ? 1.0f : s.top_p;
@@ -16553,33 +16710,9 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
     e->roce_fault = false;
     if (!check_roce_synced(e, "multi_slot_sampled_entry")) return BE_ERR_COMM_FAILED;
 
-    if (num_slots > e->batch_tok_pin_cap) {
-        if (e->h_batch_tok_pin) cudaFreeHost(e->h_batch_tok_pin);
-        const size_t cap = std::max<size_t>(num_slots, 256ULL);
-        if (cudaHostAlloc(&e->h_batch_tok_pin, cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-            e->h_batch_tok_pin = nullptr;
-            e->batch_tok_pin_cap = 0u;
-            return BE_ERR_ALLOC_FAILED;
-        }
-        e->batch_tok_pin_cap = cap;
-    }
-    if (num_slots > e->d_batch_tok_cap) {
-        if (e->d_batch_tok_in) cudaFree(e->d_batch_tok_in);
-        const size_t cap = std::max<size_t>(num_slots, 256ULL);
-        if (cudaMalloc(&e->d_batch_tok_in, cap * sizeof(int32_t)) != cudaSuccess) {
-            e->d_batch_tok_in = nullptr;
-            e->d_batch_tok_cap = 0u;
-            return BE_ERR_ALLOC_FAILED;
-        }
-        e->d_batch_tok_cap = cap;
-    }
-    if (!e->h_batch_out_pin) {
-        if (cudaHostAlloc(&e->h_batch_out_pin,
-                          static_cast<size_t>(be_engine::kMaxSparkBatchSlots) * sizeof(int32_t),
-                          cudaHostAllocDefault) != cudaSuccess) {
-            e->h_batch_out_pin = nullptr;
-            return BE_ERR_ALLOC_FAILED;
-        }
+    const bool need_full_tp = e->lm_head_sharded_b16 && (e->opts.tp_world_size > 1u);
+    if (!spark_ensure_batch_io_scratch(e, num_slots, need_full_tp)) {
+        return BE_ERR_ALLOC_FAILED;
     }
 
     for (uint32_t b = 0u; b < num_slots; ++b) {
@@ -16592,9 +16725,12 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
     }
 
 #if defined(__CUDACC__)
-    const bool can_batched_decode = batch_decode_covers(e) &&
-                                    (e->opts.kv_mode == BE_KV_FP8_DEFAULT) &&
-                                    (num_slots <= e->alloc_m_rows);
+    const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
+                                  e->hy41_rt->supports_multi_slot() &&
+                                  num_slots <= 16u);
+    const bool can_batched_decode = (num_slots <= e->alloc_m_rows) &&
+                                    (hy41_batched_ok ||
+                                     (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
         uint32_t slot_ids[be_engine::kMaxSparkBatchSlots]{};
         uint32_t seq_lens[be_engine::kMaxSparkBatchSlots]{};
@@ -16603,7 +16739,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
             seq_lens[b] = slots[b].start_pos;
         }
 
-        if (!forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true)) {
+        const bool fwd_ok = hy41_batched_ok
+            ? e->hy41_rt->forward_batched_decode_slots(
+                  e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_slots, true)
+            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true);
+        if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
 
@@ -16633,65 +16773,60 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
                     k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
                         e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
                 }
+                bool chunk_has_greedy = false;
                 for (uint32_t bi = 0u; bi < wb; ++bi) {
-                    const uint32_t b = b0 + bi;
-                    const auto& s = slots[b];
-                    const float* row_logits = e->d_logits + static_cast<size_t>(bi) * v_loc;
-                    if (is_greedy[b]) {
-                        if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
-                            k_eng_argmax_sharded_b16_u64<<<1, 256, 0, e->stream>>>(
-                                row_logits, 1u, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs + bi);
-                            if (!check_roce_rc(e, be_roce_argmax_allgather_u64(
-                                    e->roce, e->d_argmax_pairs + bi, e->d_argmax + bi, 1u, e->stream),
-                                    "batch_sampled_argmax")) {
-                                return BE_ERR_COMM_FAILED;
-                            }
-                        } else {
-                            k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(row_logits, v_loc, e->d_argmax + bi);
-                        }
-                        if (cudaMemcpyAsync(&e->h_batch_out_pin[b], e->d_argmax + bi, sizeof(int32_t),
-                                            cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
-                            return BE_ERR_DISPATCH_FAILED;
+                    if (is_greedy[b0 + bi]) { chunk_has_greedy = true; break; }
+                }
+                if (chunk_has_greedy) {
+                    if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+                        k_eng_argmax_sharded_b16_u64<<<wb, 256, 0, e->stream>>>(
+                            e->d_logits, wb, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs);
+                        if (!check_roce_rc(e, be_roce_argmax_allgather_u64(
+                                e->roce, e->d_argmax_pairs, e->d_argmax, wb, e->stream),
+                                "batch_sampled_argmax")) {
+                            return BE_ERR_COMM_FAILED;
                         }
                     } else {
-                        const float* d_src_logits = row_logits;
-                        if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
-                            if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
-                                if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
-                                if (cudaMalloc(&e->d_logits_full_tp,
-                                               static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
-                                    e->d_logits_full_tp = nullptr;
-                                    e->logits_full_tp_cap = 0u;
-                                    return BE_ERR_ALLOC_FAILED;
-                                }
-                                e->logits_full_tp_cap = e->info.vocab_size;
-                            }
-                            const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
-                            bloodengine::spark::sampling::samp_launch_pdl(
-                                e->stream, dim3(ctas), dim3(256u), true,
-                                k_spark_unshuffle_b16_logits,
-                                row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
-                                e->opts.tp_rank, e->opts.tp_world_size);
-                            if (!e->roce || !check_roce_rc(
-                                    e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream),
-                                    "tp_batch_sampled_logits")) {
-                                return BE_ERR_COMM_FAILED;
-                            }
-                            d_src_logits = e->d_logits_full_tp;
+                        k_eng_argmax_rows_f32<<<wb, 256, 0, e->stream>>>(e->d_logits, wb, v_loc, e->d_argmax);
+                    }
+                    if (cudaMemcpyAsync(&e->h_batch_out_pin[b0], e->d_argmax,
+                                        static_cast<size_t>(wb) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                }
+                for (uint32_t bi = 0u; bi < wb; ++bi) {
+                    const uint32_t b = b0 + bi;
+                    if (is_greedy[b]) continue;
+                    const auto& s = slots[b];
+                    const float* row_logits = e->d_logits + static_cast<size_t>(bi) * v_loc;
+                    const float* d_src_logits = row_logits;
+                    if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+                        const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
+                        bloodengine::spark::sampling::samp_launch_pdl(
+                            e->stream, dim3(ctas), dim3(256u), true,
+                            k_spark_unshuffle_b16_logits,
+                            row_logits, e->d_logits_full_tp, e->lm_head.N, e->info.vocab_size,
+                            e->opts.tp_rank, e->opts.tp_world_size);
+                        if (!e->roce || !check_roce_rc(
+                                e, be_roce_allreduce_f32(e->roce, e->d_logits_full_tp, e->info.vocab_size, e->stream),
+                                "tp_batch_sampled_logits")) {
+                            return BE_ERR_COMM_FAILED;
                         }
-                        const CertSampleConfig ccfg = make_cert_config(
-                            e->info.vocab_size, 0u,
-                            s.temperature, s.top_p, s.top_k, s.min_p, 0u,
-                            s.seed, s.session_id, static_cast<uint64_t>(s.start_pos), 0u);
-                        if (e->cert_sampler.enqueue_sample(
-                                d_src_logits, nullptr, ccfg, e->stream, nullptr,
-                                /*sync_stream=*/false, /*enable_pdl=*/true) != cudaSuccess) {
-                            return BE_ERR_DISPATCH_FAILED;
-                        }
-                        if (cudaMemcpyAsync(&e->h_batch_out_pin[b], &e->cert_sampler.d_result->sampled_token_id,
-                                            sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
-                            return BE_ERR_DISPATCH_FAILED;
-                        }
+                        d_src_logits = e->d_logits_full_tp;
+                    }
+                    const CertSampleConfig ccfg = make_cert_config(
+                        e->info.vocab_size, 0u,
+                        s.temperature, s.top_p, s.top_k, s.min_p, 0u,
+                        s.seed, s.session_id, static_cast<uint64_t>(s.start_pos), 0u);
+                    if (e->cert_sampler.enqueue_sample(
+                            d_src_logits, nullptr, ccfg, e->stream, nullptr,
+                            /*sync_stream=*/false, /*enable_pdl=*/true) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (cudaMemcpyAsync(&e->h_batch_out_pin[b], &e->cert_sampler.d_result->sampled_token_id,
+                                        sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
                     }
                 }
             }
@@ -16733,16 +16868,6 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
 #if defined(__CUDACC__)
             const float* d_src_logits = e->d_logits;
             if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
-                if (!e->d_logits_full_tp || e->logits_full_tp_cap < e->info.vocab_size) {
-                    if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
-                    if (cudaMalloc(&e->d_logits_full_tp,
-                                   static_cast<size_t>(e->info.vocab_size) * sizeof(float)) != cudaSuccess) {
-                        e->d_logits_full_tp = nullptr;
-                        e->logits_full_tp_cap = 0u;
-                        return BE_ERR_ALLOC_FAILED;
-                    }
-                    e->logits_full_tp_cap = e->info.vocab_size;
-                }
                 const uint32_t ctas = std::min<uint32_t>(256u, (e->info.vocab_size + 255u) >> 8u);
                 bloodengine::spark::sampling::samp_launch_pdl(
                     e->stream, dim3(ctas), dim3(256u), true,

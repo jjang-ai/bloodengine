@@ -1392,7 +1392,7 @@ struct Mistral5Runtime {
         const bool ch_force = (ch_env && ch_env[0] == '1');
         if (!ch_off && !e->cert_head_ready) {
             if (head.kind == MAT_BF16 && head.N >= 4096u) {
-                const uint64_t avail_b = m5_host_avail_bytes();
+                const uint64_t avail_b = bloodengine::spark::mistral5_rt::m5_host_avail_bytes();
                 const uint64_t need_b  = static_cast<uint64_t>(head.N) * (head.K >> 1u) +
                                          static_cast<uint64_t>(head.N) * (head.K >> 4u);
                 if (ch_force || avail_b == 0ULL || avail_b >= need_b + (512ULL << 20)) {
@@ -1406,7 +1406,7 @@ struct Mistral5Runtime {
                        (head.bits == 4u || head.bits == 6u || head.bits == 8u) &&
                        head.N >= 16384u && head.d_s != nullptr && head.d_b != nullptr &&
                        head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
-                const uint64_t avail_b = m5_host_avail_bytes();
+                const uint64_t avail_b = bloodengine::spark::mistral5_rt::m5_host_avail_bytes();
                 const bool auto_ok = (head.bits == 8u) && (avail_b == 0ULL || avail_b >= (1536ULL << 20));
                 if (ch_force || auto_ok) {
                     if (e->cert_head.build_affine(
@@ -1431,7 +1431,7 @@ struct Mistral5Runtime {
             head.kind == MAT_BF16 && !e->lm_head_sharded_b16 &&
             (head.K & 63u) == 0u && (p2_force || head.N >= 32768u))
         {
-            const uint64_t avail_b = m5_host_avail_bytes();
+            const uint64_t avail_b = bloodengine::spark::mistral5_rt::m5_host_avail_bytes();
             const uint64_t need_b  = static_cast<uint64_t>(head.N) * (head.K >> 6u) * 18ULL;
             if (p2_force || avail_b == 0ULL || avail_b >= need_b + (1024ULL << 20)) {
                 if (proxy2_head.build_bf16(
@@ -2852,7 +2852,7 @@ struct Mistral5Runtime {
             }
             uint64_t vram_budget_b = strata_budget_b;
             if (vram_budget_b == 0ULL) {
-                const uint64_t avail_b = m5_host_avail_bytes();
+                const uint64_t avail_b = bloodengine::spark::mistral5_rt::m5_host_avail_bytes();
                 vram_budget_b = (avail_b > (4ULL << 30)) ? ((avail_b - (4ULL << 30)) / 2ULL) : (512ULL << 20u);
             }
             SparkStrataGpuConfig scfg{};
@@ -3590,35 +3590,97 @@ struct Mistral5Runtime {
                         bloodengine::spark::moe3d::ACT_SWIGLU, 0.0f, ep_start, ep_start + ep_count);
                 }
             } else {
-                /* Per-expert EXL3 / GGUF / BeMatrix universal fallback */
+                /* Expert-grouped batched EXL3 / GGUF / BeMatrix fallback (reuses expert weights across M rows!) */
                 if (!m5_moe_sc.ensure(M, moe_top_k, moe_exp_hidden, exp_dim, ep_count)) return false;
                 m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
                     k_m5_moe_router_norm_sigmoid_pdl,
                     e->d_moe_grp_logits, N.d_lb_bias, m5_moe_sc.d_top_ids, m5_moe_sc.d_top_w,
                     M, moe_num_experts, moe_top_k, moe_routed_scale, moe_bias_on_logits ? 1u : 0u);
                 e->cur_launches++;
-                std::vector<int32_t> h_ids(static_cast<size_t>(M) * moe_top_k);
+                const size_t need_mk = static_cast<size_t>(M) * moe_top_k;
+                std::vector<int32_t> h_ids(need_mk);
                 cudaStreamSynchronize(e->stream);
-                cudaMemcpy(h_ids.data(), m5_moe_sc.d_top_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-                cudaMemsetAsync(m5_moe_sc.d_down_slots, 0, static_cast<size_t>(M) * moe_top_k * exp_dim * sizeof(float), e->stream);
-                const float inv_c = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
-                for (uint32_t m = 0u; m < M; ++m) {
-                    const float* xm = exp_in + static_cast<size_t>(m) * exp_dim;
-                    for (uint32_t k = 0u; k < moe_top_k; ++k) {
-                        const uint32_t sl = m * moe_top_k + k;
+                cudaMemcpy(h_ids.data(), m5_moe_sc.d_top_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemsetAsync(m5_moe_sc.d_down_slots, 0, need_mk * exp_dim * sizeof(float), e->stream);
+
+                std::vector<uint32_t> counts(ep_count, 0u);
+                for (size_t sl = 0u; sl < need_mk; ++sl) {
+                    const int32_t eid = h_ids[sl];
+                    if (eid >= static_cast<int32_t>(ep_start) && eid < static_cast<int32_t>(ep_start + ep_count)) {
+                        counts[static_cast<uint32_t>(eid) - ep_start]++;
+                    }
+                }
+                std::vector<uint32_t> offsets(ep_count + 1u, 0u);
+                for (uint32_t le = 0u; le < ep_count; ++le) offsets[le + 1u] = offsets[le] + counts[le];
+                const size_t tot_local = offsets[ep_count];
+                if (tot_local > 0u) {
+                    const size_t need_x = static_cast<size_t>(M) * exp_dim;
+                    if (need_x > e->moe_grp_x_cap) {
+                        if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
+                        cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
+                        e->moe_grp_x_cap = need_x;
+                    }
+                    if (need_mk > e->moe_grp_mk_cap || !e->d_moe_grp_toks || !e->d_moe_grp_ids) {
+                        if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
+                        if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
+                        if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
+                        if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
+                        cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
+                        cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
+                        cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
+                        cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
+                        e->moe_grp_mk_cap = need_mk;
+                    }
+                    std::vector<uint32_t> curs = offsets;
+                    std::vector<int32_t> h_toks(tot_local, 0);
+                    std::vector<int32_t> h_slots(tot_local, 0);
+                    for (size_t sl = 0u; sl < need_mk; ++sl) {
                         const int32_t eid = h_ids[sl];
-                        if (eid < static_cast<int32_t>(ep_start) || eid >= static_cast<int32_t>(ep_start + ep_count)) continue;
-                        const uint32_t le = static_cast<uint32_t>(eid) - ep_start;
-                        run_linear(e, N.exp_gate[le], xm, e->d_gate, 1u, false);
-                        if (N.exp_is_relu2) {
-                            m5_pdl_launch(e->stream, dim3((moe_exp_hidden + 255u) >> 8u), dim3(256u), 0u, pdl,
-                                k_m5_clamped_relu2_pdl, e->d_gate, e->d_act, moe_exp_hidden, relu2_clamp_scale, inv_c);
-                        } else {
-                            run_linear(e, N.exp_up[le], xm, e->d_up, 1u, false);
-                            m5_pdl_launch(e->stream, dim3((moe_exp_hidden + 255u) >> 8u), dim3(256u), 0u, pdl,
-                                k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, moe_exp_hidden);
+                        if (eid >= static_cast<int32_t>(ep_start) && eid < static_cast<int32_t>(ep_start + ep_count)) {
+                            const uint32_t le = static_cast<uint32_t>(eid) - ep_start;
+                            const uint32_t dst = curs[le]++;
+                            h_toks[dst]  = static_cast<int32_t>(sl / moe_top_k);
+                            h_slots[dst] = static_cast<int32_t>(sl);
                         }
-                        run_linear(e, N.exp_down[le], e->d_act, m5_moe_sc.d_down_slots + static_cast<size_t>(sl) * exp_dim, 1u, false);
+                    }
+                    cudaMemcpyAsync(e->d_moe_grp_toks, h_toks.data(),  tot_local * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(e->d_moe_grp_ids,  h_slots.data(), tot_local * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+                    const float inv_c = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
+                    const uint32_t eb = (exp_dim + 255u) >> 8u;
+                    const uint32_t row_cap = std::max<uint32_t>(1u, e->alloc_m_rows);
+                    for (uint32_t le = 0u; le < ep_count; ++le) {
+                        const uint32_t me_tot = counts[le];
+                        if (me_tot == 0u) continue;
+                        const uint32_t base_off = offsets[le];
+                        for (uint32_t c0 = 0u; c0 < me_tot; c0 += row_cap) {
+                            const uint32_t me = std::min<uint32_t>(row_cap, me_tot - c0);
+                            const uint32_t off = base_off + c0;
+                            k_eng_gather_rows_f32<<<dim3(eb, me), 256, 0, e->stream>>>(
+                                exp_in, e->d_moe_grp_toks + off, e->d_moe_grp_x, me, exp_dim);
+                            e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                            e->fp8_pf.invalidate_x_cache();
+#endif
+                            run_linear(e, N.exp_gate[le], e->d_moe_grp_x, e->d_gate, me, false);
+                            const size_t n_act = static_cast<size_t>(me) * moe_exp_hidden;
+                            if (N.exp_is_relu2) {
+                                m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_act + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                                    k_m5_clamped_relu2_pdl, e->d_gate, e->d_act, n_act, relu2_clamp_scale, inv_c);
+                            } else {
+                                run_linear(e, N.exp_up[le], e->d_moe_grp_x, e->d_up, me, false);
+                                m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_act + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                                    k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, n_act);
+                            }
+                            e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                            e->fp8_pf.invalidate_x_cache();
+#endif
+                            run_linear(e, N.exp_down[le], e->d_act, e->d_o, me, false);
+                            k_eng_scatter_rows_f32<<<dim3(eb, me), 256, 0, e->stream>>>(
+                                e->d_o, e->d_moe_grp_ids + off, m5_moe_sc.d_down_slots, me, exp_dim);
+                            e->cur_launches++;
+                        }
                     }
                 }
                 m5_pdl_launch(e->stream, dim3((exp_dim + 255u) >> 8u, M), dim3(256u), 0u, pdl,
@@ -4118,7 +4180,10 @@ struct Mistral5Runtime {
     bool ensure_mtp_kv_catchup(be_engine* e, uint32_t pos) {
         if (mtp_repeated_layer && pos >= 2u && mtp_kv_pos + 1u < pos &&
             d_mtp_hist_h != nullptr && d_mtp_hist_ids != nullptr && mtp_hist_len >= pos) {
-            const uint32_t max_chunk = std::min<uint32_t>(e->max_m, 256u);
+            /* Advisory UMA memory sizing: 4096-token chunks saturate 512E OMMA.SF Tensor Cores! */
+            const uint64_t avail_b = bloodengine::spark::mistral5_rt::m5_host_avail_bytes();
+            const uint32_t cap_chunk = (avail_b > 0ULL && avail_b < (4ULL << 30)) ? 1024u : 4096u;
+            const uint32_t max_chunk = std::min<uint32_t>(e->max_m, cap_chunk);
             while (mtp_kv_pos + 1u < pos) {
                 const uint32_t chunk = std::min<uint32_t>((pos - 1u) - mtp_kv_pos, max_chunk);
                 if (!ensure_mtp_buffers(chunk)) return false;

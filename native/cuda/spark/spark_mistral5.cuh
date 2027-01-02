@@ -4487,9 +4487,9 @@ void k_m5_quant_f32_to_mxfp8_pdl(
 __device__ __forceinline__ uint4 m5_load_u4_na_l2_256(const uint4* ptr, size_t idx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr + idx));
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr + idx));
     return v;
 #else
     return load_u4_l1_noalloc(ptr, idx);

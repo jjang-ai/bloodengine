@@ -92,7 +92,7 @@ Running `bloodengine run --model <path>` or `bloodengine serve --model <path>` w
 | `--fast-pages <auto\|on\|off>` | `BE_FAST_PAGES` | `auto` (`on` on GB10 UMA) | Zero-root buddy-allocator fast-page decoy drain before weight load |
 | `--profile-ms` | — | bool | Print exact per-component GPU event `ms` breakdown & kernel launches |
 | `--replay` | — | bool | Run immediate second turn to verify prefix-cache TTFT & `0-ULP` replay parity |
-| `--engine-lib <path>` | `--metal-dylib`, `--spark-so` | path (`$BLOODENGINE_ENGINE_LIB`) | Explicit shared engine library (`libbloodengine_metal.dylib`, `libbloodengine_cuda_spark.so`, `libbloodengine_cuda_blackwell.so`) |
+| `--engine-lib <path>` | `--metal-dylib`, `--spark-so` | path (`$BLOODENGINE_ENGINE_LIB`) | Explicit shared engine library (`libbloodengine_metal.dylib`, `libbloodengine_cuda_spark.so` for every CUDA card; given `libbloodengine_cuda_blackwell.so`, the engine library next to it is used) |
 | `--metal-aot <on\|off>` | — | `on` | Dual-target Metal 3.2 / Metal 4.0 AOT `.metallib` + `MTLBinaryArchive` cache (`< 2.5 ms` startup) |
 | `--emulate-no-nax` | `BE_EMULATE_NO_NAX=1` | `off` | Force M1–M4 Metal 3.2 (`simdgroup_half8x8`) fallback path on M5 silicon |
 | `--diffusion-bin <path>` | `BE_DIFFUSION_BIN` | path (auto-discovered) | Native GPU diffusion/video binary for `/v1/images/{generations,edits}` and `/v1/video/generations` |

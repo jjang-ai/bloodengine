@@ -188,22 +188,21 @@ BE_W15B_HD float be_fp8_e4m3_to_f32_exact(uint8_t raw) {
 #if BE_W15B_HAS_CUDA
 
 /* Pre-wait static constant-pointer weight prefetch helpers:
- * `asm volatile` guarantees cicc/ptxas issues the read-only `.nc` load BEFORE
- * `BE_PDL_PREFETCH_WAIT()` (`griddepcontrol.wait`) while remaining asynchronous in
- * flight on hardware until the returned register is consumed after the wait barrier. */
+ * Non-volatile read-only `.nc` loads preserve L1::no_allocate streaming semantics while
+ * allowing ptxas to hoist and vector-pipeline multiple 128-bit weight loads across K. */
 BE_W15B_D uint4 be_pdl_prefetch_u4_const(const uint4* base, size_t idx) {
     const void* addr = static_cast<const void*>(base + idx);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint4 out;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-                 : "l"(addr));
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(addr));
     return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint4 out;
-    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-                 : "l"(addr));
+    asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(addr));
     return out;
 #else
     (void)addr;
@@ -215,15 +214,15 @@ BE_W15B_D uint2 be_pdl_prefetch_u2_const(const uint2* base, size_t idx) {
     const void* addr = static_cast<const void*>(base + idx);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint2 out;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(out.x), "=r"(out.y)
-                 : "l"(addr));
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(addr));
     return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint2 out;
-    asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(out.x), "=r"(out.y)
-                 : "l"(addr));
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(addr));
     return out;
 #else
     (void)addr;
@@ -235,15 +234,15 @@ BE_W15B_D uint32_t be_pdl_prefetch_u32_const(const uint32_t* base, size_t idx) {
     const void* addr = static_cast<const void*>(base + idx);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint32_t out;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
-                 : "=r"(out)
-                 : "l"(addr));
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+        : "=r"(out)
+        : "l"(addr));
     return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t out;
-    asm volatile("ld.global.nc.u32 %0, [%1];"
-                 : "=r"(out)
-                 : "l"(addr));
+    asm("ld.global.nc.u32 %0, [%1];"
+        : "=r"(out)
+        : "l"(addr));
     return out;
 #else
     (void)addr;
@@ -255,15 +254,15 @@ BE_W15B_D uint8_t be_pdl_prefetch_u8_const(const uint8_t* base, size_t idx) {
     const void* addr = static_cast<const void*>(base + idx);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint32_t out;
-    asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];"
-                 : "=r"(out)
-                 : "l"(addr));
+    asm("ld.global.nc.L1::no_allocate.u8 %0, [%1];"
+        : "=r"(out)
+        : "l"(addr));
     return static_cast<uint8_t>(out);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t out;
-    asm volatile("ld.global.nc.u8 %0, [%1];"
-                 : "=r"(out)
-                 : "l"(addr));
+    asm("ld.global.nc.u8 %0, [%1];"
+        : "=r"(out)
+        : "l"(addr));
     return static_cast<uint8_t>(out);
 #else
     (void)addr;
