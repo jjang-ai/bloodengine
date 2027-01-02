@@ -511,6 +511,160 @@ static void composed_split(Bench& t, uint32_t P, uint32_t steps, const GdnShape&
     t.clear();
 }
 
+/* ---------------- Hyper-connection and helper shaders ---------------- */
+
+static std::vector<double> hc_norm_ref(const std::vector<float>& x, const std::vector<float>& w,
+                                       uint32_t M, uint32_t hc, uint32_t D, float eps) {
+    std::vector<double> y(size_t(M) * hc * D, 0.0);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < hc; ++s) {
+            const size_t base = (size_t(m) * hc + s) * D;
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) { const double v = x[base + d]; ss += v * v; }
+            const double inv = 1.0 / std::sqrt(ss / double(D) + double(eps));
+            for (uint32_t d = 0; d < D; ++d) {
+                y[base + d] = double(x[base + d]) * inv * (1.0 + double(w[size_t(s) * D + d]));
+            }
+        }
+    }
+    return y;
+}
+
+static void hc_norm(Bench& t, uint32_t M, uint32_t hc, uint32_t D) {
+    const size_t n = size_t(M) * hc * D;
+    const auto x = noise(n, 2.0), w = noise(size_t(hc) * D, 0.5);
+    const Buf bx = t.in(x), bw = t.in(w), by = t.out(n * 4);
+    const struct { uint32_t M, hc_count, D; float eps; } pc{M, hc, D, 1e-6f};
+    static_assert(sizeof(pc) == 16, "hc_norm push constants must be 16 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_HC_NORM, {&bx, &bw, &by}, &pc, sizeof(pc), hc, M);
+    });
+    const auto want = hc_norm_ref(x, w, M, hc, D, 1e-6f);
+    const std::string name = "hc_norm M=" + std::to_string(M) + " hc=" + std::to_string(hc) + " D=" + std::to_string(D);
+    check(name, t.read(by, want.size()), want, 3e-6);
+    t.clear();
+}
+
+static std::vector<double> hc_mix_ref(const std::vector<float>& normed, const std::vector<float>& mix_raw,
+                                      uint32_t M, uint32_t hc, uint32_t D) {
+    std::vector<double> y(size_t(M) * D, 0.0);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t d = 0; d < D; ++d) {
+            double acc = 0.0;
+            for (uint32_t s = 0; s < hc; ++s) {
+                const size_t i = (size_t(m) * hc + s) * D + d;
+                acc += sigmoid_f64(double(mix_raw[i])) * double(normed[i]);
+            }
+            y[size_t(m) * D + d] = acc / double(hc);
+        }
+    }
+    return y;
+}
+
+static void hc_mix(Bench& t, uint32_t M, uint32_t hc, uint32_t D) {
+    const size_t n = size_t(M) * hc * D;
+    const auto normed = noise(n, 2.0);
+    auto mix_raw = noise(n, 2.0);
+    if (mix_raw.size() >= 2) { mix_raw[0] = 100.0f; mix_raw[1] = -100.0f; }
+    const Buf bn = t.in(normed), bm = t.in(mix_raw), by = t.out(size_t(M) * D * 4);
+    const struct { uint32_t M, hc_count, D; } pc{M, hc, D};
+    static_assert(sizeof(pc) == 12, "hc_mix push constants must be 12 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_HC_MIX, {&bn, &bm, &by}, &pc, sizeof(pc), (D + 63u) / 64u, M);
+    });
+    const auto want = hc_mix_ref(normed, mix_raw, M, hc, D);
+    const std::string name = "hc_mix M=" + std::to_string(M) + " hc=" + std::to_string(hc) + " D=" + std::to_string(D);
+    check(name, t.read(by, want.size()), want, 3e-6);
+    t.clear();
+}
+
+static std::vector<double> hc_inject_ref(const std::vector<float>& hyper0, const std::vector<float>& sub,
+                                         const std::vector<float>& inj, uint32_t M, uint32_t hc, uint32_t D, float scale) {
+    std::vector<double> y = to_d(hyper0);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < hc; ++s) {
+            const double w_s = 2.0 * sigmoid_f64(double(inj[size_t(m) * hc + s]) * double(scale));
+            for (uint32_t d = 0; d < D; ++d) {
+                y[(size_t(m) * hc + s) * D + d] += double(sub[size_t(m) * D + d]) * w_s;
+            }
+        }
+    }
+    return y;
+}
+
+static void hc_inject(Bench& t, uint32_t M, uint32_t hc, uint32_t D, float scale) {
+    const auto hvec = noise(size_t(M) * hc * D, 1.0);
+    const auto sub = noise(size_t(M) * D, 2.0);
+    auto inj = noise(size_t(M) * hc, 2.0);
+    if (!inj.empty()) { inj[0] = 100.0f; if (inj.size() > 1) inj[1] = -100.0f; }
+    const Buf bh = t.in(hvec), bs = t.in(sub), bi = t.in(inj);
+    const struct { uint32_t M, hc_count, D; float scale; } pc{M, hc, D, scale};
+    static_assert(sizeof(pc) == 16, "hc_inject push constants must be 16 bytes");
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_HC_INJECT, {&bh, &bs, &bi}, &pc, sizeof(pc), (D + 63u) / 64u, M);
+    });
+    const auto want = hc_inject_ref(hvec, sub, inj, M, hc, D, scale);
+    const std::string name = "hc_inject M=" + std::to_string(M) + " hc=" + std::to_string(hc) + " D=" + std::to_string(D) +
+                             " scale=" + std::to_string(scale);
+    check(name, t.read(bh, want.size()), want, 3e-6);
+    t.clear();
+}
+
+static void act_repeat(Bench& t, uint32_t M, uint32_t hc, uint32_t D) {
+    const auto b = noise(size_t(M) * D, 2.0);
+    const std::vector<float> zero1(1, 0.0f);
+    const Buf ba = t.out(size_t(M) * hc * D * 4), bb = t.in(b), bc = t.in(zero1);
+    const struct { uint32_t mode, n0, n1, n2; } pc{0u, M, hc, D};
+    static_assert(sizeof(pc) == 16, "act_add push constants must be 16 bytes");
+    const uint32_t gx = (M * hc * D + 63u) / 64u;
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_ACT_ADD, {&ba, &bb, &bc}, &pc, sizeof(pc), gx);
+    });
+    std::vector<double> want(size_t(M) * hc * D);
+    for (uint32_t m = 0; m < M; ++m) for (uint32_t s = 0; s < hc; ++s) for (uint32_t d = 0; d < D; ++d) {
+        want[(size_t(m) * hc + s) * D + d] = double(b[size_t(m) * D + d]);
+    }
+    const std::string name = "act_add repeat M=" + std::to_string(M) + " hc=" + std::to_string(hc) + " D=" + std::to_string(D);
+    check(name, t.read(ba, want.size()), want, 0.0);
+    t.clear();
+}
+
+static void act_silu(Bench& t, uint32_t n) {
+    auto a = noise(n, 2.0);
+    if (n >= 4) { a[0] = 100.0f; a[1] = -100.0f; a[2] = 0.0f; a[3] = -0.0f; }
+    const std::vector<float> zero1(1, 0.0f);
+    const Buf ba = t.in(a), bd = t.in(zero1);
+    const struct { uint32_t mode, n0, n1, n2; } pc{1u, n, 0u, 0u};
+    const uint32_t gx = (n + 63u) / 64u;
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_ACT_ADD, {&ba, &bd, &bd}, &pc, sizeof(pc), gx);
+    });
+    std::vector<double> want(n);
+    for (uint32_t i = 0; i < n; ++i) want[i] = silu_f64(double(a[i]));
+    check("act_add silu n=" + std::to_string(n), t.read(ba, want.size()), want, 2e-5);
+    t.clear();
+}
+
+static void act_gated_add(Bench& t, uint32_t M, uint32_t D) {
+    const auto a = noise(size_t(M) * D), b = noise(size_t(M) * D);
+    auto c = noise(M);
+    if (!c.empty()) c[0] = 100.0f;
+    const Buf ba = t.in(a), bb = t.in(b), bc = t.in(c);
+    const struct { uint32_t mode, n0, n1, n2; } pc{2u, M, D, 0u};
+    const uint32_t gx = (M * D + 63u) / 64u;
+    t.run([&](auto cb, auto pool) {
+        t.ctx.dispatch(cb, pool, PIPE_QWEN4_ACT_ADD, {&ba, &bb, &bc}, &pc, sizeof(pc), gx);
+    });
+    std::vector<double> want(size_t(M) * D);
+    for (uint32_t m = 0; m < M; ++m) {
+        const double g = sigmoid_f64(double(c[m]));
+        for (uint32_t d = 0; d < D; ++d) want[size_t(m) * D + d] = double(a[size_t(m) * D + d]) + g * double(b[size_t(m) * D + d]);
+    }
+    const std::string name = "act_add gated M=" + std::to_string(M) + " D=" + std::to_string(D);
+    check(name, t.read(ba, want.size()), want, 3e-6);
+    t.clear();
+}
+
 int main() {
     try {
         Bench t;
@@ -545,6 +699,31 @@ int main() {
             for (const uint32_t m : {1u, 13u})
                 for (const uint32_t zs : {1u, 0u})
                     gated_rmsnorm(t, m, 3, dv, zs);
+
+        hc_norm(t, 1, 2, 16);
+        hc_norm(t, 3, 4, 37);
+        hc_norm(t, 13, 3, 131);
+        hc_norm(t, 2, 4, 1025);
+
+        hc_mix(t, 1, 2, 16);
+        hc_mix(t, 3, 4, 37);
+        hc_mix(t, 13, 3, 131);
+        hc_mix(t, 2, 4, 1025);
+
+        hc_inject(t, 1, 2, 16, 0.5f);
+        hc_inject(t, 3, 4, 37, 0.25f);
+        hc_inject(t, 13, 3, 131, 1.0f / 3.0f);
+        hc_inject(t, 2, 4, 1025, 0.25f);
+
+        act_repeat(t, 1, 2, 16);
+        act_repeat(t, 5, 4, 37);
+        act_repeat(t, 13, 3, 131);
+        act_silu(t, 1);
+        act_silu(t, 131);
+        act_silu(t, 1025);
+        act_gated_add(t, 1, 16);
+        act_gated_add(t, 13, 131);
+        act_gated_add(t, 5, 1025);
 
         composed(t, 31, {4, 8, 32, 32, 0}, 4);
         composed(t, 5, {16, 32, 128, 128, 0}, 4);
