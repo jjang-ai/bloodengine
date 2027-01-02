@@ -84,9 +84,37 @@ test "a streamed Responses reply keeps the text behind a tool call" {
             assert got.contains("\"output_index\":3,\"content_index\":0")
             let done = got[(got.find("event: response.completed") catch { NotFound { .. } => 0u64 })..got.len()]
             assert done.contains("\"text\":\"Before\"")
-            assert done.contains("Afterwards\",\"annotations\"")
+            assert done.contains("\"text\":\"\\nAfterwards\",\"annotations\"")
+            // The same words come out wherever the pieces are cut: white space in front of them isn't lost.
+            text_behind_call(responses_wire(["Before", "<tool_call>", call.clone(), "</tool_call>", "    ", "print(x)"], batched)?, "Before")
+            text_behind_call(responses_wire(["<tool_call>", call.clone(), "</tool_call>", "    ", "print(x)"], batched)?, "")
+            text_behind_call(responses_wire(["Before", "<tool_call>", call.clone(), "</tool_call>", "    print", "(x)"], batched)?, "Before")
+            text_behind_call(responses_wire(["<tool_call>", call.clone(), "</tool_call>", "    print", "(x)"], batched)?, "")
+            text_behind_call(responses_wire(["Before", "<tool_call>", call.clone(), "</tool_call>    print(x)"], batched)?, "Before")
+            text_behind_call(responses_wire(["<tool_call>", call.clone(), "</tool_call>    print(x)"], batched)?, "")
         }
     }
+}
+
+/// `start`, one call, then "    print(x)" as a message of its own, with every letter sent once.
+priv fn text_behind_call(code: str, start: str) {
+    let end = code[(code.find("event: response.completed") catch { NotFound { .. } => 0u64 })..code.len()]
+    assert end.contains("\"text\":\"    print(x)\",\"annotations\"")
+    assert end.contains("\"text\":\"Before\",\"annotations\"") == !start.is_empty()
+    let added: u64 = 0u64
+    for _ in code.split("event: response.output_item.added") { added += 1u64 }
+    assert added == if start.is_empty() { 3u64 } else { 4u64 }
+    let sent = ""
+    for line in code.split("\n") {
+        if line.contains("\"type\":\"response.output_text.delta\"") {
+            let at = line.find("\"delta\":\"") catch { NotFound { .. } => 0u64 }
+            let rest = line[at + 9u64..line.len()]
+            sent.push(rest[0u64..(rest.find("\"") catch { NotFound { .. } => 0u64 })])
+        }
+    }
+    let want = start.clone()
+    want.push("    print(x)")
+    assert sent == want
 }
 
 priv fn names_in(text: str, step: u64) -> str {
@@ -118,3 +146,4 @@ test "an Inkling call whose argument holds <invoke is found" {
     let t = "<|content_invoke_tool_json|>{\"name\": \"look\", \"args\": {\"q\": \"<invoke name=\"}}<|end_message|>"
     for step in [1u64, 1000u64] { assert names_in(t, step).starts_with("look{") }
 }
+

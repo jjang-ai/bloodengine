@@ -57,6 +57,12 @@ test "cut tool calls: LFM2 keeps an argument whose value is name" {
     )
 }
 
+test "cut tool calls: LFM2 keeps a good call behind a broken array entry" {
+    let text = "<|tool_call_start|>[null, {\"name\":\"look\",\"arguments\":{}}]<|tool_call_end|>"
+    assert cut_calls_of(text, 1u64) == "look {}; REFUSED"
+    assert cut_calls_of(text, 100000u64) == "look {}; REFUSED"
+}
+
 test "cut tool calls: Inkling keeps both calls when they come in one piece" {
     check_all_steps(
         "<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{\"x\":1}}<|content_invoke_tool_json|>{\"name\":\"b\",\"args\":{\"y\":2}}<|end_message|>",
