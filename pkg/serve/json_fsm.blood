@@ -5198,8 +5198,10 @@ priv fn step_lane_single_byte(
                             lane.num_union = lane.active_node
                             // Set when every branch has bounds, so an overlong number stops here as it does for a single range.
                             lane.num_has_min = true
-                            for k in 0u32..nbr.1 {
-                                if schema.nodes[nbr.0[k.to_u64()].to_u64()].bounds_idx == SCHEMA_NODE_NONE { lane.num_has_min = false }
+                            let un = schema.nodes[lane.active_node.to_u64()]
+                            for k in 0u32..un.anyof_len {
+                                let nd = schema.nodes[schema.anyof_children[(un.anyof_start + k).to_u64()].to_u64()]
+                                if (nd.kind == .Integer || nd.kind == .Number) && nd.bounds_idx == SCHEMA_NODE_NONE { lane.num_has_min = false }
                             }
                         } else if nbr.1 > 0u32 {
                             let nnd = schema.nodes[nbr.0[0].to_u64()]

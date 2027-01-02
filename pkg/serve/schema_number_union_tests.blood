@@ -50,6 +50,7 @@ test "a union of more than eight number branches keeps all of them, and overlong
     assert union_accepts(s, "11") && union_accepts(s, "102") && !union_accepts(s, "13") && !union_accepts(s, "103")
     let long = "1".repeat(80u64)
     assert !union_accepts(s, long)
+    assert union_accepts("{\"anyOf\":[${all},{\"type\":\"integer\"}]}", long)
     assert union_accepts("{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"number\",\"maximum\":5}]}", long)
 }
 
