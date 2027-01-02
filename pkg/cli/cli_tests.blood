@@ -501,6 +501,35 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
     }
 }
 
+test "media runner paths use native separators" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-media-native-sep-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let windows = std.os.target() is .Windows
+        let sep = if windows { "\\" } else { "/" }
+        let root = if windows { td.path().replace("/", "\\") } else { td.path().clone() }
+        let nested = "${root}${sep}native${sep}cuda${sep}build"
+        std.sys.Fs.make_dir_all(nested)?
+        let runner = "${nested}${sep}be_mock_nested_runner"
+        write_test_exec_script(runner, "#!/bin/sh\nexit 0\n")?
+
+        assert resolve_media_bin("", ["be_mock_nested_runner"], root) == runner
+        // A folder given with forward slashes still finds the same runner.
+        let forward = root.replace("\\", "/")
+        if windows {
+            assert resolve_media_bin("", ["be_mock_nested_runner"], forward) == runner
+        }
+
+        // An explicit path is kept exactly as the caller wrote it.
+        assert resolve_media_bin(runner, ["no_such_metal_bin"]) == runner
+        if windows {
+            let explicit_forward = runner.replace("\\", "/")
+            assert resolve_media_bin(explicit_forward, ["no_such_metal_bin"]) == explicit_forward
+        }
+        assert resolve_media_bin("", ["be_mock_missing_runner"], root) == ""
+    }
+}
+
 // Not on Windows: the stand-in programs are #!/bin/sh scripts, which Windows cannot start, and the
 // image, audio and decision programs they stand in for are not built there yet.
 @target(os: "linux", os: "macos")
