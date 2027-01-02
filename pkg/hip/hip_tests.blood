@@ -1,0 +1,30 @@
+// Licensed under the MIT License.
+namespace bloodengine.hip
+
+test "HIP discovery reports an unavailable runtime or one line per device" {
+    assert discover_lines([]) == "[6] AMD HIP:               unavailable on this host\n"
+    let devices = [
+        HipDeviceInfo { device_index: 0u32, name: "AMD Instinct MI210", arch: "gfx90a", compute_units: 104u32, memory_bytes: 68702699520u64, unified_memory: false, clock_mhz: 1700u32 },
+        HipDeviceInfo { device_index: 1u32, name: "AMD Radeon", arch: "gfx1100", compute_units: 96u32, memory_bytes: 25769803776u64, unified_memory: false, clock_mhz: 0u32 },
+    ]
+    let lines = discover_lines(devices)
+    assert lines.starts_with("[6] AMD HIP [dev0]:        FOUND  | AMD Instinct MI210 (gfx90a, 104 CUs, mem=64.0 GiB)\n")
+    assert lines.ends_with("[6] AMD HIP [dev1]:        FOUND  | AMD Radeon (gfx1100, 96 CUs, mem=24.0 GiB)\n")
+}
+
+test "HIP probing works with and without a ROCm runtime" {
+    provide { HipSys } {
+        let lines = discover_lines(probe_all_devices())
+        assert lines.starts_with("[6] AMD HIP") && lines.ends_with("\n")
+    }
+}
+
+test "the unpacked release archive finds the HIP library it came with" {
+    assert engine_lib_candidates().contains("$$ORIGIN/lib/libbloodengine_hip.so")
+}
+
+test "the HIP library is never looked for in the folder the program is started from" {
+    for path in engine_lib_candidates() {
+        assert !path.starts_with(".") && !path.starts_with("/tmp/")
+    }
+}
