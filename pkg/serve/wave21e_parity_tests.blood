@@ -2091,6 +2091,94 @@ test "w25a_bug1_qwen3_non_thinking_instruct_2507_no_think_injection" {
     }
 }
 
+test "qwen3_non_thinking_2507_model_alias_and_history_only_think_template" {
+    // Official Qwen3-4B-Instruct-2507 template keeps </think>/<think> only inside the
+    // historical assistant loop, has no enable_thinking toggle, and emits only
+    // <|im_start|>assistant\n under add_generation_prompt.
+    let hist_only_tpl = "{%- for message in messages -%}{%- if message.role == 'assistant' -%}{%- if '</think>' in message.content -%}<think>\n</think>\n{%- endif -%}<|im_start|>assistant\n{{ message.content }}<|im_end|>\n{%- else -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+    let thinking_2507_tpl = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}"
+    let hybrid_qwen3_tpl = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- if enable_thinking is defined and enable_thinking is false -%}<think>\n\n</think>\n\n{%- endif -%}{%- endif -%}"
+
+    assert !chat_template_has_reasoning_tags(hist_only_tpl)
+    assert chat_template_has_reasoning_tags(thinking_2507_tpl)
+    assert chat_template_has_reasoning_tags(hybrid_qwen3_tpl)
+    assert chat_template_has_reasoning_tags("<think>\n")
+
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", hist_only_tpl) is .None
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", thinking_2507_tpl) is .Some(.Qwen3Think)
+    assert auto_detect_reasoning_syntax_opt_with_template("qwen3", "my-renamed-qwen3.gguf", hybrid_qwen3_tpl) is .Some(.Qwen3Think)
+
+    let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<|im_start|>\":1,\"<|im_end|>\":2,\"<think>\":3,\"</think>\":4,\"user\":5,\"assistant\":6,\"hi\":7,\"Paris\":8,\"\\n\":9,\" \":10},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":3,\"content\":\"<think>\",\"special\":false},{\"id\":4,\"content\":\"</think>\",\"special\":false}]}"
+
+    // Case A: loaded model path names Instruct-2507 (no chat_template), request uses alias "test".
+    // Verifies state.config.model_id disables reasoning even when the request model is an alias.
+    let .Ok(tok_a) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    let st_a = HttpServerState.new(HttpServerConfig {
+        model_id: "/models/Qwen3-4B-Instruct-2507-Q6_K.gguf",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st_a.attach_tokenizer(move tok_a)
+    st_a.attach_live_engine(2502u64)
+    assert resolve_server_reasoning_syntax_for_state(st_a, "test") == .Disabled
+
+    // Case B: loaded model file was renamed, request uses alias "test", only hist_only_tpl identifies non-thinking.
+    let .Ok(tok_b) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    tok_b.chat_template = hist_only_tpl.clone()
+    let st_b = HttpServerState.new(HttpServerConfig {
+        model_id: "/models/custom-qwen3.gguf",
+        model_arch: "qwen3",
+        chat_template: hist_only_tpl.clone(),
+        prefix_cache_mode: "off",
+    })
+    st_b.attach_tokenizer(move tok_b)
+    st_b.attach_live_engine(2503u64)
+    assert resolve_server_reasoning_syntax_for_state(st_b, "test") == .Disabled
+
+    let req_bodies: [str; 2] = [
+        "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"max_tokens\":2,\"stream\":false}",
+        "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{},\"max_tokens\":2,\"stream\":false}",
+    ]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let tpl_resp = dispatch_http_request(mut st_b, make_test_http_req(.Post, "/v1/chat/apply-template", req_bodies[ri], [], true))
+        assert tpl_resp.status == 200u16
+        let tpl_body = std.text.from_utf8_lossy(tpl_resp.body)
+        assert !tpl_body.contains("<think>")
+        assert !tpl_body.contains("</think>")
+
+        let saw_think = false
+        let chat_resp = dispatch_http_request_with(
+            mut st_b,
+            make_test_http_req(.Post, "/v1/chat/completions", req_bodies[ri], [], true),
+        ) { cmd =>
+            match cmd {
+                .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2503u64 },
+                .Prefill { prompt_ids, .. } => {
+                    for tid in prompt_ids {
+                        if tid == 3i32 || tid == 4i32 { saw_think = true }
+                    }
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 8i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }
+        }
+        assert chat_resp.status == 200u16
+        assert !saw_think
+        let chat_body = std.text.from_utf8_lossy(chat_resp.body)
+        assert chat_body.contains("\"content\":\"Paris\"")
+        assert !chat_body.contains("\"reasoning_content\":\"Paris\"")
+        ri += 1u64
+    }
+}
+
 priv fn w25a_assert_sse_logprob_alignment(sse_text: str, expect_full_vis: str, expect_tail_lp: str) fails { std.json.Bad } {
     let full_vis = ""
     let saw_tail_lp = false

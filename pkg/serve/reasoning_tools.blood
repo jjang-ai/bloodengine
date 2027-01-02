@@ -205,11 +205,7 @@ pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
 
 /// Return `true` iff `chat_template` declares a reasoning / thinking tag or knob.
 pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
-    tpl.contains("<think>")
-        || tpl.contains("</think>")
-        || tpl.contains("<thinking>")
-        || tpl.contains("</thinking>")
-        || tpl.contains("enable_thinking")
+    if tpl.contains("enable_thinking")
         || tpl.contains("reasoning_effort")
         || tpl.contains("reasoning_strength")
         || tpl.contains("<|channel>thought")
@@ -220,6 +216,22 @@ pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
         || tpl.contains("<ernie:think>")
         || tpl.contains("<mm:think>")
         || tpl.contains("<think:opensource>")
+    {
+        return true
+    }
+    // Non-thinking Qwen3 templates (e.g. Qwen3-4B-Instruct-2507) still strip `<think>`/`</think>`
+    // from prior assistant turns while emitting only `<|im_start|>assistant\n` under
+    // `add_generation_prompt`. When `add_generation_prompt` is present without an explicit
+    // thinking toggle, only treat generic `<think>`/`<thinking>` tags as reasoning markers
+    // when they appear in the generation-prompt section.
+    let scope = match try tpl.rfind("add_generation_prompt") {
+        .Ok(at) => tpl[at..tpl.len()],
+        .Err(_) => tpl,
+    }
+    scope.contains("<think>")
+        || scope.contains("</think>")
+        || scope.contains("<thinking>")
+        || scope.contains("</thinking>")
 }
 
 /// Auto-detect reasoning syntax inspecting an optional model `chat_template` string
