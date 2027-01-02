@@ -254,7 +254,7 @@ class PowerTelemetryTest(unittest.TestCase):
     def test_resolve_gpu_index_priority(self):
         self.assertEqual(benchmark.resolve_gpu_index("2", env={"CUDA_VISIBLE_DEVICES": "1"}), "2")
         self.assertEqual(benchmark.resolve_gpu_index(None, env={"CUDA_VISIBLE_DEVICES": "1,3"}), "1")
-        self.assertEqual(benchmark.resolve_gpu_index(None, env={"BE_VULKAN_DEVICE": "1"}), "1")
+        self.assertEqual(benchmark.resolve_gpu_index(None, env={"BE_VULKAN_DEVICE": "1"}), "0")
         self.assertEqual(benchmark.resolve_gpu_index(None, env={}), "0")
 
     def test_energy_counter_phase_split_and_wraparound(self):
@@ -391,6 +391,25 @@ class PowerTelemetryTest(unittest.TestCase):
         self.assertIsNone(r["j_per_tok"])
         self.assertIsNone(r["tok_s_per_w"])
 
+        # Buffered prefill hides the phase boundary too -> prefill power/J/tok must also be suppressed.
+        clock_pf = [0.0]
+        events_pf_buf = [
+            (0.6900, content("first")),
+            (0.6902, content("second")),
+            (0.6904, content("last")),
+            (0.6905, usage_frame(94, 8, server_timings(pn=94, dn=8, pm=100, dm=590))),
+            (0.6910, "[DONE]"),
+        ]
+        with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock_pf[0]), \
+                mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock_pf, events_pf_buf)):
+            r_pf_buf = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=CounterLikeSensor(), power_phase="prefill")
+        self.assertEqual(r_pf_buf["delivery"], "buffered_looking")
+        self.assertIsNone(r_pf_buf["power_w"])
+        self.assertIsNone(r_pf_buf["energy_j"])
+        self.assertIsNone(r_pf_buf["j_per_tok"])
+        self.assertIsNone(r_pf_buf["tok_s_per_w"])
+
     def test_cuda_hidden_skips_nvidia_smi_and_uses_drm(self):
         with tempfile.TemporaryDirectory() as temp:
             hwdir = Path(temp) / "card1" / "device" / "hwmon" / "hwmon0"
@@ -410,7 +429,7 @@ class PowerTelemetryTest(unittest.TestCase):
             self.assertEqual(label, "drm-hwmon:card1:xe")
             self.assertIsInstance(sensor, benchmark.EnergyCounterSensor)
 
-    def test_detect_drm_hwmon_targets_requested_card(self):
+    def test_detect_drm_hwmon_targets_requested_card_and_refuses_ambiguous_multi_card(self):
         with tempfile.TemporaryDirectory() as temp:
             for idx, (drv, uw) in enumerate((("amdgpu", "90000000"), ("xe", "45000000"))):
                 hwdir = Path(temp) / ("card%d" % idx) / "device" / "hwmon" / ("hwmon%d" % idx)
@@ -418,6 +437,14 @@ class PowerTelemetryTest(unittest.TestCase):
                 (hwdir / "name").write_text(drv + "\n")
                 (hwdir / "power1_average").write_text(uw + "\n")
             with mock.patch.object(benchmark.shutil, "which", return_value=None):
+                # Without explicit --gpu-index, multiple DRM cards must report unavailable (never guess).
+                ambig_sensor, ambig_label = benchmark.detect_power_sensor(
+                    mode="auto", gpu_index=None, system="Linux",
+                    rapl_root=str(Path(temp) / "no-rapl"), drm_root=temp,
+                    env={"BE_VULKAN_DEVICE": "1"})
+                self.assertIsNone(ambig_sensor)
+                self.assertIn("multiple drm cards", ambig_label)
+
                 sensor, label = benchmark.detect_power_sensor(
                     mode="auto", gpu_index="1", system="Linux",
                     rapl_root=str(Path(temp) / "no-rapl"), drm_root=temp)
@@ -485,12 +512,14 @@ class PowerTelemetryTest(unittest.TestCase):
         self.assertAlmostEqual(r["j_per_tok"], 20.0 / 100.0)
         self.assertAlmostEqual(r["tok_s_per_w"], (100 / 0.4) / 50.0)
 
-        # Prefill phase divides by uncached prompt tokens and server prefill_tps.
+        # Prefill phase divides by uncached prompt tokens and server prefill_tps (multi-frame stream).
         clock2 = [0.0]
         events_pf = [
-            (0.2, content("a")),
-            (0.21, usage_frame(100, 4, server_timings(pn=90, dn=4, pm=200, dm=10, cache=10), cached=10)),
-            (0.21, "[DONE]"),
+            (0.20, content("a")),
+            (0.23, content("b")),
+            (0.26, content("c")),
+            (0.28, usage_frame(100, 4, server_timings(pn=90, dn=4, pm=200, dm=80, cache=10), cached=10)),
+            (0.28, "[DONE]"),
         ]
         sensor_pf = FakePhaseSensor()
         with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
@@ -500,6 +529,35 @@ class PowerTelemetryTest(unittest.TestCase):
         self.assertEqual(sensor_pf.finished_phase, "prefill")
         self.assertAlmostEqual(r_pf["j_per_tok"], 16.0 / 90.0)
         self.assertAlmostEqual(r_pf["tok_s_per_w"], (90 / 0.2) / 80.0)
+
+        # Prefill without timings: uses usage.prompt_tokens_details.cached_tokens if valid; else j_per_tok is None.
+        clock3 = [0.0]
+        events_pf_usage = [
+            (0.20, content("a")),
+            (0.23, content("b")),
+            (0.26, usage_frame(100, 4, timings=None, cached=90)),
+            (0.26, "[DONE]"),
+        ]
+        with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock3[0]), \
+                mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock3, events_pf_usage)):
+            r_pf_u = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=FakePhaseSensor(), power_phase="prefill")
+        self.assertAlmostEqual(r_pf_u["j_per_tok"], 16.0 / 10.0)
+
+        # Full cache hit (100 of 100 cached) or unknown cache count -> j_per_tok stays None.
+        for cached_val in (100, None):
+            clock_c = [0.0]
+            events_c = [
+                (0.20, content("a")),
+                (0.23, content("b")),
+                (0.26, usage_frame(100, 4, timings=None, cached=cached_val)),
+                (0.26, "[DONE]"),
+            ]
+            with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                    mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock_c[0]), \
+                    mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock_c, events_c)):
+                r_c = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=FakePhaseSensor(), power_phase="prefill")
+            self.assertIsNone(r_c["j_per_tok"])
 
         sensor_err = FakePhaseSensor()
         with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \

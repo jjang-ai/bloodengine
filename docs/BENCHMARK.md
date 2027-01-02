@@ -26,7 +26,7 @@ header block plus a median table.
 | `--serve-args "..."` | Extra args appended to `bloodengine serve`, e.g. `"--spec mtp --kv-cache tq4"` |
 | `--port <N>` | Serve port (default: auto) |
 | `--power <mode>` | Power/energy telemetry: `auto` (default, best-effort) or `off` (`X4`) |
-| `--gpu-index <ID>` | Single GPU index/ID to sample power from (default: `CUDA_VISIBLE_DEVICES` / `BE_VULKAN_DEVICE` / `0`) |
+| `--gpu-index <ID>` | Single GPU index/ID to sample power from (`nvidia-smi -i` or DRM `cardN`; default: `CUDA_VISIBLE_DEVICES` / `0` for NVIDIA, single-card only for DRM) |
 | `--idle-power-s <S>` | Seconds to measure baseline `idle_w` before the suite (default `3.0`, `0` to skip) |
 | `--json` | Machine-readable output instead of the table |
 
@@ -87,8 +87,14 @@ header block plus a median table.
   Polled gauges require at least 3 samples in the phase window (`pwr_n` column);
   short or buffered requests with fewer samples print `-` instead of fabricating
   an exact figure. Exact hardware energy counters (`intel-rapl`, DRM
-  `energy1_input`) report `pwr_n = 2` (start and end counter snapshots) and also
-  suppress post-TTFT decode power on buffered or single-frame streams. Both `power_sensor` and `idle_w` are printed directly in the
+  `energy1_input`) report `pwr_n = 2` (start and end counter snapshots). On
+  buffered or single-frame streams where delivery hides the prefill/decode
+  boundary, both prefill and decode power metrics are suppressed to `-`. On
+  multi-card Linux DRM systems where `--gpu-index` is not specified, the sensor
+  reports `unavailable` rather than guessing `cardN`. Prefill `J/tok` requires
+  a validated cached-token count (from server `timings` or
+  `usage.prompt_tokens_details.cached_tokens`) and stays `-` when unknown or
+  fully cached. Both `power_sensor` and `idle_w` are printed directly in the
   table and JSON so card power and CPU package power are never compared across
   sensors. Missing or root-only sensors (such as Linux `0400` RAPL) gracefully
   report `null` / `-` and never fail a run.

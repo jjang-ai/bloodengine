@@ -321,7 +321,7 @@ def _read_int_file(path):
 
 
 def resolve_gpu_index(explicit_index=None, env=None):
-    """Select the single GPU index the engine runs on (never sum across cards)."""
+    """Select the single NVIDIA GPU index/ID when using nvidia-smi."""
     if explicit_index is not None and str(explicit_index).strip() != "":
         return str(explicit_index).strip()
     environ = os.environ if env is None else env
@@ -330,9 +330,6 @@ def resolve_gpu_index(explicit_index=None, env=None):
         first = cvd.split(",")[0].strip()
         if first:
             return first
-    vk_dev = environ.get("BE_VULKAN_DEVICE", "").strip()
-    if vk_dev.isdigit():
-        return vk_dev
     return "0"
 
 
@@ -611,14 +608,19 @@ def detect_power_sensor(mode="auto", gpu_index=None, system=None,
 
     card_dirs = sorted(glob.glob(os.path.join(drm_root, "card*", "device", "hwmon", "hwmon*")))
     if card_dirs:
-        want_card = "card%s" % target_gpu
-        preferred = [d for d in card_dirs if os.sep + want_card + os.sep in d]
-        unique_cards = {
+        unique_cards = sorted({
             os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(d))))
             for d in card_dirs
-        }
-        # If multiple DRM cards exist and the requested index matched one, stick to it.
-        ordered = preferred if preferred else (card_dirs if len(unique_cards) == 1 else [])
+        })
+        explicit_card = ("card%s" % str(gpu_index).strip()) if (gpu_index is not None and str(gpu_index).strip() != "") else None
+        if explicit_card is not None:
+            ordered = [d for d in card_dirs if os.sep + explicit_card + os.sep in d]
+        elif len(unique_cards) == 1:
+            ordered = card_dirs
+        else:
+            # BE_VULKAN_DEVICE indexes Vulkan physical devices, not DRM cardN numbers;
+            # refuse to guess when multiple DRM cards are present.
+            return None, "unavailable (multiple drm cards; pass --gpu-index)"
         for hwdir in ordered:
             card_name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(hwdir))))
             drv = "gpu"
@@ -672,6 +674,16 @@ def detect_power_sensor(mode="auto", gpu_index=None, system=None,
     return None, "unavailable"
 
 
+def usage_cached_tokens(usage):
+    """Extract validated usage.prompt_tokens_details.cached_tokens if present."""
+    if not isinstance(usage, dict):
+        return False, None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and "cached_tokens" in details:
+        return True, token_count(details["cached_tokens"])
+    return False, None
+
+
 def power_metrics(phase, power_w, energy_j, sample_count, prompt_tok, cached_tok,
                   compl_tok, prefill_tps, decode_tps):
     """Derive phase-isolated J/tok and tok/s/W for prefill or decode."""
@@ -679,9 +691,10 @@ def power_metrics(phase, power_w, energy_j, sample_count, prompt_tok, cached_tok
     ej = positive_float(energy_j)
     samples = sample_count if type(sample_count) is int and sample_count >= 0 else 0
     if phase == "prefill":
+        # Require a validated cached token count so uncached prompt tokens are never overestimated.
         phase_tok = (prompt_tok - cached_tok
                      if type(cached_tok) is int and type(prompt_tok) is int and prompt_tok >= cached_tok
-                     else prompt_tok)
+                     else None)
         phase_tps = prefill_tps
     else:
         phase_tok = compl_tok
@@ -777,12 +790,17 @@ def chat(base, prompt, max_tokens, request_timeout, power_sensor=None, power_pha
     ttft_s = (first - t0) if first is not None else None
     span_s = (last - first) if first is not None else None
     deliv = delivery_state(ct, content_frames, ttft_s, span_s, wall_s)
-    # On buffered or single-frame decode streams, t_first arrives after decode finished;
-    # suppress post-TTFT decode power so exact counters do not report socket-drain noise.
-    if phase == "decode" and deliv in ("buffered_looking", "single_frame", "single_token", "no_content"):
+    # Suppress phase-isolated power whenever delivery hides the prefill/decode boundary
+    # (buffered or single-frame responses arrive after decode finishes, mixing both phases).
+    if deliv in ("buffered_looking", "single_frame", "no_content") or (phase == "decode" and deliv == "single_token"):
         power_w = energy_j = None
     pf, dec, cached, timing_status = server_rates(usage, timings, wall_s)
-    pm = power_metrics(phase, power_w, energy_j, power_samples, pt, cached, ct, pf, dec)
+    effective_cached = cached
+    if effective_cached is None:
+        has_uc, uc_val = usage_cached_tokens(usage)
+        if has_uc and uc_val is not None and uc_val <= pt:
+            effective_cached = uc_val
+    pm = power_metrics(phase, power_w, energy_j, power_samples, pt, effective_cached, ct, pf, dec)
     return {"prompt_tok": pt, "compl_tok": ct, "ttft_s": ttft_s,
             "wall_s": wall_s,
             "completion_e2e_tps": ct / wall_s if wall_s > 0 else None,
@@ -847,7 +865,7 @@ def main():
     ap.add_argument("--power", choices=["auto", "off"], default="auto",
                     help="power/energy telemetry: auto (default) or off")
     ap.add_argument("--gpu-index", default=None,
-                    help="GPU index/ID to sample power from (default: CUDA_VISIBLE_DEVICES / BE_VULKAN_DEVICE / 0)")
+                    help="GPU index/ID to sample power from (nvidia-smi -i ID, or DRM cardN; default: CUDA_VISIBLE_DEVICES / 0 for NVIDIA, single-card only for DRM)")
     ap.add_argument("--idle-power-s", type=float, default=3.0,
                     help="seconds to measure baseline idle_w before suite (default 3.0, 0 to skip)")
     ap.add_argument("--json", action="store_true",
