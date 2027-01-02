@@ -16,6 +16,7 @@ Workspace {
         "pkg/cuda_blackwell",
         "pkg/vulkan",
         "pkg/hexagon",
+        "pkg/vulkanvm",
         "pkg/cli",
     ]
 }

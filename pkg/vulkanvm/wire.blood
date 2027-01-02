@@ -1,0 +1,136 @@
+// Canonical binary wire format for the VVM TCP protocol.
+// Blood port of Vulkan-VM include/vulkan_vm/network/wire_format.hpp.
+//
+// All multi-byte integers are BIG-ENDIAN (network order), lengths are u32
+// prefixes, strings are u32 length + raw bytes. Every get* helper is bounds
+// checked and advances the cursor ONLY on success (the C++ p/end pointer
+// dance becomes a (value, new_pos) pair - a failed read returns .None and
+// the caller's cursor is untouched by construction).
+//
+// Port deviations (documented):
+//   - C++ getStr assigns raw bytes into std::string (byte-safe, no
+//     validation). The port's get_str returns the raw BYTES; decoding to
+//     text is the caller's job (Blood str requires UTF-8 - validating at
+//     the wire boundary is a hardening, not a behavior change).
+//   - get_str_limited keeps the max-length guard from the C++ header (the
+//     wire_fuzz target's main invariant).
+
+namespace vulkanvm
+
+// --- put* (append to a buffer) ------------------------------------------------
+
+pub fn put_u8(mut v: Vec<u8>, x: u8) { v.push(x) }
+
+/// u32, big-endian (network order).
+pub fn put_u32(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push((x & 0xff).to_u8())
+}
+
+/// u64, big-endian (network order).
+pub fn put_u64(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        v.push(((x >> (8 * (7 - i))) & 0xff).to_u8())
+        i += 1
+    }
+}
+
+/// u32 big-endian length prefix + raw bytes.
+pub fn put_bytes(mut v: Vec<u8>, bytes: [u8]) {
+    put_u32(mut v, bytes.len().to_u32())
+    let i: u64 = 0
+    while i < bytes.len() {
+        v.push(bytes[i])
+        i += 1
+    }
+}
+
+/// u32 big-endian byte-length prefix + UTF-8 bytes of `s`.
+pub fn put_str(mut v: Vec<u8>, s: str) {
+    let raw: [u8] = s
+    put_u32(mut v, raw.len().to_u32())
+    let i: u64 = 0
+    while i < raw.len() {
+        v.push(raw[i])
+        i += 1
+    }
+}
+
+// --- get* (bounds-checked cursor reads) -----------------------------------------
+
+/// Remaining bytes from `pos` to the end. Saturates at 0 for a cursor past
+/// the end (the C++ `end - p` goes negative there - UB - and every caller
+/// treats < N as a short read, so 0 preserves the intended refusal).
+pub fn remaining(buf: [u8], pos: u64) -> u64 {
+    if pos >= buf.len() { 0 } else { buf.len() - pos }
+}
+
+/// .Some((value, new_pos)) on success; .None leaves the caller's cursor
+/// untouched by construction (the new position is only returned on success).
+pub fn get_u8(buf: [u8], pos: u64) -> Option<(u8, u64)> {
+    if pos >= buf.len() { return .None }
+    .Some((buf[pos], pos + 1))
+}
+
+pub fn get_u32(buf: [u8], pos: u64) -> Option<(u32, u64)> {
+    if remaining(buf, pos) < 4 { return .None }
+    let v = (buf[pos].to_u32() << 24)
+        | (buf[pos + 1].to_u32() << 16)
+        | (buf[pos + 2].to_u32() << 8)
+        | buf[pos + 3].to_u32()
+    .Some((v, pos + 4))
+}
+
+pub fn get_u64(buf: [u8], pos: u64) -> Option<(u64, u64)> {
+    if remaining(buf, pos) < 8 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = (v << 8) | buf[pos + i].to_u64()
+        i += 1
+    }
+    .Some((v, pos + 8))
+}
+
+/// u32 big-endian length prefix + raw bytes.
+pub fn get_bytes(buf: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let (len, after_len) = match get_u32(buf, pos) {
+        .None => return .None
+        .Some(x) => x
+    }
+    if remaining(buf, after_len) < len.to_u64() { return .None }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len.to_u64() {
+        out.push(buf[after_len + i])
+        i += 1
+    }
+    .Some((out, after_len + len.to_u64()))
+}
+
+/// u32 big-endian length prefix + raw bytes (the C++ getStr returns raw
+/// bytes into std::string; decode/validate at the boundary).
+pub fn get_str_bytes(buf: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    get_bytes(buf, pos)
+}
+
+/// The wire_fuzz hardening: refuse lengths above `max_len` BEFORE touching
+/// the payload (a hostile u32 prefix must not drive an allocation).
+pub fn get_str_limited_bytes(buf: [u8], pos: u64, max_len: u64) -> Option<(Vec<u8>, u64)> {
+    let (len, after_len) = match get_u32(buf, pos) {
+        .None => return .None
+        .Some(x) => x
+    }
+    if len.to_u64() > max_len { return .None }
+    if remaining(buf, after_len) < len.to_u64() { return .None }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len.to_u64() {
+        out.push(buf[after_len + i])
+        i += 1
+    }
+    .Some((out, after_len + len.to_u64()))
+}

@@ -1,0 +1,8 @@
+/// VulkanVM network control plane - PR 7: canonical VVM TCP wire format.
+/// Ported from XxChonkExX/Vulkan-VM include/vulkan_vm/network/wire_format.hpp.
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}
