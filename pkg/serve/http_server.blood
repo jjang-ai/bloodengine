@@ -5970,11 +5970,14 @@ priv fn sanitize_post_parse_turn_event(ev: TurnStreamEvent) -> TurnStreamEvent {
     } else {
         strip_non_protocol_control_tokens(ev.reasoning_delta)
     }
-    let clean_vis = if ev.visible_delta.is_empty() {
+    let split = ev.visible_delta.len() - ev.text_after_calls
+    let clean_vis = if split == 0u64 { "" } else { strip_non_protocol_control_tokens(ev.visible_delta[0u64..split].clone()) }
+    let clean_after = if ev.text_after_calls == 0u64 {
         ""
     } else {
-        strip_non_protocol_control_tokens(ev.visible_delta)
+        strip_non_protocol_control_tokens(ev.visible_delta[split..ev.visible_delta.len()].clone())
     }
+    clean_vis.push(clean_after)
     let cloned_calls: Vec<ParsedToolCall> = Vec.with_capacity(ev.tool_calls.len())
     for tc in ev.tool_calls {
         cloned_calls.push(ParsedToolCall {
@@ -5987,6 +5990,7 @@ priv fn sanitize_post_parse_turn_event(ev: TurnStreamEvent) -> TurnStreamEvent {
     TurnStreamEvent {
         reasoning_delta: clean_reason,
         visible_delta: clean_vis,
+        text_after_calls: clean_after.len(),
         tool_calls: cloned_calls,
         stopped_by_sequence: ev.stopped_by_sequence,
         matched_stop: ev.matched_stop.clone(),
@@ -12647,11 +12651,14 @@ priv fn try_stream_live_tcp_request(
                             disconnected = true
                         }
                     }
-                    let blank = resp_msg_closed && ev.visible_delta.trim().is_empty()
+                    // White space held back behind a call goes out with the words that follow it. Text that came in
+                    // one piece with the end of a call waits for the next piece: the call goes out first.
+                    let piece_from = if resp_msg_closed { resp_msg_from } else { vis_text.len() - ev.visible_delta.len() }
+                    let piece = vis_text[piece_from..vis_text.len() - ev.text_after_calls].clone()
+                    let blank = piece.is_empty() || (resp_msg_closed && piece.trim().is_empty())
                     if !disconnected && !blank && (!resp_msg_opened || resp_msg_closed) {
                         if resp_msg_closed {
                             resp_msg_closed = false
-                            resp_msg_from = vis_text.len() - ev.visible_delta.len()
                             resp_item_id = "msg_${nonce_hex}_${seq_num}_${resp_out_idx}"
                         }
                         resp_msg_opened = true
@@ -12668,7 +12675,8 @@ priv fn try_stream_live_tcp_request(
                         let sq = rs.next_sequence_number
                         rs.next_sequence_number += 1u64
                         let resp_item_b: [u8] = resp_item_id
-                        let _ = state.framer.write_responses_text_delta(sq, resp_msg_idx, 0u32, resp_item_b, vd_b)
+                        let piece_b: [u8] = piece
+                        let _ = state.framer.write_responses_text_delta(sq, resp_msg_idx, 0u32, resp_item_b, piece_b)
                         sent_wire_this_iter = true
                         if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
                     }
@@ -12745,12 +12753,24 @@ priv fn try_stream_live_tcp_request(
                             let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_reasoning_summary_done(resp_reason_idx, 0u32, resp_reason_id, reason_text)))
                             let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_reason_idx, item_id: resp_reason_id.clone(), item_type: "reasoning", status: "completed", final_payload: reason_text.clone() })))
                         }
+                        let said = if disconnected { vis_text.len() } else { vis_text.len() - ev.text_after_calls }
+                        // Words that waited for the next piece go out before the next call.
+                        if resp_msg_closed && !vis_text[resp_msg_from..said].trim().is_empty() {
+                            resp_msg_closed = false
+                            resp_msg_opened = true
+                            resp_msg_idx = resp_out_idx
+                            resp_out_idx += 1u32
+                            resp_item_id = "msg_${nonce_hex}_${seq_num}_${resp_msg_idx}"
+                            let _ = try_send_bytes(peer, std.bytes.of_str(open_responses_message(mut rs, mut state.framer, resp_msg_idx, resp_item_id, vis_text[resp_msg_from..said].clone())))
+                        }
                         if resp_msg_opened && !resp_msg_closed {
                             resp_msg_closed = true
-                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_text_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..vis_text.len()])))
-                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..vis_text.len()])))
-                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: vis_text[resp_msg_from..vis_text.len()].clone() })))
+                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_text_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..said])))
+                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..said])))
+                            let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: vis_text[resp_msg_from..said].clone() })))
                         }
+                        resp_msg_closed = true
+                        resp_msg_from = said
                         let fc_idx = resp_out_idx
                         resp_out_idx += 1u32
                         let fid = "fc_${nonce_hex}_${seq_num}_${t_idx}"
@@ -13148,11 +13168,14 @@ priv fn try_stream_live_tcp_request(
                     let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_reasoning_summary_done(resp_reason_idx, 0u32, resp_reason_id, reason_text)))
                     let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_reason_idx, item_id: resp_reason_id.clone(), item_type: "reasoning", status: "completed", final_payload: reason_text.clone() })))
                 }
-                let blank = resp_msg_closed && ev.visible_delta.trim().is_empty()
+                // White space held back behind a call goes out with the words that follow it. Text that came in
+                // one piece with the end of a call waits for the next piece: the call goes out first.
+                let piece_from = if resp_msg_closed { resp_msg_from } else { vis_text.len() - ev.visible_delta.len() }
+                let piece = vis_text[piece_from..vis_text.len() - ev.text_after_calls].clone()
+                let blank = piece.is_empty() || (resp_msg_closed && piece.trim().is_empty())
                 if !blank && (!resp_msg_opened || resp_msg_closed) {
                     if resp_msg_closed {
                         resp_msg_closed = false
-                        resp_msg_from = vis_text.len() - ev.visible_delta.len()
                         resp_item_id = "msg_${nonce_hex}_${seq_num}_${resp_out_idx}"
                     }
                     resp_msg_opened = true
@@ -13165,7 +13188,8 @@ priv fn try_stream_live_tcp_request(
                     let sq = rs.next_sequence_number
                     rs.next_sequence_number += 1u64
                     let resp_item_b: [u8] = resp_item_id
-                    let _ = state.framer.write_responses_text_delta(sq, resp_msg_idx, 0u32, resp_item_b, vd_b)
+                    let piece_b: [u8] = piece
+                    let _ = state.framer.write_responses_text_delta(sq, resp_msg_idx, 0u32, resp_item_b, piece_b)
                     if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
                 }
             } else if req.path == "/v1/messages" {
@@ -13211,12 +13235,24 @@ priv fn try_stream_live_tcp_request(
                         let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_reasoning_summary_done(resp_reason_idx, 0u32, resp_reason_id, reason_text)))
                         let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_reason_idx, item_id: resp_reason_id.clone(), item_type: "reasoning", status: "completed", final_payload: reason_text.clone() })))
                     }
+                    let said = if disconnected { vis_text.len() } else { vis_text.len() - ev.text_after_calls }
+                    // Words that waited for the next piece go out before the next call.
+                    if resp_msg_closed && !vis_text[resp_msg_from..said].trim().is_empty() {
+                        resp_msg_closed = false
+                        resp_msg_opened = true
+                        resp_msg_idx = resp_out_idx
+                        resp_out_idx += 1u32
+                        resp_item_id = "msg_${nonce_hex}_${seq_num}_${resp_msg_idx}"
+                        let _ = try_send_bytes(peer, std.bytes.of_str(open_responses_message(mut rs, mut state.framer, resp_msg_idx, resp_item_id, vis_text[resp_msg_from..said].clone())))
+                    }
                     if resp_msg_opened && !resp_msg_closed {
                         resp_msg_closed = true
-                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_text_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..vis_text.len()])))
-                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..vis_text.len()])))
-                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: vis_text[resp_msg_from..vis_text.len()].clone() })))
+                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_text_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..said])))
+                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_done(resp_msg_idx, 0u32, resp_item_id, vis_text[resp_msg_from..said])))
+                        let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: vis_text[resp_msg_from..said].clone() })))
                     }
+                    resp_msg_closed = true
+                    resp_msg_from = said
                     let fc_idx = resp_out_idx
                     resp_out_idx += 1u32
                     let fid = "fc_${nonce_hex}_${seq_num}_${t_idx}"
@@ -13305,6 +13341,14 @@ priv fn try_stream_live_tcp_request(
                 resp_reason_closed = true
                 tail_wire.push_str(rs.emit_reasoning_summary_done(resp_reason_idx, 0u32, resp_reason_id, reason_text))
                 tail_wire.push_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_reason_idx, item_id: resp_reason_id.clone(), item_type: "reasoning", status: status_str.clone(), final_payload: reason_text.clone() }))
+            }
+            if resp_msg_closed && !vis_text[resp_msg_from..vis_text.len()].trim().is_empty() {
+                resp_msg_closed = false
+                resp_msg_opened = true
+                resp_msg_idx = resp_out_idx
+                resp_out_idx += 1u32
+                resp_item_id = "msg_${nonce_hex}_${seq_num}_${resp_msg_idx}"
+                tail_wire.push_str(open_responses_message(mut rs, mut state.framer, resp_msg_idx, resp_item_id, vis_text[resp_msg_from..vis_text.len()].clone()))
             }
             if resp_msg_opened && !resp_msg_closed {
                 resp_msg_closed = true
@@ -14196,6 +14240,19 @@ priv fn probe_stream_peer_disconnected(fd: std.os.Fd) -> bool needs { std.sys.Ne
     n == 0u64
 }
 
+/// The events that open a message of a `/v1/responses` stream and send its first words.
+priv fn open_responses_message(mut rs: ResponsesStreamState, mut framer: SseFramer, out_idx: u32, item_id: str, text: str) -> str {
+    let wire = rs.emit_output_item_added(ResponsesItemSpec { output_index: out_idx, item_id: item_id.clone(), item_type: "message" })
+    wire.push(rs.emit_content_part_added(out_idx, 0u32, item_id))
+    let sq = rs.next_sequence_number
+    rs.next_sequence_number += 1u64
+    let item_b: [u8] = item_id
+    let text_b: [u8] = text
+    let _ = framer.write_responses_text_delta(sq, out_idx, 0u32, item_b, text_b)
+    wire.push(std.text.from_utf8_lossy(framer.frame_bytes()))
+    wire
+}
+
 priv fn append_stream_event_to_tx(
     mut rt: BatchStreamRuntime,
     mut framer: SseFramer,
@@ -14279,8 +14336,13 @@ priv fn append_stream_event_to_tx(
                 tx.push_bytes(framer.frame_bytes())
             }
             rt.comp_text_offset += ev.visible_delta.len()
-        } else if rt.path == "/v1/responses" && rt.resp_msg_closed && ev.visible_delta.trim().is_empty() {
-            // White space between two calls is no message.
+        } else if rt.path == "/v1/responses" && ev.visible_delta.len() == ev.text_after_calls {
+            // Kept below, for the message behind the call.
+        } else if rt.path == "/v1/responses" && rt.resp_msg_closed && rt.resp_cur_msg_text.trim().is_empty()
+            && ev.visible_delta[0u64..ev.visible_delta.len() - ev.text_after_calls].trim().is_empty()
+        {
+            // White space between two calls is no message. If words follow, it belongs to them.
+            rt.resp_cur_msg_text.push(ev.visible_delta[0u64..ev.visible_delta.len() - ev.text_after_calls])
         } else if rt.path == "/v1/responses" {
             if rt.resp_reason_opened && !rt.resp_reason_closed {
                 rt.resp_reason_closed = true
@@ -14294,21 +14356,23 @@ priv fn append_stream_event_to_tx(
                 }))
             }
             // Text behind a tool call is a message of its own.
+            let reopened = rt.resp_msg_closed
             if !rt.resp_msg_opened || rt.resp_msg_closed {
                 rt.resp_msg_opened = true
                 rt.resp_msg_closed = false
                 rt.resp_msg_out_idx = rt.resp_out_idx
                 rt.resp_out_idx += 1u32
                 rt.resp_item_id = "msg_${rt.nonce_hex}_${rt.seq_num}_${rt.resp_msg_out_idx}"
-                rt.resp_cur_msg_text = ""
                 tx.push_str(rt.rs.emit_output_item_added(ResponsesItemSpec { output_index: rt.resp_msg_out_idx, item_id: rt.resp_item_id.clone(), item_type: "message" }))
                 tx.push_str(rt.rs.emit_content_part_added(rt.resp_msg_out_idx, 0u32, rt.resp_item_id))
             }
-            rt.resp_cur_msg_text.push(ev.visible_delta)
+            let piece_from = if reopened { 0u64 } else { rt.resp_cur_msg_text.len() }
+            rt.resp_cur_msg_text.push(ev.visible_delta[0u64..ev.visible_delta.len() - ev.text_after_calls])
             let sq = rt.rs.next_sequence_number
             rt.rs.next_sequence_number += 1u64
             let cur_item_b: [u8] = rt.resp_item_id
-            let _ = framer.write_responses_text_delta(sq, rt.resp_msg_out_idx, 0u32, cur_item_b, vd_b)
+            let all_b: [u8] = rt.resp_cur_msg_text
+            let _ = framer.write_responses_text_delta(sq, rt.resp_msg_out_idx, 0u32, cur_item_b, all_b[piece_from..all_b.len()])
             tx.push_bytes(framer.frame_bytes())
         } else if rt.path == "/v1/messages" {
             if rt.anth_think_open {
@@ -14381,13 +14445,23 @@ priv fn append_stream_event_to_tx(
                     final_payload: rt.reason_text.clone(),
                 }))
             }
+            // Words that waited for the next piece go out before the next call.
+            if rt.resp_msg_closed && !rt.resp_cur_msg_text.trim().is_empty() {
+                rt.resp_msg_opened = true
+                rt.resp_msg_closed = false
+                rt.resp_msg_out_idx = rt.resp_out_idx
+                rt.resp_out_idx += 1u32
+                rt.resp_item_id = "msg_${rt.nonce_hex}_${rt.seq_num}_${rt.resp_msg_out_idx}"
+                tx.push_str(open_responses_message(mut rt.rs, mut framer, rt.resp_msg_out_idx, rt.resp_item_id, rt.resp_cur_msg_text))
+            }
             if rt.resp_msg_opened && !rt.resp_msg_closed {
                 rt.resp_msg_closed = true
                 tx.push_str(rt.rs.emit_output_text_done(rt.resp_msg_out_idx, 0u32, rt.resp_item_id, rt.resp_cur_msg_text))
                 tx.push_str(rt.rs.emit_content_part_done(rt.resp_msg_out_idx, 0u32, rt.resp_item_id, rt.resp_cur_msg_text))
                 tx.push_str(rt.rs.emit_output_item_done(ResponsesItemSpec { output_index: rt.resp_msg_out_idx, item_id: rt.resp_item_id.clone(), item_type: "message", status: "completed", final_payload: rt.resp_cur_msg_text.clone() }))
-                rt.resp_cur_msg_text = ""
             }
+            rt.resp_msg_closed = true
+            rt.resp_cur_msg_text = ""
             let fc_idx = rt.resp_out_idx
             rt.resp_out_idx += 1u32
             let fid = "fc_${rt.nonce_hex}_${rt.seq_num}_${fc_idx}"
@@ -14396,6 +14470,10 @@ priv fn append_stream_event_to_tx(
             tx.push_str(rt.rs.emit_function_call_args_done(ResponsesItemSpec { output_index: fc_idx, item_id: fid.clone(), item_type: "function_call", name: tc.name.clone(), call_id: cid.clone(), status: "completed", final_payload: tc.arguments_json.clone() }))
             tx.push_str(rt.rs.emit_output_item_done(ResponsesItemSpec { output_index: fc_idx, item_id: fid, item_type: "function_call", name: tc.name.clone(), call_id: cid, status: "completed", final_payload: tc.arguments_json.clone() }))
         }
+    }
+    if rt.path == "/v1/responses" && ev.text_after_calls > 0u64 {
+        // Text that came in one piece with the end of a call: the call is out, the next piece takes it along.
+        rt.resp_cur_msg_text.push(ev.visible_delta[ev.visible_delta.len() - ev.text_after_calls..ev.visible_delta.len()])
     }
 }
 
@@ -14724,6 +14802,14 @@ priv fn finalize_batch_stream_slot(
                 status: status_str.clone(),
                 final_payload: rt.reason_text.clone(),
             }))
+        }
+        if rt.resp_msg_closed && !rt.resp_cur_msg_text.trim().is_empty() {
+            rt.resp_msg_opened = true
+            rt.resp_msg_closed = false
+            rt.resp_msg_out_idx = rt.resp_out_idx
+            rt.resp_out_idx += 1u32
+            rt.resp_item_id = "msg_${rt.nonce_hex}_${rt.seq_num}_${rt.resp_msg_out_idx}"
+            srv.peers[idx].tx_buf.push_str(open_responses_message(mut rt.rs, mut state.framer, rt.resp_msg_out_idx, rt.resp_item_id, rt.resp_cur_msg_text))
         }
         if rt.resp_msg_opened && !rt.resp_msg_closed {
             srv.peers[idx].tx_buf.push_str(rt.rs.emit_output_text_done(rt.resp_msg_out_idx, 0u32, rt.resp_item_id, rt.resp_cur_msg_text))

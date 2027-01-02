@@ -2661,6 +2661,8 @@ pub struct ToolParseDelta {
     pub suppressed_parallel_count: u32,
     pub undeclared_rejected_count: u32 = 0u32,
     pub rejected_tool_names: Vec<str> = [],
+    /// How many bytes at the end of `visible_delta` the model wrote behind the last of `tool_calls`.
+    pub text_after_calls: u64 = 0u64,
 }
 
 @inline
@@ -4684,6 +4686,17 @@ priv fn parse_kimi_k2_section(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
     (out, rejected)
 }
 
+priv fn starts_with_python_call(text: str) -> bool {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len() && (is_ascii_ws(bs[i]) || bs[i] == 44u8) { i += 1u64 }
+    let from = i
+    while i < bs.len() && (is_ident_byte(bs[i]) || bs[i] == 46u8 || bs[i] == 45u8) { i += 1u64 }
+    if i == from { return false }
+    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    i < bs.len() && bs[i] == 40u8
+}
+
 /// Parse Pythonic LFM2 calls `[fn_a(x="hi, there", n=3), fn_b(flag=True)]` into strict JSON objects.
 priv fn parse_pythonic_tool_calls(raw_body: str, schemas: [ToolSchemaDef]) -> (Vec<ParsedToolCall>, u32) {
     let t = raw_body.trim()
@@ -4693,8 +4706,8 @@ priv fn parse_pythonic_tool_calls(raw_body: str, schemas: [ToolSchemaDef]) -> (V
         }
         return ([], 1u32)
     }
-    // `[get_weather(city="name")]` holds `"name"` too; only an array of objects is JSON.
-    if t.starts_with("[") && t[1u64..t.len()].trim().starts_with("{") {
+    // `[get_weather(city="name")]` holds `"name"` too; an array that doesn't begin with `name(` is JSON.
+    if t.starts_with("[") && !starts_with_python_call(t[1u64..t.len()]) {
         return parse_json_tool_array(t)
     }
     let inner = if t.starts_with("[") && t.ends_with("]") {
@@ -6929,9 +6942,15 @@ pub fn StreamingToolParser.feed_bytes(
         }
     }
 
+    let calls_seen: u64 = 0u64
+    let text_at_call: u64 = 0u64
     let keep_looping = true
     while keep_looping && !parser.holdback.is_empty() {
         keep_looping = false
+        if calls.len() > calls_seen {
+            calls_seen = calls.len()
+            text_at_call = vis_buf.len()
+        }
 
         if parser.active_kind == .None {
             let best_pos = std.u64.MAX
@@ -7249,8 +7268,10 @@ pub fn StreamingToolParser.feed_bytes(
         }
     }
 
+    let after = if calls.len() == calls_seen && calls_seen > 0u64 { vis_buf.len() - text_at_call } else { 0u64 }
     ToolParseDelta {
         visible_delta: bytes_to_str_lossless(vis_buf),
+        text_after_calls: after,
         tool_calls: calls,
         rejected_count: parser.rejected_calls - rej_before,
         suppressed_parallel_count: parser.suppressed_parallel_calls - sup_before,
@@ -7406,6 +7427,8 @@ pub struct TurnStreamEvent {
     pub matched_stop: str,
     pub budget_exhausted: bool,
     pub unclosed_reasoning: bool = false,
+    /// How many bytes at the end of `visible_delta` the model wrote behind the last of `tool_calls`.
+    pub text_after_calls: u64 = 0u64,
 }
 
 /// End-to-end streaming turn pipeline composing `StreamingReasoningParser` -> `StreamingToolParser`.
@@ -7654,6 +7677,7 @@ pub fn StreamingTurnPipeline.feed_bytes(
     TurnStreamEvent {
         reasoning_delta: r_str,
         visible_delta: t.visible_delta,
+        text_after_calls: t.text_after_calls,
         tool_calls: t.tool_calls,
         stopped_by_sequence: pipe.reasoning.state == .StoppedBySequence,
         matched_stop: pipe.reasoning.matched_stop.clone(),
@@ -7674,6 +7698,7 @@ pub fn StreamingTurnPipeline.feed(
     TurnStreamEvent {
         reasoning_delta: ev.reasoning_delta,
         visible_delta: ev.visible_delta,
+        text_after_calls: ev.text_after_calls,
         tool_calls: ev.tool_calls,
         stopped_by_sequence: ev.stopped_by_sequence,
         matched_stop: ev.matched_stop,
@@ -7707,14 +7732,17 @@ pub fn StreamingTurnPipeline.finish_turn(
     }
     let calls: Vec<ParsedToolCall> = []
     let vis = ""
+    let after: u64 = 0u64
     if !r.visible_delta.is_empty() {
         let t1 = pipe.tools.feed(r.visible_delta)
+        after = t1.text_after_calls
         vis.push(t1.visible_delta)
         for c in move t1.tool_calls {
             calls.push(move c)
         }
     }
     let t2 = pipe.tools.finish_with_truncation_mode(hit_max_tokens)
+    after = if calls.is_empty() || !t2.tool_calls.is_empty() { 0u64 } else { after + t2.visible_delta.len() }
     vis.push(t2.visible_delta)
     for c in move t2.tool_calls {
         calls.push(move c)
@@ -7741,6 +7769,7 @@ pub fn StreamingTurnPipeline.finish_turn(
     TurnStreamEvent {
         reasoning_delta: r.reasoning_delta,
         visible_delta: vis,
+        text_after_calls: after,
         tool_calls: calls,
         stopped_by_sequence: r.stopped_by_sequence,
         matched_stop: r.matched_stop,
@@ -7774,14 +7803,17 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
     }
     let calls: Vec<ParsedToolCall> = []
     let vis = ""
+    let after: u64 = 0u64
     if !r.visible_delta.is_empty() {
         let t1 = pipe.tools.feed(r.visible_delta)
+        after = t1.text_after_calls
         vis.push(t1.visible_delta)
         for c in move t1.tool_calls {
             calls.push(move c)
         }
     }
     let t2 = pipe.tools.finish_with_truncation_mode(hit_max)
+    after = if calls.is_empty() || !t2.tool_calls.is_empty() { 0u64 } else { after + t2.visible_delta.len() }
     vis.push(t2.visible_delta)
     for c in move t2.tool_calls {
         calls.push(move c)
@@ -7808,6 +7840,7 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
     TurnStreamEvent {
         reasoning_delta: r.reasoning_delta,
         visible_delta: vis,
+        text_after_calls: after,
         tool_calls: calls,
         stopped_by_sequence: r.stopped_by_sequence,
         matched_stop: r.matched_stop,
