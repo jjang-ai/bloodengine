@@ -139,6 +139,7 @@ typedef void *pthread_t;
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_PHYS_PAGES 85
+#define _SC_AVPHYS_PAGES 86
 
 /* ---- Functions (be_win32_posix.c) -------------------------------------------------------------- */
 #ifdef __cplusplus

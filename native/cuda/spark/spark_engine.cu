@@ -291,6 +291,16 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Memory that new allocations can use without swapping. 0: unknown. */
+static uint64_t host_avail_bytes() {
+    if (const uint64_t kb = read_memavailable_kb()) return kb * 1024ULL;
+#ifdef _WIN32
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page);
+#endif
+    return 0;
+}
+
 /* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
 static uint64_t gpu_avail_bytes() {
     int shared = 1;
@@ -11518,6 +11528,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             ? 2048u : ((e->frontier_kind >= 5u) ? 4096u : e->max_m);
         if (e->max_m > cap_m) e->max_m = cap_m;
     }
+#if defined(__CUDACC__)
+    /* A longer step needs larger buffers, and every 100 MB of those is 60 experts fewer in card memory. */
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->expert_cache.active() && !std::getenv("BE_PREFILL_CHUNK"))
+        e->max_m = std::min<uint32_t>(e->max_m, 2048u);
+#endif
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     const uint32_t alloc_m_aux = (e->frontier_kind == 4u && e->lm_head.kind == MAT_BF16) ? 16u : alloc_m;
     e->alloc_m_rows = alloc_m;
@@ -12289,6 +12304,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
+#if defined(__CUDACC__)
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->expert_cache.active() && !e->qwen4_rt->fill_expert_cache(e)) {
+        return BE_ERR_ALLOC_FAILED;
+    }
+#endif
     uint64_t cached_after = read_cached_kb();
     auto t1 = std::chrono::steady_clock::now();
     e->info.tp_world_size = e->opts.tp_world_size;

@@ -447,6 +447,7 @@ long sysconf(int name) {
     MEMORYSTATUSEX mem;
     mem.dwLength = sizeof(mem);
     if (name == _SC_PHYS_PAGES && GlobalMemoryStatusEx(&mem)) return (long)(mem.ullTotalPhys / si.dwPageSize);
+    if (name == _SC_AVPHYS_PAGES && GlobalMemoryStatusEx(&mem)) return (long)(mem.ullAvailPhys / si.dwPageSize);
     return fail_with(EINVAL);
 }
 
