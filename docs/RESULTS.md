@@ -81,6 +81,7 @@ Community live Blackwell serving reports also verify desktop cards: **RTX 5090**
 | **Intel Arc 140T (Arrow Lake-P)** | Ubuntu 26.04 Linux | All ops + `Qwen2` + `Qwen3-1.7B` server checks | #201 / PR #234 (`@Gavinbombay`) |
 | **AMD BC-250 & NVIDIA RTX A4500** | Linux (Mesa / NVIDIA) | All ops + `Qwen2` exact parity | #157 (`@stamsam`) |
 | **NVIDIA Quadro RTX 4000** | Windows 11 | All Vulkan checks + llama.cpp baseline | #198, #225 (`@Kostastakis`) |
+| **NVIDIA GeForce RTX 3060 (12 GB)** | Windows 11 (driver 617.14) | All ops + full model checks; V5 co-op matrix / long-context figures | #409, #206 (`@saatvik-viniak`) |
 | **Samsung Galaxy S23 Ultra (Adreno 740)** | Android 16 (Termux) | First mobile Vulkan model execution | #242, #243 (`@mdobro`) |
 
 ---

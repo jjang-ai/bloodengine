@@ -1410,47 +1410,59 @@ static int run_flux2_pipeline_mtl(
                     MtlDiffCtx::PreQuantProj txt_qkv[3] = { { &b.add_q, b_q, 0u }, { &b.add_k, b_k, 0u }, { &b.add_v, b_v, 0u } };
                     ctx.encode_adaln_linears(enc, b_txt, 0u, nil, nil, b_mt, b_n_txt,
                                              L_txt, D, 1e-6f, false, false, false, true, true, D, 0u, 0u, txt_qkv, 3u);
-                    struct { uint32_t M, nh, hd; float eps; } hrt = { L_txt, NH, HD, 1e-6f }, hri = { cur_img, NH, HD, 1e-6f };
-                    [enc setComputePipelineState:ctx.p_hrms];
-                    [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.naq offset:0 atIndex:1]; [enc setBytes:&hrt length:sizeof(hrt) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b.nak offset:0 atIndex:1]; [enc setBytes:&hrt length:sizeof(hrt) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
                     MtlDiffCtx::PreQuantProj img_qkv[3] = {
                         { &b.to_q, b_q, txt_byte_off }, { &b.to_k, b_k, txt_byte_off }, { &b.to_v, b_v, txt_byte_off }
                     };
                     ctx.encode_adaln_linears(enc, b_img, 0u, nil, nil, b_mi, b_n_img,
                                              cur_img, D, 1e-6f, false, false, false, true, true, D, 0u, 0u, img_qkv, 3u);
-                    [enc setComputePipelineState:ctx.p_hrms];
-                    [enc setBuffer:b_q offset:txt_byte_off atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hri length:sizeof(hri) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [enc setBuffer:b_k offset:txt_byte_off atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hri length:sizeof(hri) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    struct { uint32_t S, nh, hd; } rpp = { cur_sq, NH, HD };
-                    [enc setComputePipelineState:ctx.p_rpair];
-                    [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos offset:0 atIndex:1]; [enc setBuffer:b_sin offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    [enc setBuffer:b_k offset:0 atIndex:0];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    if (!cache_fill && !cache_read && cur_sq == cur_sk && ctx.can_use_flux2_fused_fa_d128(cur_sq, cur_sk, HD)) {
+                        ctx.ensure_fa_qkv(static_cast<size_t>(cur_sq) * D);
+                        ctx.encode_head_rms_rope_bf16(enc, b_q, L_txt, D, 0u, 0u, 0u, NH, HD, b.naq, 1e-6f, b_cos, b_sin, ctx.b_fa_qbf, true, true);
+                        ctx.encode_head_rms_rope_bf16(enc, b_k, L_txt, D, 0u, 0u, 0u, NH, HD, b.nak, 1e-6f, b_cos, b_sin, ctx.b_fa_kbf, true, true);
+                        ctx.encode_head_rms_rope_bf16(enc, b_q, cur_img, D, L_txt * D, L_txt, L_txt, NH, HD, b.nq, 1e-6f, b_cos, b_sin, ctx.b_fa_qbf, true, true);
+                        ctx.encode_head_rms_rope_bf16(enc, b_k, cur_img, D, L_txt * D, L_txt, L_txt, NH, HD, b.nk, 1e-6f, b_cos, b_sin, ctx.b_fa_kbf, true, true);
+                        uint32_t nv = cur_sk * D;
+                        [enc setComputePipelineState:ctx.p_nax_f2bf];
+                        [enc setBuffer:b_v offset:0 atIndex:0]; [enc setBuffer:ctx.b_fa_vbf offset:0 atIndex:1]; [enc setBytes:&nv length:4 atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake((nv + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        ctx.encode_nax_fa_d128_prebf16(enc, b_att, 0u, cur_sq, cur_sk, NH, 1.0f / std::sqrt(static_cast<float>(HD)));
+                    } else {
+                        struct { uint32_t M, nh, hd; float eps; } hrt = { L_txt, NH, HD, 1e-6f }, hri = { cur_img, NH, HD, 1e-6f };
+                        [enc setComputePipelineState:ctx.p_hrms];
+                        [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.naq offset:0 atIndex:1]; [enc setBytes:&hrt length:sizeof(hrt) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b.nak offset:0 atIndex:1]; [enc setBytes:&hrt length:sizeof(hrt) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc setBuffer:b_q offset:txt_byte_off atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hri length:sizeof(hri) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc setBuffer:b_k offset:txt_byte_off atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hri length:sizeof(hri) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    if (cache_fill || cache_read) {
-                        [enc endEncoding];
-                        id<MTLBlitCommandEncoder> bkv = [cb blitCommandEncoder];
-                        size_t ref_sz = static_cast<size_t>(N_tgt) * D * 4;
-                        if (cache_fill) {
-                            [bkv copyFromBuffer:b_k sourceOffset:ref_byte_off toBuffer:kv_dbl_k[bi] destinationOffset:0 size:ref_sz];
-                            [bkv copyFromBuffer:b_v sourceOffset:ref_byte_off toBuffer:kv_dbl_v[bi] destinationOffset:0 size:ref_sz];
-                        } else {
-                            [bkv copyFromBuffer:kv_dbl_k[bi] sourceOffset:0 toBuffer:b_k destinationOffset:ref_byte_off size:ref_sz];
-                            [bkv copyFromBuffer:kv_dbl_v[bi] sourceOffset:0 toBuffer:b_v destinationOffset:ref_byte_off size:ref_sz];
+                        struct { uint32_t S, nh, hd; } rpp = { cur_sq, NH, HD };
+                        [enc setComputePipelineState:ctx.p_rpair];
+                        [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos offset:0 atIndex:1]; [enc setBuffer:b_sin offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc setBuffer:b_k offset:0 atIndex:0];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                        if (cache_fill || cache_read) {
+                            [enc endEncoding];
+                            id<MTLBlitCommandEncoder> bkv = [cb blitCommandEncoder];
+                            size_t ref_sz = static_cast<size_t>(N_tgt) * D * 4;
+                            if (cache_fill) {
+                                [bkv copyFromBuffer:b_k sourceOffset:ref_byte_off toBuffer:kv_dbl_k[bi] destinationOffset:0 size:ref_sz];
+                                [bkv copyFromBuffer:b_v sourceOffset:ref_byte_off toBuffer:kv_dbl_v[bi] destinationOffset:0 size:ref_sz];
+                            } else {
+                                [bkv copyFromBuffer:kv_dbl_k[bi] sourceOffset:0 toBuffer:b_k destinationOffset:ref_byte_off size:ref_sz];
+                                [bkv copyFromBuffer:kv_dbl_v[bi] sourceOffset:0 toBuffer:b_v destinationOffset:ref_byte_off size:ref_sz];
+                            }
+                            [bkv endEncoding];
+                            enc = [cb computeCommandEncoder];
                         }
-                        [bkv endEncoding];
-                        enc = [cb computeCommandEncoder];
-                    }
 
-                    ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, cur_sq, cur_sk, cur_sk, NH, NH, HD, 1.0f / std::sqrt(static_cast<float>(HD)), 0u, 0u);
+                        ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, cur_sq, cur_sk, cur_sk, NH, NH, HD, 1.0f / std::sqrt(static_cast<float>(HD)), 0u, 0u);
+                    }
 
                     ctx.encode_linear(enc, b.to_add_out, b_att, 0, b_proj, 0, L_txt);
                     struct { uint32_t M, H, hg, go, ut, gs; float al; }
@@ -1468,11 +1480,13 @@ static int run_flux2_pipeline_mtl(
                     MtlDiffCtx::PreQuantProj img_ff = { &b.ff_in, b_ff2, 0u };
                     ctx.encode_adaln_linears(enc, b_img, 0u, nil, nil, b_mi, b_n_img,
                                              cur_img, D, 1e-6f, false, false, false, true, true, 4u * D, 3u * D, 0u, &img_ff, 1u);
-                    struct { uint32_t M, I; } swi = { cur_img, MLP }, swt = { L_txt, MLP };
-                    [enc setComputePipelineState:ctx.p_swiglu];
-                    [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&swi length:sizeof(swi) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_img * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    ctx.encode_linear(enc, b.ff_out, b_ff1, 0, b_proj, 0, cur_img);
+                    if (!ctx.try_encode_swiglu_concat_linear(enc, b.ff_out, nil, b_ff2, b_proj, 0u, cur_img, 0u, MLP, 0u, 2u * MLP)) {
+                        struct { uint32_t M, I; } swi = { cur_img, MLP };
+                        [enc setComputePipelineState:ctx.p_swiglu];
+                        [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&swi length:sizeof(swi) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_img * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        ctx.encode_linear(enc, b.ff_out, b_ff1, 0, b_proj, 0, cur_img);
+                    }
                     [enc setComputePipelineState:ctx.p_res_g];
                     [enc setBuffer:b_img offset:0 atIndex:0]; [enc setBuffer:b_proj offset:0 atIndex:1]; [enc setBuffer:b_mi offset:0 atIndex:2]; [enc setBytes:&rgi2 length:sizeof(rgi2) atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(cur_img * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1480,10 +1494,13 @@ static int run_flux2_pipeline_mtl(
                     MtlDiffCtx::PreQuantProj txt_ff = { &b.ffc_in, b_ff2, 0u };
                     ctx.encode_adaln_linears(enc, b_txt, 0u, nil, nil, b_mt, b_n_txt,
                                              L_txt, D, 1e-6f, false, false, false, true, true, 4u * D, 3u * D, 0u, &txt_ff, 1u);
-                    [enc setComputePipelineState:ctx.p_swiglu];
-                    [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&swt length:sizeof(swt) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(L_txt * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    ctx.encode_linear(enc, b.ffc_out, b_ff1, 0, b_proj, 0, L_txt);
+                    if (!ctx.try_encode_swiglu_concat_linear(enc, b.ffc_out, nil, b_ff2, b_proj, 0u, L_txt, 0u, MLP, 0u, 2u * MLP)) {
+                        struct { uint32_t M, I; } swt = { L_txt, MLP };
+                        [enc setComputePipelineState:ctx.p_swiglu];
+                        [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&swt length:sizeof(swt) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(L_txt * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        ctx.encode_linear(enc, b.ffc_out, b_ff1, 0, b_proj, 0, L_txt);
+                    }
                     [enc setComputePipelineState:ctx.p_res_g];
                     [enc setBuffer:b_txt offset:0 atIndex:0]; [enc setBuffer:b_proj offset:0 atIndex:1]; [enc setBuffer:b_mt offset:0 atIndex:2]; [enc setBytes:&rgt2 length:sizeof(rgt2) atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1502,61 +1519,74 @@ static int run_flux2_pipeline_mtl(
                     MtlDiffCtx::PreQuantProj sng_p = { &b.qkv_mlp, b_sng_p, 0u };
                     ctx.encode_adaln_linears(enc, b_all, 0u, nil, nil, b_ms, b_n_img,
                                              cur_sq, D, 1e-6f, false, false, false, true, true, D, 0u, 0u, &sng_p, 1u);
-                    struct { uint32_t M, ss, co, dc; }
-                        slq = { cur_sq, SNG_STRIDE, 0u, D }, slk = { cur_sq, SNG_STRIDE, D, D },
-                        slv = { cur_sq, SNG_STRIDE, 2u * D, D }, slm = { cur_sq, SNG_STRIDE, 3u * D, 2u * MLP };
-                    [enc setComputePipelineState:ctx.p_slice];
-                    [enc setBuffer:b_sng_p offset:0 atIndex:0]; [enc setBuffer:b_q offset:0 atIndex:1]; [enc setBytes:&slq length:sizeof(slq) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBytes:&slk length:sizeof(slk) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc setBuffer:b_v offset:0 atIndex:1]; [enc setBytes:&slv length:sizeof(slv) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc setBuffer:b_ff2 offset:0 atIndex:1]; [enc setBytes:&slm length:sizeof(slm) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * 2u * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (!cache_fill && !cache_read && cur_sq == cur_sk && ctx.can_use_flux2_fused_fa_d128(cur_sq, cur_sk, HD)) {
+                        ctx.ensure_fa_qkv(static_cast<size_t>(cur_sq) * D);
+                        ctx.encode_head_rms_rope_bf16(enc, b_sng_p, cur_sq, SNG_STRIDE, 0u, 0u, 0u, NH, HD, b.nq, 1e-6f, b_cos, b_sin, ctx.b_fa_qbf, true, true);
+                        ctx.encode_head_rms_rope_bf16(enc, b_sng_p, cur_sq, SNG_STRIDE, D, 0u, 0u, NH, HD, b.nk, 1e-6f, b_cos, b_sin, ctx.b_fa_kbf, true, true);
+                        ctx.encode_head_rms_rope_bf16(enc, b_sng_p, cur_sq, SNG_STRIDE, 2u * D, 0u, 0u, NH, HD, nil, 1e-6f, nil, nil, ctx.b_fa_vbf, false, false);
+                        ctx.encode_nax_fa_d128_prebf16(enc, b_att, 0u, cur_sq, cur_sk, NH, 1.0f / std::sqrt(static_cast<float>(HD)));
+                    } else {
+                        struct { uint32_t M, ss, co, dc; }
+                            slq = { cur_sq, SNG_STRIDE, 0u, D }, slk = { cur_sq, SNG_STRIDE, D, D },
+                            slv = { cur_sq, SNG_STRIDE, 2u * D, D };
+                        [enc setComputePipelineState:ctx.p_slice];
+                        [enc setBuffer:b_sng_p offset:0 atIndex:0]; [enc setBuffer:b_q offset:0 atIndex:1]; [enc setBytes:&slq length:sizeof(slq) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBytes:&slk length:sizeof(slk) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setBuffer:b_v offset:0 atIndex:1]; [enc setBytes:&slv length:sizeof(slv) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    struct { uint32_t M, nh, hd; float eps; } hrs = { cur_sq, NH, HD, 1e-6f };
-                    [enc setComputePipelineState:ctx.p_hrms];
-                    [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hrs length:sizeof(hrs) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hrs length:sizeof(hrs) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        struct { uint32_t M, nh, hd; float eps; } hrs = { cur_sq, NH, HD, 1e-6f };
+                        [enc setComputePipelineState:ctx.p_hrms];
+                        [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hrs length:sizeof(hrs) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hrs length:sizeof(hrs) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    struct { uint32_t S, nh, hd; } rpp = { cur_sq, NH, HD };
-                    [enc setComputePipelineState:ctx.p_rpair];
-                    [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos offset:0 atIndex:1]; [enc setBuffer:b_sin offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    [enc setBuffer:b_k offset:0 atIndex:0];
-                    [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        struct { uint32_t S, nh, hd; } rpp = { cur_sq, NH, HD };
+                        [enc setComputePipelineState:ctx.p_rpair];
+                        [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos offset:0 atIndex:1]; [enc setBuffer:b_sin offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc setBuffer:b_k offset:0 atIndex:0];
+                        [enc dispatchThreadgroups:MTLSizeMake(NH, cur_sq, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                    if (cache_fill || cache_read) {
-                        [enc endEncoding];
-                        id<MTLBlitCommandEncoder> bkv = [cb blitCommandEncoder];
-                        size_t ref_sz = static_cast<size_t>(N_tgt) * D * 4;
-                        if (cache_fill) {
-                            [bkv copyFromBuffer:b_k sourceOffset:ref_byte_off toBuffer:kv_sng_k[bi] destinationOffset:0 size:ref_sz];
-                            [bkv copyFromBuffer:b_v sourceOffset:ref_byte_off toBuffer:kv_sng_v[bi] destinationOffset:0 size:ref_sz];
-                        } else {
-                            [bkv copyFromBuffer:kv_sng_k[bi] sourceOffset:0 toBuffer:b_k destinationOffset:ref_byte_off size:ref_sz];
-                            [bkv copyFromBuffer:kv_sng_v[bi] sourceOffset:0 toBuffer:b_v destinationOffset:ref_byte_off size:ref_sz];
+                        if (cache_fill || cache_read) {
+                            [enc endEncoding];
+                            id<MTLBlitCommandEncoder> bkv = [cb blitCommandEncoder];
+                            size_t ref_sz = static_cast<size_t>(N_tgt) * D * 4;
+                            if (cache_fill) {
+                                [bkv copyFromBuffer:b_k sourceOffset:ref_byte_off toBuffer:kv_sng_k[bi] destinationOffset:0 size:ref_sz];
+                                [bkv copyFromBuffer:b_v sourceOffset:ref_byte_off toBuffer:kv_sng_v[bi] destinationOffset:0 size:ref_sz];
+                            } else {
+                                [bkv copyFromBuffer:kv_sng_k[bi] sourceOffset:0 toBuffer:b_k destinationOffset:ref_byte_off size:ref_sz];
+                                [bkv copyFromBuffer:kv_sng_v[bi] sourceOffset:0 toBuffer:b_v destinationOffset:ref_byte_off size:ref_sz];
+                            }
+                            [bkv endEncoding];
+                            enc = [cb computeCommandEncoder];
                         }
-                        [bkv endEncoding];
-                        enc = [cb computeCommandEncoder];
+
+                        ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, cur_sq, cur_sk, cur_sk, NH, NH, HD, 1.0f / std::sqrt(static_cast<float>(HD)), 0u, 0u);
                     }
 
-                    ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, cur_sq, cur_sk, cur_sk, NH, NH, HD, 1.0f / std::sqrt(static_cast<float>(HD)), 0u, 0u);
+                    if (!ctx.try_encode_swiglu_concat_linear(enc, b.to_out, b_att, b_sng_p, b_proj, 0u, cur_sq, D, MLP, 3u * D, SNG_STRIDE)) {
+                        struct { uint32_t M, ss, co, dc; } slm = { cur_sq, SNG_STRIDE, 3u * D, 2u * MLP };
+                        [enc setComputePipelineState:ctx.p_slice];
+                        [enc setBuffer:b_sng_p offset:0 atIndex:0]; [enc setBuffer:b_ff2 offset:0 atIndex:1]; [enc setBytes:&slm length:sizeof(slm) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * 2u * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    struct { uint32_t M, I; } sws = { cur_sq, MLP };
-                    [enc setComputePipelineState:ctx.p_swiglu];
-                    [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&sws length:sizeof(sws) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        struct { uint32_t M, I; } sws = { cur_sq, MLP };
+                        [enc setComputePipelineState:ctx.p_swiglu];
+                        [enc setBuffer:b_ff2 offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBytes:&sws length:sizeof(sws) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * MLP, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    struct { uint32_t M, ca, cb; } cp = { cur_sq, D, MLP };
-                    [enc setComputePipelineState:ctx.p_concat];
-                    [enc setBuffer:b_att offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBuffer:b_cat offset:0 atIndex:2]; [enc setBytes:&cp length:sizeof(cp) atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(cur_sq * (D + MLP), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        struct { uint32_t M, ca, cb; } cp = { cur_sq, D, MLP };
+                        [enc setComputePipelineState:ctx.p_concat];
+                        [enc setBuffer:b_att offset:0 atIndex:0]; [enc setBuffer:b_ff1 offset:0 atIndex:1]; [enc setBuffer:b_cat offset:0 atIndex:2]; [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(cur_sq * (D + MLP), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    ctx.encode_linear(enc, b.to_out, b_cat, 0, b_proj, 0, cur_sq);
+                        ctx.encode_linear(enc, b.to_out, b_cat, 0, b_proj, 0, cur_sq);
+                    }
                     struct { uint32_t M, H, hg, go, ut, gs; float al; } rgs = { cur_sq, D, 1u, 2u * D, 0u, 0u, 1.0f };
                     [enc setComputePipelineState:ctx.p_res_g];
                     [enc setBuffer:b_all offset:0 atIndex:0]; [enc setBuffer:b_proj offset:0 atIndex:1]; [enc setBuffer:b_ms offset:0 atIndex:2]; [enc setBytes:&rgs length:sizeof(rgs) atIndex:3];

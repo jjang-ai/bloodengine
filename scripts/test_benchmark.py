@@ -457,6 +457,77 @@ class PowerTelemetryTest(unittest.TestCase):
         self.assertIsNone(r_pf_buf["j_per_tok"])
         self.assertIsNone(r_pf_buf["tok_s_per_w"])
 
+    def test_unbuffered_long_prefill_preserves_prefill_power(self):
+        class PrefillSensor:
+            def start_window(self):
+                return {"tok": True}
+
+            def mark_first_token(self, tok):
+                pass
+
+            def finish_window(self, tok, phase):
+                self.last_phase = phase
+                return (85.0, 3553.0, 414)
+
+        # Real prefill_8k stream: 8,000-token prefill takes 41.80s (>90% of wall),
+        # followed by 8 unbuffered decode tokens streaming over 0.30s (<10% of wall).
+        # Valid engine timings match TTFT and decode span, so prefill power is valid.
+        clock = [0.0]
+        events = [
+            (41.800, content("t1")),
+            (41.843, content("t2")),
+            (41.886, content("t3")),
+            (41.929, content("t4")),
+            (41.972, content("t5")),
+            (42.015, content("t6")),
+            (42.058, content("t7")),
+            (42.100, content("t8")),
+            (42.101, usage_frame(8000, 8, server_timings(pn=8000, dn=8, pm=41800, dm=300))),
+            (42.102, "[DONE]"),
+        ]
+        sensor = PrefillSensor()
+        with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock[0]), \
+                mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock, events)):
+            r = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=sensor, power_phase="prefill")
+        self.assertEqual(r["delivery"], "multi_frame")
+        self.assertAlmostEqual(r["power_w"], 85.0)
+        self.assertAlmostEqual(r["energy_j"], 3553.0)
+        self.assertIsNotNone(r["j_per_tok"])
+        self.assertIsNotNone(r["tok_s_per_w"])
+
+        # Same long prefill, but all 8 tokens arrive in a 0.4ms buffered burst at the end:
+        # client span_s (0.4ms) contradicts server predicted_ms (300ms), so keep suppressed.
+        clock_buf = [0.0]
+        events_buf = [
+            (42.1000, content("t1")),
+            (42.1002, content("t2")),
+            (42.1004, content("t8")),
+            (42.1005, usage_frame(8000, 8, server_timings(pn=8000, dn=8, pm=41800, dm=300))),
+            (42.1010, "[DONE]"),
+        ]
+        with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock_buf[0]), \
+                mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock_buf, events_buf)):
+            r_buf = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=PrefillSensor(), power_phase="prefill")
+        self.assertEqual(r_buf["delivery"], "buffered_looking")
+        self.assertIsNone(r_buf["power_w"])
+
+        # Without valid engine timings (invalid counts), do not override buffered_looking.
+        clock_bad = [0.0]
+        events_bad = [
+            (41.800, content("t1")),
+            (42.100, content("t8")),
+            (42.101, usage_frame(8000, 8, server_timings(pn=7999, dn=8, pm=41800, dm=300))),
+            (42.102, "[DONE]"),
+        ]
+        with mock.patch.object(benchmark, "MODEL_ID", "tiny", create=True), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: clock_bad[0]), \
+                mock.patch.object(benchmark.urllib.request, "urlopen", return_value=TimedResponse(clock_bad, events_bad)):
+            r_bad = benchmark.chat("http://unused", "prompt", 8, 1, power_sensor=PrefillSensor(), power_phase="prefill")
+        self.assertEqual(r_bad["delivery"], "buffered_looking")
+        self.assertIsNone(r_bad["power_w"])
+
     def test_cuda_hidden_skips_nvidia_smi_and_uses_drm(self):
         with tempfile.TemporaryDirectory() as temp:
             hwdir = Path(temp) / "card1" / "device" / "hwmon" / "hwmon0"

@@ -38,6 +38,8 @@
 #include <csignal>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <TargetConditionals.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -9025,13 +9027,68 @@ struct MetalPleShard {
     TensorInfo w, s, b;
     uint32_t rows = 0;
     id<MTLBuffer> res_w = nil, res_s = nil, res_b = nil;
+    std::vector<float> fp8_scale; /* F8_E4M3 rows: [1] or [rows] */
+    uint32_t tr_bits = 0u;        /* EXL3 row trellis [rows, 1 + head_dim / 16 * tr_bits], first word = F16 scale */
+    uint32_t tr_variant = 2u;
 };
+
+/* F8_E4M3 tables carry their scale next to the shard (`<shard>.weight_scale`) or once for the whole table:
+ * one number, or one per row. Without it the values mean nothing, so a missing scale is an error. */
+static bool be_ple_read_fp8_scale(const std::unordered_map<std::string, TensorInfo>& ts, const std::string& own,
+                                  const std::string* whole, size_t n_whole, uint64_t rows_before, MetalPleShard& sh) {
+    auto it = ts.find(own);
+    const bool is_own = (it != ts.end());
+    for (size_t i = 0u; i < n_whole && it == ts.end(); ++i) it = ts.find(whole[i]);
+    if (it == ts.end()) return false;
+    const TensorInfo& t = it->second;
+    const size_t eb = (t.dtype == "F32") ? 4u : ((t.dtype == "BF16" || t.dtype == "F16") ? 2u : 0u);
+    if (eb == 0u || (t.len % eb) != 0u) return false;
+    const uint64_t ne = t.len / eb;
+    const uint64_t from = is_own ? 0u : rows_before;
+    if (ne != 1u && (is_own ? (ne != sh.rows) : (ne < rows_before + sh.rows))) return false;
+    sh.fp8_scale.resize((ne == 1u) ? 1u : (size_t)sh.rows);
+    std::vector<uint8_t> raw(sh.fp8_scale.size() * eb);
+    if (!g_mtl_fds.read_at(t.file, t.off + ((ne == 1u) ? 0u : from * eb), raw.data(), raw.size())) return false;
+    for (size_t i = 0u; i < sh.fp8_scale.size(); ++i) sh.fp8_scale[i] = mtl_elem_to_f32(raw.data(), t.dtype, i);
+    return true;
+}
+
+/* One EXL3 row: ring[0] = F16 scale, then a circular stream of hd symbols of `k` bits, 16-bit window ending at each symbol. */
+static void be_ple_trellis_row_to_f32(const uint16_t* ring, uint32_t hd, uint32_t k, uint32_t variant, float* out) {
+    static const std::vector<float> cb = [] {
+        std::vector<float> t(3u * 65536u);
+        for (uint32_t x = 0u; x < 65536u; ++x) {
+            for (uint32_t v = 0u; v < 2u; ++v) {
+                const uint32_t h = (((v == 0u) ? (x * 89226354u + 64248484u) : (x * 0xcbac1fedu)) & 0x8fff8fffu) ^ 0x3b603b60u;
+                t[v * 65536u + x] = mtl_fp16_bits_to_f32(mtl_f32_to_fp16_bits(mtl_fp16_bits_to_f32((uint16_t)h) + mtl_fp16_bits_to_f32((uint16_t)(h >> 16u))));
+            }
+            const uint32_t p = x * 0x83dcd12du;
+            const uint32_t s = (p & 0xffu) + ((p >> 8u) & 0xffu) + ((p >> 16u) & 0xffu) + (p >> 24u);
+            t[2u * 65536u + x] = mtl_fp16_bits_to_f32(mtl_f32_to_fp16_bits((float)((double)(1024u + s) * 0.00676727294921875 - 10.3828125)));
+        }
+        return t;
+    }();
+    const float* tab = cb.data() + (size_t)variant * 65536u;
+    const float sc = mtl_fp16_bits_to_f32(ring[0]);
+    const uint16_t* st = ring + 1u;
+    const uint32_t words = hd / 16u * k, mask = (1u << k) - 1u, n_syms = (15u + k) / k;
+    for (uint32_t i = 0u; i < hd; ++i) {
+        uint32_t state = 0u;
+        for (uint32_t j = 0u; j < n_syms; ++j) {
+            const uint32_t sb = ((i + hd - j) % hd) * k, wi = sb >> 4u;
+            const uint32_t w2 = (uint32_t)st[wi] | ((uint32_t)st[(wi + 1u < words) ? wi + 1u : 0u] << 16u);
+            state |= ((w2 >> (sb & 15u)) & mask) << (j * k);
+        }
+        out[i] = tab[state & 0xffffu] * sc;
+    }
+}
 
 struct MetalPleBlock {
     bool active = false;
     bool vram_all_ready = false;
     bool is_hy41_engram = false;
     bool use_unsigned_hash = false;
+    std::vector<float> head_bias; /* EXL3 tables: [heads, head_dim], added to every row of that head */
     uint32_t family_mode = 0u; /* BePleFamilyMode: 0=Qwen4Signed, 1=Qwen4Unsigned, 2=DS4.1, 3=Hy4.1, 4=Gemma4 */
     uint32_t hy41_layer_ord = 0u;
     uint32_t ngram_size = 3, heads_per_ngram = 8, ple_dim = 2048, conv_k = 4;
@@ -9247,6 +9304,24 @@ struct MetalLayer {
 #include "metal_ple_engram.h"
 #include "metal_deepseek_v41.h"
 #include "metal_nemochonk.h"
+
+static inline uint32_t be_ple_dt_code(const std::string& dt) {
+    if (dt == "F32") return BE_PLE_DT_F32;
+    if (dt == "BF16") return BE_PLE_DT_BF16;
+    if (dt == "F8_E4M3") return BE_PLE_DT_FP8;
+    if (dt == "GGUF_Q8_0") return BE_PLE_DT_GGUF_Q8_0;
+    if (dt == "GGUF_IQ4_NL") return BE_PLE_DT_GGUF_IQ4_NL;
+    if (dt == "GGUF_Q4_0") return BE_PLE_DT_GGUF_Q4_0;
+    if (dt == "GGUF_Q5_1") return BE_PLE_DT_GGUF_Q5_1;
+    return BE_PLE_DT_FP16;
+}
+
+/* Can the n-gram table kernels read this tensor? U32 needs its .scales and .biases. */
+static inline bool be_ple_dtype_ok(const MetalPleShard& sh) {
+    const std::string& dt = sh.w.dtype;
+    if (dt == "U32") return sh.s.len > 0u && sh.b.len > 0u;
+    return dt == "F16" || be_ple_dt_code(dt) != BE_PLE_DT_FP16;
+}
 
 static inline uint32_t mtl_gguf_kind_to_gt(uint32_t kind, uint32_t bits) {
     switch (kind) {
@@ -22975,7 +23050,8 @@ kernel void be_m5_nax_bf16_coop(
             }
             if (hc_count > 0u) load_hc_block(mpref + "hyper_connection_mixer", hc_final, false);
 
-            if (is_qwen35 && ts.count(mpref + "layers.0.input_layernorm.weight")) {
+            /* Some MLX exports of Qwen3.5 and Muse have the 1 added to their layer norms already. */
+            if ((is_qwen35 || (is_muse && unit_off != 0u)) && ts.count(mpref + "layers.0.input_layernorm.weight")) {
                 const auto& ne = ts.at(mpref + "layers.0.input_layernorm.weight");
                 std::vector<uint8_t> rn(ne.len);
                 if (!ne.shape.empty() && g_mtl_fds.read_at(ne.file, ne.off, rn.data(), rn.size())) {
@@ -22984,6 +23060,11 @@ kernel void be_m5_nax_bf16_coop(
                     for (size_t i = 0; i < cnt; ++i) s += (double)mtl_elem_to_f32(rn.data(), ne.dtype, i);
                     unit_off = ((s / (double)cnt) <= 0.85) ? 1u : 0u;
                 }
+            }
+            if (is_muse && unit_off != 0u && final_norm) {
+                /* Muse stores its layer norms as weight - 1, but its last norm plain. Every pass adds 1 to both. */
+                float* fw = (float*)[final_norm contents];
+                for (uint32_t i = 0u; i < H; ++i) fw[i] -= 1.0f;
             }
 
             /* PR #50: OLMo 2 and 3 only norm attention/MLP outputs; reject cleanly instead of reading nil pre-attn norm. */
@@ -23301,12 +23382,16 @@ kernel void be_m5_nax_bf16_coop(
                     const std::string pe = pp + ".ple_embedding";
                     rd_i64_vec(pp + ".layer_multipliers", pl.mults);
                     if (pl.mults.empty()) rd_i64_vec(pe + ".layer_multipliers", pl.mults);
+                    /* EXL3 files: another level down, and the other two have shorter names */
+                    if (pl.mults.empty()) rd_i64_vec(pe + ".ngram_embedding.layer_multipliers", pl.mults);
                     rd_i64_vec(pp + ".ngram_heads_offsets", pl.offsets);
                     if (pl.offsets.empty()) rd_i64_vec(pe + ".ngram_heads_offsets", pl.offsets);
                     if (pl.offsets.empty()) rd_i64_vec(pp + ".head_offsets", pl.offsets);
+                    if (pl.offsets.empty()) rd_i64_vec(pe + ".ngram_embedding.head_offsets", pl.offsets);
                     rd_i64_vec(pp + ".ngram_heads_vocab_sizes", pl.sizes);
                     if (pl.sizes.empty()) rd_i64_vec(pe + ".ngram_heads_vocab_sizes", pl.sizes);
                     if (pl.sizes.empty()) rd_i64_vec(pp + ".head_vocab_sizes", pl.sizes);
+                    if (pl.sizes.empty()) rd_i64_vec(pe + ".ngram_embedding.head_vocab_sizes", pl.sizes);
                     load_mtl_matrix(dev, ts, pp + ".key_proj",   hc_count * H, pl.ple_dim, pl.key_proj, tot_bytes, 0u, false);
                     load_mtl_matrix(dev, ts, pp + ".value_proj", H,            pl.ple_dim, pl.val_proj, tot_bytes, 0u, false);
                     pl.norm_key   = load_vec_f32_mtl(dev, ts, pp + ".norm_key.weight", tot_bytes);
@@ -23331,9 +23416,10 @@ kernel void be_m5_nax_bf16_coop(
                     };
                     std::string matched_spref = ple_shard_prefs[0];
                     for (const auto& cand_p : ple_shard_prefs) {
-                        if (ts.count(cand_p + "0.weight")) { matched_spref = cand_p; break; }
+                        if (ts.count(cand_p + "0.weight") || ts.count(cand_p + "0.trellis")) { matched_spref = cand_p; break; }
                     }
-                    if (!ts.count(matched_spref + "0.weight")) {
+                    const bool ple_trellis = ts.count(matched_spref + "0.trellis") > 0u;
+                    if (!ple_trellis && !ts.count(matched_spref + "0.weight")) {
                         for (const auto& kv : ts) {
                             BePleShardKeyMatch km{};
                             if (be_ple_match_shard_key(kv.first.c_str(), &km) &&
@@ -23365,16 +23451,47 @@ kernel void be_m5_nax_bf16_coop(
                     }
                     pl.use_unsigned_hash = cfg->boolean("ple_unsigned_hash", false);
                     pl.family_mode = pl.use_unsigned_hash ? BE_PLE_FAMILY_QWEN4_UNSIGNED : BE_PLE_FAMILY_QWEN4_SIGNED;
+                    const uint32_t ple_hd = pl.sizes.empty() ? 0u : pl.ple_dim / (uint32_t)pl.sizes.size();
+                    uint64_t ple_rows_before = 0u;
                     for (uint32_t si = 0; ; ++si) {
                         std::string sp = matched_spref + std::to_string(si);
-                        if (!ts.count(sp + ".weight")) break;
+                        const std::string w_name = sp + (ple_trellis ? ".trellis" : ".weight");
+                        if (!ts.count(w_name)) break;
                         MetalPleShard psh;
-                        psh.w = ts.at(sp + ".weight");
+                        psh.w = ts.at(w_name);
                         if (ts.count(sp + ".scales")) psh.s = ts.at(sp + ".scales");
                         if (ts.count(sp + ".biases")) psh.b = ts.at(sp + ".biases");
                         psh.rows = psh.w.shape.empty() ? 0u : (uint32_t)psh.w.shape[0];
-                        if (engram_vram) {
+                        /* The kernels read one layout: a table they can't read must stop the start, not turn into noise. */
+                        std::string bad_table;
+                        if (ple_trellis) {
+                            const uint32_t words = psh.rows ? (uint32_t)(psh.w.len / psh.rows / 2u) : 0u;
+                            const uint32_t sym_words = ((ple_hd & 15u) == 0u) ? (ple_hd / 16u) : 0u;
+                            const bool len_ok = (psh.rows > 0u) && (psh.w.len == (uint64_t)psh.rows * words * 2u);
+                            psh.tr_bits = (len_ok && sym_words > 0u && words > 1u && (words - 1u) % sym_words == 0u) ? (words - 1u) / sym_words : 0u;
+                            psh.tr_variant = ts.count(sp + ".mcg") ? 1u : (ts.count(sp + ".qtip") ? 0u : 2u);
+                            if (psh.tr_bits == 0u || psh.tr_bits > 8u || psh.s.len > 0u) bad_table = "unknown trellis layout";
+                        } else if (!be_ple_dtype_ok(psh)) {
+                            bad_table = "unsupported dtype " + psh.w.dtype;
+                        } else if (psh.w.dtype == "F8_E4M3") {
+                            if (ple_hd == 0u || psh.w.len != (uint64_t)psh.rows * ple_hd) bad_table = "unexpected shape";
+                            else if (!be_ple_read_fp8_scale(ts, sp + ".weight_scale", ple_wsc_keys, 4u, ple_rows_before, psh)) bad_table = "F8_E4M3 without a usable weight_scale";
+                            pl.weight_scale = 1.0f; /* it is in fp8_scale now */
+                        }
+                        if (bad_table.empty() && !pl.shards.empty() &&
+                            (pl.shards[0].w.dtype != psh.w.dtype || pl.shards[0].tr_bits != psh.tr_bits)) bad_table = "shards of different formats";
+                        if (!bad_table.empty()) {
+                            fprintf(stderr, "Word table %s: %s\n", w_name.c_str(), bad_table.c_str());
+                            g_mtl_refused = true;
+                            return;
+                        }
+                        ple_rows_before += psh.rows;
+                        if (engram_vram && !ple_trellis) {
                             psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
+                            if (!psh.fp8_scale.empty()) {
+                                psh.res_s = [dev newBufferWithBytes:psh.fp8_scale.data() length:psh.fp8_scale.size() * 4u options:MTLResourceStorageModeShared];
+                                tot_bytes += psh.fp8_scale.size() * 4u;
+                            }
                             if (psh.s.len) psh.res_s = load_mtl_buf_nocache(dev, psh.s, tot_bytes);
                             if (psh.b.len) psh.res_b = load_mtl_buf_nocache(dev, psh.b, tot_bytes);
                         } else {
@@ -23396,6 +23513,26 @@ kernel void be_m5_nax_bf16_coop(
                             }
                         }
                         pl.shards.push_back(std::move(psh));
+                    }
+                    if (ple_trellis) {
+                        /* EXL3 tables may come with a bias for every head (or one for all heads) */
+                        const std::string stem = matched_spref.substr(0u, matched_spref.rfind('.') + 1u);
+                        for (const char* hb : { "head_bias", "head_biases" }) {
+                            auto it = ts.find((matched_spref.back() == '.' ? matched_spref.substr(0u, matched_spref.rfind("shards.")) : stem) + hb);
+                            if (it == ts.end()) continue;
+                            const TensorInfo& t = it->second;
+                            const size_t eb = (t.dtype == "F32") ? 4u : ((t.dtype == "BF16" || t.dtype == "F16") ? 2u : 0u);
+                            const size_t ne = (eb > 0u && (t.len % eb) == 0u) ? (size_t)(t.len / eb) : 0u, full = pl.sizes.size() * ple_hd;
+                            std::vector<uint8_t> raw(t.len);
+                            if (eb == 0u || (ne != full && ne != ple_hd) || !g_mtl_fds.read_at(t.file, t.off, raw.data(), t.len)) {
+                                fprintf(stderr, "Word table %s: unexpected shape\n", it->first.c_str());
+                                g_mtl_refused = true;
+                                return;
+                            }
+                            pl.head_bias.resize(full);
+                            for (size_t i = 0u; i < full; ++i) pl.head_bias[i] = mtl_elem_to_f32(raw.data(), t.dtype, i % ne);
+                            break;
+                        }
                     }
                     pl.active = (!pl.shards.empty() && !pl.mults.empty() && !pl.sizes.empty() && pl.conv_w != nil);
                     if (!pl.active) fprintf(stderr, "WARNING: layer %u has n-gram (PLE) weights but its tables are missing or have unknown names; it runs without them\n", li);
@@ -23523,8 +23660,18 @@ kernel void be_m5_nax_bf16_coop(
                             MetalPleShard psh;
                             psh.w = ts.at(hy_ep + ".multi_head_embedding.embedding.weight");
                             psh.rows = psh.w.shape.empty() ? 0u : (uint32_t)psh.w.shape[0];
+                            const std::string hy_wn = hy_ep + ".multi_head_embedding.embedding.weight";
+                            if (!be_ple_dtype_ok(psh) || (psh.w.dtype == "F8_E4M3" && !be_ple_read_fp8_scale(ts, hy_wn + "_scale", nullptr, 0u, 0u, psh))) {
+                                fprintf(stderr, "Word table %s: unsupported dtype %s or its scale is missing\n", hy_wn.c_str(), psh.w.dtype.c_str());
+                                g_mtl_refused = true;
+                                return;
+                            }
                             if (engram_vram) {
                                 psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
+                                if (!psh.fp8_scale.empty()) {
+                                    psh.res_s = [dev newBufferWithBytes:psh.fp8_scale.data() length:psh.fp8_scale.size() * 4u options:MTLResourceStorageModeShared];
+                                    tot_bytes += psh.fp8_scale.size() * 4u;
+                                }
                             } else {
                                 ple_ssd_bytes += psh.w.len;
                                 if (psh.rows > 0u) {
@@ -27020,15 +27167,6 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     size_t n_slots = (size_t)max_m * std::max<size_t>(1u, ly.ple.sizes.size());
                     ly.ple.b_sidx = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
                     ly.ple.b_grow = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
-                    auto dt_c = [](const std::string& dt) -> uint32_t {
-                        if (dt == "F32")         return BE_PLE_DT_F32;
-                        if (dt == "BF16")        return BE_PLE_DT_BF16;
-                        if (dt == "GGUF_Q8_0")   return BE_PLE_DT_GGUF_Q8_0;
-                        if (dt == "GGUF_IQ4_NL") return BE_PLE_DT_GGUF_IQ4_NL;
-                        if (dt == "GGUF_Q4_0")   return BE_PLE_DT_GGUF_Q4_0;
-                        if (dt == "GGUF_Q5_1")   return BE_PLE_DT_GGUF_Q5_1;
-                        return BE_PLE_DT_FP16;
-                    };
                     const uint32_t nh = (uint32_t)ly.ple.sizes.size();
                     const uint32_t hd = (nh > 0u) ? (ly.ple.ple_dim / nh) : 1u;
                     ly.ple.b_shard_table = [dev newBufferWithLength:ly.ple.shards.size() * sizeof(BePleShardDescGpu) options:MTLResourceStorageModeShared];
@@ -27048,7 +27186,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         sd.sh_b = psh.res_b ? [psh.res_b gpuAddress] : [b_dummy gpuAddress];
                         sd.is_affine = is_aff ? 1u : 0u;
                         sd.bits = bits; sd.gs = gs; sd.wpr = wpr; sd.gpr = gpr;
-                        sd.w_dt = dt_c(psh.w.dtype); sd.s_dt = dt_c(psh.s.dtype); sd.b_dt = dt_c(psh.b.dtype);
+                        sd.w_dt = be_ple_dt_code(psh.w.dtype); sd.s_dt = be_ple_dt_code(psh.s.dtype); sd.b_dt = be_ple_dt_code(psh.b.dtype);
+                        sd.row_scale = psh.fp8_scale.empty() ? 0u : ((psh.fp8_scale.size() == 1u) ? 1u : 2u);
                         tbl[si] = sd;
                         ly.ple.res_list.push_back(psh.res_w);
                         if (psh.res_s) ly.ple.res_list.push_back(psh.res_s);
@@ -27068,8 +27207,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     const auto& sh0 = ly.ple.shards[0];
                     const size_t nh = std::max<size_t>(1u, ly.ple.sizes.size());
                     const size_t nq = (size_t)max_m * nh;
-                    const size_t w_rb = (sh0.rows > 0u) ? (sh0.w.len / sh0.rows) : 256u;
-                    const size_t s_rb = (sh0.rows > 0u && sh0.s.len > 0u) ? (sh0.s.len / sh0.rows) : 0u;
+                    const size_t w_rb = sh0.tr_bits ? ((size_t)ly.ple.ple_dim / nh * 4u) : ((sh0.rows > 0u) ? (sh0.w.len / sh0.rows) : 256u);
+                    const size_t s_rb = !sh0.fp8_scale.empty() ? 4u : ((sh0.rows > 0u && sh0.s.len > 0u) ? (sh0.s.len / sh0.rows) : 0u);
                     const size_t b_rb = (sh0.rows > 0u && sh0.b.len > 0u) ? (sh0.b.len / sh0.rows) : 0u;
                     const size_t need = nq * (w_rb + s_rb + b_rb + 4u) + 4096u;
                     ple_ring_slot_bytes = std::max(ple_ring_slot_bytes, need);
@@ -27087,7 +27226,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             {
                 bool all_single_shard = true;
                 for (uint32_t slid : ssd_ple_layers) {
-                    if (layers[slid].ple.shards.size() != 1u) { all_single_shard = false; break; }
+                    /* the prefetcher stages raw rows only: no factors, no trellis decoding */
+                    const auto& shs = layers[slid].ple.shards;
+                    if (shs.size() != 1u || !shs[0].fp8_scale.empty() || shs[0].tr_bits) { all_single_shard = false; break; }
                 }
                 if (all_single_shard) {
                     if (ple_async_prefetcher.init(&fast_ple_reader, &ple_uma_ring.ring(),
@@ -29436,6 +29577,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         auto ple_dt_code = [](const std::string& dt) -> uint32_t {
             if (dt == "F32")         return BE_PLE_DT_F32;
             if (dt == "BF16")        return BE_PLE_DT_BF16;
+            if (dt == "F8_E4M3")     return BE_PLE_DT_FP8;
             if (dt == "GGUF_Q8_0")   return BE_PLE_DT_GGUF_Q8_0;
             if (dt == "GGUF_IQ4_NL") return BE_PLE_DT_GGUF_IQ4_NL;
             if (dt == "GGUF_Q4_0")   return BE_PLE_DT_GGUF_Q4_0;
@@ -29458,9 +29600,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 sp.gpr = is_aff ? (uint32_t)psh.s.shape[1] : 1u;
                 sp.bits = is_aff ? (uint32_t)(((uint64_t)sp.wpr * 32ULL) / (uint64_t)hd) : 0u;
                 sp.gs = is_aff ? (hd / sp.gpr) : 1u;
-                sp.w_dt = ple_dt_code(psh.w.dtype);
+                sp.w_dt = psh.tr_bits ? BE_PLE_DT_F32 : ple_dt_code(psh.w.dtype); /* trellis rows are staged decoded */
                 sp.s_dt = ple_dt_code(psh.s.dtype);
                 sp.b_dt = ple_dt_code(psh.b.dtype);
+                sp.row_scale = psh.fp8_scale.empty() ? 0u : 1u;
             }
             return sp;
         };
@@ -29593,12 +29736,15 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             const auto& sh0 = pl.shards[0];
             const bool is_aff = (sh0.w.dtype == "U32" && sh0.s.len > 0 && sh0.b.len > 0);
             const size_t w_rb = (sh0.rows > 0u) ? (sh0.w.len / sh0.rows) : 0u;
-            const size_t s_rb = (is_aff && sh0.rows > 0u) ? (sh0.s.len / sh0.rows) : 0u;
+            const bool is_tr = (sh0.tr_bits != 0u), has_rsc = !sh0.fp8_scale.empty();
+            const uint32_t nh = (uint32_t)std::max<size_t>(1u, pl.sizes.size()), hd = pl.ple_dim / nh;
+            std::vector<uint8_t> tr_raw(is_tr ? nq * w_rb : 0u);
+            const size_t s_rb = has_rsc ? 4u : ((is_aff && sh0.rows > 0u) ? (sh0.s.len / sh0.rows) : 0u);
             const size_t b_rb = (is_aff && sh0.rows > 0u) ? (sh0.b.len / sh0.rows) : 0u;
             auto al64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
             size_t cursor = 0u;
-            s.comp_offset[0] = cursor; cursor += al64(nq * w_rb);
-            s.comp_offset[1] = cursor; cursor += is_aff ? al64(nq * s_rb) : 0u;
+            s.comp_offset[0] = cursor; cursor += al64(nq * (is_tr ? (size_t)hd * 4u : w_rb));
+            s.comp_offset[1] = cursor; cursor += al64(nq * s_rb);
             s.comp_offset[2] = cursor; cursor += is_aff ? al64(nq * b_rb) : 0u;
             s.comp_offset[3] = cursor; cursor += al64(nq * sizeof(uint32_t));
             if (cursor > s.capacity_bytes) {
@@ -29634,7 +29780,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 BeEngramCompReq rw{};
                 rw.layer_id = layer_id; rw.shard_idx = (uint32_t)si * 3u + 0u;
                 rw.row_indices = sh_rows[si].data(); rw.num_queries = sh_rows[si].size();
-                rw.out_unique_rows = s.ptr + s.comp_offset[0] + (size_t)run_q * w_rb;
+                rw.out_unique_rows = (is_tr ? tr_raw.data() : s.ptr + s.comp_offset[0]) + (size_t)run_q * w_rb;
                 rw.out_compact_ids = local_cids[si].data();
                 rw.out_unique_count = &ucnt[si * 3u + 0u];
                 creqs.push_back(rw);
@@ -29667,11 +29813,44 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             int rc = creqs.empty() ? 0 : fast_ple_reader.gather_multi_component_rows(creqs.data(), creqs.size());
             if (rc == 0) {
+                std::vector<uint32_t> uid_q(is_tr ? nq : 0u, UINT32_MAX); /* staged row -> a place that uses it */
+                std::vector<uint8_t> uid_var(is_tr ? nq : 0u, 2u);        /* staged row -> originating shard EXL3 codebook */
                 for (size_t si = 0u; si < nsh; ++si) {
                     for (size_t k = 0u; k < sh_qpos[si].size(); ++k) {
                         uint32_t lu = local_cids[si][k];
-                        if (lu != UINT32_MAX) cids_out[sh_qpos[si][k]] = base_q[si] + lu;
+                        if (lu == UINT32_MAX) continue;
+                        const uint32_t uid = base_q[si] + lu;
+                        cids_out[sh_qpos[si][k]] = uid;
+                        if (is_tr) {
+                            uid_q[uid] = sh_qpos[si][k];
+                            uid_var[uid] = (uint8_t)pl.shards[si].tr_variant;
+                        }
+                        if (has_rsc) {
+                            const auto& sc = pl.shards[si].fp8_scale;
+                            reinterpret_cast<float*>(s.ptr + s.comp_offset[1])[uid] = sc[(sc.size() == 1u) ? 0u : (size_t)sh_rows[si][k]];
+                        }
                     }
+                }
+                if (is_tr) {
+                    float* rows_f = reinterpret_cast<float*>(s.ptr + s.comp_offset[0]);
+                    const uint32_t* uq = uid_q.data();
+                    const uint8_t* uv = uid_var.data();
+                    const uint8_t* raw = tr_raw.data();
+                    const MetalPleBlock* plp = &pl;
+                    const size_t part = 256u;
+                    dispatch_apply((nq + part - 1u) / part, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t pi) {
+                        for (size_t u = pi * part; u < std::min(nq, (pi + 1u) * part); ++u) {
+                            if (uq[u] == UINT32_MAX) continue;
+                            float* dst = rows_f + u * hd;
+                            be_ple_trellis_row_to_f32(reinterpret_cast<const uint16_t*>(raw + u * w_rb), hd,
+                                                      plp->shards[0].tr_bits, (uint32_t)uv[u], dst);
+                            /* every head has rows of its own, so the head's bias can be added here */
+                            if (!plp->head_bias.empty()) {
+                                const float* hb = plp->head_bias.data() + (size_t)(uq[u] % nh) * hd;
+                                for (uint32_t d = 0u; d < hd; ++d) dst[d] += hb[d];
+                            }
+                        }
+                    });
                 }
             }
             s.unique_rows = (uint32_t)nq;
@@ -49232,6 +49411,91 @@ struct be_engine_v2_s {
     uint64_t next_async_ticket = 1ULL;
 };
 
+/* Runs the engine entry on the worker thread. Split out so the iOS path can
+ * run it on a pthread with an explicit stack size (see below). */
+static int be_v2_worker_run(be_engine_v2_t *eng) {
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(eng->arg_storage.size());
+    for (auto& s : eng->arg_storage) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
+    int rc = be_metal_engine_entry((int)argv_ptrs.size(), argv_ptrs.data(), &eng->bridge);
+    std::lock_guard<std::mutex> lk(eng->bridge.mu);
+    if (!eng->bridge.ready) {
+        eng->bridge.init_rc = (rc != 0) ? rc : -1;
+        eng->bridge.ready = true;
+        eng->bridge.cv_ready.notify_all();
+    }
+    return rc;
+}
+
+#ifndef BE_V2_IOS_WORKER_STACK_BYTES
+#define BE_V2_IOS_WORKER_STACK_BYTES (4u * 1024u * 1024u)
+#endif
+
+/* iOS device/simulator only: Catalyst, tvOS, watchOS and visionOS are not
+ * covered. iOS secondary threads default to a 512 KB stack. At -O0 the engine
+ * entry path overflows it (clang -fstack-usage: ~405 KB in be_metal_engine_entry
+ * plus ~249 KB in its step lambda, before deeper frames) and creation fails
+ * with SIGBUS "Thread stack size exceeded". 4 MiB leaves plenty of headroom;
+ * stack pages are committed lazily by the OS. */
+#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+#define BE_V2_IOS_WORKER_STACK 1
+#else
+#define BE_V2_IOS_WORKER_STACK 0
+#endif
+
+#if BE_V2_IOS_WORKER_STACK
+struct BeV2IosWorkerLatch {
+    be_engine_v2_t *eng = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+};
+
+static void *be_v2_ios_worker_trampoline(void *arg) {
+    BeV2IosWorkerLatch *latch = static_cast<BeV2IosWorkerLatch *>(arg);
+    (void)be_v2_worker_run(latch->eng);
+    /* Set the latch only after the worker ran and no longer touches eng. */
+    std::lock_guard<std::mutex> lk(latch->mu);
+    latch->done = true;
+    latch->cv.notify_all();
+    return nullptr;
+}
+
+/* Runs the engine entry on a thread with an explicit stack. Returns BE_OK once
+ * the worker ran and was joined, or a negative status if the thread could not
+ * be set up or joined. Never runs the engine on the default (undersized) stack;
+ * the caller turns a negative return into bridge.init_rc so the normal
+ * create-failure path (join std::thread, delete engine) handles it. */
+static int be_v2_ios_worker_start(be_engine_v2_t *eng) {
+    BeV2IosWorkerLatch latch;
+    latch.eng = eng;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return BE_ERR_ALLOC_FAILED;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)BE_V2_IOS_WORKER_STACK_BYTES);
+    if (rc != 0) {
+        (void)pthread_attr_destroy(&attr);
+        return BE_ERR_ALLOC_FAILED;
+    }
+    pthread_t th;
+    rc = pthread_create(&th, &attr, be_v2_ios_worker_trampoline, &latch);
+    (void)pthread_attr_destroy(&attr);
+    if (rc != 0) return BE_ERR_ALLOC_FAILED;
+    /* A failed pthread_join does not prove the child exited, so wait for the
+     * trampoline's completion latch first. It is set only after the worker no
+     * longer touches eng or the latch; returning (and later deleting the
+     * engine) is therefore safe even if the join below fails. */
+    {
+        std::unique_lock<std::mutex> lk(latch.mu);
+        latch.cv.wait(lk, [&latch]() { return latch.done; });
+    }
+    /* Best-effort join; the worker has already finished. */
+    do {
+        rc = pthread_join(th, nullptr);
+    } while (rc == EINTR);
+    return rc == 0 ? BE_OK : BE_ERR_UNAVAILABLE;
+}
+#endif
+
 static inline void be_v2_drain_inflight_async_locked(be_engine_v2_t* engine) {
     if (engine && engine->async_decode.has_inflight()) {
         (void)engine->bridge.spsc.await_seq(engine->async_decode.active_seq);
@@ -49374,16 +49638,19 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     if ((cfg->flags & BE_CFG_FLAG_SPEC_PARITY) != 0u) eng->arg_storage.push_back("--spec-parity");
 
     eng->worker = std::thread([eng]() {
-        std::vector<char*> argv_ptrs;
-        argv_ptrs.reserve(eng->arg_storage.size());
-        for (auto& s : eng->arg_storage) argv_ptrs.push_back(const_cast<char*>(s.c_str()));
-        int rc = be_metal_engine_entry((int)argv_ptrs.size(), argv_ptrs.data(), &eng->bridge);
-        std::lock_guard<std::mutex> lk(eng->bridge.mu);
-        if (!eng->bridge.ready) {
-            eng->bridge.init_rc = (rc != 0) ? rc : -1;
-            eng->bridge.ready = true;
-            eng->bridge.cv_ready.notify_all();
+#if BE_V2_IOS_WORKER_STACK
+        const int wrc = be_v2_ios_worker_start(eng);
+        if (wrc != BE_OK) {
+            std::lock_guard<std::mutex> lk(eng->bridge.mu);
+            if (!eng->bridge.ready) {
+                eng->bridge.init_rc = wrc;
+                eng->bridge.ready = true;
+                eng->bridge.cv_ready.notify_all();
+            }
         }
+#else
+        (void)be_v2_worker_run(eng);
+#endif
     });
 
     {

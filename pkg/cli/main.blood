@@ -12,6 +12,23 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
+/// Format a single CUDA Blackwell device line for `discover`, omitting unset optional fields
+/// and unwrapping present values so raw `Option.None` / `Option.Some(...)` never appear.
+pub fn format_blackwell_discover_line(dev: bloodengine.cuda.blackwell.BlackwellDeviceInfo) -> str {
+    let isa_part = match dev.kernel_isa {
+        .Some(.Tcgen05Tmem) => ", isa=tcgen05",
+        .Some(.Sm120aWorkstation) => ", isa=sm_120a_workstation",
+        .None => "",
+    }
+    let mem_part = match dev.memory_model {
+        .Some(.CoherentHbm3eNvLinkC2C) => ", mem=HBM3e+NVLink-C2C",
+        .Some(.DiscreteHbm3e) => ", mem=HBM3e",
+        .Some(.DiscreteGddr7Pcie) => ", mem=GDDR7-PCIe",
+        .None => "",
+    }
+    "[3] CUDA Blackwell [gpu${dev.device_index}]: READY  | ${dev.name} (${dev.arch}, ${dev.sm_count} SMs, default_kv=FP8 E4M3, vram=${gib_text(dev.vram_bytes_per_gpu)}${isa_part}${mem_part})\n"
+}
+
 /// Probe all native backends (Metal + optional mlx-c, CUDA Spark, all Blackwell GPUs, Vulkan devices, and the Hexagon NPU).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
@@ -54,7 +71,7 @@ pub fn format_discover_report() -> str needs {
             if dev.sku is .Some(sk) {
                 skus.push(sk)
             }
-            out.push("[3] CUDA Blackwell [gpu${dev.device_index}]: READY  | ${dev.name} (${dev.arch}, ${dev.sm_count} SMs, default_kv=FP8 E4M3, vram=${gib_text(dev.vram_bytes_per_gpu)}, isa=${dev.kernel_isa}, mem=${dev.memory_model})\n")
+            out.push(format_blackwell_discover_line(dev))
         }
         let summary = bloodengine.cuda.blackwell.classify_heterogeneous_pool(skus)
         if summary.is_heterogeneous {
@@ -1981,6 +1998,53 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts
 }
 
+pub fn is_subcommand_help_request(args: Vec<str>) -> bool {
+    if args.len() <= 1u64 {
+        return false
+    }
+    for i in 1u64..args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_serve_usage() -> str {
+    let lines: Vec<str> = [
+        "usage: bloodengine serve [--model <path>] [--host 127.0.0.1] [--port 8080] [flags]",
+        "",
+        "Starts the 5-door HTTP/1.1+SSE server (OpenAI /v1/chat/completions, /v1/responses, Anthropic /v1/messages, Ollama /api/chat).",
+        "",
+        "Server & Runtime Flags:",
+        "  --model <path>                     Model directory or .gguf file",
+        "  --host <addr>                      Bind host (default 127.0.0.1; use --allow-non-loopback for non-loopback)",
+        "  --port <N>                         HTTP listen port (default 8080)",
+        "  --api-key <key>                    Optional bearer API key",
+        "  --max-batch <N> (--batch)          Maximum concurrent sequences (default 16)",
+        "  --max-context <N> (--max-seq)      Maximum KV context window (default auto)",
+        "  --kv-cache <mode> (--kv)           auto|int8|fp8|bf16|int4|tq4|fp4",
+        "  --prefix-cache <mode>              auto|ram|ssd|pure-ssd|off",
+        "  --prefix-cache-dir <dir>           Bounded O(1) oldest-evicting SSD prefix cache directory",
+        "  --prefix-cache-gb <G>              SSD prefix cache quota in GiB",
+        "  --ssd-async <on|off>               Async background SSD prefix flush (default on)",
+        "  --spec <mode>                      auto|off|on|dflash2|dfly2|dspark|mtp|ngram|sam",
+        "  --tp <W> (--tp-world-size <W>)     Tensor-parallel world size (1..4)",
+        "  --rank <R> (--tp-rank <R>)         Tensor-parallel rank (0..W-1)",
+        "  --dcp <D>                          Decode context-parallel degree (1|2|4)",
+        "  --peer <list> (--peers <list>)     Comma-separated peer IPs / hostnames for multi-node RoCE",
+        "  --roce-port <N>                    Dedicated RoCE control/RDMA port (default 29520, separate from HTTP --port)",
+        "  --smoke                            Run self-contained HTTP smoke check and exit",
+        "  -h, --help                         Show this serve usage text and exit 0",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn format_run_usage() -> str {
+    "usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>] [--tp-world-size <W> --tp-rank <R> --peers <list> --roce-port <N>]"
+}
+
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1990,11 +2054,15 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     bloodengine.cuda.spark.SparkSys,
     bloodengine.vulkan.VulkanSys,
 } fails { std.sys.IoError } {
+    if is_subcommand_help_request(args) {
+        write_line(format_run_usage())?
+        return 0u8
+    }
     let cfg = match parse_run_config(args, false) {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
-            write_line("usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>]")?
+            write_line(format_run_usage())?
             return 2u8
         },
     }
@@ -3690,6 +3758,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
     bloodengine.metal.MetalSys,
     bloodengine.metal.MetalV2Sys,
@@ -3697,10 +3766,15 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     bloodengine.cuda.blackwell.BlackwellSys,
     bloodengine.vulkan.VulkanSys,
 } fails { std.sys.IoError } {
+    if is_subcommand_help_request(args) {
+        write_line(format_serve_usage())?
+        return 0u8
+    }
     let cfg = match parse_run_config(args, true) {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
+            write_line(format_serve_usage())?
             return 2u8
         },
     }
@@ -4049,7 +4123,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?
     write_line("  --spec-parity                   Verify strict 0-ULP AR == SpecDec greedy parity")?
     write_line("  --max-batch <N> (--batch)       Maximum concurrent sequences (1 CLI / 16 serve)")?
-    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--roce-port/--port/--fabric")?
+    write_line("  --tp <W> (--tp-world-size <W>)  Multi-node tensor-parallel world size (with --dcp <D> --rank/--tp-rank <R>)")?
+    write_line("  --peer/--peers <list>           Multi-node RoCE peer addresses + --roce-port <N> (separate from HTTP --port) / --fabric")?
     write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
