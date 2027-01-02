@@ -69,6 +69,9 @@ header block plus a median table.
   made with the same `--spec` settings.
 - Results are comparable only at the same `--tier`, `--reps`, model and
   serve flags — all of which are printed in the header.
+- `--serve-args "--api-key KEY"` starts serve with a key: the script sends
+  it as a Bearer token on every request, prints it as `<api-key>` in the
+  header and progress log, and stops at once if serve rejects it.
 - Decode tok/s is throttle-sensitive on laptops: let the machine cool
   (~10 min idle) before a run, and avoid benchmarking right after another
   GPU-heavy task. Interleaved A/B probes beat single cold runs.
