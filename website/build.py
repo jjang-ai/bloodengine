@@ -369,6 +369,32 @@ def render_hardware_picker_widget(t: dict[str, str], show_subpage_links: bool = 
         </div>"""
 
 
+def render_bus_readings() -> str:
+    # All four summaries share grid tracks, including on the first paint.
+    readings = [
+        ("4x DGX Spark (Switchless RoCEv2)", "5,914 pp/s / 408.8 tok/s DFlash2",
+         ["TP4", "RoCEv2", "JANGH2", "NVFP4", "0-ULP", "switch"]),
+        ("Apple M5 Max + M1-M4 Metal Parity", "12,606 pp/s / 0.67 ms AOT",
+         ["M5-NAX", "M1-M4", "EXL3-412GB/s", "Q8-KV", "444-PASS", "jit"]),
+        ("Blackwell GB300 & RTX PRO 6000 / 5090", "5,784 / 1,586 GB/s (88.5%)",
+         ["GB300", "PRO-6000", "RTX-50", "OMMA.SF", "256/256", "spill"]),
+        ("Vulkan 4th Engine (AMD / Intel / NV / Android)", "RX 9060 XT / Arc 140T / S23 Ultra",
+         ["RX-7900XTX", "Arc-140T", "A4500", "S23-Ultra", "Q4_K_M", "llvmpipe"]),
+    ]
+    rows = []
+    for lane, parity, tokens in readings:
+        *accepted, bonus, rejected = tokens
+        chips = "".join(f'<span class="htok htok--acc">{e(word)}</span>' for word in accepted)
+        chips += f'<span class="htok htok--bon">+ {e(bonus)}</span>'
+        chips += f'<span class="htok htok--rej">{e(rejected)}</span>'
+        active = "" if rows else " active"
+        rows.append(f"""                <div class="hud-reading{active}">
+                  <div class="hud-stream-head"><b>{e(lane)}</b><span>{e(parity)}</span></div>
+                  <div class="hud-stream-tokens">{chips}</div>
+                </div>""")
+    return "\n".join(rows)
+
+
 def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
     p = t["prefix"]
     c_stats = contrib_data.get("stats", {})
@@ -476,16 +502,12 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
               </svg>
 
               <div class="hud-stream">
-                <div class="hud-stream-head">
-                  <b style="color:#ffffff" id="hud-lane">4x DGX Spark (Switchless RoCEv2)</b>
-                  <span style="color:#10f5a0" id="hud-parity">5,914 pp/s / 408.8 tok/s DFlash2</span>
-                </div>
-                <div class="hud-stream-tokens" id="hud-stream-tokens"></div>
+{render_bus_readings()}
               </div>
             </div>
 
             <div class="hud-panel" data-hud-panel="receipts">
-              <pre class="term-box"><span class="t-p">$</span> <span class="t-hi">blood check &amp;&amp; blood lint &amp;&amp; blood test</span>
+              <pre class="term-box" tabindex="0"><span class="t-p">$</span> <span class="t-hi">blood check &amp;&amp; blood lint &amp;&amp; blood test</span>
 <span class="t-ok">PASS</span> Blood v0.0.30 · <span class="t-ok">444</span> tests · 0 lint · &lt;10ms serve bind
 
 <span class="t-hi">[1] Apple M5 Max + M1-M4 Metal:</span>
@@ -502,7 +524,7 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
             </div>
 
             <div class="hud-panel" data-hud-panel="cli">
-              <pre class="term-box"><span class="t-dim"># Standalone .gguf or safetensors — zero extra flags</span>
+              <pre class="term-box" tabindex="0"><span class="t-dim"># Standalone .gguf or safetensors — zero extra flags</span>
 <span class="t-p">$</span> <span class="t-hi">bloodengine serve</span> --model Qwen3-1.7B-Q8_0.gguf --port 8080
 <span class="t-ok">READY</span> 5-Door API bound in <span class="t-cy">&lt;10 ms</span>
 
