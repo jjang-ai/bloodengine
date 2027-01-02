@@ -7040,6 +7040,7 @@ test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317
         model_arch: "llama",
         max_context: 16384u32,
         prefix_cache_mode: "ssd",
+        engine_reads_media: true,
     })
     st_vl.attach_live_engine(1804u64)
     st_vl.attach_tokenizer(move vl_tok)
@@ -9481,7 +9482,7 @@ test "wave27a_g07_responses_terminal_output_usage_provisional_clear_chaining_and
     //    places new `instructions` at leading system position (replacing prior system message)!
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
-    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off", engine_reads_media: true })
     st.attach_tokenizer(move tok)
     st.attach_live_engine(2707u64)
 
@@ -9886,6 +9887,7 @@ test "wave27a_g12_api_inputs_choice_probe_rerank_embeddings_and_media" {
         has_reranker: true,
         has_image_gen: true,
         prefix_cache_mode: "off",
+        engine_reads_media: true,
     })
     st.attach_tokenizer(move tok)
     st.attach_live_engine(2712u64)
