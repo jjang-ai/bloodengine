@@ -19,7 +19,7 @@ loop = cut("                bool moe_q8_ready = false;", "            if (e->rou
 loop = loop[:loop.rindex("            }\n")]
 source = cut("static void run_linear(", "\n}\n") + "\n}\n" + cut("static inline bool launch_gguf_dp4a_linear(", "\n}\n") + "\n}\n"
 source += "static void experts(be_engine* e, CausalLayer& L, const float* xm, const int32_t* h_ids, const float* h_wts, uint32_t H) {\n"
-source += loop + "\n}\n"
+source += cut("            const uint32_t ep_s = L.ep_start;", "            const bool is_full_ep") + loop + "\n}\n"
 source = re.sub(r"k_eng_mlp_act_f32<<<[^;]*;", "((void)0);", source)
 source = re.sub(r"k_eng_gemv_gguf_\w+<<<[^;]*\(w\.d_w\), d_x,[^;]*;", "used(w.d_w, d_x);", source)
 source = re.sub(r"(?:bloodengine::spark::)?(?:exl3|fast)::launch_\w+(?:<[^;<>]*>)?\([^;]*;", "((void)0);", source)
@@ -64,7 +64,7 @@ static int check() {
     static char weights[3][3];
     e->d_xq8 = q8; e->d_act_q8 = act_q8; e->d_act = act;
     e->xq8_max_k = e->act_q8_max_k = 4096;
-    e->info.top_k = 3;
+    e->info.top_k = e->info.num_experts = 3;
     bloodengine::spark::gguf_dp4a::joined = act;
     const MatKind kinds[] = {MAT_GGUF_Q4_K, MAT_GGUF_Q5_K, MAT_GGUF_Q6_K, MAT_GGUF_Q4_0, MAT_GGUF_Q8_0, MAT_GGUF_IQ4_NL, MAT_GGUF_Q3_K, MAT_FP4_MICRO};
     const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q8_0", "IQ4_NL", "Q3_K", "NVFP4"};
