@@ -93,5 +93,23 @@ if(UNIX AND NOT APPLE)
 elseif(WIN32)
     target_link_libraries(be_vulkan_config_test PRIVATE psapi)
 endif()
+# Qwen4 GDN shaders (conv1d/SiLU, Gated DeltaNet recurrence, gated RMSNorm) against FP64 references.
+add_executable(be_vulkan_qwen4_gdn_test tests/vulkan_qwen4_gdn_test.cpp)
+add_dependencies(be_vulkan_qwen4_gdn_test be_vulkan_shaders)
+target_include_directories(be_vulkan_qwen4_gdn_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+if(MSVC)
+    target_compile_options(be_vulkan_qwen4_gdn_test PRIVATE /O2 /W3 /utf-8)
+    target_compile_definitions(be_vulkan_qwen4_gdn_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(be_vulkan_qwen4_gdn_test PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(be_vulkan_qwen4_gdn_test PRIVATE dl m)
+endif()
+
 enable_testing()
 add_test(NAME be_vulkan_config_test COMMAND be_vulkan_config_test)
