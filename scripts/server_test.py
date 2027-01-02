@@ -15,6 +15,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -66,12 +67,16 @@ class Server:
             except (OSError, ValueError):
                 time.sleep(0.2)
                 continue
+            check(self.running(), "another server answered on this port")
             check(health.get("live_engine") is True, "the server runs without an engine, so the model didn't load")
             return
         raise Failed(f"no answer from the server within {self.timeout} s")
 
+    def running(self):
+        return self.process is not None and self.process.poll() is None
+
     def stop(self):
-        if self.process is None or self.process.poll() is not None:
+        if not self.running():
             return
         self.process.terminate()
         try:
@@ -80,6 +85,12 @@ class Server:
             self.process.kill()
             self.process.wait()
             raise Failed("the server didn't stop within 15 s and was killed")
+
+    def stop_cleanly(self):
+        check(self.running(), f"the server had already ended with exit code {self.process.returncode}")
+        self.stop()
+        code = self.process.returncode
+        check(code in (0, -signal.SIGTERM), f"the server crashed while stopping, exit code {code}")
 
     def health(self):
         with OPENER.open(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
@@ -99,6 +110,13 @@ class Server:
         with self.open_chat(prompt, **options) as r:
             return json.load(r)["choices"][0]
 
+    def lines(self, answer):
+        """The lines of a stream. The socket's own limit starts again with every line, so this adds one for the whole."""
+        end = time.monotonic() + self.timeout
+        for line in answer:
+            check(time.monotonic() < end, f"the stream didn't end within {self.timeout} s")
+            yield line.decode().strip()
+
 
 def test_chat(server):
     choice = server.chat(SUM)
@@ -108,11 +126,11 @@ def test_chat(server):
 
 
 def test_stream(server):
-    whole = server.chat(SUM)["message"]["content"]
+    prompt = "Name ten animals, one per line."
+    whole = server.chat(prompt)["message"]["content"]
     pieces, finish, done = [], None, False
-    with server.open_chat(SUM, stream=True) as r:
-        for line in r:
-            line = line.decode().strip()
+    with server.open_chat(prompt, stream=True) as r:
+        for line in server.lines(r):
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
@@ -125,6 +143,7 @@ def test_stream(server):
     text = "".join(pieces)
     check(done, "the stream ended without [DONE]")
     check(finish == "stop", f"finish_reason is {finish!r}, not 'stop'")
+    check(sum(map(bool, pieces)) > 1, "the whole answer came in one piece")
     check(text.strip() == whole.strip(), f"streamed {text[:200]!r}, but {whole[:200]!r} without streaming")
 
 
@@ -162,29 +181,31 @@ def test_json_schema(server):
 
 def test_cancel(server):
     before = server.health()["client_disconnects"]
-    answer = server.open_chat("Count from 1 to 2000, one number per line.", stream=True, max_tokens=3500)
-    for _ in range(12):
-        check(answer.readline(), "the long answer ended before it could be cancelled")
-    answer.close()
-    end = time.monotonic() + 10
+    # ignore_eos keeps the model writing, so a server that misses the cancel stays busy for much longer than 3 s.
+    with server.open_chat("Count from 1 to 2000, one number per line.", stream=True, max_tokens=3500, ignore_eos=True) as r:
+        pieces = 0
+        for line in server.lines(r):
+            pieces += line.startswith("data:")
+            if pieces == 5:
+                break
+        check(pieces == 5, "the long answer ended before it could be cancelled")
+    end = time.monotonic() + 3
     while server.health()["client_disconnects"] == before:
-        check(time.monotonic() < end, "the server didn't notice the cancelled chat within 10 s")
+        check(time.monotonic() < end, "the server didn't notice the cancelled chat within 3 s")
         time.sleep(0.1)
     test_chat(server)
 
 
 def test_restart(server):
     before = server.chat(SUM)["message"]["content"]
-    old = server.process.pid
-    server.stop()
+    server.stop_cleanly()
     server.start()
-    check(server.process.pid != old, "the server wasn't restarted")
     after = server.chat(SUM)["message"]["content"]
     check(after == before, f"answered {before[:200]!r} before the restart and {after[:200]!r} after it")
 
 
 STEPS = [("start", Server.start), ("chat", test_chat), ("stream", test_stream), ("tool call", test_tool_call),
-         ("JSON schema", test_json_schema), ("cancel", test_cancel), ("restart", test_restart), ("stop", Server.stop)]
+         ("JSON schema", test_json_schema), ("cancel", test_cancel), ("restart", test_restart), ("stop", Server.stop_cleanly)]
 
 
 def run_step(name, step, server):
@@ -194,17 +215,21 @@ def run_step(name, step, server):
         error = ""
     except Failed as e:
         error = str(e)
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+    except Exception as e:  # a broken server can send anything, and each step must report it
         error = f"unexpected answer or lost connection: {e!r}"
     print(f"{'FAIL' if error else 'PASS'}  {name:<12} {time.monotonic() - began:5.1f} s  {error}".rstrip(), flush=True)
     return not error
+
+
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)  # so that main() still stops the server
 
 
 def main():
     parser = argparse.ArgumentParser(description="Test the chat server with a small real model.")
     parser.add_argument("--model", required=True, help=".gguf file or model folder")
     parser.add_argument("--engine", help="bloodengine program (default: ./bloodengine in the repository, then PATH)")
-    parser.add_argument("--serve-args", default="", help='more arguments for serve, for example "--spec off"')
+    parser.add_argument("--serve-args", default="", help='more arguments for serve, for example --serve-args="--spec off"')
     parser.add_argument("--timeout", type=int, default=120, help="seconds to wait for a start or an answer (default: 120)")
     args = parser.parse_args()
 
@@ -215,6 +240,8 @@ def main():
     if not os.path.exists(args.model):
         parser.error(f"there is no model at {args.model}")
 
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
     with tempfile.NamedTemporaryFile("w", prefix="bloodengine-server-test-", suffix=".log", delete=False) as log:
         server = Server(os.path.abspath(engine), os.path.abspath(args.model), shlex.split(args.serve_args), args.timeout, log)
         failed = 0
@@ -225,6 +252,9 @@ def main():
                     if name == "start" or server.process.poll() is not None:
                         print("The server isn't running, so the other steps were left out.")
                         break
+        except SystemExit:
+            print(f"Interrupted. The server log is {log.name}")
+            raise
         finally:
             try:
                 server.stop()
