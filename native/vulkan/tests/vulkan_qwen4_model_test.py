@@ -152,6 +152,21 @@ QSA_ONLY_BASE = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=2,
                      rope_parameters=dict(rope_type="default", rope_theta=10007.0, partial_rotary_factor=0.5),
                      indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4)
 
+PLE_MOE_CONFIG = dict(HYBRID_MOE_BASE, ple_layer_ids=[1], ple_embed_dim=64, ngram_size=3,
+                      heads_per_ngram=8, ple_conv_kernel_size=4, ngram_vocab_size_base=64,
+                      make_ngram_vocab_size_divisible_by=128, seed=1234, eos_token_id=7)
+PLE_AFFINE4_CONFIG = dict(
+    hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+    linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+    hc_count=3, hc_lowrank=32, vocab_size=97, num_experts=4, num_experts_per_tok=2,
+    moe_intermediate_size=32, shared_expert_intermediate_size=32, max_position_embeddings=1024,
+    output_gate_type="sigmoid", norm_topk_prob=False,
+    layer_types=["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+    rope_parameters=dict(rope_type="default", rope_theta=10007.0, partial_rotary_factor=0.5),
+    indexer_n_heads=8, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=4,
+    ple_layer_ids=[1, 3], ple_embed_dim=128, ngram_size=3, heads_per_ngram=2, ple_conv_kernel_size=4,
+    ngram_vocab_size_base=64, make_ngram_vocab_size_divisible_by=128, seed=1234, eos_token_id=5)
+
 CASES = {
     "dense-sigmoid": dict(cfg=dict(DENSE_BASE, output_gate_type="sigmoid"), dtype="BF16"),
     "dense-silu-default": dict(cfg=dict(DENSE_BASE), dtype="F32", omit_gate=True),
@@ -195,7 +210,7 @@ def quantize(mat, bits, gs, dtype_t):
 
 def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omit_gate=False,
           separate_experts=False, extra_visual=False, in_proj_bias=False,
-          strip_cfg_keys=(), saved_layer_types=None):
+          strip_cfg_keys=(), saved_layer_types=None, ple_ngram_parts=1):
     """Write a Qwen4 model directory and return the FP64 reference that holds exactly the same weights."""
     kw = dict(cfg)
     model_type = "qwen4_moe_text" if "num_experts" in kw else "qwen4_text"
@@ -221,6 +236,9 @@ def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omi
     out, new_vals = {}, {}
     for n, p in model.state_dict().items():
         if n == "lm_head.weight" and config.tie_word_embeddings:
+            continue
+        if not p.is_floating_point():
+            out[n] = p.contiguous()
             continue
         expert3d = n.endswith("mlp.experts.gate_up_proj") or n.endswith("mlp.experts.down_proj")
         if separate_experts and expert3d:
@@ -271,6 +289,24 @@ def build(path, cfg=None, dtype="BF16", bits=0, gs=32, shards=1, wrap=False, omi
             out["model.visual.merger.weight"] = torch.ones(4, dtype=torch.float32)
     else:
         saved_cfg = text_cfg
+    if ple_ngram_parts > 1:
+        suffix = "ple.ple_embedding.ngram_embedding"
+        for k in [key for key in out if key.endswith(suffix + ".weight") or key.endswith(suffix)]:
+            base = k[:-len(".weight")] if k.endswith(".weight") else k
+            w = out.pop(k)
+            scales = out.pop(base + ".scales", None)
+            biases = out.pop(base + ".biases", None)
+            rows = w.shape[0]
+            step = (rows + ple_ngram_parts - 1) // ple_ngram_parts
+            idx, start = 0, 0
+            while start < rows:
+                end = min(start + step, rows)
+                out[f"{base}_{idx}.weight"] = w[start:end].contiguous()
+                if scales is not None:
+                    out[f"{base}_{idx}.scales"] = scales[start:end].contiguous()
+                    out[f"{base}_{idx}.biases"] = biases[start:end].contiguous()
+                idx += 1
+                start = end
 
     path.mkdir(parents=True)
     (path / "config.json").write_text(json.dumps(saved_cfg))
@@ -597,6 +633,153 @@ def check_default_budget(tmp):
     print(f"ok   default budget 2048 (prompt {len(ids)} + 4 words) matches FP64, logits within {worst:.1e}", flush=True)
 
 
+def ple_prompt(n, vocab, eos, seed):
+    ids = prompt(n, vocab, seed)
+    if n >= 1:
+        ids[0] = eos
+    if n >= 4:
+        ids[n // 3] = eos
+        ids[n // 3 + 1] = eos
+    if n >= 7:
+        ids[n // 2] = eos
+    if n >= 5:
+        ids[-2] = eos
+    return ids
+
+
+def check_ple_case(tmp, name, cfg, dtype, lengths, limit, bits=0, gs=32, ple_ngram_parts=1):
+    extra = dict(bits=bits, gs=gs) if bits else {}
+    model, V = build(tmp / name, cfg, dtype, ple_ngram_parts=ple_ngram_parts, **extra)
+    eos = cfg["eos_token_id"]
+    worst, words, ran = 0.0, 0, 0
+    with Engine(tmp / name, context=1024) as e:
+        assert e.slots() == 1, f"{name}: Qwen4 must advertise one slot"
+        ctx = e.context_tokens()
+        assert 0 < ctx <= 1024, f"{name}: context_tokens returned {ctx}"
+        if not os.environ.get("BE_VULKAN_MAX_BUFFER"):
+            assert ctx == 1024, f"{name}: context_tokens returned {ctx}, want 1024"
+        for n in lengths:
+            if n + NWORDS > ctx:
+                continue
+            ran += 1
+            ids = ple_prompt(n, V, eos, n * 17 + 3)
+            want, rows = reference(model, ids, NWORDS)
+            first = e.prefill(ids)
+            assert first == want[0], f"{name} len {n}: prefill returned {first}, want {want[0]}"
+            tok = ids[-1]
+            for i in range(len(want)):
+                got = e.logits(tok, V)
+                off = float(np.abs(got - rows[i]).max())
+                worst = max(worst, off)
+                assert off < limit, f"{name} len {n} step {i}: logits off by {off}"
+                tok = want[i]
+            assert e.generate(ids, len(want)) == want, f"{name} len {n}: other words after a prompt"
+            words += len(want)
+        assert ran > 0, f"{name}: no prompt fit in context {ctx}"
+    assert worst < limit, f"{name}: logits off by {worst}, limit {limit}"
+    print(f"ok   {name:22s} {words} words the same, logits within {worst:.1e}", flush=True)
+
+
+def check_ple_default(tmp):
+    check_ple_case(tmp, "hybrid-moe-ple-default", PLE_MOE_CONFIG, "BF16", (1, 2, 19, 25, 41), 2e-3)
+
+
+def check_ple_eos_boundary(tmp):
+    name = "hybrid-moe-ple-eos-boundary"
+    model, V = build(tmp / name, PLE_MOE_CONFIG, "F32", ple_ngram_parts=2)
+    eos = PLE_MOE_CONFIG["eos_token_id"]
+    ids = prompt(17, V, 909)
+    ids[0] = eos
+    ids[8] = eos
+    ids[9] = eos
+    ids[16] = eos
+    want_toks, rows = [], []
+    cur = list(ids)
+    with torch.no_grad():
+        for _ in range(9):
+            row = model(input_ids=torch.tensor([cur]), use_cache=False).logits[0, -1].double().numpy()
+            rows.append(row)
+            t = int(np.argmax(row))
+            want_toks.append(t)
+            cur.append(t)
+    with Engine(tmp / name, context=128) as e:
+        first = e.prefill(ids)
+        assert first == want_toks[0], f"eos-boundary: prefill returned {first}, want {want_toks[0]}"
+        worst = float(np.abs(e.logits(ids[-1], V) - rows[0]).max())
+        assert worst < 1e-4, f"eos-boundary prefill logits off by {worst}"
+        tok = first
+        for step in range(1, 9):
+            got = e.logits(tok, V)
+            off = float(np.abs(got - rows[step]).max())
+            worst = max(worst, off)
+            assert off < 1e-4, f"eos-boundary step {step}: logits off by {off}"
+            tok = want_toks[step]
+        assert e.generate(ids, 9) == want_toks, "eos-boundary decode chain differs from transformers FP64"
+    print(f"ok   {name:22s} eos at 0/mid/consecutive/last, logits within {worst:.1e}", flush=True)
+
+
+def check_ple_affine4_multi(tmp):
+    check_ple_case(tmp, "hybrid-moe-ple-affine4-multi", PLE_AFFINE4_CONFIG, "BF16", (1, 2, 19, 25), 2e-3,
+                    bits=4, gs=32)
+
+
+def check_ple_chunked_reset(tmp):
+    name = "hybrid-moe-ple-chunked-reset"
+    cfg = dict(PLE_MOE_CONFIG, seed=4321)
+    _, V = build(tmp / name, cfg, "BF16")
+    eos = cfg["eos_token_id"]
+    d = tmp / name
+    p1 = ple_prompt(23, V, eos, 606)
+    p2 = ple_prompt(13, V, eos, 707)
+
+    old = os.environ.get("BE_PREFILL_CHUNK")
+    results = {}
+    try:
+        for label, chunk in (("default", None), ("chunk5", 5), ("chunk1", 1)):
+            if chunk is None:
+                os.environ.pop("BE_PREFILL_CHUNK", None)
+            else:
+                os.environ["BE_PREFILL_CHUNK"] = str(chunk)
+            with Engine(d, context=128) as e:
+                first = e.prefill(p1)
+                logits = e.logits(p1[-1], V)
+                seq = [first]
+                while len(seq) < 7:
+                    seq.append(e.next(seq[-1]))
+            results[label] = (first, logits, seq)
+    finally:
+        if old is None:
+            os.environ.pop("BE_PREFILL_CHUNK", None)
+        else:
+            os.environ["BE_PREFILL_CHUNK"] = old
+    base = results["default"]
+    for label in ("chunk5", "chunk1"):
+        assert results[label][0] == base[0], f"PLE {label} changed the first token"
+        assert np.array_equal(results[label][1], base[1]), f"PLE {label} changed prefill logits"
+        assert results[label][2] == base[2], f"PLE {label} changed decode words"
+
+    with Engine(d, context=128) as e:
+        first = e.prefill(p1)
+        baseline = e.logits(p1[-1], V)
+        assert int(np.argmax(baseline)) == first
+        seq = [first]
+        while len(seq) < 7:
+            seq.append(e.next(seq[-1]))
+        e.reset(0)
+        after0 = e.logits(p2[0], V)
+    with Engine(d, context=128) as fresh:
+        want = fresh.logits(p2[0], V)
+        fresh_seq = fresh.generate(p2, 7)
+    assert np.array_equal(after0, want), "PLE reset_session(0) left hist or conv state behind"
+    with Engine(d, context=128) as e:
+        e.prefill(p1)
+        e.reset(1)
+        after1 = e.logits(p2[0], V)
+        assert np.array_equal(after1, want), "PLE reset_session(sid) left hist or conv state behind"
+        assert e.generate(p2, 7) == fresh_seq, "PLE model gave other words after reset"
+    print("ok   PLE chunked prefill exact-bit match (default/5/1) and session reset isolates PLE state", flush=True)
+
+
 def check_refusals(tmp):
     src = tmp / "dense-sigmoid"
     if not (src / "config.json").exists():
@@ -624,6 +807,11 @@ def check_refusals(tmp):
     qsa_cfg = dict(good_cfg, layer_types=["linear_attention", "indexed_attention"])
     no_lt = dict(good_cfg)
     no_lt.pop("layer_types", None)
+    ple_base = dict(good_cfg, ple_layer_ids=[1], ple_embed_dim=64, ngram_size=3, heads_per_ngram=8,
+                    ple_conv_kernel_size=4, ngram_vocab_size_base=64,
+                    make_ngram_vocab_size_divisible_by=128, seed=1234, eos_token_id=0)
+    ple_no_eos = {k: v for k, v in ple_base.items() if k != "eos_token_id"}
+    ple_qsa_layer = dict(ple_base, layer_types=["linear_attention", "indexed_attention"], ple_layer_ids=[2])
     bad = dict(
         layer_type=rc_of(dict(good_cfg, layer_types=["linear_attention", "sliding_attention"])),
         interval=rc_of(dict(no_lt, full_attention_interval=0)),
@@ -637,10 +825,17 @@ def check_refusals(tmp):
         yarn_theta_one=rc_of(dict(qsa_cfg, rope_parameters=dict(
             rope_type="yarn", rope_theta=1.0, factor=2.0, original_max_position_embeddings=64, partial_rotary_factor=0.5))),
         ple=rc_of(dict(good_cfg, ple_layer_ids=[1])),
+        ple_not_array=rc_of(dict(ple_base, ple_layer_ids=1)),
+        ple_zero=rc_of(dict(ple_base, ple_layer_ids=[0])),
+        ple_high=rc_of(dict(ple_base, ple_layer_ids=[99])),
+        ple_qsa_layer=rc_of(ple_qsa_layer),
+        ple_no_eos=rc_of(ple_no_eos),
+        ple_indivisible=rc_of(dict(ple_base, ple_embed_dim=65)),
+        ple_ngram_small=rc_of(dict(ple_base, ngram_size=1)),
         extra=rc_of(good_cfg, data=bad_extra),
     )
     assert all(v == BE_ERR_UNSUPPORTED for v in bad.values()), bad
-    print("ok   refusals: bad layer type/interval, indexer config, rotary_dim, rope type, ple_layer_ids, unknown extra tensor", flush=True)
+    print("ok   refusals: bad layer type/interval, indexer config, rotary_dim, rope type, PLE config, unknown extra tensor", flush=True)
 
 
 def main():
@@ -658,6 +853,10 @@ def main():
                  ("decode-budget", lambda: check_decode_cross_budget(tmp)),
                  ("hybrid-chunked-reset", lambda: check_hybrid_chunked_reset(tmp)),
                  ("default-budget", lambda: check_default_budget(tmp)),
+                 ("hybrid-moe-ple-default", lambda: check_ple_default(tmp)),
+                 ("hybrid-moe-ple-eos-boundary", lambda: check_ple_eos_boundary(tmp)),
+                 ("hybrid-moe-ple-affine4-multi", lambda: check_ple_affine4_multi(tmp)),
+                 ("hybrid-moe-ple-chunked-reset", lambda: check_ple_chunked_reset(tmp)),
                  ("refusals", lambda: check_refusals(tmp))]
         for name, fn in jobs:
             if only and name not in only:

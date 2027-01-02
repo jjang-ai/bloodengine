@@ -1,0 +1,39 @@
+#version 450
+// Qwen4 PLE dilated causal depthwise convolution + SiLU + residual add into h[M, C]. Each invocation owns
+// exactly one (row, channel) element of h and writes nothing another invocation reads.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InOutH { float h[]; };
+layout(set = 0, binding = 1) readonly buffer InG { float g_in[]; };
+layout(set = 0, binding = 2) readonly buffer InU { float u_in[]; };
+layout(set = 0, binding = 3) readonly buffer InW { float conv_w[]; };
+layout(set = 0, binding = 4) readonly buffer InSt { float conv_st[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint C;
+    uint conv_k;
+    uint dilation;
+} p;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (ch >= p.C || m >= p.M || p.conv_k == 0u || p.dilation == 0u) return;
+
+    uint hist_len = (p.conv_k - 1u) * p.dilation;
+    uint idx = m * p.C + ch;
+    uint wbase = ch * p.conv_k;
+    float cacc = u_in[idx] * conv_w[wbase + (p.conv_k - 1u)];
+    for (uint k = 0u; k + 1u < p.conv_k; ++k) {
+        uint age = (p.conv_k - 1u - k) * p.dilation;
+        float v = (m >= age)
+            ? u_in[(m - age) * p.C + ch]
+            : conv_st[(hist_len - age + m) * p.C + ch];
+        cacc = fma(v, conv_w[wbase + k], cacc);
+    }
+    float silu = (cacc >= 0.0)
+        ? (cacc / (1.0 + exp(-cacc)))
+        : (cacc * exp(cacc) / (1.0 + exp(cacc)));
+    h[idx] = h[idx] + g_in[idx] + silu;
+}

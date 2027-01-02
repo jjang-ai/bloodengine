@@ -1461,6 +1461,311 @@ static void composed_qsa(Bench& t) {
     t.clear();
 }
 
+/* ---------------- Qwen4 PLE shaders ---------------- */
+
+static void dispatch_ple_gate(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                              const Buf& bk, const Buf& bq, const Buf& bv, const Buf& bg,
+                              uint32_t M, uint32_t hc, uint32_t D) {
+    const struct { uint32_t M, hc_count, D; } pc{M, hc, D};
+    static_assert(sizeof(pc) == 12, "ple_gate push constants must be 12 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_PLE_GATE, {&bk, &bq, &bv, &bg}, &pc, sizeof(pc), hc, M);
+}
+
+static void dispatch_ple_conv_add(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                                  const Buf& bh, const Buf& bg, const Buf& bu, const Buf& bw, const Buf& bst,
+                                  uint32_t M, uint32_t C, uint32_t K, uint32_t dilation) {
+    const struct { uint32_t M, C, K, dilation; } pc{M, C, K, dilation};
+    static_assert(sizeof(pc) == 16, "ple_conv_add push constants must be 16 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_PLE_CONV_ADD, {&bh, &bg, &bu, &bw, &bst}, &pc, sizeof(pc),
+                 (C + 63u) / 64u, M);
+}
+
+static void dispatch_ple_conv_update(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                                     const Buf& bu, const Buf& bst, uint32_t M, uint32_t C, uint32_t hist_len) {
+    const struct { uint32_t M, C, hist_len; } pc{M, C, hist_len};
+    static_assert(sizeof(pc) == 12, "ple_conv_update push constants must be 12 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_PLE_CONV_UPDATE, {&bu, &bst}, &pc, sizeof(pc), (C + 63u) / 64u);
+}
+
+static void dispatch_hc_norm_op(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                                const Buf& bx, const Buf& bw, const Buf& by, uint32_t M, uint32_t hc, uint32_t D) {
+    const struct { uint32_t M, hc_count, D; float eps; } pc{M, hc, D, 1e-6f};
+    static_assert(sizeof(pc) == 16, "hc_norm push constants must be 16 bytes");
+    ctx.dispatch(cb, pool, PIPE_QWEN4_HC_NORM, {&bx, &bw, &by}, &pc, sizeof(pc), hc, M);
+}
+
+static std::vector<double> ple_gate_ref(const std::vector<double>& k_normed, const std::vector<double>& q_normed,
+                                        const std::vector<double>& v, uint32_t M, uint32_t hc, uint32_t D) {
+    std::vector<double> out(size_t(M) * hc * D, 0.0);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < hc; ++s) {
+            const size_t base = (size_t(m) * hc + s) * D;
+            double dot = 0.0;
+            for (uint32_t d = 0; d < D; ++d) dot += k_normed[base + d] * q_normed[base + d];
+            const double gate = dot / std::sqrt(double(D));
+            double sg = 0.0;
+            if (gate != 0.0) sg = std::sqrt(std::max(std::fabs(gate), 1e-6)) * (gate > 0.0 ? 1.0 : -1.0);
+            const double sig = sigmoid_f64(sg);
+            for (uint32_t d = 0; d < D; ++d) out[base + d] = sig * v[size_t(m) * D + d];
+        }
+    }
+    return out;
+}
+
+static void ple_gate(Bench& t, uint32_t M, uint32_t hc, uint32_t D) {
+    const size_t n = size_t(M) * hc * D;
+    auto k = noise(n, 1.5), q = noise(n, 1.5);
+    const auto v = noise(size_t(M) * D, 2.0);
+    /* Exact zero dot in the first stream, saturated +/-100 gates in the next two. */
+    const uint32_t special = M * hc;
+    for (uint32_t idx = 0; idx < special && idx < 3u; ++idx) {
+        const uint32_t m = idx / hc, s = idx % hc;
+        const size_t base = (size_t(m) * hc + s) * D;
+        if (idx == 0) {
+            for (uint32_t d = 0; d < D; ++d) q[base + d] = 0.0f;
+        } else {
+            const float qv = static_cast<float>(100.0 / std::sqrt(double(D)));
+            for (uint32_t d = 0; d < D; ++d) {
+                k[base + d] = 1.0f;
+                q[base + d] = (idx == 2) ? -qv : qv;
+            }
+        }
+    }
+    const Buf bk = t.in(k), bq = t.in(q), bv = t.in(v), bg = t.out(n * 4);
+    t.run([&](auto cb, auto pool) { dispatch_ple_gate(t.ctx, cb, pool, bk, bq, bv, bg, M, hc, D); });
+    const auto want = ple_gate_ref(to_d(k), to_d(q), to_d(v), M, hc, D);
+    const std::string name = "ple_gate M=" + std::to_string(M) + " hc=" + std::to_string(hc) +
+                             " D=" + std::to_string(D);
+    check(name, t.read(bg, want.size()), want, 2e-4);
+    t.clear();
+}
+
+static std::vector<double> hc_norm_ref_d(const std::vector<double>& x, const std::vector<double>& w,
+                                         uint32_t M, uint32_t hc, uint32_t D, float eps) {
+    std::vector<double> y(size_t(M) * hc * D, 0.0);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < hc; ++s) {
+            const size_t base = (size_t(m) * hc + s) * D;
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) ss += x[base + d] * x[base + d];
+            const double inv = 1.0 / std::sqrt(ss / double(D) + double(eps));
+            for (uint32_t d = 0; d < D; ++d) {
+                y[base + d] = x[base + d] * inv * (1.0 + w[size_t(s) * D + d]);
+            }
+        }
+    }
+    return y;
+}
+
+static std::vector<double> ple_conv_add_ref(const std::vector<double>& h_in, const std::vector<double>& g,
+                                            const std::vector<double>& u, const std::vector<double>& w,
+                                            const std::vector<double>& state, uint32_t M, uint32_t C,
+                                            uint32_t K, uint32_t dilation) {
+    std::vector<double> out = h_in;
+    const uint32_t hist_len = (K - 1u) * dilation;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t ch = 0; ch < C; ++ch) {
+            double cacc = u[size_t(m) * C + ch] * w[size_t(ch) * K + (K - 1u)];
+            for (uint32_t k = 0; k + 1u < K; ++k) {
+                const uint32_t age = (K - 1u - k) * dilation;
+                const double v = (m >= age) ? u[size_t(m - age) * C + ch]
+                                            : state[size_t(hist_len - age + m) * C + ch];
+                cacc += v * w[size_t(ch) * K + k];
+            }
+            out[size_t(m) * C + ch] += g[size_t(m) * C + ch] + silu_f64(cacc);
+        }
+    }
+    return out;
+}
+
+static std::vector<double> ple_conv_update_ref(const std::vector<double>& u, const std::vector<double>& state,
+                                               uint32_t M, uint32_t C, uint32_t hist_len) {
+    std::vector<double> out = state;
+    if (hist_len == 0 || M == 0) return out;
+    if (M >= hist_len) {
+        const uint32_t src0 = M - hist_len;
+        for (uint32_t hi = 0; hi < hist_len; ++hi) {
+            for (uint32_t ch = 0; ch < C; ++ch) out[size_t(hi) * C + ch] = u[size_t(src0 + hi) * C + ch];
+        }
+    } else {
+        const uint32_t keep = hist_len - M;
+        for (uint32_t hi = 0; hi < keep; ++hi) {
+            for (uint32_t ch = 0; ch < C; ++ch) out[size_t(hi) * C + ch] = state[size_t(hi + M) * C + ch];
+        }
+        for (uint32_t j = 0; j < M; ++j) {
+            for (uint32_t ch = 0; ch < C; ++ch) out[size_t(keep + j) * C + ch] = u[size_t(j) * C + ch];
+        }
+    }
+    return out;
+}
+
+static void ple_conv(Bench& t, uint32_t M, uint32_t C, uint32_t K, uint32_t dilation, bool zero_state) {
+    const uint32_t hist_len = (K - 1u) * dilation;
+    const auto h0 = noise(size_t(M) * C, 1.0);
+    const auto g = noise(size_t(M) * C, 1.0);
+    const auto u = noise(size_t(M) * C, 2.0);
+    const auto w = noise(size_t(C) * K, 1.0);
+    std::vector<float> st0(size_t(hist_len) * C, 0.0f);
+    if (!zero_state && hist_len > 0) st0 = noise(size_t(hist_len) * C, 1.5);
+    const std::vector<float> dummy_v(1, 0.0f);
+    const Buf bh = t.in(h0), bg = t.in(g), bu = t.in(u), bw = t.in(w);
+    const Buf bst = hist_len > 0 ? t.in(st0) : t.in(dummy_v);
+    t.run([&](auto cb, auto pool) {
+        dispatch_ple_conv_add(t.ctx, cb, pool, bh, bg, bu, bw, bst, M, C, K, dilation);
+        if (hist_len > 0) {
+            t.ctx.compute_barrier(cb);
+            dispatch_ple_conv_update(t.ctx, cb, pool, bu, bst, M, C, hist_len);
+        }
+    });
+    const std::string name = "ple_conv M=" + std::to_string(M) + " C=" + std::to_string(C) +
+                             " K=" + std::to_string(K) + " d=" + std::to_string(dilation) +
+                             (zero_state ? " zero" : " carry");
+    const auto want_h = ple_conv_add_ref(to_d(h0), to_d(g), to_d(u), to_d(w), to_d(st0), M, C, K, dilation);
+    check(name + " h", t.read(bh, want_h.size()), want_h, 5e-5);
+    if (hist_len > 0) {
+        const auto want_st = ple_conv_update_ref(to_d(u), to_d(st0), M, C, hist_len);
+        check(name + " state", t.read(bst, want_st.size()), want_st, 0.0);
+    }
+    t.clear();
+}
+
+static std::string chunk_label(const std::vector<uint32_t>& chunks) {
+    std::string s;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (i) s += '+';
+        s += std::to_string(chunks[i]);
+    }
+    return s;
+}
+
+static void ple_conv_continuity(Bench& t, const std::vector<uint32_t>& chunks, uint32_t C, uint32_t K,
+                                uint32_t dilation) {
+    uint32_t M = 0;
+    for (const uint32_t n : chunks) M += n;
+    const uint32_t hist_len = (K - 1u) * dilation;
+    const auto h0 = noise(size_t(M) * C, 1.0);
+    const auto g = noise(size_t(M) * C, 1.0);
+    const auto u = noise(size_t(M) * C, 2.0);
+    const auto w = noise(size_t(C) * K, 1.0);
+    const auto st0 = noise(size_t(hist_len) * C, 1.5);
+
+    const Buf sh = t.in(h0), sg = t.in(g), su = t.in(u), sw = t.in(w), sst = t.in(st0);
+    t.run([&](auto cb, auto pool) {
+        dispatch_ple_conv_add(t.ctx, cb, pool, sh, sg, su, sw, sst, M, C, K, dilation);
+        t.ctx.compute_barrier(cb);
+        dispatch_ple_conv_update(t.ctx, cb, pool, su, sst, M, C, hist_len);
+    });
+    const auto single_h = t.read(sh, h0.size());
+    const auto single_st = t.read(sst, st0.size());
+
+    const Buf cst = t.in(st0);
+    std::vector<float> split_h;
+    uint32_t r0 = 0;
+    for (const uint32_t n : chunks) {
+        const Buf ch = t.in(rows_of(h0, r0, n, C));
+        const Buf cg = t.in(rows_of(g, r0, n, C));
+        const Buf cu = t.in(rows_of(u, r0, n, C));
+        t.run([&](auto cb, auto pool) {
+            dispatch_ple_conv_add(t.ctx, cb, pool, ch, cg, cu, sw, cst, n, C, K, dilation);
+            t.ctx.compute_barrier(cb);
+            dispatch_ple_conv_update(t.ctx, cb, pool, cu, cst, n, C, hist_len);
+        });
+        const auto part = t.read(ch, size_t(n) * C);
+        split_h.insert(split_h.end(), part.begin(), part.end());
+        r0 += n;
+    }
+    const auto split_st = t.read(cst, st0.size());
+    const auto want_h = ple_conv_add_ref(to_d(h0), to_d(g), to_d(u), to_d(w), to_d(st0), M, C, K, dilation);
+    const auto want_st = ple_conv_update_ref(to_d(u), to_d(st0), M, C, hist_len);
+    const std::string name = "ple_conv split " + chunk_label(chunks) + " C=" + std::to_string(C) +
+                             " K=" + std::to_string(K) + " d=" + std::to_string(dilation);
+    check(name + " h vs fp64", split_h, want_h, 5e-5);
+    check(name + " h vs single", single_h, to_d(split_h), 1e-5);
+    check(name + " state vs fp64", split_st, want_st, 0.0);
+    check(name + " state vs single", single_st, to_d(split_st), 0.0);
+    t.clear();
+}
+
+static void dispatch_ple_composed(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool,
+                                  const Buf& bh, const Buf& bk_in, const Buf& bv_in,
+                                  const Buf& bqw, const Buf& bkw, const Buf& bcw, const Buf& bconvw,
+                                  const Buf& bq_norm, const Buf& bk_norm, const Buf& bg, const Buf& bu,
+                                  const Buf& bst, uint32_t M, uint32_t hc, uint32_t D,
+                                  uint32_t K, uint32_t dilation, uint32_t hist_len) {
+    const uint32_t C = hc * D;
+    dispatch_hc_norm_op(ctx, cb, pool, bh, bqw, bq_norm, M, hc, D);
+    dispatch_hc_norm_op(ctx, cb, pool, bk_in, bkw, bk_norm, M, hc, D);
+    ctx.compute_barrier(cb);
+    dispatch_ple_gate(ctx, cb, pool, bk_norm, bq_norm, bv_in, bg, M, hc, D);
+    ctx.compute_barrier(cb);
+    dispatch_hc_norm_op(ctx, cb, pool, bg, bcw, bu, M, hc, D);
+    ctx.compute_barrier(cb);
+    dispatch_ple_conv_add(ctx, cb, pool, bh, bg, bu, bconvw, bst, M, C, K, dilation);
+    ctx.compute_barrier(cb);
+    if (hist_len > 0) dispatch_ple_conv_update(ctx, cb, pool, bu, bst, M, C, hist_len);
+}
+
+static void ple_composed(Bench& t, const std::vector<uint32_t>& chunks, uint32_t hc, uint32_t D,
+                         uint32_t K, uint32_t dilation) {
+    const uint32_t C = hc * D;
+    const uint32_t hist_len = (K - 1u) * dilation;
+    uint32_t M = 0;
+    for (const uint32_t n : chunks) M += n;
+    const auto h0 = noise(size_t(M) * C, 1.0);
+    const auto k_in = noise(size_t(M) * C, 1.5);
+    const auto v_in = noise(size_t(M) * D, 2.0);
+    const auto qw = noise(C, 0.5), kw = noise(C, 0.5), cw = noise(C, 0.5);
+    const auto convw = noise(size_t(C) * K, 1.0);
+    const auto st0 = noise(size_t(hist_len) * C, 1.0);
+
+    const Buf bqw = t.in(qw), bkw = t.in(kw), bcw = t.in(cw), bconvw = t.in(convw);
+    const Buf sh = t.in(h0), sk = t.in(k_in), sv = t.in(v_in), sst = t.in(st0);
+    const Buf sqn = t.out(size_t(M) * C * 4), skn = t.out(size_t(M) * C * 4);
+    const Buf sg = t.out(size_t(M) * C * 4), su = t.out(size_t(M) * C * 4);
+    t.run([&](auto cb, auto pool) {
+        dispatch_ple_composed(t.ctx, cb, pool, sh, sk, sv, bqw, bkw, bcw, bconvw,
+                              sqn, skn, sg, su, sst, M, hc, D, K, dilation, hist_len);
+    });
+    const auto single_h = t.read(sh, h0.size());
+    const auto single_st = t.read(sst, st0.size());
+
+    const Buf cst = t.in(st0);
+    std::vector<float> split_h;
+    uint32_t r0 = 0;
+    for (const uint32_t n : chunks) {
+        const Buf ch = t.in(rows_of(h0, r0, n, C));
+        const Buf ck = t.in(rows_of(k_in, r0, n, C));
+        const Buf cv = t.in(rows_of(v_in, r0, n, D));
+        const Buf cqn = t.out(size_t(n) * C * 4), ckn = t.out(size_t(n) * C * 4);
+        const Buf cg = t.out(size_t(n) * C * 4), cu = t.out(size_t(n) * C * 4);
+        t.run([&](auto cb, auto pool) {
+            dispatch_ple_composed(t.ctx, cb, pool, ch, ck, cv, bqw, bkw, bcw, bconvw,
+                                  cqn, ckn, cg, cu, cst, n, hc, D, K, dilation, hist_len);
+        });
+        const auto part = t.read(ch, size_t(n) * C);
+        split_h.insert(split_h.end(), part.begin(), part.end());
+        r0 += n;
+    }
+    const auto split_st = t.read(cst, st0.size());
+
+    const auto qn_ref = hc_norm_ref_d(to_d(h0), to_d(qw), M, hc, D, 1e-6f);
+    const auto kn_ref = hc_norm_ref_d(to_d(k_in), to_d(kw), M, hc, D, 1e-6f);
+    const auto g_ref = ple_gate_ref(kn_ref, qn_ref, to_d(v_in), M, hc, D);
+    const auto u_ref = hc_norm_ref_d(g_ref, to_d(cw), M, hc, D, 1e-6f);
+    const auto want_h = ple_conv_add_ref(to_d(h0), g_ref, u_ref, to_d(convw), to_d(st0), M, C, K, dilation);
+    const auto want_st = ple_conv_update_ref(u_ref, to_d(st0), M, C, hist_len);
+    const std::string name = "ple_composed " + chunk_label(chunks) + " hc=" + std::to_string(hc) +
+                             " D=" + std::to_string(D) + " K=" + std::to_string(K) +
+                             " d=" + std::to_string(dilation);
+    check(name + " split h vs fp64", split_h, want_h, 2e-4);
+    check(name + " single h vs fp64", single_h, want_h, 2e-4);
+    check(name + " split h vs single", single_h, to_d(split_h), 1e-6);
+    check(name + " split state vs fp64", split_st, want_st, 3e-5);
+    check(name + " single state vs fp64", single_st, want_st, 3e-5);
+    check(name + " split state vs single", single_st, to_d(split_st), 0.0);
+    t.clear();
+}
+
 int main() {
     try {
         Bench t;
@@ -1555,6 +1860,30 @@ int main() {
         idx_topk_cases(t);
         qsa_sdpa_cases(t);
         composed_qsa(t);
+
+        ple_gate(t, 1, 2, 16);
+        ple_gate(t, 1, 3, 41);
+        ple_gate(t, 13, 2, 16);
+        ple_gate(t, 13, 3, 41);
+        ple_gate(t, 1, 4, 128);
+        ple_gate(t, 13, 4, 128);
+
+        ple_conv(t, 5, 48, 1, 2, true);
+        ple_conv(t, 4, 131, 1, 3, true);
+        ple_conv(t, 2, 48, 3, 2, true);
+        ple_conv(t, 7, 131, 3, 2, false);
+        ple_conv(t, 5, 131, 4, 3, true);
+        ple_conv(t, 13, 48, 4, 3, false);
+        ple_conv(t, 9, 48, 4, 3, false);
+
+        ple_conv_continuity(t, {11, 5}, 48, 4, 3);
+        ple_conv_continuity(t, {2, 1, 7}, 131, 3, 2);
+        ple_conv_continuity(t, {2, 1, 7}, 131, 4, 3);
+        ple_conv_continuity(t, {3, 12}, 48, 3, 2);
+
+        ple_composed(t, {11, 5}, 2, 16, 4, 3);
+        ple_composed(t, {2, 1, 7}, 3, 17, 3, 2);
+        ple_composed(t, {13}, 2, 16, 4, 3);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

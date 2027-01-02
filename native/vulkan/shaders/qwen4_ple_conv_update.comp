@@ -1,0 +1,33 @@
+#version 450
+// Qwen4 PLE convolution state update. Every invocation owns one channel column ch of conv_st[hist_len, C]
+// exclusively: it reads and writes only that column, so no cross-invocation SSBO ordering is needed.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InU { float u_in[]; };
+layout(set = 0, binding = 1) buffer ConvSt { float conv_st[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint C;
+    uint hist_len;
+} p;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= p.C || p.hist_len == 0u || p.M == 0u) return;
+
+    if (p.M >= p.hist_len) {
+        uint src0 = p.M - p.hist_len;
+        for (uint hi = 0u; hi < p.hist_len; ++hi) {
+            conv_st[hi * p.C + ch] = u_in[(src0 + hi) * p.C + ch];
+        }
+    } else {
+        uint keep = p.hist_len - p.M;
+        for (uint hi = 0u; hi < keep; ++hi) {
+            conv_st[hi * p.C + ch] = conv_st[(hi + p.M) * p.C + ch];
+        }
+        for (uint j = 0u; j < p.M; ++j) {
+            conv_st[(keep + j) * p.C + ch] = u_in[j * p.C + ch];
+        }
+    }
+}
