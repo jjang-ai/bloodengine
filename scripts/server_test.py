@@ -27,7 +27,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # A proxy set for the internet must not get the requests to this machine.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-SUM = "What is 17 + 25? Answer with the number only."
+SUM = "What is 9 + 14? Answer with the number only."
 
 
 class Failed(Exception):
@@ -121,7 +121,7 @@ class Server:
 def test_chat(server):
     choice = server.chat(SUM)
     text = choice["message"]["content"]
-    check("42" in text, f"expected 42, got {text[:200]!r}")
+    check("23" in text, f"expected 23, got {text[:200]!r}")
     check(choice["finish_reason"] == "stop", f"finish_reason is {choice['finish_reason']!r}, not 'stop'")
 
 

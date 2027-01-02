@@ -11,7 +11,7 @@ python3 scripts/server_test.py --model /path/to/Qwen3-1.7B-Q8_0.gguf
 | Step | Passes when |
 |---|---|
 | start | The server answers and the model is loaded |
-| chat | 17 + 25 is 42, and the answer ends by itself |
+| chat | 9 + 14 is 23, and the answer ends by itself |
 | stream | The answer comes in several pieces that add up to the same text as without streaming, and `[DONE]` comes last |
 | tool call | The model calls the tool it was given, with the right city |
 | JSON schema | The answer is JSON that fits the schema |
