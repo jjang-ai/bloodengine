@@ -134,14 +134,15 @@ inline float gf_act_mul(float g, float u, uint ak) {
         float gc = min(g, 20.0f);
         return (gc * gf_sigmoid(gc)) * clamp(u, -20.0f, 20.0f);
     }
-    if (ak == 5u) { /* Gated ReLU^2 */
+    if (ak == 5u) { /* gpt-oss: clamped at 7, sigmoid(1.702 g), up + 1. Same numbers as be_act_mul in metal_engine.mm */
+        float gc = min(g, 7.0f);
+        return (gc * gf_sigmoid(1.702f * gc)) * (clamp(u, -7.0f, 7.0f) + 1.0f);
+    }
+    if (ak == 6u) { /* Gated ReLU^2 */
         float r = max(g, 0.0f);
         return (r * r) * u;
     }
-    if (ak == 6u) { /* Non-gated ReLU^2 */
-        float r = max(g, 0.0f);
-        return r * r;
-    }
+    if (ak == 7u) return min(g * gf_sigmoid(g), 4.0f) * clamp(u, -4.0f, 4.0f);
     return (g * gf_sigmoid(g)) * u;
 }
 inline uint gf_rd_u16(device const uint8_t *p, uint o) {
@@ -10693,14 +10694,15 @@ inline float gf_nax_act_mul(float g, float u, uint ak) {
         float gc = min(g, 20.0f);
         return (gc * gf_nax_sigmoid(gc)) * clamp(u, -20.0f, 20.0f);
     }
-    if (ak == 5u) {
+    if (ak == 5u) { /* gpt-oss */
+        float gc = min(g, 7.0f);
+        return (gc * gf_nax_sigmoid(1.702f * gc)) * (clamp(u, -7.0f, 7.0f) + 1.0f);
+    }
+    if (ak == 6u) { /* Gated ReLU^2 */
         float r = max(g, 0.0f);
         return (r * r) * u;
     }
-    if (ak == 6u) {
-        float r = max(g, 0.0f);
-        return r * r;
-    }
+    if (ak == 7u) return min(g * gf_nax_sigmoid(g), 4.0f) * clamp(u, -4.0f, 4.0f);
     return (g * gf_nax_sigmoid(g)) * u;
 }
 
@@ -14812,12 +14814,12 @@ static inline double be_gf_host_act_mul(double g, double u, uint32_t ak) {
         return 0.5 * g * (1.0 + std::tanh(inner)) * u;
     }
     if (ak == 5u) {
-        double r = (g > 0.0) ? g : 0.0;
-        return (r * r) * u;
+        double gc = std::min(g, 7.0);
+        return gc / (1.0 + std::exp(-1.702 * gc)) * (std::max(-7.0, std::min(7.0, u)) + 1.0);
     }
     if (ak == 6u) {
         double r = (g > 0.0) ? g : 0.0;
-        return r * r;
+        return (r * r) * u;
     }
     double sig = (g >= 0.0) ? (1.0 / (1.0 + std::exp(-g))) : (std::exp(g) / (1.0 + std::exp(g)));
     return (g * sig) * u;
@@ -14910,7 +14912,7 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         {2u, 0u},  /* Q4_0   + SiLU  */
         {12u, 0u}, /* Q4_K   + SiLU  */
         {13u, 1u}, /* Q5_K   + GELU  */
-        {14u, 5u}, /* Q6_K   + ReLU2 */
+        {14u, 6u}, /* Q6_K   + ReLU2 */
         {8u, 0u},  /* Q8_0   + SiLU  */
         {23u, 0u}, /* IQ4_XS + SiLU  */
         {21u, 1u}, /* IQ3_S  + GELU  */
@@ -14929,6 +14931,7 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         {34u, 0u}, /* TQ1_0  + SiLU  */
         {35u, 0u}, /* TQ2_0  + SiLU  */
         {39u, 0u}, /* MXFP4  + SiLU  */
+        {39u, 5u}, /* MXFP4  + gpt-oss */
         {41u, 0u}, /* Q1_0   + SiLU  */
     };
 
@@ -15067,7 +15070,7 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         const bool ok_nx = (!run_nax) || (nax_rel < 1e-3);
         const bool ok = ok_m3 && ok_nx;
         if (!ok) all_ok = false;
-        const char *ak_nm = (ak == 1u) ? "GELU" : ((ak == 5u) ? "ReLU2" : "SiLU");
+        const char *ak_nm = (ak == 1u) ? "GELU" : ((ak == 5u) ? "GOSS" : ((ak == 6u) ? "ReLU2" : "SiLU"));
         if (run_nax) {
             printf("  %-8s %-5s | %.3e    %.3e    | %.3e    %.3e    | %s\n",
                    be_gguf_gt_name(gt), ak_nm, m3_rel, m3_max, nax_rel, nax_max, ok ? "PASS" : "FAIL");
