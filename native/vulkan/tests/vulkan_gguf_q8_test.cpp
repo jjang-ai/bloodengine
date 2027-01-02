@@ -40,7 +40,7 @@ static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t w
         put(out, 0x3800, 2);
         for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
     } else {
-        out.resize(out.size() + (ty == 12 ? 144 : 210), 0);
+        out.resize(out.size() + (ty == 12 ? 144 : ty == 13 ? 176 : 210), 0);
     }
     return out;
 }
@@ -114,6 +114,24 @@ int main(int argc, char** argv) {
         Bytes truncated = k; truncated.pop_back();
         require(rejects(truncated), "truncated K block accepted");
     }
+    for (const uint32_t ty : {13u,14u}) {
+        const Bytes q5 = fixture(32, 17, 256, false, ty);
+        write(q5);
+        {
+            GgufDenseModel file(path);
+            const Tensor* t = file.find("model.embed_tokens.weight");
+            require(t && t->dtype == (ty == 13 ? "Q5_K" : "Q6_K") &&
+                    t->bytes == (ty == 13 ? 176u : 210u), "Q5_K_M tensor type/length");
+            require(std::string(file.label()) == "GGUF Q5_K_M (affine repack)", "Q5_K_M label");
+        }
+        require(rejects(fixture(32, 17, 255, false, ty)), "partial Q5_K_M superblock accepted");
+        require(rejects(fixture(32, 17, 256, true, ty)), "overlapping Q5_K_M tensor accepted");
+        Bytes cut5 = q5; cut5.pop_back();
+        require(rejects(cut5), "truncated Q5_K_M tensor accepted");
+    }
+    require(rejects(fixture(32, 15, 256, false, 13)), "Q5_K accepted in Q4_K_M file");
+    require(rejects(fixture(32, 17, 256, false, 12)), "Q4_K accepted in Q5_K_M file");
+    require(rejects(fixture(32, 17, 256, false, 8)), "Q8_0 accepted in Q5_K_M file");
     uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
     float ks[16], kb[16];
     q4[1] = 0x7c; q6[209] = 0x7c;
@@ -128,5 +146,37 @@ int main(int argc, char** argv) {
     q6[209] = 0x38; q6[192] = 0x80; q6[0] = 0x0f; q6[128] = 3;
     repack_q6k_row(q6,256,packed6,ks,kb);
     require(ks[0] == -64 && kb[0] == 2048 && (packed6[0]&63) == 63, "Q6 signed scale or high bits");
+    // Two distinct superblocks exercise every code and scale/min bit field, including packed word boundaries.
+    uint8_t q5[352] = {}, packed5[320]; float s5[16], b5[16];
+    for (uint32_t block = 0; block < 2; ++block) {
+        uint8_t* raw = q5 + block*176;
+        raw[1] = 0x38; raw[3] = 0x34;  // exact 0.5, 0.25
+        for (uint32_t g = 0; g < 8; ++g) {
+            const uint32_t sc=(g*9+block*17)&63u, mn=(g*13+block*23)&63u;
+            if (g<4) { raw[4+g] |= sc; raw[8+g] |= mn; }
+            else { raw[4+g-4] |= (sc>>4)<<6; raw[4+g] |= (mn>>4)<<6; raw[8+g] = (sc&15u)|((mn&15u)<<4); }
+            for (uint32_t j=0; j<32; ++j) {
+                const uint32_t q=(j*7+g*3+block*13)&31u;
+                raw[48+(g/2)*32+j] |= (q&15u)<<((g&1u)*4);
+                raw[16+j] |= (q>>4)<<g;
+            }
+        }
+    }
+    repack_q5k_row(q5,512,packed5,s5,b5);
+    bool q5_exact = true;
+    for (uint32_t i=0; i<512; ++i) {
+        const uint32_t block=i/256,g=(i%256)/32,j=i%32,bit=i*5;
+        const uint32_t byte=bit/8,shift=bit&7u;
+        uint32_t code=packed5[byte]>>shift;
+        if (shift>3) code|=uint32_t(packed5[byte+1])<<(8-shift);
+        code&=31u;
+        const uint32_t expected=(j*7+g*3+block*13)&31u, sc=(g*9+block*17)&63u, mn=(g*13+block*23)&63u;
+        q5_exact &= code==expected && s5[i/32]*code+b5[i/32] == 0.5f*sc*expected-0.25f*mn;
+    }
+    require(q5_exact, "Q5_K all codes, scale/min, multi-block affine conversion");
+    q5[1]=0x7c;
+    bool nonfinite5=false;
+    try { repack_q5k_row(q5,512,packed5,s5,b5); } catch (const std::invalid_argument&) { nonfinite5=true; }
+    require(nonfinite5,"Q5_K nonfinite scale accepted");
     std::cout << passed << " GGUF parser and repacking checks passed\n";
 }
