@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from host_loader import build_loader, dense, gguf, shard
+from host_loader import build_loader, cuda_include_dir, dense, gguf, io_uring_link_flags, shard
 
 
 def build_cli(tmp):
@@ -86,11 +86,12 @@ static void add_recurrent_state(be_engine_t* e) {
     (tmp / "engine.cpp").write_text(host + gen)
     (tmp / "cli.cpp").write_text(cli)
     includes = [spark, cuda / "common", cuda.parent / "common", cuda.parent / "include",
-                Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"]
+                cuda_include_dir()]
     flags = ["c++", "-std=c++17", "-Werror", *("-I" + str(d) for d in includes)]
+    uring_libs = io_uring_link_flags(includes)
     subprocess.run([*flags, "-c", tmp / "engine.cpp", "-o", tmp / "engine.o"], check=True)
     objects = [tmp / "engine.o", tmp / "io.o"]
-    subprocess.run([*flags, tmp / "cli.cpp", *objects, "-o", tmp / "cli"], check=True)
+    subprocess.run([*flags, tmp / "cli.cpp", *objects, *uring_libs, "-o", tmp / "cli"], check=True)
 
     # Resolve the bridge's symbols in this executable so no CUDA library is opened.
     bridge = cuda.parents[1] / "pkg/cuda_spark/native"
@@ -108,7 +109,7 @@ int main(int argc, char** argv) {
 ''')
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I" + str(bridge),
                     "-c", tmp / "bridge.c", "-o", tmp / "bridge.o"], check=True)
-    subprocess.run(["c++", "-rdynamic", tmp / "bridge.o", *objects, "-ldl", "-o", tmp / "bridge"], check=True)
+    subprocess.run(["c++", "-rdynamic", tmp / "bridge.o", *objects, *uring_libs, "-ldl", "-o", tmp / "bridge"], check=True)
 
 
 class Generation(unittest.TestCase):

@@ -1,0 +1,15 @@
+namespace bloodengine.serve
+
+// Expected texts: the chat templates of Qwen3 and gpt-oss.
+test "qwen3 has one system turn for the system text and the tools" {
+    let p = rendered_chat("qwen3", "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"now\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}")
+    assert p.starts_with("<|im_start|>system\nBe brief.\n\n# Tools\n\nYou may call one or more functions")
+    assert p.contains("</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n")
+    assert rendered_chat("qwen3", "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}]}")
+        .starts_with("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n")
+}
+
+test "gpt-oss sees its earlier answers in the final channel" {
+    assert rendered_chat("gpt_oss", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello!\"},{\"role\":\"user\",\"content\":\"Again?\"}]}")
+        .contains("<|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>final<|message|>Hello!<|end|><|start|>user<|message|>Again?<|end|>")
+}

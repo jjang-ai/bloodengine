@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
   "repository": "jjang-ai/bloodengine",
-  "generated_at": "2027-01-02T15:23:42Z",
-  "latest_release": "v0.1.0-beta.6",
+  "generated_at": "2027-01-02T17:55:19Z",
+  "latest_release": "v0.1.0-beta.7",
   "excluded_coowners": [
     "jjang-ai",
     "Blackwellboy"
   ],
   "stats": {
-    "contributor_count": 26,
-    "total_merged_prs": 48,
-    "total_reports": 60,
-    "release_count": 4,
+    "contributor_count": 35,
+    "total_merged_prs": 60,
+    "total_reports": 76,
+    "release_count": 5,
     "hardware_category_count": 10
   },
   "categories": [
@@ -19,25 +19,25 @@
       "id": "vulkan",
       "group": "hardware",
       "label": "Vulkan",
-      "count": 13
+      "count": 20
     },
     {
       "id": "amd",
       "group": "hardware",
       "label": "AMD Radeon",
-      "count": 6
+      "count": 11
     },
     {
       "id": "intel",
       "group": "hardware",
       "label": "Intel Arc",
-      "count": 2
+      "count": 3
     },
     {
       "id": "android",
       "group": "hardware",
       "label": "Android",
-      "count": 1
+      "count": 2
     },
     {
       "id": "dgx-spark",
@@ -55,31 +55,31 @@
       "id": "ampere-nvidia",
       "group": "hardware",
       "label": "Older NVIDIA",
-      "count": 5
+      "count": 7
     },
     {
       "id": "apple-m5",
       "group": "hardware",
       "label": "Apple M5",
-      "count": 1
+      "count": 2
     },
     {
       "id": "apple-m1-m3",
       "group": "hardware",
       "label": "Apple M1-M3",
-      "count": 2
+      "count": 4
     },
     {
       "id": "windows",
       "group": "hardware",
       "label": "Windows",
-      "count": 7
+      "count": 9
     },
     {
       "id": "serving-api",
       "group": "area",
       "label": "Serving & API",
-      "count": 12
+      "count": 15
     },
     {
       "id": "formats-quant",
@@ -97,13 +97,13 @@
       "id": "specdec-cache",
       "group": "area",
       "label": "SpecDec & Cache",
-      "count": 6
+      "count": 7
     },
     {
       "id": "benchmarks-qa",
       "group": "area",
       "label": "Benchmarks & QA",
-      "count": 15
+      "count": 17
     },
     {
       "id": "security-audit",
@@ -119,6 +119,14 @@
     }
   ],
   "releases": [
+    {
+      "tag": "v0.1.0-beta.7",
+      "name": "BloodEngine v0.1.0-beta.7",
+      "published_at": "2027-01-02",
+      "url": "https://github.com/jjang-ai/bloodengine/releases/tag/v0.1.0-beta.7",
+      "prerelease": true,
+      "contributor_count": 20
+    },
     {
       "tag": "v0.1.0-beta.6",
       "name": "BloodEngine v0.1.0-beta.6",
@@ -158,18 +166,19 @@
       "name": "Michael Dobrowolski",
       "avatar_url": "/assets/avatars/mdobro.jpg",
       "profile_url": "https://github.com/mdobro",
-      "pr_count": 9,
+      "pr_count": 10,
       "open_pr_count": 3,
-      "report_count": 10,
-      "total_contributions": 19,
+      "report_count": 12,
+      "total_contributions": 22,
       "releases": [
         "v0.1.0-beta.4",
         "v0.1.0-beta.5",
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 3,
+      "release_count": 4,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -191,6 +200,42 @@
       ],
       "summary": "First Android Vulkan verification (Galaxy S23 Ultra), native Windows NVIDIA build work, Apple M2 Pro & RTX 5070 Ti benchmarks, server smoke test, and Spark GGUF fixes.",
       "items": [
+        {
+          "kind": "issue",
+          "number": 405,
+          "title": "T9: inspect on my GGUF and safetensors files, Windows 11",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/405",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "windows",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 404,
+          "title": "A4: app reports on RTX 5070 Ti 16 GB, Windows 11 and WSL2",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/404",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "blackwell",
+            "windows",
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 370,
+          "title": "spark(qwen4): drafting no longer changes greedy answers in long chats",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/370",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "dgx-spark"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 369,
@@ -418,18 +463,19 @@
       "name": "Gavinbombay",
       "avatar_url": "/assets/avatars/gavinbombay.jpg",
       "profile_url": "https://github.com/Gavinbombay",
-      "pr_count": 10,
+      "pr_count": 12,
       "open_pr_count": 2,
       "report_count": 6,
-      "total_contributions": 16,
+      "total_contributions": 18,
       "releases": [
         "v0.1.0-beta.4",
         "v0.1.0-beta.5",
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 3,
+      "release_count": 4,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -443,6 +489,26 @@
       ],
       "summary": "Intel Arc 140T Linux Vulkan verification, Vulkan V5 shader optimization roadmap, and Mesa lavapipe CI planning.",
       "items": [
+        {
+          "kind": "pr",
+          "number": 321,
+          "title": "scripts: add X4 speed per watt (idle_w, phase-split power, J/tok, tok/s/W) (#308)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/321",
+          "release": "v0.1.0-beta.7",
+          "categories": [],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 320,
+          "title": "scripts: add T5 useful-output and needle-recall quality gate (#309)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/320",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 316,
@@ -629,26 +695,29 @@
       "name": "stamsam",
       "avatar_url": "/assets/avatars/stamsam.jpg",
       "profile_url": "https://github.com/stamsam",
-      "pr_count": 9,
-      "open_pr_count": 0,
-      "report_count": 6,
-      "total_contributions": 15,
+      "pr_count": 10,
+      "open_pr_count": 1,
+      "report_count": 7,
+      "total_contributions": 17,
       "releases": [
         "v0.1.0-beta.4",
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 2,
+      "release_count": 3,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
         "amd",
         "blackwell",
         "ampere-nvidia",
+        "apple-m1-m3",
         "serving-api",
         "formats-quant",
         "tokenizer-schema",
+        "specdec-cache",
         "benchmarks-qa"
       ],
       "hardware_chips": [
@@ -658,6 +727,28 @@
       ],
       "summary": "Discrete Blackwell CUDA optimizations, toolkit discovery, AMD BC-250 & RTX A4500 Vulkan verification, pinned Qwen2 accuracy runner, and SSE benchmark timing fixes.",
       "items": [
+        {
+          "kind": "issue",
+          "number": 411,
+          "title": "[X11]: Metal engine on iPhone 12",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/411",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "apple-m1-m3"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 403,
+          "title": "cuda(mistral5): skip unused MTP load with explicit opt-in",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/403",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 315,
@@ -832,16 +923,17 @@
       "name": "screenrot",
       "avatar_url": "/assets/avatars/afterhours84.jpg",
       "profile_url": "https://github.com/afterhours84",
-      "pr_count": 10,
-      "open_pr_count": 5,
+      "pr_count": 11,
+      "open_pr_count": 1,
       "report_count": 1,
-      "total_contributions": 11,
+      "total_contributions": 12,
       "releases": [
-        "v0.1.0-beta.4"
+        "v0.1.0-beta.4",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 1,
+      "release_count": 2,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -853,6 +945,18 @@
       "hardware_chips": [],
       "summary": "Vulkan GGUF Q4_K_M & Q8_0 weight loading, Responses API stability, GGUF tokenizer metadata, and strict JSON Schema validation.",
       "items": [
+        {
+          "kind": "pr",
+          "number": 355,
+          "title": "feat(vulkan): consolidate V4 GGUF formats, merged-file metadata and CI",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/355",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 226,
@@ -1124,21 +1228,23 @@
       "name": "visorcraft",
       "avatar_url": "/assets/avatars/visorcraft.jpg",
       "profile_url": "https://github.com/visorcraft",
-      "pr_count": 2,
-      "open_pr_count": 0,
-      "report_count": 2,
-      "total_contributions": 4,
+      "pr_count": 3,
+      "open_pr_count": 2,
+      "report_count": 4,
+      "total_contributions": 7,
       "releases": [
         "v0.1.0-beta.4",
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 2,
+      "release_count": 3,
       "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "dgx-spark",
         "blackwell",
+        "serving-api",
         "formats-quant",
         "specdec-cache",
         "benchmarks-qa"
@@ -1150,6 +1256,39 @@
       ],
       "summary": "RTX PRO 6000 Blackwell Server Edition (96 GB) & RTX 5080 Laptop live testing plus MongrelKV saved-prompt RFC & benchmarks.",
       "items": [
+        {
+          "kind": "pr",
+          "number": 424,
+          "title": "tests(cuda): link -luring when liburing.h is present and fall back to /opt/cuda",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/424",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 421,
+          "title": "serve: non-thinking Qwen3-4B-Instruct-2507 gets empty reply with thinking off when request uses a model alias",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/421",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 419,
+          "title": "tests(cuda): host_loader.py fails without -luring when liburing.h is installed and misses /opt/cuda fallback",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/419",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 313,
@@ -1194,6 +1333,158 @@
           "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "Captain-Tripps",
+      "name": "Captain-Tripps",
+      "avatar_url": "/assets/avatars/captain-tripps.jpg",
+      "profile_url": "https://github.com/Captain-Tripps",
+      "pr_count": 2,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 4,
+      "releases": [
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "intel",
+        "docs"
+      ],
+      "hardware_chips": [],
+      "summary": "2 merged PRs across Vulkan, Intel Arc, Docs",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 354,
+          "title": "vulkan: write 7x faster after 2,000 tokens on Arc Pro B70 (#350)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/354",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 352,
+          "title": "docs: record Intel Arc Pro B70 passing Vulkan checks",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/352",
+          "release": "v0.1.0-beta.6",
+          "categories": [
+            "vulkan",
+            "intel",
+            "docs"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 351,
+          "title": "V9 / V6: 4x Intel Arc Pro B70 32 GB, Ubuntu 24.04 Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/351",
+          "release": "v0.1.0-beta.6",
+          "categories": [
+            "vulkan",
+            "intel"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 350,
+          "title": "V5: Spread long-context attention over the whole card when writing",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/350",
+          "release": "v0.1.0-beta.6",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "ywageeh",
+      "name": "ywageeh",
+      "avatar_url": "/assets/avatars/ywageeh.png",
+      "profile_url": "https://github.com/ywageeh",
+      "pr_count": 2,
+      "open_pr_count": 1,
+      "report_count": 2,
+      "total_contributions": 4,
+      "releases": [
+        "v0.1.0-beta.4",
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "windows",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "AMD RX 7900 XTX"
+      ],
+      "summary": "AMD RX 7900 XTX Windows Vulkan verification and Qwen4 GDN linear-attention Vulkan shaders with FP64 parity tests.",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 238,
+          "title": "vulkan: add Qwen4 linear-attention model and FP64 tests (#192)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/238",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 197,
+          "title": "vulkan: add Qwen4 GDN linear-attention shaders and FP64 tests (#192)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/197",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 192,
+          "title": "V7: Plan for Qwen4 on Vulkan",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/192",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 178,
+          "title": "V9: RX 7900 XTX, Windows 11",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/178",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan",
+            "amd",
+            "windows"
           ],
           "date": "2027-01-02"
         }
@@ -1279,127 +1570,170 @@
       ]
     },
     {
-      "login": "Captain-Tripps",
-      "name": "Captain-Tripps",
-      "avatar_url": "/assets/avatars/captain-tripps.jpg",
-      "profile_url": "https://github.com/Captain-Tripps",
-      "pr_count": 1,
-      "open_pr_count": 1,
-      "report_count": 2,
+      "login": "smfworks",
+      "name": "smfworks",
+      "avatar_url": "/assets/avatars/smfworks.png",
+      "profile_url": "https://github.com/smfworks",
+      "pr_count": 0,
+      "open_pr_count": 2,
+      "report_count": 3,
       "total_contributions": 3,
       "releases": [
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 1,
+      "release_count": 2,
       "first_release": "v0.1.0-beta.6",
-      "latest_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
-        "intel",
-        "docs"
+        "amd",
+        "dgx-spark",
+        "benchmarks-qa"
       ],
-      "hardware_chips": [],
-      "summary": "record Intel Arc Pro B70 passing Vulkan checks",
+      "hardware_chips": [
+        "AMD Strix Halo",
+        "AMD Radeon 8060S",
+        "DGX Spark GB10"
+      ],
+      "summary": "AMD Strix Halo, AMD Radeon 8060S, DGX Spark GB10 — [V9 / V6]: AMD Strix Halo (Radeon 8060S, gfx1151, 92 GiB UMA, GPU in low-power mode), Arch Linux",
       "items": [
         {
-          "kind": "pr",
-          "number": 352,
-          "title": "docs: record Intel Arc Pro B70 passing Vulkan checks",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/352",
-          "release": "v0.1.0-beta.6",
+          "kind": "issue",
+          "number": 396,
+          "title": "[V9 / V6]: AMD Strix Halo (Radeon 8060S, gfx1151, 92 GiB UMA, GPU in low-power mode), Arch Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/396",
+          "release": "v0.1.0-beta.7",
           "categories": [
             "vulkan",
-            "intel",
-            "docs"
+            "amd"
           ],
           "date": "2027-01-02"
         },
         {
           "kind": "issue",
-          "number": 351,
-          "title": "V9 / V6: 4x Intel Arc Pro B70 32 GB, Ubuntu 24.04 Linux",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/351",
-          "release": "v0.1.0-beta.6",
+          "number": 377,
+          "title": "[V9 / V6]: AMD Strix Halo (Radeon 8060S, gfx1151), Arch Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/377",
+          "release": "v0.1.0-beta.7",
           "categories": [
             "vulkan",
-            "intel"
+            "amd"
           ],
           "date": "2027-01-02"
         },
         {
           "kind": "issue",
-          "number": 350,
-          "title": "V5: Spread long-context attention over the whole card when writing",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/350",
+          "number": 375,
+          "title": "[T6]: NVIDIA DGX Spark (GB10), Ubuntu 24.04",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/375",
           "release": "v0.1.0-beta.6",
           "categories": [
-            "vulkan"
+            "dgx-spark",
+            "benchmarks-qa"
           ],
           "date": "2027-01-02"
         }
       ]
     },
     {
-      "login": "ywageeh",
-      "name": "ywageeh",
-      "avatar_url": "/assets/avatars/ywageeh.png",
-      "profile_url": "https://github.com/ywageeh",
-      "pr_count": 1,
-      "open_pr_count": 1,
-      "report_count": 2,
-      "total_contributions": 3,
+      "login": "boxabirds",
+      "name": "boxabirds",
+      "avatar_url": "/assets/avatars/boxabirds.jpg",
+      "profile_url": "https://github.com/boxabirds",
+      "pr_count": 2,
+      "open_pr_count": 0,
+      "report_count": 0,
+      "total_contributions": 2,
       "releases": [
-        "v0.1.0-beta.4"
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
       ],
-      "release_count": 1,
-      "first_release": "v0.1.0-beta.4",
-      "latest_release": "v0.1.0-beta.4",
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
-        "vulkan",
-        "amd",
-        "windows",
+        "serving-api",
         "benchmarks-qa"
       ],
-      "hardware_chips": [
-        "AMD RX 7900 XTX"
-      ],
-      "summary": "AMD RX 7900 XTX Windows Vulkan verification and Qwen4 GDN linear-attention Vulkan shaders with FP64 parity tests.",
+      "hardware_chips": [],
+      "summary": "2 merged PRs across Serving & API, Benchmarks & QA",
       "items": [
         {
           "kind": "pr",
-          "number": 197,
-          "title": "vulkan: add Qwen4 GDN linear-attention shaders and FP64 tests (#192)",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/197",
-          "release": "v0.1.0-beta.4",
+          "number": 376,
+          "title": "Tool-call parser: don't slice inside a multi-byte character",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/376",
+          "release": "v0.1.0-beta.7",
           "categories": [
-            "vulkan",
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 266,
+          "title": "tests: cold prefill floor and sampled drafting ratio (serve-level)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/266",
+          "release": "v0.1.0-beta.6",
+          "categories": [
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "arjun921",
+      "name": "arjun921",
+      "avatar_url": "/assets/avatars/arjun921.jpg",
+      "profile_url": "https://github.com/arjun921",
+      "pr_count": 1,
+      "open_pr_count": 1,
+      "report_count": 1,
+      "total_contributions": 2,
+      "releases": [
+        "v0.1.0-beta.5",
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.5",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "apple-m5",
+        "serving-api",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Apple M5 Max"
+      ],
+      "summary": "Apple M5 Max — benchmark.py works with serve --api-key and hides the key",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 402,
+          "title": "scripts: benchmark.py works with serve --api-key and hides the key",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/402",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "serving-api",
             "benchmarks-qa"
           ],
           "date": "2027-01-02"
         },
         {
           "kind": "issue",
-          "number": 192,
-          "title": "V7: Plan for Qwen4 on Vulkan",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/192",
-          "release": "v0.1.0-beta.4",
+          "number": 277,
+          "title": "T6 / T5: Qwen4-35B-A3B on Apple M5 Max (128 GB), macOS 27.2.1",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/277",
+          "release": "v0.1.0-beta.5",
           "categories": [
-            "vulkan"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 178,
-          "title": "V9: RX 7900 XTX, Windows 11",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/178",
-          "release": "v0.1.0-beta.4",
-          "categories": [
-            "vulkan",
-            "amd",
-            "windows"
+            "apple-m5",
+            "benchmarks-qa"
           ],
           "date": "2027-01-02"
         }
@@ -1454,6 +1788,65 @@
           "release": "v0.1.0-beta.4",
           "categories": [
             "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "DylanMartinLSC",
+      "name": "DylanMartinLSC",
+      "avatar_url": "/assets/avatars/dylanmartinlsc.png",
+      "profile_url": "https://github.com/DylanMartinLSC",
+      "pr_count": 1,
+      "open_pr_count": 1,
+      "report_count": 1,
+      "total_contributions": 2,
+      "releases": [
+        "v0.1.0-beta.6",
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 2,
+      "first_release": "v0.1.0-beta.6",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "ampere-nvidia",
+        "windows",
+        "serving-api",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "RTX 3090"
+      ],
+      "summary": "RTX 3090 — expand ~/ via USERPROFILE and fix TCP test hangs/races",
+      "items": [
+        {
+          "kind": "pr",
+          "number": 337,
+          "title": "windows+serve: expand ~/ via USERPROFILE and fix TCP test hangs/races",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/337",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "windows",
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 317,
+          "title": "V9: NVIDIA GeForce RTX 3090 24 GB (+ AMD Radeon iGPU), Windows 11",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/317",
+          "release": "v0.1.0-beta.6",
+          "categories": [
+            "vulkan",
+            "amd",
+            "ampere-nvidia",
+            "windows"
           ],
           "date": "2027-01-02"
         }
@@ -1836,37 +2229,122 @@
       ]
     },
     {
-      "login": "boxabirds",
-      "name": "boxabirds",
-      "avatar_url": "/assets/avatars/boxabirds.jpg",
-      "profile_url": "https://github.com/boxabirds",
+      "login": "VenelinVidenov",
+      "name": "VenelinVidenov",
+      "avatar_url": "/assets/avatars/venelinvidenov.jpg",
+      "profile_url": "https://github.com/VenelinVidenov",
+      "pr_count": 0,
+      "open_pr_count": 1,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "intel",
+        "android"
+      ],
+      "hardware_chips": [
+        "Adreno 750"
+      ],
+      "summary": "OnePlus Pad 2 (Turnip Adreno 750), Android 15 Termux",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 436,
+          "title": "V9: OnePlus Pad 2 (Turnip Adreno 750), Android 15 Termux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/436",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "android"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 387,
+          "title": "V9: AMD Radeon 500 Series (RADV POLARIS12) + Intel UHD 620, Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/387",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "amd",
+            "intel"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "MediumThor",
+      "name": "MediumThor",
+      "avatar_url": "/assets/avatars/mediumthor.png",
+      "profile_url": "https://github.com/MediumThor",
       "pr_count": 1,
       "open_pr_count": 1,
       "report_count": 0,
       "total_contributions": 1,
       "releases": [
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.7"
       ],
       "release_count": 1,
-      "first_release": "v0.1.0-beta.6",
-      "latest_release": "v0.1.0-beta.6",
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
-        "serving-api",
         "benchmarks-qa"
       ],
       "hardware_chips": [],
-      "summary": "cold prefill floor and sampled drafting ratio (serve-level)",
+      "summary": "keep the Live Silicon Bus stable as readings rotate",
       "items": [
         {
           "kind": "pr",
-          "number": 266,
-          "title": "tests: cold prefill floor and sampled drafting ratio (serve-level)",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/266",
-          "release": "v0.1.0-beta.6",
+          "number": 359,
+          "title": "website: keep the Live Silicon Bus stable as readings rotate",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/359",
+          "release": "v0.1.0-beta.7",
+          "categories": [],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "0xBakeer",
+      "name": "0xBakeer",
+      "avatar_url": "/assets/avatars/0xbakeer.jpg",
+      "profile_url": "https://github.com/0xBakeer",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "apple-m1-m3"
+      ],
+      "hardware_chips": [],
+      "summary": "Full-duplex MiniCPM-o 5.5 audio and video chat (Metal + Spark)",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 392,
+          "title": "X8: Full-duplex MiniCPM-o 5.5 audio and video chat (Metal + Spark)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/392",
+          "release": "v0.1.0-beta.7",
           "categories": [
-            "serving-api",
-            "benchmarks-qa"
+            "apple-m1-m3"
           ],
           "date": "2027-01-02"
         }
@@ -1912,39 +2390,39 @@
       ]
     },
     {
-      "login": "arjun921",
-      "name": "arjun921",
-      "avatar_url": "/assets/avatars/arjun921.jpg",
-      "profile_url": "https://github.com/arjun921",
+      "login": "azhu010",
+      "name": "azhu010",
+      "avatar_url": "/assets/avatars/azhu010.png",
+      "profile_url": "https://github.com/azhu010",
       "pr_count": 0,
       "open_pr_count": 0,
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
-        "v0.1.0-beta.5"
+        "v0.1.0-beta.7"
       ],
       "release_count": 1,
-      "first_release": "v0.1.0-beta.5",
-      "latest_release": "v0.1.0-beta.5",
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
-        "apple-m5",
-        "benchmarks-qa"
+        "vulkan",
+        "amd"
       ],
       "hardware_chips": [
-        "Apple M5 Max"
+        "AMD RX 9060 XT"
       ],
-      "summary": "T5: Qwen4-35B-A3B on Apple M5 Max (128 GB), macOS 27.2.1",
+      "summary": "V6: AMD RX 9060 XT 16 GB, openSUSE TW, Vulkan — all checks pass",
       "items": [
         {
           "kind": "issue",
-          "number": 277,
-          "title": "T6 / T5: Qwen4-35B-A3B on Apple M5 Max (128 GB), macOS 27.2.1",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/277",
-          "release": "v0.1.0-beta.5",
+          "number": 434,
+          "title": "V9 / V6: AMD RX 9060 XT 16 GB, openSUSE TW, Vulkan — all checks pass",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/434",
+          "release": "v0.1.0-beta.7",
           "categories": [
-            "apple-m5",
-            "benchmarks-qa"
+            "vulkan",
+            "amd"
           ],
           "date": "2027-01-02"
         }
@@ -1984,49 +2462,6 @@
           "categories": [
             "dgx-spark",
             "formats-quant"
-          ],
-          "date": "2027-01-02"
-        }
-      ]
-    },
-    {
-      "login": "DylanMartinLSC",
-      "name": "DylanMartinLSC",
-      "avatar_url": "/assets/avatars/dylanmartinlsc.png",
-      "profile_url": "https://github.com/DylanMartinLSC",
-      "pr_count": 0,
-      "open_pr_count": 2,
-      "report_count": 1,
-      "total_contributions": 1,
-      "releases": [
-        "v0.1.0-beta.6"
-      ],
-      "release_count": 1,
-      "first_release": "v0.1.0-beta.6",
-      "latest_release": "v0.1.0-beta.6",
-      "latest_date": "2027-01-02",
-      "categories": [
-        "vulkan",
-        "amd",
-        "ampere-nvidia",
-        "windows"
-      ],
-      "hardware_chips": [
-        "RTX 3090"
-      ],
-      "summary": "NVIDIA GeForce RTX 3090 24 GB (+ AMD Radeon iGPU), Windows 11",
-      "items": [
-        {
-          "kind": "issue",
-          "number": 317,
-          "title": "V9: NVIDIA GeForce RTX 3090 24 GB (+ AMD Radeon iGPU), Windows 11",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/317",
-          "release": "v0.1.0-beta.6",
-          "categories": [
-            "vulkan",
-            "amd",
-            "ampere-nvidia",
-            "windows"
           ],
           "date": "2027-01-02"
         }
@@ -2111,39 +2546,158 @@
       ]
     },
     {
-      "login": "smfworks",
-      "name": "smfworks",
-      "avatar_url": "/assets/avatars/smfworks.png",
-      "profile_url": "https://github.com/smfworks",
+      "login": "paiikan",
+      "name": "paiikan",
+      "avatar_url": "/assets/avatars/paiikan.png",
+      "profile_url": "https://github.com/paiikan",
       "pr_count": 0,
       "open_pr_count": 0,
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
-        "v0.1.0-beta.6"
+        "v0.1.0-beta.7"
       ],
       "release_count": 1,
-      "first_release": "v0.1.0-beta.6",
-      "latest_release": "v0.1.0-beta.6",
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
       "latest_date": "2027-01-02",
       "categories": [
-        "dgx-spark",
-        "benchmarks-qa"
+        "vulkan",
+        "amd",
+        "windows"
       ],
       "hardware_chips": [
-        "DGX Spark GB10"
+        "AMD RX 6900 XT"
       ],
-      "summary": "DGX Spark GB10 — [T6]: NVIDIA DGX Spark (GB10), Ubuntu 24.04",
+      "summary": "AMD RX 6900 XT — [V9]: RX 6900 XT (RDNA2), Windows 11: `main` fails 3 cooperative-matrix shader checks, #394 (`fffb420`) passes everything",
       "items": [
         {
           "kind": "issue",
-          "number": 375,
-          "title": "[T6]: NVIDIA DGX Spark (GB10), Ubuntu 24.04",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/375",
-          "release": "v0.1.0-beta.6",
+          "number": 432,
+          "title": "[V9]: RX 6900 XT (RDNA2), Windows 11: `main` fails 3 cooperative-matrix shader checks, #394 (`fffb420`) passes everything",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/432",
+          "release": "v0.1.0-beta.7",
           "categories": [
-            "dgx-spark",
-            "benchmarks-qa"
+            "vulkan",
+            "amd",
+            "windows"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "rawhide27",
+      "name": "rawhide27",
+      "avatar_url": "/assets/avatars/rawhide27.png",
+      "profile_url": "https://github.com/rawhide27",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd"
+      ],
+      "hardware_chips": [
+        "AMD RX 5700 XT"
+      ],
+      "summary": "AMD RX 5700 XT — 4× RX 5700 XT (gfx1010) ROCm + Vulkan, Ubuntu 26.04 — PCIe riser topology data, BloodEngine Vulkan engine verified (V3/V6 checks pass)",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 380,
+          "title": "V9: 4× RX 5700 XT (gfx1010) ROCm + Vulkan, Ubuntu 26.04 — PCIe riser topology data, BloodEngine Vulkan engine verified (V3/V6 checks pass)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/380",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "amd"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "rektyrekt",
+      "name": "rektyrekt",
+      "avatar_url": "/assets/avatars/rektyrekt.jpg",
+      "profile_url": "https://github.com/rektyrekt",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "apple-m5"
+      ],
+      "hardware_chips": [
+        "Apple M6"
+      ],
+      "summary": "Apple M6 Mac mini 16 GB, macOS 27.2.1: fast paths on and off give the same answers (m5check, beta.5)",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 386,
+          "title": "Apple M6 Mac mini 16 GB, macOS 27.2.1: fast paths on and off give the same answers (m5check, beta.5)",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/386",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "apple-m5"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "saatvik-viniak",
+      "name": "saatvik-viniak",
+      "avatar_url": "/assets/avatars/saatvik-viniak.png",
+      "profile_url": "https://github.com/saatvik-viniak",
+      "pr_count": 0,
+      "open_pr_count": 1,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "ampere-nvidia",
+        "windows"
+      ],
+      "hardware_chips": [
+        "RTX 3060"
+      ],
+      "summary": "NVIDIA RTX 3060 (Ampere), Windows 11 — Vulkan shader and model checks pass, V9 baseline",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 409,
+          "title": "V3: NVIDIA RTX 3060 (Ampere), Windows 11 — Vulkan shader and model checks pass, V9 baseline",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/409",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "ampere-nvidia",
+            "windows"
           ],
           "date": "2027-01-02"
         }
@@ -2181,6 +2735,45 @@
           "categories": [
             "dgx-spark",
             "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
+      "login": "yayster",
+      "name": "yayster",
+      "avatar_url": "/assets/avatars/yayster.png",
+      "profile_url": "https://github.com/yayster",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 1,
+      "total_contributions": 1,
+      "releases": [
+        "v0.1.0-beta.7"
+      ],
+      "release_count": 1,
+      "first_release": "v0.1.0-beta.7",
+      "latest_release": "v0.1.0-beta.7",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "ampere-nvidia"
+      ],
+      "hardware_chips": [
+        "RTX 3060"
+      ],
+      "summary": "V6: NVIDIA RTX 3060 12 GB, Arch Linux (Vulkan), v0.1.0-beta.6: all checks pass",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 406,
+          "title": "V9 / V6: NVIDIA RTX 3060 12 GB, Arch Linux (Vulkan), v0.1.0-beta.6: all checks pass",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/406",
+          "release": "v0.1.0-beta.7",
+          "categories": [
+            "vulkan",
+            "ampere-nvidia"
           ],
           "date": "2027-01-02"
         }

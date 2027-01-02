@@ -291,6 +291,16 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Memory that new allocations can use without swapping. 0: unknown. */
+static uint64_t host_avail_bytes() {
+    if (const uint64_t kb = read_memavailable_kb()) return kb * 1024ULL;
+#ifdef _WIN32
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page);
+#endif
+    return 0;
+}
+
 /* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
 static uint64_t gpu_avail_bytes() {
     int shared = 1;
@@ -11518,6 +11528,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             ? 2048u : ((e->frontier_kind >= 5u) ? 4096u : e->max_m);
         if (e->max_m > cap_m) e->max_m = cap_m;
     }
+#if defined(__CUDACC__)
+    /* A longer step needs larger buffers, and every 100 MB of those is 60 experts fewer in card memory. */
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->expert_cache.active() && !std::getenv("BE_PREFILL_CHUNK"))
+        e->max_m = std::min<uint32_t>(e->max_m, 2048u);
+#endif
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     const uint32_t alloc_m_aux = (e->frontier_kind == 4u && e->lm_head.kind == MAT_BF16) ? 16u : alloc_m;
     e->alloc_m_rows = alloc_m;
@@ -12238,6 +12253,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 2u && e->hy41_rt != nullptr && e->hy41_rt->has_short_row_aff8()) {
         model ^= 0x4138485934314138ULL; /* "A8HY41A8" */
     }
+    /* Same for a Qwen4 whose BF16 weights were changed to fewer bits at load. */
+    if (e->frontier_kind == 1u && e->qwen4_rt != nullptr && e->qwen4_rt->dense_bits != 0u) {
+        model ^= 0x5157454E34445700ULL ^ e->qwen4_rt->dense_bits;
+    }
 #ifdef BE_HAS_CUBLASLT
     /* A prompt read in BF16 (BE_PREFILL_FP8=0) leaves another chat memory than one read with FP8 copies. */
     if (bloodengine::spark::prefill::SparkFp8PrefillEngine::prefill_in_bf16()) {
@@ -12289,6 +12308,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
+#if defined(__CUDACC__)
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->expert_cache.active() && !e->qwen4_rt->fill_expert_cache(e)) {
+        return BE_ERR_ALLOC_FAILED;
+    }
+#endif
     uint64_t cached_after = read_cached_kb();
     auto t1 = std::chrono::steady_clock::now();
     e->info.tp_world_size = e->opts.tp_world_size;
@@ -13450,7 +13474,11 @@ static bool spark_copy_state_tail(
             if (!xfer_pod(&rt->last_h4_pos, sizeof(uint32_t)) || !xfer_pod(&has_h4, sizeof(uint32_t))) return false;
             if (restore) {
                 rt->has_prev_h4 = (has_h4 != 0u);
+                const uint32_t mtp_valid_start = seq_len; (void)mtp_valid_start;
                 rt->mtp.kv_len = 0u;
+#ifdef __CUDACC__
+                rt->mtp.kv_valid_start = mtp_valid_start;
+#endif
                 rt->mtp.engaged = false;
             }
             if (rt->d_last_h4 && !xfer_dev(rt->d_last_h4, static_cast<size_t>(rt->hc_flat) * sizeof(float), true, false)) return false;

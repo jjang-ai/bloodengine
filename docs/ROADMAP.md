@@ -158,7 +158,7 @@ For a CUDA toolkit outside the default installation paths, use a fresh build dir
 
 Choose a model clearly smaller than the card's memory: on an 8 GB card, 1 to 4 GB. `discover` and `selftest` output is useful even when `serve` fails. One model can't be split over two cards yet (`N2`).
 
-A 16 GB card can hold more than that suggests: a tester runs a Qwen4-35B of about 2 bits whole on an RTX 5080, with `--vision off --spec off` and a context of 4096 ([241](https://github.com/jjang-ai/bloodengine/issues/241)). Versions that don't fit are slow today (`M9`).
+A 16 GB card can hold more than that suggests: a tester runs a Qwen4-35B of about 2 bits whole on an RTX 5080, with `--vision off --spec off` and a context of 4096 ([241](https://github.com/jjang-ai/bloodengine/issues/241)). A Qwen4 GGUF that doesn't fit keeps its experts in normal memory and the busy ones on the card (`M9`); it needs about as much free normal memory as its experts are large, 17 GB for a 4-bit file. See [the expert cache](EXPERT-CACHE-TEST.md).
 
 If CMake's CUDA check stops with an error about `rsqrt` and `rsqrtf`, your system's C library is newer than that CUDA version expects. Seen with CUDA 13.0 on Ubuntu 26.04 (glibc 2.43); [229](https://github.com/jjang-ai/bloodengine/issues/229) has the small change to a CUDA header that fixed it. CUDA 13.2.1 or newer may not need it; nobody has reported trying.
 

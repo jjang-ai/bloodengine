@@ -9194,6 +9194,7 @@ struct GgufMoeProj {
     uint32_t       N            = 0u;
     uint32_t       K            = 0u;
     uint32_t       codec        = GMOE_NONE;
+    const uint8_t* const* d_tab = nullptr; /* optional [E_loc] address of each expert; replaces d_w + e * expert_bytes */
 };
 
 struct GgufMoeScratch {
@@ -9391,6 +9392,7 @@ template <uint32_t CODEC, int RPW>
 __global__ __launch_bounds__(256, 3) void k_gmoe_dp4a_b256_pdl(
     const uint8_t* __restrict__ w_base,
     size_t         expert_bytes,
+    const uint8_t* const* __restrict__ w_tab, /* nullable */
     const int32_t* __restrict__ top_ids, /* [M * top_k] */
     const int8_t*  __restrict__ x_q8,
     const float*   __restrict__ x_sc,
@@ -9432,7 +9434,7 @@ __global__ __launch_bounds__(256, 3) void k_gmoe_dp4a_b256_pdl(
             const uint32_t x_idx = x_is_slot ? slot : (slot / top_k);
             const uint32_t bpr   = K >> 8u;
             const uint32_t n_g32 = K >> 5u;
-            const uint8_t* w_exp = w_base + static_cast<size_t>(le) * expert_bytes;
+            const uint8_t* w_exp = w_tab ? w_tab[le] : w_base + static_cast<size_t>(le) * expert_bytes;
             const int32_t* x_i32 = reinterpret_cast<const int32_t*>(x_q8) + static_cast<size_t>(x_idx) * n_g32 * 8ULL;
             const float*   x_scm = x_sc  + static_cast<size_t>(x_idx) * n_g32;
             const float*   x_smm = x_sum ? (x_sum + static_cast<size_t>(x_idx) * n_g32) : nullptr;
@@ -9633,6 +9635,7 @@ template <uint32_t B32_KIND, int RPW>
 __global__ __launch_bounds__(256, 3) void k_gmoe_dp4a_b32_pdl(
     const uint8_t* __restrict__ w_base,
     size_t         expert_bytes,
+    const uint8_t* const* __restrict__ w_tab, /* nullable */
     const int32_t* __restrict__ top_ids,
     const int8_t*  __restrict__ x_q8,
     const float*   __restrict__ x_sc,
@@ -9666,7 +9669,7 @@ __global__ __launch_bounds__(256, 3) void k_gmoe_dp4a_b32_pdl(
             const uint32_t le    = static_cast<uint32_t>(eid) - ep_start;
             const uint32_t x_idx = x_is_slot ? slot : (slot / top_k);
             const uint32_t bpr   = K >> 5u;
-            const uint8_t* w_exp = w_base + static_cast<size_t>(le) * expert_bytes;
+            const uint8_t* w_exp = w_tab ? w_tab[le] : w_base + static_cast<size_t>(le) * expert_bytes;
             const int32_t* x_i32 = reinterpret_cast<const int32_t*>(x_q8) + static_cast<size_t>(x_idx) * bpr * 8ULL;
             const float*   x_scm = x_sc + static_cast<size_t>(x_idx) * bpr;
 
@@ -10074,6 +10077,8 @@ __global__ __launch_bounds__(256, 2) void k_gmoe_tc_b256_gu_swiglu_bf16_pdl(
     size_t          gate_expert_bytes,
     const uint8_t*  __restrict__ wu_base,
     size_t          up_expert_bytes,
+    const uint8_t* const* __restrict__ wg_tab, /* nullable */
+    const uint8_t* const* __restrict__ wu_tab, /* nullable */
     const float*    __restrict__ x_in,       /* [M, K] FP32 */
     const int32_t*  __restrict__ sorted_tok, /* [n_slots] */
     const int32_t*  __restrict__ tile_exp,
@@ -10111,8 +10116,8 @@ __global__ __launch_bounds__(256, 2) void k_gmoe_tc_b256_gu_swiglu_bf16_pdl(
         const uint32_t m0  = tile_m0[tile_id];
         const uint32_t mc  = tile_mc[tile_id];
         const uint32_t bpr = K >> 8u;
-        const uint8_t* wg_exp = wg_base + static_cast<size_t>(le) * gate_expert_bytes;
-        const uint8_t* wu_exp = wu_base + static_cast<size_t>(le) * up_expert_bytes;
+        const uint8_t* wg_exp = wg_tab ? wg_tab[le] : wg_base + static_cast<size_t>(le) * gate_expert_bytes;
+        const uint8_t* wu_exp = wu_tab ? wu_tab[le] : wu_base + static_cast<size_t>(le) * up_expert_bytes;
 
         if (tid < 64u) {
             s_xidx[tid] = (tid < mc) ? sorted_tok[m0 + tid] : -1;
@@ -10256,6 +10261,7 @@ template <uint32_t CODEC>
 __global__ __launch_bounds__(256, 2) void k_gmoe_tc_b256_pdl(
     const uint8_t*       __restrict__ w_base,
     size_t               expert_bytes,
+    const uint8_t* const* __restrict__ w_tab, /* nullable */
     const float*         __restrict__ x_f32,       /* nullable if x_bf16 != nullptr */
     const __nv_bfloat16* __restrict__ x_bf16,      /* nullable */
     const int32_t*       __restrict__ sorted_tok,  /* [n_slots] */
@@ -10293,7 +10299,7 @@ __global__ __launch_bounds__(256, 2) void k_gmoe_tc_b256_pdl(
         const uint32_t m0  = tile_m0[tile_id];
         const uint32_t mc  = tile_mc[tile_id];
         const uint32_t bpr = K >> 8u;
-        const uint8_t* w_exp = w_base + static_cast<size_t>(le) * expert_bytes;
+        const uint8_t* w_exp = w_tab ? w_tab[le] : w_base + static_cast<size_t>(le) * expert_bytes;
 
         if (tid < 64u) {
             if (tid < mc) {
@@ -10429,6 +10435,7 @@ template <uint32_t B32_KIND>
 __global__ __launch_bounds__(128, 2) void k_gmoe_tc_b32_pdl(
     const uint8_t*       __restrict__ w_base,
     size_t               expert_bytes,
+    const uint8_t* const* __restrict__ w_tab, /* nullable */
     const float*         __restrict__ x_f32,
     const __nv_bfloat16* __restrict__ x_bf16,
     const int32_t*       __restrict__ sorted_tok,
@@ -10463,7 +10470,7 @@ __global__ __launch_bounds__(128, 2) void k_gmoe_tc_b32_pdl(
         const uint32_t m0  = tile_m0[tile_id];
         const uint32_t mc  = tile_mc[tile_id];
         const uint32_t bpr = K >> 5u;
-        const uint8_t* w_exp = w_base + static_cast<size_t>(le) * expert_bytes;
+        const uint8_t* w_exp = w_tab ? w_tab[le] : w_base + static_cast<size_t>(le) * expert_bytes;
         const bool use_xbf = (x_bf16 != nullptr);
 
         if (tid < 64u) {
@@ -10609,7 +10616,7 @@ static inline cudaError_t dispatch_gmoe_dp4a_proj(
         const dim3 grid((p.N + static_cast<uint32_t>(8 * R) - 1u) / static_cast<uint32_t>(8 * R), n_slots);
         return be_launch_pdl(stream, grid, dim3(256u), 0, enable_pdl,
             k_gmoe_dp4a_b256_pdl<C, R>,
-            p.d_w, p.expert_bytes, d_top_ids, d_xq8, d_xsc, d_xsum, d_y_slots,
+            p.d_w, p.expert_bytes, p.d_tab, d_top_ids, d_xq8, d_xsc, d_xsum, d_y_slots,
             M, top_k, p.N, p.K, ep_start, ep_end, x_is_slot);
     };
     auto go32 = [&](auto tag) -> cudaError_t {
@@ -10617,7 +10624,7 @@ static inline cudaError_t dispatch_gmoe_dp4a_proj(
         const dim3 grid((p.N + 31u) >> 5u, n_slots);
         return be_launch_pdl(stream, grid, dim3(256u), 0, enable_pdl,
             k_gmoe_dp4a_b32_pdl<K32, 4>,
-            p.d_w, p.expert_bytes, d_top_ids, d_xq8, d_xsc, d_y_slots,
+            p.d_w, p.expert_bytes, p.d_tab, d_top_ids, d_xq8, d_xsc, d_y_slots,
             M, top_k, p.N, p.K, ep_start, ep_end, x_is_slot);
     };
     switch (p.codec) {
@@ -10656,7 +10663,7 @@ static inline cudaError_t dispatch_gmoe_tc_gu_swiglu_bf16(
         constexpr uint32_t C = decltype(tag)::value;
         return be_launch_pdl(stream, grid, dim3(256u), 0, enable_pdl,
             k_gmoe_tc_b256_gu_swiglu_bf16_pdl<C>,
-            gate.d_w, gate.expert_bytes, up.d_w, up.expert_bytes,
+            gate.d_w, gate.expert_bytes, up.d_w, up.expert_bytes, gate.d_tab, up.d_tab,
             d_x_in, sc.d_sorted_tok, sc.d_tile_exp, sc.d_tile_m0, sc.d_tile_mc, sc.d_num_tiles,
             d_act_bf16, gate.N, gate.K);
     };
@@ -10692,7 +10699,7 @@ static inline cudaError_t dispatch_gmoe_tc_proj(
         constexpr uint32_t C = decltype(tag)::value;
         return be_launch_pdl(stream, grid, dim3(256u), 0, enable_pdl,
             k_gmoe_tc_b256_pdl<C>,
-            p.d_w, p.expert_bytes, d_x_f32, d_x_bf16, sc.d_sorted_tok, sc.d_sorted_slot,
+            p.d_w, p.expert_bytes, p.d_tab, d_x_f32, d_x_bf16, sc.d_sorted_tok, sc.d_sorted_slot,
             sc.d_tile_exp, sc.d_tile_m0, sc.d_tile_mc, sc.d_num_tiles,
             d_y_f32, d_y_bf16, p.N, p.K, x_is_slot, y_by_sorted_slot);
     };
@@ -10700,7 +10707,7 @@ static inline cudaError_t dispatch_gmoe_tc_proj(
         constexpr uint32_t K32 = decltype(tag)::value;
         return be_launch_pdl(stream, grid, dim3(128u), 0, enable_pdl,
             k_gmoe_tc_b32_pdl<K32>,
-            p.d_w, p.expert_bytes, d_x_f32, d_x_bf16, sc.d_sorted_tok, sc.d_sorted_slot,
+            p.d_w, p.expert_bytes, p.d_tab, d_x_f32, d_x_bf16, sc.d_sorted_tok, sc.d_sorted_slot,
             sc.d_tile_exp, sc.d_tile_m0, sc.d_tile_mc, sc.d_num_tiles,
             d_y_f32, d_y_bf16, p.N, p.K, x_is_slot, y_by_sorted_slot);
     };

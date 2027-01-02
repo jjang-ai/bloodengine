@@ -1,0 +1,92 @@
+namespace bloodengine.serve
+
+/// Feeds `text` in pieces of `step` bytes and lists the calls, one `name args;` each, plus ` REFUSED` for a broken one.
+priv fn cut_calls_of(text: str, step: u64) -> str {
+    let tp = StreamingToolParser.new(true)
+    let out = ""
+    let raw: [u8] = text
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let e = if i + step < raw.len() { i + step } else { raw.len() }
+        let d = tp.feed_bytes(raw[i..e])
+        for c in d.tool_calls { out.push("${c.name} ${c.arguments_json};") }
+        if d.rejected_count > 0u32 { out.push(" REFUSED") }
+        i = e
+    }
+    let d = tp.finish()
+    for c in d.tool_calls { out.push("${c.name} ${c.arguments_json};") }
+    if d.rejected_count > 0u32 { out.push(" REFUSED") }
+    out
+}
+
+priv fn check_all_steps(text: str, want: str) {
+    assert cut_calls_of(text, 1u64) == want
+    assert cut_calls_of(text, 7u64) == want
+    assert cut_calls_of(text, 100000u64) == want
+}
+
+test "cut tool calls: Mistral arguments may hold </s> and [TOOL_CALLS]" {
+    check_all_steps(
+        "[TOOL_CALLS]edit[ARGS]{\"html\":\"<s>old</s> new\"}</s>",
+        "edit {\"html\":\"<s>old</s> new\"};",
+    )
+    check_all_steps(
+        "[TOOL_CALLS]edit[ARGS]{\"text\":\"say \\\"[TOOL_CALLS]x[ARGS]{}\\\" here\"}[TOOL_CALLS]b[ARGS]{\"y\":2}</s>",
+        "edit {\"text\":\"say \\\"[TOOL_CALLS]x[ARGS]{}\\\" here\"};b {\"y\":2};",
+    )
+    check_all_steps(
+        "[TOOL_CALLS][{\"name\":\"edit\",\"arguments\":{\"html\":\"<s>old</s> new\"}}]</s>",
+        "edit {\"html\":\"<s>old</s> new\"};",
+    )
+}
+
+test "cut tool calls: a Mistral call broken off before its arguments end does not take the next one with it" {
+    let text = "[TOOL_CALLS]a[ARGS]{\"x\":1[TOOL_CALLS]b[ARGS]{\"y\":2}</s>"
+    assert cut_calls_of(text, 1u64) == " REFUSEDb {\"y\":2};"
+    assert cut_calls_of(text, 100000u64) == "b {\"y\":2}; REFUSED"
+}
+
+test "cut tool calls: LFM2 keeps an argument whose value is name" {
+    check_all_steps(
+        "<|tool_call_start|>[get(field=\"name\"), get(field=\"age\")]<|tool_call_end|>",
+        "get {\"field\":\"name\"};get {\"field\":\"age\"};",
+    )
+    check_all_steps(
+        "<|tool_call_start|>[{\"name\":\"get\",\"arguments\":{\"field\":\"age\"}}]<|tool_call_end|>",
+        "get {\"field\":\"age\"};",
+    )
+}
+
+test "cut tool calls: Inkling keeps both calls when they come in one piece" {
+    check_all_steps(
+        "<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{\"x\":1}}<|content_invoke_tool_json|>{\"name\":\"b\",\"args\":{\"y\":2}}<|end_message|>",
+        "a {\"x\":1};b {\"y\":2};",
+    )
+}
+
+priv fn long_call(pad: u64) -> str {
+    let s = "[TOOL_CALLS]write[ARGS]{\"c\":\""
+    let i: u64 = 0u64
+    while i < pad {
+        s.push("<s>a</s> \\n")
+        i += 11u64
+    }
+    s.push("\"}")
+    s
+}
+
+test "cut tool calls: a long Mistral argument is read once, not again for every piece" {
+    let text = long_call(200000u64)
+    let raw: [u8] = text
+    let tp = StreamingToolParser.new(true)
+    let calls: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let e = if i + 8u64 < raw.len() { i + 8u64 } else { raw.len() }
+        calls += tp.feed_bytes(raw[i..e]).tool_calls.len()
+        // The search has got to the end of what came in, but for a mark that may be half there.
+        assert calls == 1u64 || tp.mistral_scan.pos + 12u64 > tp.block_buf.len()
+        i = e
+    }
+    assert calls == 1u64
+}
