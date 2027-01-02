@@ -104,7 +104,7 @@ def probe_machine(repo_root: Path) -> dict[str, Any]:
             info["ram_gb"] = round(int(mem) / (1024**3))
         if arch in ("arm64", "aarch64"):
             info["recommended_backend"] = "metal"
-            if re.search(r"\bM5\b", info["cpu"], re.I):
+            if re.search(r"\bM[56]\b", info["cpu"], re.I):  # the M6 has the same Metal 4 fast paths
                 info["hardware_class"] = "apple-m5"
                 info["hw_label"] = "hw:m5"
                 info["recommended_jobs"] = ["A4 (app compatibility)", "M3 (saved prompt tests)", "A5 (release testing)"]
