@@ -40,7 +40,7 @@ static Bytes fixture(uint32_t alignment = 32, uint32_t file_type = 7, uint32_t w
         put(out, 0x3800, 2);
         for (uint32_t i = 0; i < 32; ++i) out.push_back(static_cast<uint8_t>(i - 16));
     } else {
-        out.resize(out.size() + (ty == 12 ? 144 : ty == 13 ? 176 : 210), 0);
+        out.resize(out.size() + (ty == 6 ? 22 : ty == 12 ? 144 : ty == 13 ? 176 : 210), 0);
     }
     return out;
 }
@@ -146,6 +146,19 @@ int main(int argc, char** argv) {
     require(rejects(fixture(32, 15, 256, false, 13)), "Q5_K accepted in Q4_K_M file");
     require(rejects(fixture(32, 17, 256, false, 12)), "Q4_K accepted in Q5_K_M file");
     require(rejects(fixture(32, 17, 256, false, 8)), "Q8_0 accepted in Q5_K_M file");
+    const Bytes q50 = fixture(32, 8, 32, false, 6);
+    write(q50);
+    {
+        GgufDenseModel file(path);
+        const Tensor* t = file.find("model.embed_tokens.weight");
+        require(t && t->dtype == "Q5_0" && t->bytes == 22, "Q5_0 file type/length");
+        require(std::string(file.label()) == "GGUF Q5_0 (affine repack)", "Q5_0 label");
+    }
+    require(rejects(fixture(32, 8, 31, false, 6)), "incomplete Q5_0 block accepted");
+    require(rejects(fixture(32, 7, 32, false, 6)), "Q5_0 accepted in Q8-only file");
+    require(rejects(fixture(32, 15, 256, false, 6)), "Q5_0 accepted in Q4_K_M file");
+    require(rejects(fixture(32, 8, 32, true, 6)), "overlapping Q5_0 blocks accepted");
+    Bytes q50cut=q50; q50cut.pop_back(); require(rejects(q50cut), "truncated Q5_0 block");
     uint8_t q4[144] = {}, q6[210] = {}, packed4[128], packed6[192];
     float ks[16], kb[16];
     q4[1] = 0x7c; q6[209] = 0x7c;
@@ -192,5 +205,39 @@ int main(int argc, char** argv) {
     bool nonfinite5=false;
     try { repack_q5k_row(q5,512,packed5,s5,b5); } catch (const std::invalid_argument&) { nonfinite5=true; }
     require(nonfinite5,"Q5_K nonfinite scale accepted");
+    // The official Qwen Q5_0 file has a Q6_K token embedding.
+    write(fixture(32,8,256,false,14));
+    {
+        GgufDenseModel file(path);
+        require(file.find("model.embed_tokens.weight")->dtype=="Q6_K","Q5_0 mixed Q6_K embedding");
+    }
+    require(rejects(fixture(32,8,255,false,14)), "incomplete mixed Q6_K block");
+    require(rejects(fixture(32,8,256,false,12)), "Q4_K accepted in Q5_0 file");
+    require(rejects(fixture(32,8,32,false,8)), "Q8_0 accepted in Q5_0 file");
+    uint8_t raw50[44]={}, packed50[40]; float s50[2], b50[2];
+    for (uint32_t block=0; block<2; ++block) {
+        uint8_t* r=raw50+block*22;
+        r[1]=block==0?0x38:0xb8; // positive and negative exact half scales.
+        for (uint32_t j=0;j<32;++j) {
+            uint32_t q=(j*7+block*13)&31u;
+            r[2+j/8] |= (q>>4)<<(j&7u);
+            r[6+j%16] |= (q&15u)<<((j/16)*4);
+        }
+    }
+    repack_q50_row(raw50,64,packed50,s50,b50);
+    bool exact50=true;
+    for(uint32_t i=0;i<64;++i) {
+        uint32_t bit=i*5, shift=bit&7, code=packed50[bit/8]>>shift;
+        if (shift>3) code|=uint32_t(packed50[bit/8+1])<<(8-shift);
+        code&=31u;
+        const uint32_t expected=((i%32)*7+(i/32)*13)&31u;
+        const float d=i<32?0.5f:-0.5f;
+        exact50 &= code==expected && s50[i/32]*code+b50[i/32] == d*(int(expected)-16);
+    }
+    require(exact50,"Q5_0 high bits, signed scales and cross-byte packed codes");
+    raw50[1]=0x7c;
+    bool bad50=false;
+    try { repack_q50_row(raw50,64,packed50,s50,b50); } catch(const std::invalid_argument&) { bad50=true; }
+    require(bad50,"Q5_0 nonfinite scale accepted");
     std::cout << passed << " GGUF parser and repacking checks passed\n";
 }

@@ -45,6 +45,27 @@ inline float gguf_scale(const uint8_t* p) {
     return d;
 }
 
+/* Legacy Q5_0 uses a signed FP16 scale, four high-bit bytes and sixteen
+ * low-nibble bytes per 32 values. The unsigned code is q+16 and the
+ * original weight is d*code - 16*d, exactly the existing affine5 layout. */
+inline void repack_q50_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
+    if (!width || width % 32u) throw std::invalid_argument("GGUF Q5_0 requires complete blocks");
+    for (uint32_t g = 0; g < width / 32; ++g, src += 22, codes += 20, ++scales, ++biases) {
+        const float d = gguf_scale(src);
+        *scales = d;
+        *biases = -16.0f * d;
+        std::fill(codes, codes + 20, 0);
+        for (uint32_t j = 0; j < 32; ++j) {
+            const uint32_t hi = (src[2 + j/8] >> (j&7u)) & 1u;
+            const uint32_t lo = (src[6 + j%16] >> ((j/16)*4)) & 15u;
+            const uint32_t q = lo | (hi << 4);
+            const uint32_t bit = j*5, sh = bit & 7u;
+            codes[bit/8] |= static_cast<uint8_t>(q << sh);
+            if (sh > 3) codes[bit/8+1] |= static_cast<uint8_t>(q >> (8-sh));
+        }
+    }
+}
+
 inline void repack_q4k_row(const uint8_t* src, uint32_t width, uint8_t* codes, float* scales, float* biases) {
     if (!width || width % 256u) throw std::invalid_argument("GGUF Q4_K requires complete superblocks");
     for (uint32_t i = 0; i < width / 256; ++i, src += 144, codes += 128, scales += 8, biases += 8) {
@@ -137,7 +158,7 @@ public:
         }
         if (str("general.architecture") != "qwen3") bad("Vulkan GGUF currently supports dense Qwen3");
         file_type_ = integer("general.file_type");
-        if (file_type_ != 7 && file_type_ != 15 && file_type_ != 17 && file_type_ != 18) bad("only Q8_0, Q4_K_M, Q5_K_M and Q6_K GGUF weights are supported in this path");
+        if (file_type_ != 7 && file_type_ != 8 && file_type_ != 15 && file_type_ != 17 && file_type_ != 18) bad("only Q8_0, Q5_0, Q4_K_M, Q5_K_M and Q6_K GGUF weights are supported in this path");
         if (integer("split.count", 1) != 1) bad("split GGUF isn't supported yet");
         const uint64_t align = integer("general.alignment", 32);
         if (!align || (align & (align - 1)) || align > (1u << 20)) bad("invalid alignment");
@@ -166,7 +187,11 @@ public:
                 if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 34) bad("invalid Q8_0 block shape");
                 e.t.dtype = "Q8_0";
                 e.t.bytes = elements / 32 * 34;
-            } else if ((file_type_ == 15 && (ty == 12 || ty == 14)) || (file_type_ == 17 && (ty == 13 || ty == 14)) || (file_type_ == 18 && ty == 14)) {
+            } else if (ty == 6 && file_type_ == 8) {
+                if (dims != 2 || width % 32 || elements / 32 > UINT64_MAX / 22) bad("invalid Q5_0 block shape");
+                e.t.dtype = "Q5_0";
+                e.t.bytes = elements / 32 * 22;
+            } else if ((file_type_ == 15 && (ty == 12 || ty == 14)) || (file_type_ == 17 && (ty == 13 || ty == 14)) || ((file_type_ == 8 || file_type_ == 18) && ty == 14)) {
                 const uint64_t block = ty == 12 ? 144 : ty == 13 ? 176 : 210;
                 if (dims != 2 || width % 256 || elements / 256 > UINT64_MAX / block) bad("invalid K-quant superblock shape");
                 e.t.dtype = ty == 12 ? "Q4_K" : ty == 13 ? "Q5_K" : "Q6_K";
@@ -218,7 +243,7 @@ public:
 
     const Json& config() const { return config_; }
     const char* label() const { return file_type_ == 7 ? "GGUF Q8_0 (affine repack)" :
-           file_type_ == 15 ? "GGUF Q4_K_M (affine repack)" : file_type_ == 17 ? "GGUF Q5_K_M (affine repack)" : "GGUF Q6_K (affine repack)"; }
+           file_type_ == 8 ? "GGUF Q5_0 (affine repack)" : file_type_ == 15 ? "GGUF Q4_K_M (affine repack)" : file_type_ == 17 ? "GGUF Q5_K_M (affine repack)" : "GGUF Q6_K (affine repack)"; }
 
 private:
     static void bad(const char* what) { throw std::invalid_argument(std::string("GGUF: ") + what); }

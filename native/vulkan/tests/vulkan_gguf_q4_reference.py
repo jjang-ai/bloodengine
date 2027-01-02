@@ -6,13 +6,14 @@ from vulkan_gguf_q4_live import SHA256, DECODE_IDS, DECODE_PROMPT
 args=argparse.ArgumentParser(description=__doc__)
 args.add_argument("--model",type=pathlib.Path,required=True)
 args.add_argument("--output",type=pathlib.Path,required=True)
+args.add_argument("--q50",action="store_true",help="use official Qwen3-4B Q5_0 with the same forced prefixes")
 args.add_argument("--q6-only",action="store_true",help="use the official Qwen3-4B Q6_K file on the same forced prefixes")
 args.add_argument("--q5",action="store_true",help="use the official Qwen3-4B Q5_K_M file on the same forced prefixes")
 args.add_argument("--single-token",action="store_true",help="reference for the first standard one-token prompt")
 cfg=args.parse_args()
 model=cfg.model
 with model.open("rb") as f:
-    expected = "8a08533841623c2a689763b9318d8e27b3e052ad5b38015d4be4c04fa96f68a3" if cfg.q6_only else "aca596860e8cb40af6539e3f2ea40df305f42515deac56d49c08d39a02e6533f" if cfg.q5 else SHA256
+    expected = "7f99c1aeefbcf991f04f67104e3d6f7b899e95170359ce081b0618d4f11878f5" if cfg.q50 else "8a08533841623c2a689763b9318d8e27b3e052ad5b38015d4be4c04fa96f68a3" if cfg.q6_only else "aca596860e8cb40af6539e3f2ea40df305f42515deac56d49c08d39a02e6533f" if cfg.q5 else SHA256
     assert hashlib.file_digest(f,"sha256").hexdigest()==expected
 from vulkan_gguf_q8_live import prompt
 ids=prompt(1) if cfg.single_token else DECODE_PROMPT+DECODE_IDS

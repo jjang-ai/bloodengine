@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synthetic mixed Q4_K/Q6_K or Q5_K/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
+"""Synthetic mixed Q4_K/Q6_K or Q5_K/Q6_K or Q5_0/Q6_K or Q6_K-only GGUF Qwen3 compatibility vs exact dequantized FP64 reference.
 
 Uses the existing Vulkan model fixtures and shader test driver. No network or
 model download. Default CPU Vulkan driver; set BE_VULKAN_CPU_ONLY=0 for real GPU.
-python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q5 | --q6-only]
+python3 vulkan_gguf_q4_models_test.py path/to/libbloodengine_vulkan.so [--q5 | --q6-only | --q50]
 """
 import ctypes as C
 import os
@@ -23,11 +23,11 @@ def string(s):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def make_gguf(path, model, q5=False, q6_only=False):
+def make_gguf(path, model, q5=False, q6_only=False, q50=False):
     cfg = model.config
     meta = {
         "general.architecture": (8, "qwen3"),
-        "general.file_type": (4, 18 if q6_only else 17 if q5 else 15),
+        "general.file_type": (4, 8 if q50 else 18 if q6_only else 17 if q5 else 15),
         "general.alignment": (4, 32),
         "qwen3.embedding_length": (4, cfg.hidden_size),
         "qwen3.block_count": (4, cfg.num_hidden_layers),
@@ -67,7 +67,7 @@ def make_gguf(path, model, q5=False, q6_only=False):
                 assert weight.shape[1] % 256 == 0
                 blocks = weight.numel() // 256
                 # Mixed Q6_K for embedding and V/down; Q4_K for the other matrices.
-                use_q6 = q6_only or any(x in name for x in ("embed_tokens", "v_proj", "down_proj", "lm_head"))
+                use_q6 = q6_only or any(x in name for x in (("embed_tokens", "lm_head") if q50 else ("embed_tokens", "v_proj", "down_proj", "lm_head")))
                 if use_q6:
                     q = rng.integers(0, 64, size=(blocks, 256), dtype=np.uint8)
                     sc = rng.integers(-128, 128, size=(blocks, 16), dtype=np.int16).astype(np.int8)
@@ -84,6 +84,15 @@ def make_gguf(path, model, q5=False, q6_only=False):
                     data = np.concatenate([ql, qh, sc.view(np.uint8), d.view(np.uint8).reshape(-1,2)],axis=1).tobytes()
                     values = (q.astype(np.float64).reshape(-1,16,16) - 32) * sc[...,None] * d.astype(np.float64)[:,None,None]
                     ty = 14
+                elif q50:
+                    blocks = weight.numel() // 32
+                    q = rng.integers(0,32,size=(blocks,32),dtype=np.uint8)
+                    d = rng.uniform(-0.015,0.015,size=blocks).astype("<f2")
+                    high = np.packbits(q >> 4, axis=-1, bitorder="little")
+                    low = (q[:,:16] & 15) | ((q[:,16:] & 15) << 4)
+                    data = np.concatenate([d.view(np.uint8).reshape(-1,2),high,low],axis=1).tobytes()
+                    values = (q.astype(np.float64)-16) * d.astype(np.float64)[:,None]
+                    ty = 6
                 else:
                     q = rng.integers(0, 32 if q5 else 16, size=(blocks, 8, 32), dtype=np.uint8)
                     sc = rng.integers(0, 64, size=(blocks, 8), dtype=np.uint8)
@@ -125,11 +134,12 @@ def make_gguf(path, model, q5=False, q6_only=False):
 
 
 def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("--q5", "--q6-only")):
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("--q5", "--q6-only", "--q50")):
         raise SystemExit(__doc__)
     q5 = "--q5" in sys.argv[2:]
     q6_only = "--q6-only" in sys.argv[2:]
-    quant = "Q6_K" if q6_only else "Q5_K_M" if q5 else "Q4_K_M"
+    q50 = "--q50" in sys.argv[2:]
+    quant = "Q5_0" if q50 else "Q6_K" if q6_only else "Q5_K_M" if q5 else "Q4_K_M"
     m.lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
     torch.set_num_threads(min(4, torch.get_num_threads()))
     with tempfile.TemporaryDirectory() as name:
@@ -139,7 +149,7 @@ def main():
                                   dict(model_type="qwen3", hidden_size=256, intermediate_size=512, num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=2, head_dim=32, rope_theta=10000.0,
                                        tie_word_embeddings=tied))
             gguf = tmp / ("qwen3-tied.gguf" if tied else "qwen3-untied.gguf")
-            make_gguf(gguf, model, q5=q5, q6_only=q6_only)
+            make_gguf(gguf, model, q5=q5, q6_only=q6_only, q50=q50)
             worst, words = 0.0, 0
             with m.Engine(gguf, context=8192, prefix_mode=1) as engine:
                 for n in (1, 2, 137, 317, 1025, 4097):
