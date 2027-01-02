@@ -50,7 +50,7 @@ def main():
     save_check = extract_between(
         src[save_fn_i:],
         "    const bool has_rec = spark_has_recurrent_or_frontier_state(e);",
-        "    const uint64_t tok_key =",
+        "    /* Canonical owner-rank SSD dedup",
     )
 
     cpp = f'''
