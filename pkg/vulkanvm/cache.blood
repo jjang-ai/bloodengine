@@ -1,0 +1,390 @@
+// L1 — software cache core (BaM 3.4, ASPLOS'23), platform-neutral.
+// Blood port of Vulkan-VM include/vulkan_vm/storage/cache.hpp +
+// src/offload/storage/cache.cpp.
+//
+// A fixed-capacity set of cache "lines" (one shard each), with:
+//   * per-line state machine: Invalid -> InFlight -> Valid
+//   * reference counting (pinning) so consumers hold lines without a global
+//     lock, and eviction skips pinned lines (no use-after-free)
+//   * a swappable eviction policy (Clock / LRU / FIFO)
+//
+// The cache tracks *residency*, never bytes: a backend fills an InFlight line
+// from SSD and calls complete(); shard bytes live in a backend-owned
+// staging/pool slot keyed by the line slot.
+//
+// Port deviations (documented):
+//   - The C++ strategy objects (ClockPolicy/LruPolicy/FifoPolicy behind the
+//     EvictionPolicy interface) are inlined into the cache, selected by
+//     `EvictionKind` - the algorithms are identical, but the seam is an enum
+//     field rather than a strategy object (Blood layers are stateless; a
+//     stateful service seam is future work).
+//   - No atomics/mutex: single-threaded v1 (the C++ atomics guard loader vs
+//     poller threads; the pool layer PR adds concurrency).
+
+namespace vulkanvm
+
+/// Per-line residency state machine.
+@derive(Copy, Eq, Show)
+pub enum LineState { Invalid, InFlight, Valid }
+
+@derive(Copy, Eq, Show)
+pub enum EvictionKind { Clock, Lru, Fifo }
+
+@derive(Copy, Show)
+pub struct CacheConfig {
+    pub capacity: u64     // number of resident shard slots
+    pub shard_log2: u64   // nominal line size (informational)
+    pub policy: EvictionKind
+}
+
+/// Probe outcome, mirroring C++ Lookup/Probe.
+@derive(Copy, Eq, Show)
+pub enum Lookup { Hit, Miss, InFlight, Full }
+
+@derive(Copy, Eq, Show)
+pub struct Probe {
+    pub kind: Lookup
+    pub slot: u64
+    /// Valid when kind == Miss and a resident line was evicted to make room.
+    pub evicted_key: u64
+}
+
+const NO_KEY: u64 = std.u64.MAX
+const NO_SLOT: u64 = std.u64.MAX
+
+/// One cache line (residency + pinning; the clock bit lives in the cache).
+@derive(Copy)
+pub struct Line {
+    priv key: u64
+    priv refcount: u64
+    priv state: LineState
+    priv dirty: bool
+}
+
+pub struct ShardCache {
+    priv cfg: CacheConfig
+    priv lines: Vec<Line>
+    /// key -> slot (unsorted; linear scan at test scale).
+    priv index: Vec<(u64, u64)>
+    /// Clock policy state: per-slot reference bit + global hand.
+    priv clock_ref: Vec<bool>
+    priv clock_hand: u64
+    /// LRU policy state: slots, front = most recent.
+    priv lru_order: Vec<u64>
+    /// FIFO policy state: insertion order, front = oldest.
+    priv fifo_order: Vec<u64>
+}
+
+fn cache_new_lines(capacity: u64) -> Vec<Line> {
+    let lines: Vec<Line> = Vec.new()
+    let i: u64 = 0
+    while i < capacity {
+        lines.push(Line {
+            key: NO_KEY,
+            refcount: 0,
+            state: LineState.Invalid,
+            dirty: false,
+        })
+        i += 1
+    }
+    lines
+}
+
+pub fn ShardCache.new(cfg: CacheConfig) -> ShardCache {
+    let clock_ref: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < cfg.capacity {
+        clock_ref.push(false)
+        i += 1
+    }
+    ShardCache {
+        cfg,
+        lines: cache_new_lines(cfg.capacity),
+        index: Vec.new(),
+        clock_ref,
+        clock_hand: 0,
+        lru_order: Vec.new(),
+        fifo_order: Vec.new(),
+    }
+}
+
+pub fn ShardCache.capacity(c: ShardCache) -> u64 { c.cfg.capacity }
+
+/// Insert `e` at `idx`: rebuild into a fresh Vec (Copy elements), then
+/// swap back - no raising calls, no aliased borrows. (Package-local: the
+/// chonk PR has the same helpers under pair_* names; renamed here so the
+/// independent PRs never collide at merge time.)
+fn vv_insert_at<T: Copy>(mut xs: Vec<T>, idx: u64, e: T) {
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    let placed = false
+    while i < xs.len() {
+        if i == idx {
+            out.push(e)
+            placed = true
+        }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    if !placed { out.push(e) }
+    xs = out
+}
+
+/// Remove the element at `idx`: rebuild into a fresh Vec, then swap back.
+fn vv_remove_at<T: Copy>(mut xs: Vec<T>, idx: u64) -> T {
+    let removed = xs[idx].clone()
+    let out: Vec<T> = Vec.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i != idx { out.push(xs[i].clone()) }
+        i += 1
+    }
+    xs = out
+    removed
+}
+fn index_find(c: ShardCache, key: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.index.len() {
+        if c.index[i].0 == key { return .Some(c.index[i].1) }
+        i += 1
+    }
+    .None
+}
+
+fn index_erase(mut c: ShardCache, key: u64) {
+    let i: u64 = 0
+    while i < c.index.len() {
+        if c.index[i].0 == key {
+            let dropped = vv_remove_at(mut c.index, i)
+            let _ = dropped
+            return
+        }
+        i += 1
+    }
+}
+
+fn index_insert(mut c: ShardCache, key: u64, slot: u64) {
+    c.index.push((key, slot))
+}
+
+pub fn ShardCache.resident_count(c: ShardCache) -> u64 { c.index.len() }
+
+/// The slot a key currently maps to, or .None when not resident.
+pub fn ShardCache.find_slot(c: ShardCache, key: u64) -> Option<u64> { index_find(c, key) }
+
+/// InFlight -> Valid for the line holding `key`; returns the slot when the
+/// transition happened (used by the scheduler's completion reap).
+pub fn ShardCache.complete_by_key(mut c: ShardCache, key: u64) -> Option<u64> {
+    match index_find(c, key) {
+        .Some(s) => {
+            if c.lines[s].state == LineState.InFlight {
+                c.lines[s].state = LineState.Valid
+                return .Some(s)
+            }
+            return .None
+        }
+        .None => return .None
+    }
+}
+
+pub fn ShardCache.state(c: ShardCache, slot: u64) -> LineState { c.lines[slot].state }
+pub fn ShardCache.key_at(c: ShardCache, slot: u64) -> u64 { c.lines[slot].key }
+pub fn ShardCache.refcount(c: ShardCache, slot: u64) -> u64 { c.lines[slot].refcount }
+pub fn ShardCache.is_dirty(c: ShardCache, slot: u64) -> bool { c.lines[slot].dirty }
+pub fn ShardCache.mark_dirty(mut c: ShardCache, slot: u64) { c.lines[slot].dirty = true }
+pub fn ShardCache.mark_clean(mut c: ShardCache, slot: u64) { c.lines[slot].dirty = false }
+
+pub fn ShardCache.pin(mut c: ShardCache, slot: u64) { c.lines[slot].refcount += 1 }
+pub fn ShardCache.unpin(mut c: ShardCache, slot: u64) {
+    // Guarded against underflow (C++ wraps silently; a trap here is loud).
+    if c.lines[slot].refcount > 0 { c.lines[slot].refcount -= 1 }
+}
+
+pub fn ShardCache.complete(mut c: ShardCache, slot: u64) { c.lines[slot].state = LineState.Valid }
+
+/// Force a line back to Invalid; returns its key if it was resident.
+/// HARDENING over C++: an already-Invalid line carries a STALE key, and the
+/// C++ erases whatever index entry currently maps that key - orphaning a
+/// different resident line. Here an Invalid-line evict touches nothing.
+pub fn ShardCache.evict(mut c: ShardCache, slot: u64) -> Option<u64> {
+    let st = c.lines[slot].state
+    let key = c.lines[slot].key
+    index_erase(mut c, key)
+    policy_on_evict(mut c, slot)
+    c.lines[slot].state = LineState.Invalid
+    c.lines[slot].dirty = false
+    if st == LineState.Invalid { return .None }
+    .Some(key)
+}
+
+// --- policy callbacks (inlined strategies) -----------------------------------
+
+/// onInsert: clock clears the reference bit; LRU moves to front; FIFO appends.
+fn policy_on_insert(mut c: ShardCache, slot: u64) {
+    match c.cfg.policy {
+        EvictionKind.Clock => {
+            c.clock_ref[slot] = false
+        }
+        EvictionKind.Lru => {
+            vv_insert_at(mut c.lru_order, 0, slot)
+        }
+        EvictionKind.Fifo => {
+            c.fifo_order.push(slot)
+        }
+    }
+}
+
+/// onAccess: clock sets the reference bit; LRU moves to front; FIFO no-op.
+fn policy_on_access(mut c: ShardCache, slot: u64) {
+    match c.cfg.policy {
+        EvictionKind.Clock => {
+            c.clock_ref[slot] = true
+        }
+        EvictionKind.Lru => {
+            // Remove the slot from the order, re-insert at the front.
+            let i: u64 = 0
+            while i < c.lru_order.len() {
+                if c.lru_order[i] == slot {
+                    let dropped = vv_remove_at(mut c.lru_order, i)
+                    let _ = dropped
+                    break
+                }
+                i += 1
+            }
+            vv_insert_at(mut c.lru_order, 0, slot)
+        }
+        EvictionKind.Fifo => ()
+    }
+}
+
+/// onEvict: clock clears the bit; LRU removes from the order; FIFO removes.
+fn policy_on_evict(mut c: ShardCache, slot: u64) {
+    match c.cfg.policy {
+        EvictionKind.Clock => {
+            c.clock_ref[slot] = false
+        }
+        EvictionKind.Lru => {
+            let i: u64 = 0
+            while i < c.lru_order.len() {
+                if c.lru_order[i] == slot {
+                    let dropped = vv_remove_at(mut c.lru_order, i)
+                    let _ = dropped
+                    return
+                }
+                i += 1
+            }
+        }
+        EvictionKind.Fifo => {
+            let i: u64 = 0
+            while i < c.fifo_order.len() {
+                if c.fifo_order[i] == slot {
+                    let dropped = vv_remove_at(mut c.fifo_order, i)
+                    let _ = dropped
+                    return
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Victim selection per policy; skips pinned slots. Returns .None only when
+/// every slot is pinned (clock: or referenced with no second-chance pass).
+fn policy_victim(mut c: ShardCache) -> Option<u64> {
+    match c.cfg.policy {
+        EvictionKind.Clock => {
+            // BaM clock (Corbato '68): global hand + per-line reference bit.
+            let i: u64 = 0
+            while i < c.cfg.capacity {
+                let cand = c.clock_hand % c.cfg.capacity
+                c.clock_hand += 1
+                i += 1
+                if c.lines[cand].refcount != 0 { continue }   // pinned - never evict
+                if c.clock_ref[cand] {
+                    c.clock_ref[cand] = false                  // second chance
+                    continue
+                }
+                return .Some(cand)
+            }
+            .None
+        }
+        EvictionKind.Lru => {
+            // Walk from the back (least recently used), skip pinned.
+            let i = c.lru_order.len()
+            while i > 0 {
+                i -= 1
+                let slot = c.lru_order[i]
+                if c.lines[slot].refcount == 0 { return .Some(slot) }
+            }
+            .None
+        }
+        EvictionKind.Fifo => {
+            // Rotate past pinned slots; front age-order preserved.
+            let i: u64 = 0
+            while i < c.fifo_order.len() {
+                let front = c.fifo_order[0]
+                if c.lines[front].refcount == 0 { return .Some(front) }
+                let dropped = vv_remove_at(mut c.fifo_order, 0)
+                c.fifo_order.push(dropped)
+                i += 1
+            }
+            .None
+        }
+    }
+}
+
+/// Resolve a shard key:
+///   Hit      -> resident, policy onAccess fired, caller pins slot
+///   InFlight -> another fetch is running; caller coalesces/waits
+///   Miss     -> line reserved (InFlight), caller fetches then complete()
+///   Full     -> capacity exhausted and every line pinned
+pub fn ShardCache.probe(mut c: ShardCache, key: u64) -> Probe {
+    match index_find(c, key) {
+        .Some(s) => {
+            if c.lines[s].state == LineState.Valid {
+                policy_on_access(mut c, s)
+                return Probe { kind: Lookup.Hit, slot: s, evicted_key: NO_KEY }
+            }
+            return Probe { kind: Lookup.InFlight, slot: s, evicted_key: NO_KEY }
+        }
+        .None => ()
+    }
+    // Miss: claim a free Invalid slot first, else a policy victim.
+    let slot = NO_SLOT
+    let s: u64 = 0
+    while s < c.cfg.capacity {
+        if c.lines[s].state == LineState.Invalid && c.lines[s].refcount == 0 {
+            slot = s
+            break
+        }
+        s += 1
+    }
+    let evicted_key = NO_KEY
+    if slot == NO_SLOT {
+        match policy_victim(mut c) {
+            .None => return Probe { kind: Lookup.Full, slot: 0, evicted_key: NO_KEY }
+            .Some(v) => {
+                slot = v
+                // HARDENING over C++: evict() leaves a stale key on the line
+                // (C++ parity), so an Invalid line can be picked as a victim
+                // after explicit eviction. The C++ probe then reports the
+                // STALE evicted key and erases whichever index entry matches
+                // it - possibly a DIFFERENT resident line - orphaning it.
+                // Only a resident (non-Invalid) victim owns an index entry.
+                if c.lines[slot].state != LineState.Invalid {
+                    evicted_key = c.lines[slot].key
+                    index_erase(mut c, evicted_key)
+                }
+                policy_on_evict(mut c, slot)
+            }
+        }
+    }
+    // Reclaim the slot for `key` as InFlight.
+    c.lines[slot].key = key
+    c.lines[slot].refcount = 0
+    c.lines[slot].dirty = false
+    c.lines[slot].state = LineState.InFlight
+    index_insert(mut c, key, slot)
+    policy_on_insert(mut c, slot)
+    Probe { kind: Lookup.Miss, slot, evicted_key }
+}

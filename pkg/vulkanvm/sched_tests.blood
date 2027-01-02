@@ -1,0 +1,116 @@
+// Ported from Vulkan-VM tests/storage_sched_test.cpp behaviors: sequential
+// predictor keys, scheduleLayer ready/prefetch/missing splits, KV spill/fill
+// lanes, rebalance demotion, stats.
+
+namespace vulkanvm
+
+/// Auto-completing backend: accepts every batch; poll settles ALL in-flight
+/// requests (stateless — takes the queue's in-flight snapshot).
+pub layer CompleteAll: StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 { batch.len() }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        (in_flight.clone(), Vec.new())
+    }
+    fn can_submit() -> bool { true }
+}
+
+// --- 1. Sequential predictor: layer+1's top-k expert keys.
+test "sequential predictor prefetches the next layer top k" {
+    let cfg = sched_config_default()
+    // layers 32, experts/layer 8, top-k 2: layer 5 -> keys 48, 49.
+    let keys = seq_next_prefetch(cfg, 5)
+    assert keys.len() == 2
+    assert keys[0] == 48
+    assert keys[1] == 49
+    // Last layer: nothing to prefetch.
+    assert seq_next_prefetch(cfg, 31).len() == 0
+    // top-k clamped to experts/layer.
+    let wide = cfg
+    wide.top_k = 99
+    assert seq_next_prefetch(wide, 0).len() == 8
+}
+
+// --- 2. scheduleLayer: cold model -> everything missing -> prefetch
+// submitted -> internal reap marks lines Valid + pinned.
+test "schedule layer prefetches and pins on reap" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        let active = [0u64, 1]
+        let active_v: Vec<u64> = Vec.new()
+        for k in active { active_v.push(k) }
+        let r = c.schedule_layer(0, active_v)
+        // Cold start: active keys are missing (the caller handles them);
+        // predictor prefetches keys 8 and 9 through the weight lane.
+        assert r.ready.len() == 0
+        assert r.missing.len() == 2
+        assert r.in_flight.len() == 2
+        let st = c.stats()
+        assert st.prefetches == 2
+        // The reap marked the prefetched lines Valid + pinned. probe()
+        // allocates first-free slots: key 8 -> slot 0, key 9 -> slot 1.
+        assert c.cache_state(0) == LineState.Valid
+        assert c.cache_state(1) == LineState.Valid
+        assert c.cache_refcount(0) == 1
+        assert c.cache_refcount(1) == 1
+        assert c.placement(8).tier == Tier.Hot
+        assert c.placement(9).tier == Tier.Hot
+    }
+}
+
+// --- 3. Resident keys are ready and pinned; tier updated.
+test "resident keys are ready and pinned" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        // Preload key 5 hot by scheduling layer 0 (prefetches keys 8, 9)…
+        // simpler: schedule a layer whose ACTIVE keys were prefetched before.
+        let first = c.schedule_layer(0, Vec.new())
+        let _ = first
+        // Keys 8, 9 are now hot (prefetched). Schedule layer 1 with them;
+        // the layer-1 predictor also prefetches keys 16, 17.
+        let active: Vec<u64> = Vec.new()
+        active.push(8)
+        active.push(9)
+        let r = c.schedule_layer(1, active)
+        assert r.ready.len() == 2
+        assert r.missing.len() == 0
+        assert r.in_flight.len() == 2
+        let st = c.stats()
+        assert st.hot_hits == 2
+        assert c.placement(8).tier == Tier.Hot
+    }
+}
+
+// --- 4. KV lanes: spill marks Warm, ensureHot counts fills.
+test "kv spill and fill lanes update tier and stats" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        assert c.spill_kv(500, 3) == Enqueue.Ok
+        assert c.placement(500).tier == Tier.Warm
+        assert c.ensure_hot(501, 1) == Enqueue.Ok
+        let st = c.stats()
+        assert st.kv_spills == 1
+        assert st.kv_fills == 1
+    }
+}
+
+// --- 5. Rebalance: demotes unpinned Valid lines to Warm; pinned survive.
+test "rebalance demotes unpinned hot shards only" {
+    provide { CompleteAll } {
+        let c = TieringScheduler.new(sched_config_default())
+        let first = c.schedule_layer(0, Vec.new())
+        let _ = first
+        // Keys 8, 9 hot and pinned by the reap (slots 0, 1). Both pinned:
+        // nothing evicted.
+        let evicted = c.rebalance(2)
+        assert evicted.len() == 0
+        // Unpin both, rebalance again: both demoted to Warm.
+        c.cache_unpin(0)
+        c.cache_unpin(1)
+        let evicted2 = c.rebalance(2)
+        assert evicted2.len() == 2
+        assert c.placement(8).tier == Tier.Warm
+        assert c.placement(9).tier == Tier.Warm
+        let st = c.stats()
+        assert st.rebalances == 2
+    }
+}
