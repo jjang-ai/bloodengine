@@ -1663,6 +1663,9 @@ int32_t be_engine_v2_create_configured(
     } else if (const char *env_peer = std::getenv("BE_PEER_HOST"); env_peer && env_peer[0] != '\0') {
         st->peer_host = env_peer;
     }
+    if (const uint64_t chunk = cfg->reserved_ptrs[1]; chunk > 0u) { /* --prefill-chunk wins over the variable */
+        setenv("BE_PREFILL_CHUNK", std::to_string(std::clamp<uint64_t>(chunk, 256u, 32768u)).c_str(), 1);
+    }
     st->tp_world_size = tp_world_size;
     st->tp_rank = tp_rank;
     st->dcp_size = dcp_size;

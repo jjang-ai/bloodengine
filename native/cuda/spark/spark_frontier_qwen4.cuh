@@ -6135,7 +6135,7 @@ struct Qwen4Runtime {
                     }
                 }
                 if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL) {
-                    const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+                    const uint64_t avail_b = gpu_avail_bytes();
                     bool auto_pin = be_engram_should_auto_pin_vram(ple_table_bytes, avail_b);
                     if (e->roce && ws > 1u) {
                         uint8_t vote[64]{};
@@ -6149,7 +6149,7 @@ struct Qwen4Runtime {
                         want_vram = true;
                         if (rank == 0u) {
                             fprintf(stderr,
-                                    "[qwen4] --ple auto: pinning %.2f GiB PLE table to VRAM (%.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                    "[qwen4] --ple auto: pinning %.2f GiB PLE table to VRAM (%.2f GiB free, 8.0 GiB headroom)\n",
                                     static_cast<double>(ple_table_bytes) / (1024.0 * 1024.0 * 1024.0),
                                     static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0));
                         }

@@ -988,7 +988,7 @@ priv fn map_spark_v2_rc(rc: i32) -> SparkError {
 }
 
 /// Dynamically load `libbloodengine_cuda_spark.so` from `explicit_path`, `$BLOODENGINE_SPARK_SO`,
-/// `./libbloodengine_cuda_spark.so`, `./build/`, `/tmp/be_gate_build/`, `/usr/local/lib/`, or system paths.
+/// the program's folder and its build folders, `~/.bloodengine/lib/`, `/usr/local/lib/`, or system paths.
 pub fn load_spark_v2_so(explicit_path: str) -> bool needs { SparkV2Sys } {
     provide { std.mem.Arena } {
         let c_path = std.ffi.CStr.from_str(explicit_path) catch {

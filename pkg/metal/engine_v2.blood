@@ -178,6 +178,7 @@ pub const BE_CFG_FLAG_EMULATE_NO_NAX: u32 = 8u32
 pub const BE_CFG_FLAG_VISION_ON: u32 = 16u32
 pub const BE_CFG_FLAG_SPEC_PARITY: u32 = 32u32
 pub const BE_CFG_FLAG_PURE_SSD_ZERO_RAM: u32 = 64u32
+pub const BE_CFG_FLAG_VISION_OFF: u32 = 512u32
 
 /// Single-crossing C ABI v2 step result envelope (`@repr(C)`, exact 64 B, zero padding holes)
 /// matching `be_step_result_v2_t` in `native/include/bloodengine_engine_abi.h`.
@@ -327,6 +328,7 @@ pub extern service MetalV2Sys {
     fn v2_load(path: std.ffi.CStr) -> i32 = "be_metal_v2_load"
     fn v2_is_loaded() -> u32 = "be_metal_v2_is_loaded"
     fn v2_backend_label(@ptr mut out_buf: [u8], out_cap: u64) -> u32 = "be_metal_v2_backend_label"
+    fn exe_dir(@ptr mut out_buf: [u8], out_cap: u64) -> u32 = "be_metal_exe_dir"
     fn v2_create(
         cfg: BeRuntimeConfigV2,
         model_dir: std.ffi.CStr,
@@ -515,7 +517,7 @@ pub fn query_phys_footprint_bytes() -> u64 needs { MetalV2Sys } {
 }
 
 /// Dynamically load `libbloodengine_metal.dylib` from `explicit_path`, `$BLOODENGINE_METAL_DYLIB`,
-/// executable directory, `./build/`, or `/usr/local/lib/`.
+/// the program's folder and its build folders, `~/.bloodengine/lib/`, Homebrew, or `/usr/local/lib/`.
 pub fn load_metal_v2_dylib(explicit_path: str) -> bool needs { MetalV2Sys } {
     provide { std.mem.Arena } {
         let c_path = std.ffi.CStr.from_str(explicit_path) catch {
@@ -536,6 +538,14 @@ pub fn loaded_engine_v2_label() -> str needs { MetalV2Sys } {
     let buf: Vec<u8> = Vec.filled(64u64, 0u8)
     let cap = buf.len()
     let n = MetalV2Sys.v2_backend_label(mut buf, cap)
+    decode_fixed_utf8(buf, n)
+}
+
+/// The folder the running program sits in, or `""` when the system doesn't say.
+pub fn program_dir() -> str needs { MetalV2Sys } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let cap = buf.len()
+    let n = MetalV2Sys.exe_dir(mut buf, cap)
     decode_fixed_utf8(buf, n)
 }
 

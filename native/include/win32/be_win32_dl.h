@@ -21,13 +21,30 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
 
 #define RTLD_LAZY  1
 #define RTLD_LOCAL 0
 
+/* Loads `full`, and looks for its own DLLs in the CUDA Toolkit too. The Toolkit's installer sets CUDA_PATH. */
+static inline HMODULE be_win32_load_with_cuda(const wchar_t *full) {
+    static const wchar_t *const sub[2] = { L"\\bin\\x64", L"\\bin" }; /* CUDA 13, older ones */
+    DLL_DIRECTORY_COOKIE added[2] = { NULL, NULL };
+    wchar_t dir[4096];
+    const DWORD n = GetEnvironmentVariableW(L"CUDA_PATH", dir, 4080);
+    if (n == 0 || n >= 4080) return NULL;
+    for (int i = 0; i < 2; i++) {
+        wcscpy(dir + n, sub[i]);
+        added[i] = AddDllDirectory(dir); /* refuses relative and missing folders */
+    }
+    HMODULE m = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    for (int i = 0; i < 2; i++) if (added[i]) RemoveDllDirectory(added[i]);
+    return m;
+}
+
 /*
- * A name with a folder in it loads that file, and looks for its own DLLs beside it, then on PATH. A bare name is
- * looked for beside the program and in System32, never in the current folder.
+ * A name with a folder in it loads that file, and looks for its own DLLs beside it, then in the CUDA Toolkit. A bare
+ * name is looked for beside the program and in System32. The current folder and PATH are never searched.
  */
 static inline void *dlopen(const char *path, int flags) {
     (void)flags;
@@ -40,8 +57,8 @@ static inline void *dlopen(const char *path, int flags) {
     const DWORD n = GetFullPathNameW(w, 4096, full, NULL);
     if (n == 0 || n >= 4096) return NULL;
     HMODULE m = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    /* The engine needs cublasLt64_*.dll, which the CUDA Toolkit installer puts on PATH and nowhere else. */
-    if (!m && GetLastError() == ERROR_MOD_NOT_FOUND) m = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    /* The engine needs cublasLt64_*.dll, which usually is only in the CUDA Toolkit. */
+    if (!m && GetLastError() == ERROR_MOD_NOT_FOUND) m = be_win32_load_with_cuda(full);
     return (void *)m;
 }
 

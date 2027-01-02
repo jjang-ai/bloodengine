@@ -68,8 +68,8 @@ header block plus a median table.
 - Decode tok/s is throttle-sensitive on laptops: let the machine cool
   (~10 min idle) before a run, and avoid benchmarking right after another
   GPU-heavy task. Interleaved A/B probes beat single cold runs.
-- Serve is launched with the repo root as working directory so the native
-  engine library is found; for non-standard installs pass e.g.
+- The engine library is found next to the program, also in the repo's build
+  folders; for a program built somewhere else pass e.g.
   `--serve-args "--engine-lib /path/to/libbloodengine_metal.dylib"`.
 - Python 3.9+, standard library only. Host-only regression tests:
   `python3 -m unittest discover -s scripts -p test_benchmark.py`.

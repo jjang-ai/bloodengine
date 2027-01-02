@@ -938,7 +938,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--vision" => {
                 if has_next && !args[i + 1u64].starts_with("--") {
                     i += 1u64
-                    cfg.vision = args[i].clone()
+                    let vv = args[i]
+                    if vv != "auto" && vv != "on" && vv != "off" {
+                        return .Err("invalid value '${vv}' for --vision (expected auto|on|off)")
+                    }
+                    cfg.vision = vv.clone()
                 } else {
                     cfg.vision = "on"
                 }
@@ -1075,7 +1079,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--ple" => {
                 if !has_next { return .Err("missing value for --ple") }
                 i += 1u64
-                cfg.ple = args[i].clone()
+                let pv = args[i]
+                if pv != "auto" && pv != "ssd" && pv != "vram" {
+                    return .Err("invalid value '${pv}' for --ple (expected auto|vram|ssd)")
+                }
+                cfg.ple = pv.clone()
             },
             "--ple-vram" => {
                 cfg.ple = "vram"
@@ -1197,7 +1205,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--backend" => {
                 if !has_next { return .Err("missing value for --backend") }
                 i += 1u64
-                cfg.backend = args[i].clone()
+                let wanted = args[i].lower()
+                match wanted {
+                    "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "cpu" => { cfg.backend = wanted.clone() },
+                    _ => { return .Err("unknown --backend '${args[i]}'. Use auto, metal, spark, cuda, blackwell, vulkan or cpu") },
+                }
             },
             "--fast-pages" => {
                 if !has_next { return .Err("missing value for --fast-pages") }
@@ -1381,6 +1393,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.metal_aot { flags = flags | bloodengine.metal.BE_CFG_FLAG_METAL_AOT }
     if cfg.emulate_no_nax { flags = flags | bloodengine.metal.BE_CFG_FLAG_EMULATE_NO_NAX }
     if cfg.vision == "on" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_ON }
+    if cfg.vision == "off" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_OFF }
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
     if !cfg.ssd_async { flags = flags | CLI_CFG_FLAG_SSD_SYNC_FLUSH }
@@ -1422,7 +1435,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64; 3],
+        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
@@ -1736,7 +1749,7 @@ priv fn run_metal_v2_generate(
             cfg.temperature.to_f32(),
             cfg.top_p.to_f32(),
             cfg.top_k,
-            base_seed + step_idx,
+            base_seed,
             mut step_buf,
         )
         step_idx += 1u64
@@ -2784,9 +2797,9 @@ priv fn chat_off_notice(problem: str) -> str {
 
 /// Auto-discover a native media runner binary:
 /// 1) explicit path if non-empty and exists on disk,
-/// 2) candidate binary names across `./build`, `./native/metal/build`, `./native/cuda/build`, `/usr/local/bin`,
+/// 2) candidate binary names in the program's folder and its build folders, then in `/usr/local/bin`,
 /// 3) `""` when no binary is found (causing graceful `.Unavailable` fallback).
-pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sys.Fs } {
+pub fn resolve_media_bin(explicit: str, candidates: [str], program_dir: str = "") -> str needs { std.sys.Fs } {
     let exp = explicit.trim()
     if exp == "off" || exp == "none" {
         return ""
@@ -2794,12 +2807,15 @@ pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sy
     if !exp.is_empty() && path_is_file(exp) {
         return exp.clone()
     }
-    let search_dirs: [str] = [
-        "./build",
-        "./native/metal/build",
-        "./native/cuda/build",
-        "/usr/local/bin",
-    ]
+    // Only fixed places, not the folder the program is started from.
+    let search_dirs: Vec<str> = []
+    if !program_dir.is_empty() {
+        search_dirs.push(program_dir.clone())
+        for sub in ["build", "native/metal/build", "native/cuda/build"] {
+            search_dirs.push(std.path.join(program_dir, sub))
+        }
+    }
+    search_dirs.push("/usr/local/bin")
     for name in candidates {
         for dir in search_dirs {
             let cand = std.path.join(dir, name)
@@ -2820,12 +2836,12 @@ pub struct ResolvedMediaRunners {
 }
 
 /// Resolve all four native media runner binaries (diffusion, audio/STT, TTS, decision) across macOS Metal & CUDA builds.
-pub fn resolve_all_media_runners(cfg: CliRunConfig) -> ResolvedMediaRunners needs { std.sys.Fs } {
+pub fn resolve_all_media_runners(cfg: CliRunConfig, program_dir: str) -> ResolvedMediaRunners needs { std.sys.Fs } {
     ResolvedMediaRunners {
-        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"]),
-        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"]),
-        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"]),
-        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"]),
+        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"], program_dir),
+        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"], program_dir),
+        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"], program_dir),
+        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"], program_dir),
     }
 }
 
@@ -3568,7 +3584,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             return 2u8
         },
     }
-    let media_runners = resolve_all_media_runners(cfg)
+    let media_runners = resolve_all_media_runners(cfg, bloodengine.metal.program_dir())
     cfg.diffusion_bin = media_runners.diffusion.clone()
     cfg.audio_bin = media_runners.audio.clone()
     cfg.tts_bin = media_runners.tts.clone()

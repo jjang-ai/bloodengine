@@ -160,6 +160,8 @@ template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
 #define cudaDeviceGetAttribute(v,a,d) (*(v)=0, cudaSuccess)
 #define cudaMemGetInfo(f,t) (*(f)=0, *(t)=0, cudaSuccess)
 #define cudaGetDeviceCount(c) (*(c)=0, cudaSuccess)
+#define cudaGetDevice(d) (*(d)=0, cudaSuccess)
+#define cudaGetErrorName(rc) ((rc)==cudaErrorMemoryAllocation ? "cudaErrorMemoryAllocation" : "another error")
 static be_roce_config_t comm;
 #define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
 #define be_roce_close(x) ((void)0)

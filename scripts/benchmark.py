@@ -158,9 +158,9 @@ class Server:
 
     def start(self):
         logf = open(self.log_path, "w")
-        # cwd=REPO_ROOT: the native engine dylib/.so is discovered relative
-        # to the working directory (./native/metal/build, ./native/cuda/build),
-        # so serve must run from a source checkout root to find it.
+        # The engine library is looked for next to the program, also in
+        # native/metal/build and native/cuda/build there. A program built
+        # somewhere else needs BLOODENGINE_ENGINE_LIB.
         self.proc = subprocess.Popen(self.argv, stdout=logf,
                                      stderr=subprocess.STDOUT,
                                      cwd=REPO_ROOT)

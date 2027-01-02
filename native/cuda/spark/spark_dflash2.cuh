@@ -1370,6 +1370,8 @@ struct SparkDFlash2Drafter {
     uint32_t kv_cap = 2176;
     uint32_t block_size = 16;
     int32_t  mask_token_id = 201818;
+    float    embed_scale   = 1.0f;   /* input_embedding_scale */
+    bool     embed_rmsnorm = false;
     uint32_t conv_kernel_size = 2;
     uint32_t conv_group_size = 16;
     uint32_t selector_rank = 256;

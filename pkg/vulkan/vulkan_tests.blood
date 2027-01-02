@@ -33,3 +33,9 @@ test "the unpacked release archive finds the library it came with" {
     // bloodengine sits at the top of the archive, the library in lib/ (.github/workflows/release.yml).
     assert engine_lib_candidates().contains("$$ORIGIN/lib/libbloodengine_vulkan.so")
 }
+
+test "the library is never looked for in the folder the program is started from" {
+    for path in engine_lib_candidates() {
+        assert !path.starts_with(".") && !path.starts_with("/tmp/")
+    }
+}

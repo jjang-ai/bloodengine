@@ -123,9 +123,10 @@ pub fn engine_lib_candidates() -> Vec<str> {
         "$$ORIGIN/lib/libbloodengine_vulkan.so",
         "$$ORIGIN/../lib/libbloodengine_vulkan.so",
         "$$ORIGIN/../lib/bloodengine/libbloodengine_vulkan.so",
+        // The program in the source folder.
+        "$$ORIGIN/native/vulkan/build/libbloodengine_vulkan.so",
+        "$$ORIGIN/build/libbloodengine_vulkan.so",
         "~/.bloodengine/lib/libbloodengine_vulkan.so",
-        "./native/vulkan/build/libbloodengine_vulkan.so",
-        "./build/libbloodengine_vulkan.so",
         "/usr/local/lib/libbloodengine_vulkan.so",
         "libbloodengine_vulkan.so",
     ]

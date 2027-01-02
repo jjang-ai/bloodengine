@@ -130,6 +130,7 @@ test "standardized cross-backend CLI flags and legacy aliases parse cleanly" {
             assert c.weights == "bf12"
             assert c.vision == "on"
             assert c.prefill_chunk == 2048u32
+            assert build_metal_runtime_config(c).reserved_ptrs == [0u64, 2048u64, 0u64]
             assert c.expert_offload == "ssd"
             assert c.expert_ram_gb == 24.5
             assert c.expert_ssd_dir == "/nvme/exp"
@@ -345,6 +346,13 @@ priv fn write_test_exec_script(path: str, script_body: str) needs { std.sys.Fs }
     std.sys.AtomicFile.commit(move af)?
 }
 
+test "the program's own folder is known" {
+    provide { std.sys.Host, bloodengine.metal.MetalV2Sys } {
+        let dir = bloodengine.metal.program_dir()
+        assert !dir.is_empty() && std.sys.Fs.exists(dir)?
+    }
+}
+
 test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailable when binaries absent" {
     provide { std.sys.Host } {
         let absent = resolve_media_bin("/nonexistent/bloodengine/no_such_bin", ["no_such_metal_bin", "no_such_spark_bin"])
@@ -359,6 +367,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
         let mock_file = td.join("be_mock_runner")?
         write_test_exec_script(mock_file, "#!/bin/sh\nexit 0\n")?
         assert resolve_media_bin(mock_file, ["no_such_metal_bin"]) == mock_file
+        // Without a path, the program's own folder is searched, and no folder when it isn't known.
+        assert resolve_media_bin("", ["be_mock_runner"], td.path()) == mock_file
+        assert resolve_media_bin("", ["be_mock_runner"]) == ""
 
         let banner_off = format_media_runners_banner(ResolvedMediaRunners {
             diffusion: "",
@@ -1129,6 +1140,59 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
         std.sys.write_text(td.join("config.json")?, "{}")?
         std.sys.write_text(td.join("rank0.ds41j")?, "x")?
         assert model_path_problem(td.path()) is .None
+    }
+}
+
+test "--backend takes any spelling of its names and refuses others" {
+    provide { std.sys.Host } {
+        let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
+        assert upper is .Ok(u) && u.backend == "metal"
+        // No engine, for trying the server alone.
+        assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
+        let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+    }
+}
+
+test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupported values" {
+    provide { std.sys.Host } {
+        let r_voff = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "off"], false)
+        assert r_voff.is_ok()
+        if r_voff is .Ok(c_voff) {
+            assert c_voff.vision == "off"
+            let rt_voff = build_metal_runtime_config(c_voff)
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+        }
+
+        let r_von = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "on"], false)
+        assert r_von.is_ok()
+        if r_von is .Ok(c_von) {
+            let rt_von = build_metal_runtime_config(c_von)
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) != 0u32
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vauto = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "auto"], false)
+        assert r_vauto.is_ok()
+        if r_vauto is .Ok(c_vauto) {
+            let rt_vauto = build_metal_runtime_config(c_vauto)
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vbad = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "bogus"], false)
+        assert r_vbad.is_err()
+
+        let r_poff = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "off"], false)
+        assert r_poff.is_err()
+
+        let r_pssd = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "ssd"], false)
+        assert r_pssd.is_ok()
+        if r_pssd is .Ok(c_pssd) {
+            let rt_pssd = build_metal_runtime_config(c_pssd)
+            assert rt_pssd.ple_mode == bloodengine.metal.BE_PLE_MODE_SSD
+        }
     }
 }
 

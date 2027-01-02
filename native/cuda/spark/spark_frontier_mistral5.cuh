@@ -1748,6 +1748,7 @@ struct Mistral5Runtime {
 
     bool ensure_mtp_buffers(uint32_t M) {
         if (M <= mtp_buf_m_cap) return true;
+        destroy_graphs(); /* recorded drafts hold these buffers */
         const uint32_t m_need = std::max<uint32_t>(M, 16u);
         auto realloc_f = [](float*& p, size_t elems) -> bool {
             if (p) { cudaFree(p); p = nullptr; }

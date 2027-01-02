@@ -191,6 +191,8 @@ static void *load_spark_lib(void) {
             "../lib/" BE_SPARK_LIB,
             "../lib/bloodengine/" BE_SPARK_LIB,
             "../native/cuda/build/" BE_SPARK_LIB,
+            "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+            "build/" BE_SPARK_LIB,
         };
         char cand[4352];
         for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
@@ -206,21 +208,13 @@ static void *load_spark_lib(void) {
         void *h = dlopen(user_cand, RTLD_LAZY | RTLD_LOCAL);
         if (h) { g_spark_lib = h; return h; }
     }
+    /* Only fixed places, not the folder the program is started from. */
     const char *candidates[] = {
 #if defined(_WIN32)
-        "./bloodengine_cuda_spark.dll",
-        "./build/bloodengine_cuda_spark.dll",
         "bloodengine_cuda_spark.dll",
-        "./native/cuda/build/bloodengine_cuda_spark.dll",
-        "../../native/cuda/build/bloodengine_cuda_spark.dll",
 #else
-        "./libbloodengine_cuda_spark.so",
-        "./build/libbloodengine_cuda_spark.so",
-        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
         "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
-        "./native/cuda/build/libbloodengine_cuda_spark.so",
-        "../../native/cuda/build/libbloodengine_cuda_spark.so",
 #endif
     };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
@@ -956,6 +950,8 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
             "../lib/bloodengine/" BE_SPARK_LIB,
             "../native/cuda/build/" BE_SPARK_LIB,
             "../build/" BE_SPARK_LIB,
+            "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+            "build/" BE_SPARK_LIB,
         };
         char cand[4352];
         for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
@@ -986,20 +982,13 @@ int32_t be_spark_v2_load_so(const char *explicit_path) {
         }
     }
 
-    /* 4. Standard search locations for libbloodengine_cuda_spark.so */
+    /* 4. System locations. Only fixed places, not the folder the program is started from. */
     static const char *kFallbackPaths[] = {
 #if defined(_WIN32)
-        "./bloodengine_cuda_spark.dll",
-        "./build/bloodengine_cuda_spark.dll",
         "bloodengine_cuda_spark.dll",
-        "./native/cuda/build/bloodengine_cuda_spark.dll",
 #else
-        "./libbloodengine_cuda_spark.so",
-        "./build/libbloodengine_cuda_spark.so",
-        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
         "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
-        "./native/cuda/build/libbloodengine_cuda_spark.so",
 #endif
     };
     for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {

@@ -9770,6 +9770,27 @@ void k_q4_qsa_sparse_tc_prefill_pdl(
         const float* qp0 = q_in + (static_cast<size_t>(vr0 ? r0 : 0u) * num_q_heads + qh) * 256ULL;
         const float* qp1 = q_in + (static_cast<size_t>(vr1 ? r1 : 0u) * num_q_heads + qh) * 256ULL;
 
+        /* A warp needs the same piece of the queries for every key block it visits: read and scale it once. */
+        uint32_t q_regs[16][4];
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 16u; ++ks) {
+            const uint32_t c0 = ks * 16u + (t << 1u);
+            const uint32_t c1 = c0 + 8u;
+            uint32_t (&qa)[4] = q_regs[ks];
+            if (vr0) {
+                const float2 f0 = __ldg(reinterpret_cast<const float2*>(qp0 + c0));
+                const float2 f2 = __ldg(reinterpret_cast<const float2*>(qp0 + c1));
+                qa[0] = detail::q4_tc_pack_bf16x2(f0.x * attn_scale, f0.y * attn_scale);
+                qa[2] = detail::q4_tc_pack_bf16x2(f2.x * attn_scale, f2.y * attn_scale);
+            } else { qa[0] = 0u; qa[2] = 0u; }
+            if (vr1) {
+                const float2 f1 = __ldg(reinterpret_cast<const float2*>(qp1 + c0));
+                const float2 f3 = __ldg(reinterpret_cast<const float2*>(qp1 + c1));
+                qa[1] = detail::q4_tc_pack_bf16x2(f1.x * attn_scale, f1.y * attn_scale);
+                qa[3] = detail::q4_tc_pack_bf16x2(f3.x * attn_scale, f3.y * attn_scale);
+            } else { qa[1] = 0u; qa[3] = 0u; }
+        }
+
         float o[32][4];
         #pragma unroll
         for (int nt = 0; nt < 32; ++nt) {
@@ -9818,23 +9839,9 @@ void k_q4_qsa_sparse_tc_prefill_pdl(
 
             if (valid_qh) {
                 float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-                #pragma unroll 1
+                #pragma unroll
                 for (uint32_t ks = 0u; ks < 16u; ++ks) {
-                    const uint32_t c0 = ks * 16u + (t << 1u);
-                    const uint32_t c1 = c0 + 8u;
-                    uint32_t qa[4];
-                    if (vr0) {
-                        const float2 f0 = __ldg(reinterpret_cast<const float2*>(qp0 + c0));
-                        const float2 f2 = __ldg(reinterpret_cast<const float2*>(qp0 + c1));
-                        qa[0] = detail::q4_tc_pack_bf16x2(f0.x * attn_scale, f0.y * attn_scale);
-                        qa[2] = detail::q4_tc_pack_bf16x2(f2.x * attn_scale, f2.y * attn_scale);
-                    } else { qa[0] = 0u; qa[2] = 0u; }
-                    if (vr1) {
-                        const float2 f1 = __ldg(reinterpret_cast<const float2*>(qp1 + c0));
-                        const float2 f3 = __ldg(reinterpret_cast<const float2*>(qp1 + c1));
-                        qa[1] = detail::q4_tc_pack_bf16x2(f1.x * attn_scale, f1.y * attn_scale);
-                        qa[3] = detail::q4_tc_pack_bf16x2(f3.x * attn_scale, f3.y * attn_scale);
-                    } else { qa[1] = 0u; qa[3] = 0u; }
+                    const uint32_t (&qa)[4] = q_regs[ks];
 
                     const uint32_t rc  = (lmat >> 1u) * 8u + lrow;
                     const uint32_t cc8 = ks * 2u + (lmat & 1u);
@@ -10683,6 +10690,27 @@ __global__ __launch_bounds__(128, 2) void k_q4_qsa_bq16_sparse_tc_verify_pdl(
         const float* qp0 = q_in + (static_cast<size_t>(vr0 ? r0 : 0u) * num_q_heads + qh) * 256ULL;
         const float* qp1 = q_in + (static_cast<size_t>(vr1 ? r1 : 0u) * num_q_heads + qh) * 256ULL;
 
+        /* A warp needs the same piece of the queries for every key block it visits: read and scale it once. */
+        uint32_t q_regs[16][4];
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 16u; ++ks) {
+            const uint32_t c0 = ks * 16u + (t << 1u);
+            const uint32_t c1 = c0 + 8u;
+            uint32_t (&qa)[4] = q_regs[ks];
+            if (vr0) {
+                const float2 f0 = __ldg(reinterpret_cast<const float2*>(qp0 + c0));
+                const float2 f2 = __ldg(reinterpret_cast<const float2*>(qp0 + c1));
+                qa[0] = detail::q4_tc_pack_bf16x2(f0.x * attn_scale, f0.y * attn_scale);
+                qa[2] = detail::q4_tc_pack_bf16x2(f2.x * attn_scale, f2.y * attn_scale);
+            } else { qa[0] = 0u; qa[2] = 0u; }
+            if (vr1) {
+                const float2 f1 = __ldg(reinterpret_cast<const float2*>(qp1 + c0));
+                const float2 f3 = __ldg(reinterpret_cast<const float2*>(qp1 + c1));
+                qa[1] = detail::q4_tc_pack_bf16x2(f1.x * attn_scale, f1.y * attn_scale);
+                qa[3] = detail::q4_tc_pack_bf16x2(f3.x * attn_scale, f3.y * attn_scale);
+            } else { qa[1] = 0u; qa[3] = 0u; }
+        }
+
         float o[32][4];
         #pragma unroll
         for (int nt = 0; nt < 32; ++nt) {
@@ -10730,23 +10758,9 @@ __global__ __launch_bounds__(128, 2) void k_q4_qsa_bq16_sparse_tc_verify_pdl(
 
             if (valid_qh) {
                 float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-                #pragma unroll 1
+                #pragma unroll
                 for (uint32_t ks = 0u; ks < 16u; ++ks) {
-                    const uint32_t c0 = ks * 16u + (t << 1u);
-                    const uint32_t c1 = c0 + 8u;
-                    uint32_t qa[4];
-                    if (vr0) {
-                        const float2 f0 = __ldg(reinterpret_cast<const float2*>(qp0 + c0));
-                        const float2 f2 = __ldg(reinterpret_cast<const float2*>(qp0 + c1));
-                        qa[0] = detail::q4_tc_pack_bf16x2(f0.x * attn_scale, f0.y * attn_scale);
-                        qa[2] = detail::q4_tc_pack_bf16x2(f2.x * attn_scale, f2.y * attn_scale);
-                    } else { qa[0] = 0u; qa[2] = 0u; }
-                    if (vr1) {
-                        const float2 f1 = __ldg(reinterpret_cast<const float2*>(qp1 + c0));
-                        const float2 f3 = __ldg(reinterpret_cast<const float2*>(qp1 + c1));
-                        qa[1] = detail::q4_tc_pack_bf16x2(f1.x * attn_scale, f1.y * attn_scale);
-                        qa[3] = detail::q4_tc_pack_bf16x2(f3.x * attn_scale, f3.y * attn_scale);
-                    } else { qa[1] = 0u; qa[3] = 0u; }
+                    const uint32_t (&qa)[4] = q_regs[ks];
 
                     const uint32_t rc  = (lmat >> 1u) * 8u + lrow;
                     const uint32_t cc8 = ks * 2u + (lmat & 1u);

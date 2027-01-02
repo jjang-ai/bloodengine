@@ -927,10 +927,14 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
                     "../lib/bloodengine/" BE_SPARK_LIB,
                     "../native/cuda/build/" BE_SPARK_LIB,
                     "../build/" BE_SPARK_LIB,
+                    "native/cuda/build/" BE_SPARK_LIB, /* the program in the source folder */
+                    "build/" BE_SPARK_LIB,
                     BE_BLACKWELL_LIB,
                     "../lib/" BE_BLACKWELL_LIB,
                     "../lib/bloodengine/" BE_BLACKWELL_LIB,
                     "../native/cuda/build/" BE_BLACKWELL_LIB,
+                    "native/cuda/build/" BE_BLACKWELL_LIB,
+                    "build/" BE_BLACKWELL_LIB,
                 };
                 for (size_t i = 0u; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
                     char cand[PATH_MAX];
@@ -974,17 +978,12 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         }
     }
 
-    /* 4. Standard CWD & system fallback paths */
+    /* 4. System locations. Only fixed places, not the folder the program is started from. */
     static const char *kFallbackPaths[] = {
-        "./native/cuda/build/" BE_SPARK_LIB,
-        "./build/" BE_SPARK_LIB,
-        "../../native/cuda/build/" BE_SPARK_LIB,
 #if !defined(_WIN32)
         "/usr/local/lib/" BE_SPARK_LIB,
 #endif
         BE_SPARK_LIB,
-        "./native/cuda/build/" BE_BLACKWELL_LIB,
-        "./build/" BE_BLACKWELL_LIB,
 #if !defined(_WIN32)
         "/usr/local/lib/" BE_BLACKWELL_LIB,
 #endif

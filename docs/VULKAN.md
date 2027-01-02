@@ -27,7 +27,7 @@ bloodengine discover
 bloodengine run --backend vulkan --model path/to/model --prompt "Hello"
 ```
 
-The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, `native/vulkan/build`, `build`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
+The engine library is looked for in `--engine-lib`, `BLOODENGINE_VULKAN_LIB`, next to the program, in `native/vulkan/build` and `build` there, in `~/.bloodengine/lib`, `/usr/local/lib`, and then where the system looks. `--backend auto` uses Vulkan only when no other engine is there and the device isn't a software driver.
 
 Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered chats there on an RTX 4070 Laptop ([290](https://github.com/jjang-ai/bloodengine/issues/290)), started with `--engine-lib native/vulkan/build/bloodengine_vulkan.dll`, because it doesn't find that file by itself yet ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
 
@@ -35,8 +35,9 @@ Windows: see [On Windows](#on-windows). `serve --backend vulkan` has answered ch
 |---|---|
 | `BE_VULKAN_DEVICE=N` | use device N of `discover` |
 | `BE_VULKAN_CPU_ONLY=1` | software drivers only |
-| `BE_PREFILL_CHUNK=N` | prompt tokens per step, 256 by default |
+| `BE_PREFILL_CHUNK=N` | prompt tokens per step; without it the engine starts at 32 and goes up to 256 as the measured time allows |
 | `BE_VULKAN_KV_FP16=1` | FP16 chat memory |
+| `BE_VULKAN_COOPMAT=1` | opt-in `VK_KHR_cooperative_matrix` prefill (multiplies in FP16 with FP32 accumulation, so outputs differ slightly from default and can vary with `BE_PREFILL_CHUNK` since steps under 16 tokens use the other shaders; inputs and BF16 weights above `65,504` in magnitude are clamped silently to `[-65504, 65504]`) |
 | `BE_VULKAN_PLAIN=1` | only the plain shaders, to compare speed or results |
 | `BE_VULKAN_VERBOSE=1` | print how many steps were replayed |
 | `BE_VULKAN_REPLAY=0`, `BE_VULKAN_FORCE_STAGING=1`, `BE_VULKAN_MAX_BUFFER=BYTES` | for tests |
@@ -73,6 +74,22 @@ python3 -m venv /tmp/vk && /tmp/vk/bin/pip install torch transformers safetensor
 ```
 
 The plain CPU build of torch is enough: it only works out the reference. The output must name the card, not `llvmpipe`. A useful report has the `vulkaninfo --summary` text (card, driver name and version) and the whole output of both tests, passed or failed. One model runs on one card: two cards don't share a model yet.
+
+### On an Android phone
+
+One tester has run the checks on a Galaxy S23 Ultra (Adreno 740, Android 16): all shader and model checks pass ([242](https://github.com/jjang-ai/bloodengine/issues/242)). In [Termux](https://termux.dev), from the top of the clone:
+
+```sh
+pkg install clang cmake ninja glslang spirv-tools
+cmake -G Ninja -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j 4
+BE_VULKAN_CPU_ONLY=0 BE_VULKAN_DEVICE=0 native/vulkan/build/be_vulkan_ops_test
+```
+
+The output must name the phone's GPU. Without `-G Ninja`, CMake looks for `make`, which Termux doesn't install with it. The engine uses Android's own Vulkan driver, so no driver package is needed.
+
+- **Model checks:** they need PyTorch. The tester ran them on a computer that passed each engine call on to the phone; that bridge isn't in this repository.
+- **The `bloodengine` program:** it builds on that phone too, with `--target aarch64-unknown-linux-android28` ([259](https://github.com/jjang-ai/bloodengine/pull/259)). Blood has no Android release, so its Linux one needs extra setup in Termux that isn't written down here yet.
+- **Speed to beat (`V9`):** llama.cpp's Vulkan build crashed on this phone until `GGML_VK_SPIRV_OPT=0` was set. [243](https://github.com/jjang-ai/bloodengine/issues/243) has the figures and the `vulkaninfo`.
 
 ### On Windows
 

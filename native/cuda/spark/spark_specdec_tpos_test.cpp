@@ -15,6 +15,7 @@
  *   4. Multi-step K = 1..16 sequential penalty evolution & bonus token exactness (50,000 trials).
  *   5. Multi-rank TP = 1..4 PRNG bit-determinism & `specdec_tpos_eligible` gate checks.
  *   6. Edge cases: p == q (100% accept), disjoint support (0% accept), all-masked FSM, top_k=1.
+ *   7. A seed gives the same words with one-word guesses of any depth (K = 1..16) as without guessing.
  *
  * Build & Run (macOS / Linux, zero CUDA required):
  *   clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
@@ -714,6 +715,68 @@ static void test_edge_cases() {
     std::printf("[PASS] Test 6: Edge cases (p==q 100%% accept, disjoint 0%% accept, all-zero FSM, top_k=1)\n");
 }
 
+/* ============================================================================
+ * Test 7: one-word guesses never change what a seed draws. The depth follows measured times, so it differs from run to run.
+ * ============================================================================ */
+static void test_seed_repeats_at_any_depth() {
+    constexpr uint32_t V = 137u, kWords = 96u;
+    /* Scores of the next word, depending on the last one and the position. */
+    auto scores = [](int32_t last, uint32_t pos, float* out) {
+        std::mt19937 rng(static_cast<uint32_t>(last) * 7919u + pos);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        for (uint32_t i = 0u; i < V; ++i) out[i] = nd(rng);
+    };
+    uint32_t kept = 0u;
+    for (uint64_t seed = 1u; seed <= 4u; ++seed) {
+        SpecDecTposConfig cfg{};
+        cfg.vocab_size = V;
+        cfg.draft_source = SPEC_DRAFT_DETERMINISTIC;
+        cfg.temperature = 0.7f;
+        cfg.top_p = 0.95f;
+        cfg.min_p = (seed & 1u) ? 0.02f : 0.0f;
+        cfg.frequency_penalty = (seed & 2u) ? 0.5f : 0.0f;
+        cfg.seed = seed;
+        std::vector<int32_t> alone;
+        std::vector<float> row(V), work;
+        for (int32_t last = 3; alone.size() < kWords; last = alone.back()) {
+            const uint32_t pos = static_cast<uint32_t>(alone.size());
+            scores(last, pos, row.data());
+            spark_specdec_tpos_apply_pen_bias_host(row.data(), V, alone.data(), pos, nullptr, 0u, nullptr, 0u, cfg, work);
+            cfg.step_pos = pos;
+            alone.push_back(cert_compute_nucleus_fsm_host_ref(work.data(), nullptr, specdec_make_row_cert_cfg(cfg, 0u, 0ULL)).sampled_tok);
+        }
+        for (uint32_t way = 0u; way <= kSpecDecMaxDepth; ++way) { /* 0: another depth each time */
+            std::mt19937 rng(static_cast<uint32_t>(seed) * 100u + way);
+            std::vector<int32_t> out;
+            while (out.size() < kWords) {
+                const uint32_t pos = static_cast<uint32_t>(out.size());
+                const uint32_t K = way ? way : 1u + rng() % kSpecDecMaxDepth;
+                std::vector<int32_t> guess(K);
+                std::vector<float> rows(static_cast<size_t>(K + 1u) * V);
+                int32_t last = pos ? out.back() : 3;
+                for (uint32_t i = 0u; i <= K; ++i) {
+                    scores(last, pos + i, rows.data() + static_cast<size_t>(i) * V);
+                    if (i == K) break;
+                    guess[i] = (pos + i < kWords && rng() % 5u) ? alone[pos + i] : static_cast<int32_t>(rng() % V);
+                    last = guess[i];
+                }
+                cfg.draft_k = K;
+                cfg.step_pos = pos;
+                const SpecDecTposResult r = spark_specdec_tpos_verify_host_ref(
+                    rows.data(), nullptr, guess.data(), nullptr, out.data(), pos, nullptr, 0u, cfg);
+                kept += r.accepted_count;
+                out.insert(out.end(), r.emitted_tokens, r.emitted_tokens + r.emitted_count);
+            }
+            for (uint32_t i = 0u; i < kWords; ++i) {
+                CHECK_TRUE(out[i] == alone[i], "seed %llu, depth %u: word %u is %d, without guessing %d",
+                           static_cast<unsigned long long>(seed), way, i, out[i], alone[i]);
+            }
+        }
+    }
+    CHECK_TRUE(kept > 1000u, "only %u guesses kept", kept);
+    std::printf("[PASS] Test 7: a seed gives the same words at every depth (%u guesses kept)\n", kept);
+}
+
 } // namespace
 
 int main() {
@@ -723,6 +786,7 @@ int main() {
     test_k1_16_multistep_bonus_exactness();
     test_tp_1_to_4_determinism_and_eligibility();
     test_edge_cases();
+    test_seed_repeats_at_any_depth();
     std::printf("\nALL SPARK_SPECDEC_TPOS MATHEMATICAL VERIFICATION TESTS PASSED!\n");
     return 0;
 }

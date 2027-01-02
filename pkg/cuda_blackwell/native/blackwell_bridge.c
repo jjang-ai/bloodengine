@@ -55,6 +55,8 @@ static void *open_blackwell_lib(void) {
                 "../lib/" BE_BLACKWELL_LIB,
                 "../lib/bloodengine/" BE_BLACKWELL_LIB,
                 "../native/cuda/build/" BE_BLACKWELL_LIB,
+                "native/cuda/build/" BE_BLACKWELL_LIB, /* the program in the source folder */
+                "build/" BE_BLACKWELL_LIB,
             };
             char cand[4352];
             for (size_t i = 0; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); i++) {
@@ -79,8 +81,6 @@ static void *open_blackwell_lib(void) {
         if (h) return h;
     }
     static const char *kFallbacks[] = {
-        "./native/cuda/build/" BE_BLACKWELL_LIB,
-        "./build/" BE_BLACKWELL_LIB,
 #if !defined(_WIN32)
         "/usr/local/lib/" BE_BLACKWELL_LIB,
 #endif

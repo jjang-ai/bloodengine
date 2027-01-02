@@ -5868,13 +5868,13 @@ struct Hy41Runtime {
         }
         if (!want_vram && mode_is_auto && total_local_engram_bytes > 0ULL) {
             if (is_tp1) {
-                const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+                const uint64_t avail_b = gpu_avail_bytes();
                 if (be_engram_should_auto_pin_vram(total_local_engram_bytes, avail_b)) {
                     want_vram = true;
                     auto_pinned_vram = true;
                     if (tp_rank == 0u) {
                         fprintf(stderr,
-                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM (%.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM (%.2f GiB free, 8.0 GiB headroom)\n",
                                 static_cast<double>(total_local_engram_bytes) / (1024.0 * 1024.0 * 1024.0),
                                 static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0));
                     }

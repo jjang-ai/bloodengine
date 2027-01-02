@@ -3422,10 +3422,16 @@ priv fn extract_inference_request(
     }
     if (cur.opt_field("seed") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
         if (sc.kind() catch { std.json.Bad { .. } => .Null }) != .Null {
-            let sd = sc.as_u64() catch {
-                std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be an unsigned integer" }) }
+            // The API allows any 64-bit integer. -1 means "no fixed seed", as other servers read it.
+            let neg = sc.as_i64() catch { std.json.Bad { .. } => 0i64 }
+            if neg < -1i64 {
+                ov.seed = .Some((neg + 9223372036854775807i64 + 1i64).to_u64())
+            } else if neg != -1i64 {
+                let sd = sc.as_u64() catch {
+                    std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be a 64-bit integer" }) }
+                }
+                ov.seed = .Some(sd)
             }
-            ov.seed = .Some(sd)
         }
     }
 
@@ -4100,7 +4106,8 @@ priv fn extract_inference_request(
     let rep_pen_f64 = validated_sampling.repetition_penalty.to_f64()
     let freq_pen_f64 = validated_sampling.frequency_penalty.to_f64()
     let pres_pen_f64 = validated_sampling.presence_penalty.to_f64()
-    let seed = validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()
+    // Each of several answers adds its number to the seed, so the top bit stays free.
+    let seed = (validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()) & 9223372036854775807u64
 
     // Parse declared `tools` preserving full JSON schemas + declared property order + parameter schema types!
     let declared_tools: Vec<str> = []
@@ -7625,7 +7632,7 @@ priv fn execute_live_turn_seeded_with(
                     temperature: parsed.temperature,
                     top_p: parsed.top_p,
                     top_k: parsed.top_k,
-                    rng_seed: eff_seed + step_idx + 1u64,
+                    rng_seed: eff_seed,
                     max_out_tokens: 1u32,
                     repetition_penalty: parsed.repetition_penalty.to_f32(),
                     frequency_penalty: parsed.frequency_penalty.to_f32(),
@@ -7747,7 +7754,7 @@ priv fn execute_live_turn_seeded_with(
                     temperature: parsed.temperature,
                     top_p: parsed.top_p,
                     top_k: parsed.top_k,
-                    rng_seed: eff_seed + step_idx,
+                    rng_seed: eff_seed,
                     max_out_tokens: burst_cap,
                     repetition_penalty: parsed.repetition_penalty.to_f32(),
                     frequency_penalty: parsed.frequency_penalty.to_f32(),
@@ -7907,7 +7914,7 @@ priv fn execute_live_turn_seeded_with(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
-                                    first_draw: first_token_draw(parsed, state.config, eff_seed + step_idx),
+                                    first_draw: first_token_draw(parsed, state.config, eff_seed),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -12291,7 +12298,7 @@ priv fn try_stream_live_tcp_request(
                     temperature: parsed.temperature,
                     top_p: parsed.top_p,
                     top_k: parsed.top_k,
-                    rng_seed: parsed.seed + step_idx,
+                    rng_seed: parsed.seed,
                     max_out_tokens: burst_cap_pre,
                     repetition_penalty: parsed.repetition_penalty.to_f32(),
                     frequency_penalty: parsed.frequency_penalty.to_f32(),
@@ -12317,7 +12324,7 @@ priv fn try_stream_live_tcp_request(
                                 temperature: parsed.temperature,
                                 top_p: parsed.top_p,
                                 top_k: parsed.top_k,
-                                rng_seed: parsed.seed + step_idx,
+                                rng_seed: parsed.seed,
                                 max_out_tokens: burst_cap_pre,
                                 async_overlap_await_ticket: sub_res.async_ticket,
                             },
@@ -12588,7 +12595,7 @@ priv fn try_stream_live_tcp_request(
                             temperature: parsed.temperature,
                             top_p: parsed.top_p,
                             top_k: parsed.top_k,
-                            rng_seed: parsed.seed + step_idx,
+                            rng_seed: parsed.seed,
                             max_out_tokens: cap_t,
                             async_overlap_await_ticket: eng_tkt,
                         },
@@ -12617,7 +12624,7 @@ priv fn try_stream_live_tcp_request(
                     temperature: parsed.temperature,
                     top_p: parsed.top_p,
                     top_k: parsed.top_k,
-                    rng_seed: parsed.seed + step_idx,
+                    rng_seed: parsed.seed,
                     max_out_tokens: burst_cap,
                     repetition_penalty: parsed.repetition_penalty.to_f32(),
                     frequency_penalty: parsed.frequency_penalty.to_f32(),
@@ -12722,7 +12729,7 @@ priv fn try_stream_live_tcp_request(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
-                                    first_draw: first_token_draw(parsed, state.config, parsed.seed + step_idx),
+                                    first_draw: first_token_draw(parsed, state.config, parsed.seed),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -12778,7 +12785,7 @@ priv fn try_stream_live_tcp_request(
                 temperature: parsed.temperature,
                 top_p: parsed.top_p,
                 top_k: parsed.top_k,
-                rng_seed: parsed.seed + step_idx,
+                rng_seed: parsed.seed,
                 max_out_tokens: cap_t,
                 async_overlap_await_ticket: eng_tkt,
             },
@@ -14230,7 +14237,7 @@ priv fn close_batch_slot_thinking(
         first_draw: first_token_draw(
             srv.peers[idx].stream_opt[0].parsed,
             state.config,
-            srv.peers[idx].stream_opt[0].parsed.seed + srv.peers[idx].stream_opt[0].step_idx,
+            srv.peers[idx].stream_opt[0].parsed.seed,
         ),
     }) {
         .Prefill { res } => res,
@@ -15725,7 +15732,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         all_last_toks.push(rt.last_tok)
                         all_slot_params.push(LiveBatchSlotSampleParams {
                             session_id: rt.session_id,
-                            rng_seed: rt.parsed.seed + rt.step_idx,
+                            rng_seed: rt.parsed.seed,
                             temperature: rt.parsed.temperature,
                             top_p: rt.parsed.top_p,
                             top_k: rt.parsed.top_k,
@@ -15927,7 +15934,6 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 let did_logits = false
                 let step_in = srv.peers[didx].stream_opt[0].last_tok
                 if srv.peers[didx].stream_opt[0].try_fused_logprobs {
-                    let st_i = srv.peers[didx].stream_opt[0].step_idx
                     let fdec = match on_engine(.Decode {
                         engine_handle: state.engine_handle,
                         session_id: sess_id,
@@ -15936,7 +15942,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             temperature: srv.peers[didx].stream_opt[0].parsed.temperature,
                             top_p: srv.peers[didx].stream_opt[0].parsed.top_p,
                             top_k: srv.peers[didx].stream_opt[0].parsed.top_k,
-                            rng_seed: srv.peers[didx].stream_opt[0].parsed.seed + st_i + 1u64,
+                            rng_seed: srv.peers[didx].stream_opt[0].parsed.seed,
                             max_out_tokens: 1u32,
                             repetition_penalty: srv.peers[didx].stream_opt[0].parsed.repetition_penalty.to_f32(),
                             frequency_penalty: srv.peers[didx].stream_opt[0].parsed.frequency_penalty.to_f32(),
@@ -16014,7 +16020,6 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     let rem = srv.peers[didx].stream_opt[0].eff_max_tokens - srv.peers[didx].stream_opt[0].emitted_tokens
                     let spec_cap = if srv.peers[didx].stream_opt[0].parsed.speculative_decoding == .Some(false) { 1u32 } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
                     let burst_cap = if rem < spec_cap { rem } else { spec_cap }
-                    let st_i = srv.peers[didx].stream_opt[0].step_idx
                     let dec = match on_engine(.Decode {
                         engine_handle: state.engine_handle,
                         session_id: sess_id,
@@ -16023,7 +16028,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             temperature: srv.peers[didx].stream_opt[0].parsed.temperature,
                             top_p: srv.peers[didx].stream_opt[0].parsed.top_p,
                             top_k: srv.peers[didx].stream_opt[0].parsed.top_k,
-                            rng_seed: srv.peers[didx].stream_opt[0].parsed.seed + st_i,
+                            rng_seed: srv.peers[didx].stream_opt[0].parsed.seed,
                             max_out_tokens: burst_cap,
                             repetition_penalty: srv.peers[didx].stream_opt[0].parsed.repetition_penalty.to_f32(),
                             frequency_penalty: srv.peers[didx].stream_opt[0].parsed.frequency_penalty.to_f32(),
