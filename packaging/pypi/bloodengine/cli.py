@@ -80,8 +80,10 @@ def find_binary() -> Path | None:
         if c.is_file() and _is_native_executable(c):
             _ensure_executable(c)
             return c
-    for folder in os.environ.get("PATH", "").split(os.pathsep):
-        on_path = shutil.which(exe, path=folder) if folder else None
+    search = os.environ.get("PATH", os.defpath)
+    for folder in search.split(os.pathsep) if search else []:
+        # An empty entry means the current directory, as in a shell.
+        on_path = shutil.which(exe, path=folder or os.curdir)
         if on_path:
             resolved = Path(on_path).resolve()
             if _is_native_executable(resolved) and _without_exe(resolved) not in _launchers():

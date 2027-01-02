@@ -71,6 +71,22 @@ class WindowsLaunchers(unittest.TestCase):
         self.assertEqual(self.starts, ["b"])
 
 
+
+@unittest.skipIf(os.name == "nt", "an empty PATH entry is a Linux and macOS form")
+class EmptyPathEntry(unittest.TestCase):
+    def test_engine_in_the_current_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp).resolve() / "bloodengine"
+            engine.write_bytes(b"\x7fELF\0\0\0\0")
+            engine.chmod(0o755)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(tmp)
+            for path, found in ((":/none", engine), ("/none:", engine), ("/none", None), ("", None)):
+                env = {"BLOODENGINE_HOME": str(engine.parent / "none"), "HOME": tmp, "PATH": path}
+                with self.subTest(path=path), mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(cli.platform, "system", lambda: "Linux"):
+                    self.assertEqual(cli.find_binary(), found)
+
 class InstallBackend(unittest.TestCase):
     def test_help_downloads_nothing(self):
         out = io.StringIO()
