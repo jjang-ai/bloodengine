@@ -724,6 +724,14 @@ priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
     }
 }
 
+/// Whether `BE_EMULATE_NO_NAX` is on, by the same rules as `be_metal_env_truthy` in the Metal engine.
+priv fn no_nax_env_on(raw: str) -> bool {
+    match raw {
+        "" | "0" | "false" | "FALSE" | "no" | "NO" => false,
+        _ => true,
+    }
+}
+
 priv fn parse_lookahead_depth(raw: str, fallback: u32) -> u32 {
     match raw {
         "0" | "off" | "false" | "no" => 0u32,
@@ -1332,6 +1340,10 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         } else {
             return .Err("missing required --model <path>")
         }
+    }
+    // The Metal engine also reads this variable itself, so the printed settings have to count it.
+    if no_nax_env_on(std.sys.Env.var("BE_EMULATE_NO_NAX") ?? "") {
+        cfg.emulate_no_nax = true
     }
     .Ok(cfg)
 }
