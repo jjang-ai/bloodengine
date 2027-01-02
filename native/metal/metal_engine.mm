@@ -10482,6 +10482,67 @@ static int be_metal_run_deepseek_v41(
         (ts.count("embed.weight") || ts.count("embed.trellis") ? "" :
         (ts.count("model.embed_tokens.weight") || ts.count("model.embed_tokens.trellis") ? "model." : ""));
 
+    /* DeepSeek-V4.1 Universal SSD Expert Offload Planner (0.00% overhead when ds_offload_pct == 0!) */
+    uint32_t ds_offload_pct = opts.expert_offload_pct;
+    if (opts.expert_offload == "off") {
+        ds_offload_pct = 0u;
+    } else if (opts.expert_offload == "ssd" && ds_offload_pct == 0u) {
+        ds_offload_pct = 50u;
+    } else if (opts.expert_offload == "auto" && ds_offload_pct == 0u) {
+        uint64_t est_wt = 0ULL;
+        for (const auto& kv : ts) {
+            if (kv.first.find(".engram.embed.") == std::string::npos) est_wt += kv.second.len;
+        }
+        uint64_t tot_uma = be_platform_total_ram_bytes();
+        uint64_t ws_lim_auto = (uint64_t)[dev recommendedMaxWorkingSetSize];
+        uint64_t reserve = be_uma_headroom_reserve_bytes(tot_uma);
+        uint64_t usable_uma = (tot_uma > reserve) ? (tot_uma - reserve) : 0ULL;
+        uint64_t usable_ws  = (ws_lim_auto > (10ULL << 30)) ? (ws_lim_auto - (10ULL << 30)) : usable_uma;
+        uint64_t usable = std::min(usable_uma, usable_ws);
+        if (usable > 0ULL && est_wt > usable) {
+            double keep = (double)usable / (double)est_wt;
+            ds_offload_pct = (uint32_t)std::max(10.0, std::min(95.0, (1.0 - keep) * 100.0 + 10.0));
+        }
+    }
+    uint32_t ds_la_depth = 2u;
+    if (const char* la_env = getenv("BE_EXPERT_LOOKAHEAD")) {
+        if (strcmp(la_env, "0") == 0 || strcmp(la_env, "off") == 0 || strcmp(la_env, "false") == 0 || strcmp(la_env, "no") == 0) {
+            ds_la_depth = 0u;
+        } else if (strcmp(la_env, "1") == 0) {
+            ds_la_depth = 1u;
+        } else if (strcmp(la_env, "on") == 0 || strcmp(la_env, "true") == 0 || strcmp(la_env, "yes") == 0) {
+            ds_la_depth = 2u;
+        } else {
+            ds_la_depth = (uint32_t)std::clamp(atoi(la_env), 0, 2);
+        }
+    }
+    const bool ds_use_offload = (opts.expert_offload != "off") && (ds_offload_pct > 0u);
+    /* Destruction order matters: dual_lookahead -> global_pool -> MTLBuffer -> io_pool -> fd_cache */
+    BeShardFdCache ds_exp_fd_cache;
+    std::unique_ptr<BeExpertIoPool> ds_exp_io_pool;
+    id<MTLBuffer> ds_b_global_exp_pool = nil;
+    BeGlobalHotExpertPool ds_global_exp_pool;
+    BePrefillRouterHistogram ds_prefill_hist;
+    BeDualStageExpertLookahead ds_dual_lookahead;
+    BeAdaptiveLookaheadGate ds_adaptive_la_gate;
+    bool ds_global_pool_ready = false;
+    double ds_exp_ssd_io_ms = 0.0;
+    uint64_t ds_exp_ssd_io_bytes = 0ULL;
+    uint32_t ds_exp_offload_layers = 0u, ds_exp_resident_slots = 0u, ds_exp_total_experts = 0u;
+    uint32_t ds_prev_off_ly = UINT32_MAX;
+    std::vector<uint32_t> ds_prev_off_exps;
+    struct Ds41PendingOffload {
+        uint32_t li = 0u;
+        uint32_t req_slots = 0u;
+        uint64_t slot_stride = 0ULL;
+        BeExpertDescriptor edesc{};
+    };
+    std::vector<Ds41PendingOffload> ds_pending_offload;
+    std::deque<std::vector<BeExpertIndivSpan>> ds_exp_indiv_spans;
+    if (ds_use_offload) {
+        ds_exp_io_pool = std::make_unique<BeExpertIoPool>(0u, 4096ULL);
+    }
+
     /* Helper: load standard matrix OR Xylolabs FP8 (.weight F8_E4M3 + .scale) cleanly */
     auto load_ds41_mat = [&](const std::string& pref, uint32_t N, uint32_t K, MetalMatrix& out, bool allow_beff = true) -> bool {
         if (load_mtl_matrix(dev, ts, pref, N, K, out, tot_bytes, 0u, allow_beff)) return true;
@@ -10566,13 +10627,21 @@ static int be_metal_run_deepseek_v41(
         id<MTLBuffer> e3_gu_tr_off = nil, e3_gu_su_off = nil, e3_gu_sv_off = nil, e3_gu_cb_off = nil; /* [2*E]: [0..E-1]=gate, [E..2E-1]=up */
         id<MTLBuffer> e3_u_tr_off = nil, e3_u_su_off = nil, e3_u_sv_off = nil, e3_u_cb_off = nil;     /* [E] for sorted prefill up */
         id<MTLBuffer> e3_d_tr = nil, e3_d_su = nil, e3_d_sv = nil, e3_d_tr_off = nil, e3_d_su_off = nil, e3_d_sv_off = nil, e3_d_cb_off = nil;
+        /* DS4.1 Universal SSD Expert Offload metadata (zero memory when offloaded == false!) */
+        bool offloaded = false;
+        uint32_t offload_idx = UINT32_MAX, offload_slots = 0u;
+        uint64_t offload_stride = 0ULL;
+        uint64_t off_g = 0ULL, off_gs = 0ULL, off_u = 0ULL, off_us = 0ULL, off_d = 0ULL, off_ds = 0ULL;
+        id<MTLBuffer> offload_pool = nil;
     };
     auto load_expert_set = [&](const std::string& ep, uint32_t l_idx, uint32_t n_exp, Ds41ExpertSet& ex, bool use_jcfg) -> bool {
+        const bool want_offload_ly = ds_use_offload && use_jcfg && (n_exp == E);
         std::string gp = ep + ".gate_proj", up = ep + ".up_proj", dp = ep + ".down_proj";
         if (ts.count(gp + ".jt_packed") || ts.count(gp + ".jh_packed") || ts.count(gp + ".cb_packed")) {
             ex.mode = 1u;
             const std::string tag = ts.count(gp + ".jt_packed") ? "jt" : (ts.count(gp + ".jh_packed") ? "jh" : "cb");
             const auto& gti = ts.at(gp + "." + tag + "_packed");
+            const auto& uti = ts.at(up + "." + tag + "_packed");
             const auto& dti = ts.at(dp + "." + tag + "_packed");
             ex.gu_words = (uint32_t)gti.shape.back();
             ex.dn_words = (uint32_t)dti.shape.back();
@@ -10587,7 +10656,7 @@ static int be_metal_run_deepseek_v41(
                 ex.gu_codec = infer_jang_codec(D, ex.gu_words, gp);
             if (ex.dn_codec >= 2u && ex.dn_codec <= 8u && ex.dn_words != be_ds41_jangt_words_per_row(I, (uint32_t)ex.dn_codec))
                 ex.dn_codec = infer_jang_codec(I, ex.dn_words, dp);
-            ex.g_pk = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_packed", tot_bytes);
+            /* Tiny side tables always stay resident in VRAM; bulk packed weight slabs offload on demand! */
             ex.g_sc = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_scale", tot_bytes);
             ex.g_su = load_vec_f32_mtl(dev, ts, gp + "." + tag + "_su", tot_bytes);
             if (!ex.g_su && ts.count(ep + "." + tag + "_su")) ex.g_su = load_vec_f32_mtl(dev, ts, ep + "." + tag + "_su", tot_bytes);
@@ -10596,7 +10665,6 @@ static int be_metal_run_deepseek_v41(
             ex.g_cb = load_vec_f32_mtl(dev, ts, gp + ".cb_table", tot_bytes);
             if (ts.count(gp + "." + tag + "_ocol")) ex.gu_out = (uint32_t)ts.at(gp + "." + tag + "_ocol").shape.back();
 
-            ex.u_pk = load_raw_mtl_buf(dev, ts, up + "." + tag + "_packed", tot_bytes);
             ex.u_sc = load_raw_mtl_buf(dev, ts, up + "." + tag + "_scale", tot_bytes);
             ex.u_su = load_vec_f32_mtl(dev, ts, up + "." + tag + "_su", tot_bytes);
             if (!ex.u_su) ex.u_su = ex.g_su;
@@ -10604,7 +10672,6 @@ static int be_metal_run_deepseek_v41(
             ex.u_wo = load_raw_mtl_buf(dev, ts, up + "." + tag + "_wout", tot_bytes);
             ex.u_cb = load_vec_f32_mtl(dev, ts, up + ".cb_table", tot_bytes);
 
-            ex.d_pk = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_packed", tot_bytes);
             ex.d_sc = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_scale", tot_bytes);
             ex.d_su = load_vec_f32_mtl(dev, ts, dp + "." + tag + "_su", tot_bytes);
             ex.d_cs = load_vec_f32_mtl(dev, ts, dp + "." + tag + "_cs", tot_bytes);
@@ -10612,20 +10679,77 @@ static int be_metal_run_deepseek_v41(
             ex.d_wo = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_wout", tot_bytes);
             ex.d_cb = load_vec_f32_mtl(dev, ts, dp + ".cb_table", tot_bytes);
             if (ts.count(dp + "." + tag + "_ocol")) ex.dn_out = (uint32_t)ts.at(dp + "." + tag + "_ocol").shape.back();
+            if (want_offload_ly) {
+                uint64_t g_bpe = (uint64_t)I * ex.gu_words * 4ULL;
+                uint64_t u_bpe = g_bpe;
+                uint64_t d_bpe = (uint64_t)D * ex.dn_words * 4ULL;
+                uint64_t o0 = 0ULL;
+                uint64_t o1 = (o0 + g_bpe + 63ULL) & ~63ULL;
+                uint64_t o2 = (o1 + u_bpe + 63ULL) & ~63ULL;
+                uint64_t tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                BeExpertDescriptor edesc{};
+                edesc.codec = (tag == "jh") ? BE_EXPERT_CODEC_JANGH : BE_EXPERT_CODEC_JANGTQ;
+                edesc.layer_id = l_idx; edesc.num_experts = n_exp; edesc.num_components = 3u;
+                edesc.total_bytes_per_expert = tot_bpe;
+                edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(gti.file), gti.off, g_bpe, g_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ex.gu_codec, n_exp, nullptr };
+                edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(uti.file), uti.off, u_bpe, u_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)ex.gu_codec, n_exp, nullptr };
+                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(dti.file), dti.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ex.dn_codec, n_exp, nullptr };
+                BeExpertSlotPlan sp = be_expert_plan_slots(n_exp, top_k, ds_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                ex.offloaded = true; ex.offload_slots = sp.gpu_slots; ex.offload_stride = slot_stride;
+                ex.off_g = o0; ex.off_u = o1; ex.off_d = o2;
+                ds_exp_total_experts += n_exp;
+                ds_pending_offload.push_back(Ds41PendingOffload{ l_idx, sp.gpu_slots, slot_stride, edesc });
+                return true;
+            }
+            ex.g_pk = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_packed", tot_bytes);
+            ex.u_pk = load_raw_mtl_buf(dev, ts, up + "." + tag + "_packed", tot_bytes);
+            ex.d_pk = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_packed", tot_bytes);
             return (ex.g_pk && ex.u_pk && ex.d_pk);
         } else if (ts.count(gp + ".weight") && ts.count(gp + ".scales")) {
             ex.mode = 2u;
-            const auto& gsc = ts.at(gp + ".scales");
+            const auto& gw = ts.at(gp + ".weight"); const auto& gsc = ts.at(gp + ".scales");
+            const auto& uw = ts.at(up + ".weight"); const auto& usc = ts.at(up + ".scales");
+            const auto& dw = ts.at(dp + ".weight"); const auto& dsc = ts.at(dp + ".scales");
             ex.is_nvfp4 = (gsc.shape.back() == (uint64_t)(D / 16u)) || ts.count(gp + ".global_scale");
+            ex.g_gs = load_vec_f32_mtl(dev, ts, gp + ".global_scale", tot_bytes);
+            ex.u_gs = load_vec_f32_mtl(dev, ts, up + ".global_scale", tot_bytes);
+            ex.d_gs = load_vec_f32_mtl(dev, ts, dp + ".global_scale", tot_bytes);
+            if (want_offload_ly) {
+                const uint32_t gs = ex.is_nvfp4 ? 16u : 32u;
+                uint64_t gu_wb = (uint64_t)I * (D / 2u), gu_sb = (uint64_t)I * (D / gs);
+                uint64_t dn_wb = (uint64_t)D * (I / 2u), dn_sb = (uint64_t)D * (I / gs);
+                uint64_t o0 = 0ULL;
+                uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                uint64_t o3 = (o2 + gu_wb + 63ULL) & ~63ULL;
+                uint64_t o4 = (o3 + gu_sb + 63ULL) & ~63ULL;
+                uint64_t o5 = (o4 + dn_wb + 63ULL) & ~63ULL;
+                uint64_t tot_bpe = (o5 + dn_sb + 63ULL) & ~63ULL;
+                BeExpertDescriptor edesc{};
+                edesc.codec = ex.is_nvfp4 ? BE_EXPERT_CODEC_NVFP4 : BE_EXPERT_CODEC_MXFP4;
+                edesc.layer_id = l_idx; edesc.num_experts = n_exp; edesc.num_components = 6u;
+                edesc.total_bytes_per_expert = tot_bpe;
+                edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(gw.file),  gw.off,  gu_wb, gu_wb, 0ULL, o0, 0ULL, 0u, 0u, 4u, n_exp, nullptr };
+                edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(gsc.file), gsc.off, gu_sb, gu_sb, 0ULL, o1, 0ULL, 0u, 0u, 8u, n_exp, nullptr };
+                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(uw.file),  uw.off,  gu_wb, gu_wb, 0ULL, o2, 0ULL, 0u, 0u, 4u, n_exp, nullptr };
+                edesc.components[3] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(usc.file), usc.off, gu_sb, gu_sb, 0ULL, o3, 0ULL, 0u, 0u, 8u, n_exp, nullptr };
+                edesc.components[4] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(dw.file),  dw.off,  dn_wb, dn_wb, 0ULL, o4, 0ULL, 0u, 0u, 4u, n_exp, nullptr };
+                edesc.components[5] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(dsc.file), dsc.off, dn_sb, dn_sb, 0ULL, o5, 0ULL, 0u, 0u, 8u, n_exp, nullptr };
+                BeExpertSlotPlan sp = be_expert_plan_slots(n_exp, top_k, ds_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                ex.offloaded = true; ex.offload_slots = sp.gpu_slots; ex.offload_stride = slot_stride;
+                ex.off_g = o0; ex.off_gs = o1; ex.off_u = o2; ex.off_us = o3; ex.off_d = o4; ex.off_ds = o5;
+                ds_exp_total_experts += n_exp;
+                ds_pending_offload.push_back(Ds41PendingOffload{ l_idx, sp.gpu_slots, slot_stride, edesc });
+                return true;
+            }
             ex.g_pk = load_raw_mtl_buf(dev, ts, gp + ".weight", tot_bytes);
             ex.g_sc = load_raw_mtl_buf(dev, ts, gp + ".scales", tot_bytes);
-            ex.g_gs = load_vec_f32_mtl(dev, ts, gp + ".global_scale", tot_bytes);
             ex.u_pk = load_raw_mtl_buf(dev, ts, up + ".weight", tot_bytes);
             ex.u_sc = load_raw_mtl_buf(dev, ts, up + ".scales", tot_bytes);
-            ex.u_gs = load_vec_f32_mtl(dev, ts, up + ".global_scale", tot_bytes);
             ex.d_pk = load_raw_mtl_buf(dev, ts, dp + ".weight", tot_bytes);
             ex.d_sc = load_raw_mtl_buf(dev, ts, dp + ".scales", tot_bytes);
-            ex.d_gs = load_vec_f32_mtl(dev, ts, dp + ".global_scale", tot_bytes);
             return (ex.g_pk && ex.u_pk && ex.d_pk);
         } else if (ts.count(ep + ".0.w1.weight") && ts.count(ep + ".0.w1.weight_scale")) {
             /* Per-expert NVFP4/MXFP4 (`Xylolabs/DeepSeek-V4.1-Flash-1214-NVFP4`: experts.{e}.{w1,w2,w3}.*) */
@@ -10633,6 +10757,70 @@ static int be_metal_run_deepseek_v41(
             const auto& sc0 = ts.at(ep + ".0.w1.weight_scale");
             ex.is_nvfp4 = (sc0.dtype == "F8_E4M3" || ts.count(ep + ".0.w1.weight_scale_2") || sc0.shape.back() == (uint64_t)(D / 16u));
             const uint32_t gs = ex.is_nvfp4 ? 16u : 32u;
+            if (want_offload_ly) {
+                const uint64_t gu_wb = (uint64_t)I * (D / 2u), gu_sb = (uint64_t)I * (D / gs);
+                const uint64_t dn_wb = (uint64_t)D * (I / 2u), dn_sb = (uint64_t)D * (I / gs);
+                auto load_gs_only = [&](const char* wn, __strong id<MTLBuffer>& b_gs) {
+                    b_gs = [dev newBufferWithLength:(size_t)n_exp * 4u options:MTLResourceStorageModeShared];
+                    float* dg_ = (float*)[b_gs contents];
+                    for (uint32_t e = 0u; e < n_exp; ++e) {
+                        std::string pfx = ep + "." + std::to_string(e) + "." + wn;
+                        float gv = 1.0f;
+                        if (ts.count(pfx + ".weight_scale_2")) {
+                            const auto& tg = ts.at(pfx + ".weight_scale_2");
+                            if (tg.len >= 4) (void)g_mtl_fds.read_at(tg.file, tg.off, &gv, 4);
+                        } else if (ts.count(pfx + ".weight_global_scale")) {
+                            const auto& tg = ts.at(pfx + ".weight_global_scale");
+                            float tmp = 1.0f;
+                            if (tg.len >= 4 && g_mtl_fds.read_at(tg.file, tg.off, &tmp, 4) && tmp != 0.0f) gv = 1.0f / tmp;
+                        }
+                        dg_[e] = gv;
+                    }
+                    tot_bytes += (size_t)n_exp * 4u;
+                };
+                load_gs_only("w1", ex.g_gs); load_gs_only("w3", ex.u_gs); load_gs_only("w2", ex.d_gs);
+                uint64_t o0 = 0ULL;
+                uint64_t o1 = (o0 + gu_wb + 63ULL) & ~63ULL;
+                uint64_t o2 = (o1 + gu_sb + 63ULL) & ~63ULL;
+                uint64_t o3 = (o2 + gu_wb + 63ULL) & ~63ULL;
+                uint64_t o4 = (o3 + gu_sb + 63ULL) & ~63ULL;
+                uint64_t o5 = (o4 + dn_wb + 63ULL) & ~63ULL;
+                uint64_t tot_bpe = (o5 + dn_sb + 63ULL) & ~63ULL;
+                const uint64_t offs6[6] = { o0, o1, o2, o3, o4, o5 };
+                const uint64_t lens6[6] = { gu_wb, gu_sb, gu_wb, gu_sb, dn_wb, dn_sb };
+                const uint16_t bpw6[6]  = { 4u, 8u, 4u, 8u, 4u, 8u };
+                const char* sufs6[6] = { ".w1.weight", ".w1.weight_scale", ".w3.weight", ".w3.weight_scale", ".w2.weight", ".w2.weight_scale" };
+                BeExpertDescriptor edesc{};
+                edesc.codec = ex.is_nvfp4 ? BE_EXPERT_CODEC_NVFP4 : BE_EXPERT_CODEC_MXFP4;
+                edesc.layer_id = l_idx; edesc.num_experts = n_exp; edesc.num_components = 6u;
+                edesc.total_bytes_per_expert = tot_bpe;
+                for (uint32_t ci = 0u; ci < 6u; ++ci) {
+                    ds_exp_indiv_spans.emplace_back(n_exp);
+                    auto& spv = ds_exp_indiv_spans.back();
+                    for (uint32_t e = 0u; e < n_exp; ++e) {
+                        std::string k = ep + "." + std::to_string(e) + sufs6[ci];
+                        if (!ts.count(k)) return false;
+                        const auto& te = ts.at(k);
+                        BeExpertIndivSpan sp{};
+                        sp.shard_id = (uint32_t)ds_exp_fd_cache.register_shard(te.file);
+                        sp.bits_per_weight = bpw6[ci];
+                        sp.file_offset = te.off; sp.byte_len = te.len;
+                        sp.rows = (ci < 4u) ? I : D; sp.cols = (ci < 4u) ? D : I;
+                        spv[e] = sp;
+                    }
+                    edesc.components[ci] = {
+                        BE_EXPERT_LAYOUT_INDIVIDUAL, 0u, 0ULL, lens6[ci], lens6[ci], 0ULL,
+                        offs6[ci], 0ULL, 0u, 0u, bpw6[ci], n_exp, spv.data()
+                    };
+                }
+                BeExpertSlotPlan sp = be_expert_plan_slots(n_exp, top_k, ds_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                ex.offloaded = true; ex.offload_slots = sp.gpu_slots; ex.offload_stride = slot_stride;
+                ex.off_g = o0; ex.off_gs = o1; ex.off_u = o2; ex.off_us = o3; ex.off_d = o4; ex.off_ds = o5;
+                ds_exp_total_experts += n_exp;
+                ds_pending_offload.push_back(Ds41PendingOffload{ l_idx, sp.gpu_slots, slot_stride, edesc });
+                return true;
+            }
             auto pack_fp4_proj = [&](const char* wn, uint32_t N, uint32_t K,
                                      __strong id<MTLBuffer>& b_pk, __strong id<MTLBuffer>& b_sc,
                                      __strong id<MTLBuffer>& b_gs) -> bool {
@@ -10671,8 +10859,10 @@ static int be_metal_run_deepseek_v41(
             /* Per-expert EXL3 (384E mul1/mcg, native F16 su/sv -> 0 RAM bloat, 64-bit cb_offs (var<<8)|bits2!) */
             ex.mode = 3u;
             const bool uses_w123 = ts.count(ep + ".0.w1.trellis") != 0u;
+            uint64_t e3_max_g = 0ULL, e3_max_u = 0ULL, e3_max_d = 0ULL;
             auto pack_exl3_proj = [&](const char* wn, uint32_t N, uint32_t K,
                                       uint32_t& out_bits2, uint32_t& out_var, bool& out_hetero, bool& out_var_hetero,
+                                      uint64_t& out_max_len,
                                       __strong id<MTLBuffer>& b_tr, __strong id<MTLBuffer>& b_su,
                                       __strong id<MTLBuffer>& b_sv,
                                       std::vector<uint64_t>& tr_offs, std::vector<uint64_t>& su_offs,
@@ -10680,6 +10870,7 @@ static int be_metal_run_deepseek_v41(
                 tr_offs.assign(n_exp, 0ULL); su_offs.assign(n_exp, 0ULL);
                 sv_offs.assign(n_exp, 0ULL); cb_offs.assign(n_exp, 0ULL);
                 uint64_t tr_tot = 0ULL;
+                out_max_len = 0ULL;
                 const uint32_t N_pad = ((N + 127u) / 128u) * 128u;
                 for (uint32_t e = 0u; e < n_exp; ++e) {
                     std::string pfx = ep + "." + std::to_string(e) + "." + wn;
@@ -10698,16 +10889,16 @@ static int be_metal_run_deepseek_v41(
                     sv_offs[e] = (uint64_t)e * N_pad * 2ULL;
                     cb_offs[e] = ((uint64_t)var << 8ULL) | (uint64_t)bits2;
                     tr_tot += tt.len;
+                    out_max_len = std::max(out_max_len, tt.len);
                 }
-                b_tr = [dev newBufferWithLength:tr_tot options:MTLResourceStorageModeShared];
+                if (!want_offload_ly) b_tr = [dev newBufferWithLength:tr_tot options:MTLResourceStorageModeShared];
                 b_su = [dev newBufferWithLength:(size_t)n_exp * K * 2u options:MTLResourceStorageModeShared];
                 b_sv = [dev newBufferWithLength:(size_t)n_exp * N_pad * 2u options:MTLResourceStorageModeShared];
                 memset([b_sv contents], 0, (size_t)n_exp * N_pad * 2u);
-                uint8_t*  dst_tr = (uint8_t*)[b_tr contents];
+                uint8_t*  dst_tr = want_offload_ly ? nullptr : (uint8_t*)[b_tr contents];
                 uint16_t* dst_su = (uint16_t*)[b_su contents];
                 uint16_t* dst_sv = (uint16_t*)[b_sv contents];
                 std::vector<uint8_t> tmp;
-                /* Use F_NOCACHE direct pread so 90+ GB of routed EXL3 shards never pollute macOS page cache on 128 GiB UMA! */
                 int nc_fd = -1;
                 std::string nc_path;
                 auto nc_read = [&](const std::string& fpath, uint64_t off, void* dst, size_t len) -> bool {
@@ -10733,8 +10924,10 @@ static int be_metal_run_deepseek_v41(
                 bool rd_ok = true;
                 for (uint32_t e = 0u; e < n_exp && rd_ok; ++e) {
                     std::string pfx = ep + "." + std::to_string(e) + "." + wn;
-                    const auto& tt = ts.at(pfx + ".trellis");
-                    if (!nc_read(tt.file, tt.off, dst_tr + tr_offs[e], tt.len)) { rd_ok = false; break; }
+                    if (!want_offload_ly) {
+                        const auto& tt = ts.at(pfx + ".trellis");
+                        if (!nc_read(tt.file, tt.off, dst_tr + tr_offs[e], tt.len)) { rd_ok = false; break; }
+                    }
                     auto rd_side_h = [&](const std::string& sf, const std::string& si, uint16_t* dst, uint32_t len) -> bool {
                         if (ts.count(sf)) {
                             const auto& te = ts.at(sf);
@@ -10761,18 +10954,21 @@ static int be_metal_run_deepseek_v41(
                 }
                 if (nc_fd >= 0) ::close(nc_fd);
                 if (!rd_ok) return false;
-                tot_bytes += tr_tot + (size_t)n_exp * (K + N_pad) * 2u;
+                tot_bytes += (want_offload_ly ? 0ULL : tr_tot) + (size_t)n_exp * (K + N_pad) * 2u;
                 return true;
             };
             std::vector<uint64_t> g_tr_o, g_su_o, g_sv_o, g_cb_o;
             std::vector<uint64_t> u_tr_o, u_su_o, u_sv_o, u_cb_o;
             std::vector<uint64_t> d_tr_o, d_su_o, d_sv_o, d_cb_o;
-            bool ok = pack_exl3_proj(uses_w123 ? "w1" : "gate_proj", I, D, ex.exl3_gu_bits2, ex.exl3_gu_var, ex.exl3_gu_hetero, ex.exl3_gu_var_hetero,
-                                     ex.e3_g_tr, ex.e3_g_su, ex.e3_g_sv, g_tr_o, g_su_o, g_sv_o, g_cb_o)
-                   && pack_exl3_proj(uses_w123 ? "w3" : "up_proj", I, D, ex.exl3_gu_bits2, ex.exl3_gu_var, ex.exl3_gu_hetero, ex.exl3_gu_var_hetero,
-                                     ex.e3_u_tr, ex.e3_u_su, ex.e3_u_sv, u_tr_o, u_su_o, u_sv_o, u_cb_o)
-                   && pack_exl3_proj(uses_w123 ? "w2" : "down_proj", D, I, ex.exl3_dn_bits2, ex.exl3_dn_var, ex.exl3_dn_hetero, ex.exl3_dn_var_hetero,
-                                     ex.e3_d_tr, ex.e3_d_su, ex.e3_d_sv, d_tr_o, d_su_o, d_sv_o, d_cb_o);
+            const char* g_wn = uses_w123 ? "w1" : "gate_proj";
+            const char* u_wn = uses_w123 ? "w3" : "up_proj";
+            const char* d_wn = uses_w123 ? "w2" : "down_proj";
+            bool ok = pack_exl3_proj(g_wn, I, D, ex.exl3_gu_bits2, ex.exl3_gu_var, ex.exl3_gu_hetero, ex.exl3_gu_var_hetero,
+                                     e3_max_g, ex.e3_g_tr, ex.e3_g_su, ex.e3_g_sv, g_tr_o, g_su_o, g_sv_o, g_cb_o)
+                   && pack_exl3_proj(u_wn, I, D, ex.exl3_gu_bits2, ex.exl3_gu_var, ex.exl3_gu_hetero, ex.exl3_gu_var_hetero,
+                                     e3_max_u, ex.e3_u_tr, ex.e3_u_su, ex.e3_u_sv, u_tr_o, u_su_o, u_sv_o, u_cb_o)
+                   && pack_exl3_proj(d_wn, D, I, ex.exl3_dn_bits2, ex.exl3_dn_var, ex.exl3_dn_hetero, ex.exl3_dn_var_hetero,
+                                     e3_max_d, ex.e3_d_tr, ex.e3_d_su, ex.e3_d_sv, d_tr_o, d_su_o, d_sv_o, d_cb_o);
             if (!ok) return false;
             auto mk_cat2 = [&](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
                 std::vector<uint64_t> v; v.reserve(a.size() + b.size());
@@ -10790,6 +10986,42 @@ static int be_metal_run_deepseek_v41(
             ex.e3_u_sv_off  = mk_u64(u_sv_o); ex.e3_u_cb_off = mk_u64(u_cb_o);
             ex.e3_d_tr_off  = mk_u64(d_tr_o); ex.e3_d_su_off = mk_u64(d_su_o);
             ex.e3_d_sv_off  = mk_u64(d_sv_o); ex.e3_d_cb_off = mk_u64(d_cb_o);
+            if (want_offload_ly) {
+                uint64_t o0 = 0ULL;
+                uint64_t o1 = (o0 + e3_max_g + 63ULL) & ~63ULL;
+                uint64_t o2 = (o1 + e3_max_u + 63ULL) & ~63ULL;
+                uint64_t tot_bpe = (o2 + e3_max_d + 63ULL) & ~63ULL;
+                const uint64_t offs3[3] = { o0, o1, o2 };
+                const uint64_t lens3[3] = { e3_max_g, e3_max_u, e3_max_d };
+                const char* wns3[3] = { g_wn, u_wn, d_wn };
+                BeExpertDescriptor edesc{};
+                edesc.codec = BE_EXPERT_CODEC_EXL3;
+                edesc.layer_id = l_idx; edesc.num_experts = n_exp; edesc.num_components = 3u;
+                edesc.total_bytes_per_expert = tot_bpe;
+                for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                    ds_exp_indiv_spans.emplace_back(n_exp);
+                    auto& spv = ds_exp_indiv_spans.back();
+                    for (uint32_t e = 0u; e < n_exp; ++e) {
+                        const auto& tt = ts.at(ep + "." + std::to_string(e) + "." + wns3[ci] + ".trellis");
+                        BeExpertIndivSpan sp{};
+                        sp.shard_id = (uint32_t)ds_exp_fd_cache.register_shard(tt.file);
+                        sp.bits_per_weight = (uint32_t)(tt.shape.back() / 8u);
+                        sp.file_offset = tt.off; sp.byte_len = tt.len;
+                        sp.rows = (ci < 2u) ? I : D; sp.cols = (ci < 2u) ? D : I;
+                        spv[e] = sp;
+                    }
+                    edesc.components[ci] = {
+                        BE_EXPERT_LAYOUT_INDIVIDUAL, 0u, 0ULL, lens3[ci], lens3[ci], 0ULL,
+                        offs3[ci], 0ULL, 0u, 0u, (uint16_t)(ci < 2u ? ex.exl3_gu_bits2 : ex.exl3_dn_bits2), n_exp, spv.data()
+                    };
+                }
+                BeExpertSlotPlan sp = be_expert_plan_slots(n_exp, top_k, ds_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                ex.offloaded = true; ex.offload_slots = sp.gpu_slots; ex.offload_stride = slot_stride;
+                ex.off_g = o0; ex.off_u = o1; ex.off_d = o2;
+                ds_exp_total_experts += n_exp;
+                ds_pending_offload.push_back(Ds41PendingOffload{ l_idx, sp.gpu_slots, slot_stride, edesc });
+            }
             return true;
         } else if (is_gguf_ds41 && ts.count(ep + ".ffn_gate_exps.weight") &&
                    ts.count(ep + ".ffn_up_exps.weight") && ts.count(ep + ".ffn_down_exps.weight")) {
@@ -10818,6 +11050,32 @@ static int be_metal_run_deepseek_v41(
             ex.gguf_dn_bsz = be_gguf_row_bytes(ex.gguf_dn_gt, I);
             if (ex.gguf_gu_gt == 0u || ex.gguf_dn_gt == 0u || ex.gguf_gu_bsz == 0u || ex.gguf_dn_bsz == 0u) return false;
             ex.mode = 4u;
+            if (want_offload_ly && ex.gguf_gu_gt < 44u && ex.gguf_dn_gt < 44u) {
+                uint64_t g_bpe = (uint64_t)I * ex.gguf_gu_bsz;
+                uint64_t u_bpe = g_bpe;
+                uint64_t d_bpe = (uint64_t)D * ex.gguf_dn_bsz;
+                uint64_t o0 = 0ULL;
+                uint64_t o1 = (o0 + g_bpe + 63ULL) & ~63ULL;
+                uint64_t o2 = (o1 + u_bpe + 63ULL) & ~63ULL;
+                uint64_t tot_bpe = (o2 + d_bpe + 63ULL) & ~63ULL;
+                BeExpertDescriptor edesc{};
+                edesc.codec = (ex.gguf_gu_gt == 14u) ? BE_EXPERT_CODEC_GGUF_Q6K
+                            : ((ex.gguf_gu_gt == 8u) ? BE_EXPERT_CODEC_GGUF_Q8
+                            : ((ex.gguf_gu_gt == 39u) ? BE_EXPERT_CODEC_MXFP4
+                            : ((ex.gguf_gu_gt <= 13u) ? BE_EXPERT_CODEC_GGUF_Q4K : BE_EXPERT_CODEC_GGUF_IQ)));
+                edesc.layer_id = l_idx; edesc.num_experts = n_exp; edesc.num_components = 3u;
+                edesc.total_bytes_per_expert = tot_bpe;
+                edesc.components[0] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(tg.file), tg.off, g_bpe, g_bpe, 0ULL, o0, 0ULL, 0u, 0u, (uint16_t)ex.gguf_gu_gt, n_exp, nullptr };
+                edesc.components[1] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(tu.file), tu.off, u_bpe, u_bpe, 0ULL, o1, 0ULL, 0u, 0u, (uint16_t)ex.gguf_gu_gt, n_exp, nullptr };
+                edesc.components[2] = { BE_EXPERT_LAYOUT_STACKED, (uint32_t)ds_exp_fd_cache.register_shard(td.file), td.off, d_bpe, d_bpe, 0ULL, o2, 0ULL, 0u, 0u, (uint16_t)ex.gguf_dn_gt, n_exp, nullptr };
+                BeExpertSlotPlan sp = be_expert_plan_slots(n_exp, top_k, ds_offload_pct, be_platform_is_uma(), tot_bpe, 0ULL);
+                uint64_t slot_stride = (tot_bpe + 63ULL) & ~63ULL;
+                ex.offloaded = true; ex.offload_slots = sp.gpu_slots; ex.offload_stride = slot_stride;
+                ex.off_g = o0; ex.off_u = o1; ex.off_d = o2;
+                ds_exp_total_experts += n_exp;
+                ds_pending_offload.push_back(Ds41PendingOffload{ l_idx, sp.gpu_slots, slot_stride, edesc });
+                return true;
+            }
             ex.g_pk = load_mtl_buf_nocache(dev, tg, tot_bytes);
             ex.u_pk = load_mtl_buf_nocache(dev, tu, tot_bytes);
             ex.d_pk = load_mtl_buf_nocache(dev, td, tot_bytes);
@@ -11025,6 +11283,86 @@ static int be_metal_run_deepseek_v41(
     }
     uint32_t swa_head = 0u;
     for (const auto& kp : kv_pools) kv_bytes += [kp.kv_pool_bf length] + [kp.ik_pool_bf length];
+
+    /* Finalize DS4.1 Global Cross-Layer Hot Expert Pool + L+1/L+2 Router Lookahead (0 overhead when ds_pending_offload is empty!) */
+    if (!ds_pending_offload.empty()) {
+        const uint32_t n_off = (uint32_t)ds_pending_offload.size();
+        uint64_t global_stride = 0ULL;
+        uint32_t total_req_slots = 0u;
+        std::vector<uint32_t> tk_per_layer(n_off, std::max(1u, top_k));
+        for (uint32_t oi = 0u; oi < n_off; ++oi) {
+            global_stride = std::max(global_stride, ds_pending_offload[oi].slot_stride);
+            total_req_slots += ds_pending_offload[oi].req_slots;
+        }
+        const uint64_t tot_uma = be_platform_total_ram_bytes();
+        BeGlobalPoolPlan gplan = be_plan_global_expert_pool(
+            tot_uma, tot_bytes, n_off, total_req_slots, global_stride, tk_per_layer.data(), 0ULL);
+        if (gplan.total_gpu_slots > 0u && gplan.gpu_arena_bytes > 0ULL) {
+            ds_b_global_exp_pool = [dev newBufferWithLength:(size_t)gplan.gpu_arena_bytes options:MTLResourceStorageModeShared];
+        }
+        if (ds_b_global_exp_pool != nil && ds_exp_io_pool != nullptr &&
+            ds_global_exp_pool.init(n_off, E, gplan.total_gpu_slots, global_stride,
+                                    tk_per_layer.data(), ds_exp_io_pool.get(), &ds_exp_fd_cache,
+                                    0ULL, 0ULL, 0ULL, BE_EXPERT_DEFAULT_COALESCE_B,
+                                    (uint8_t*)[ds_b_global_exp_pool contents]) == 0 &&
+            ds_prefill_hist.init(n_off, E) == 0 &&
+            ds_dual_lookahead.init(&ds_global_exp_pool, ds_exp_io_pool.get(), nullptr) == 0) {
+            uint64_t warmed_gg_gu = 0ULL, warmed_gg_dn = 0ULL;
+            for (uint32_t oi = 0u; oi < n_off; ++oi) {
+                auto& po = ds_pending_offload[oi];
+                auto& ly = layers[po.li];
+                po.edesc.layer_id = oi;
+                (void)ds_global_exp_pool.configure_layer_descriptor(oi, po.edesc);
+                /* Register DS4.1 router projection (BF16/F32/F16 + router_bias) for L+1/L+2 lookahead! */
+                if (ly.router.w != nil && (ly.router.kind == 2u || ly.router.kind == 1u || ly.router.kind == 3u)) {
+                    BeRouterProjection rp{};
+                    rp.kind = BE_LOOKAHEAD_DEEPSEEK;
+                    rp.layer_id = oi; rp.num_experts = E; rp.hidden_dim = D; rp.top_k = top_k;
+                    rp.n_group = 1u; rp.topk_group = 1u; rp.rms_eps = c.rms_norm_eps;
+                    rp.weight.resize((size_t)E * D);
+                    if (ly.router.kind == 2u) {
+                        const uint8_t* bp = (const uint8_t*)[ly.router.w contents];
+                        for (size_t k = 0; k < rp.weight.size(); ++k) rp.weight[k] = mtl_elem_to_f32(bp, "BF16", k);
+                    } else if (ly.router.kind == 1u) {
+                        memcpy(rp.weight.data(), [ly.router.w contents], rp.weight.size() * 4u);
+                    } else {
+                        const uint8_t* fp = (const uint8_t*)[ly.router.w contents];
+                        for (size_t k = 0; k < rp.weight.size(); ++k) rp.weight[k] = mtl_elem_to_f32(fp, "F16", k);
+                    }
+                    if (ly.router_bias && [ly.router_bias length] >= (size_t)E * 4u) {
+                        rp.bias.resize(E);
+                        memcpy(rp.bias.data(), [ly.router_bias contents], (size_t)E * 4u);
+                    }
+                    (void)ds_dual_lookahead.register_router(oi, rp);
+                }
+                ly.ex.offload_idx    = oi;
+                ly.ex.offload_pool   = ds_b_global_exp_pool;
+                ly.ex.offload_stride = global_stride;
+                ly.ex.offload_slots  = std::max(top_k, std::min(po.req_slots, gplan.total_gpu_slots));
+                if (ly.ex.mode == 4u) {
+                    if (ly.ex.gguf_gu_gt > 0u && ly.ex.gguf_gu_gt < 44u && ly.ex.gguf_gu_gt != 41u &&
+                        !(warmed_gg_gu & (1ULL << ly.ex.gguf_gu_gt))) {
+                        warmed_gg_gu |= (1ULL << ly.ex.gguf_gu_gt);
+                        (void)lin.gf_eng.get_m_moe_offload_gu_gguf(ly.ex.gguf_gu_gt);
+                    }
+                    if (ly.ex.gguf_dn_gt > 0u && ly.ex.gguf_dn_gt < 44u && ly.ex.gguf_dn_gt != 41u &&
+                        !(warmed_gg_dn & (1ULL << ly.ex.gguf_dn_gt))) {
+                        warmed_gg_dn |= (1ULL << ly.ex.gguf_dn_gt);
+                        (void)lin.gf_eng.get_m_moe_offload_dn_gguf(ly.ex.gguf_dn_gt);
+                    }
+                }
+            }
+            ds_global_pool_ready = true;
+            ds_exp_offload_layers = n_off;
+            ds_exp_resident_slots = ds_global_exp_pool.total_gpu_slots();
+            tot_bytes += gplan.gpu_arena_bytes;
+            ds_adaptive_la_gate.reset(std::clamp(1.0 - (double)ds_offload_pct / 100.0, 0.05, 0.90));
+        } else {
+            fprintf(stderr, "METAL_EXPERT_OFFLOAD ERROR (DS4.1): failed to initialize global expert pool (%llu B)\n",
+                    (unsigned long long)gplan.gpu_arena_bytes);
+            return 1;
+        }
+    }
 
     /* 3. Configless Standalone DSpark Drafter (`dspark/dspark.safetensors`) */
     struct DsparkMtpLayer {
@@ -11239,6 +11577,9 @@ static int be_metal_run_deepseek_v41(
     id<MTLBuffer> b_mx8_xsc  = ds41.has_m5_nax ? [dev newBufferWithLength:(size_t)max_m * std::max<uint32_t>(1u, o_grp) * 4u options:MTLResourceStorageModePrivate] : nil;
     id<MTLBuffer> b_rt_ids   = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_rt_w     = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ds_moe_slots = ds_global_pool_ready ? [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> b_ds_wave_ids  = (ds_global_pool_ready && exl3_ready) ? [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> b_ds_wave_w    = (ds_global_pool_ready && exl3_ready) ? [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_sh_g     = [dev newBufferWithLength:(size_t)max_m * I * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_sh_u     = [dev newBufferWithLength:(size_t)max_m * I * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_sh_out   = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
@@ -11300,6 +11641,12 @@ static int be_metal_run_deepseek_v41(
     }
 
     auto ds41_reset = [&]() {
+        if (ds_global_pool_ready && ds_la_depth > 0u) {
+            ds_dual_lookahead.wait_idle();
+            ds_dual_lookahead.cancel_speculative();
+        }
+        ds_prev_off_ly = UINT32_MAX;
+        ds_prev_off_exps.clear();
         for (auto& ly : layers) memset([ly.swa_ring contents], 0, [ly.swa_ring length]);
         swa_head = 0u;
         for (auto& kp : kv_pools) { kp.pool_len = 0u; kp.carry_valid = 0u; }
@@ -11678,13 +12025,449 @@ static int be_metal_run_deepseek_v41(
         prof_disp(2);
     };
 
-    /* Helper: encode JANGHT, NVFP4/MXFP4, or EXL3 routed MoE for M tokens (ZERO host syncs!) */
+    /* Helper: encode JANGHT, NVFP4/MXFP4, EXL3, or GGUF routed MoE for M tokens (ZERO host syncs when resident; universal SSD offload when ex.offloaded!) */
     auto run_ds41_moe = [&](__strong id<MTLCommandBuffer>& cb, __strong id<MTLComputeCommandEncoder>& enc,
                             const Ds41ExpertSet& ex, uint32_t n_exp, uint32_t tk,
                             id<MTLBuffer> x_norm_f32, id<MTLBuffer> sh_out_opt, bool has_shared,
                             id<MTLBuffer> out_bf16, uint32_t M, bool conc = false,
                             const MetalMatrix* sh_w1_p = nil, const MetalMatrix* sh_w2_p = nil, const MetalMatrix* sh_w3_p = nil,
                             bool sh_gu_done = false) {
+        if (ex.offloaded && ds_global_pool_ready && ex.offload_idx < ds_exp_offload_layers && ex.offload_pool != nil && b_ds_moe_slots != nil) {
+            /* DS4.1 Universal SSD Expert Offload Path (0.00% overhead when offloaded == false; exact 0-ULP across ALL 4 modes!) */
+            const uint32_t off_idx = ex.offload_idx;
+            [enc endEncoding]; [cb commit];
+            if (!be_mtl_wait_checked(cb, "ds41_offload_route_sync")) {
+                cb = [queue commandBufferWithUnretainedReferences];
+                enc = open_enc(cb, conc);
+                return;
+            }
+            const int32_t* ids_ptr = (const int32_t*)[b_rt_ids contents];
+            const float*   w_ptr   = (const float*)[b_rt_w contents];
+            const float*   x_host  = (const float*)[x_norm_f32 contents];
+            const uint32_t max_hold = (ds_global_exp_pool.reserved_floor_slots() > 0u)
+                ? (ds_global_exp_pool.layer_floor(off_idx) + ds_global_exp_pool.floating_slots())
+                : ds_global_exp_pool.total_gpu_slots();
+            const uint32_t slot_cap = std::max(tk, std::min(ex.offload_slots, max_hold));
+
+            auto ds_acquire_timed = [&](const std::vector<uint32_t>& exps, std::vector<int32_t>& slots) {
+                slots.assign(exps.size(), -1);
+                const auto st0 = ds_global_exp_pool.stats();
+                auto t_io0 = std::chrono::steady_clock::now();
+                {
+                    BeEngramNvmePrioGuard prio_guard(true);
+                    (void)ds_global_exp_pool.acquire_experts(off_idx, exps.data(), exps.size(), slots.data());
+                }
+                double io_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
+                const auto st1 = ds_global_exp_pool.stats();
+                if (st1.bytes_read > st0.bytes_read) {
+                    ds_exp_ssd_io_bytes += (st1.bytes_read - st0.bytes_read);
+                    ds_exp_ssd_io_ms    += io_ms;
+                }
+                uint32_t dh = (st1.cache_hits > st0.cache_hits) ? (uint32_t)(st1.cache_hits - st0.cache_hits) : 0u;
+                uint32_t dm = (st1.cache_misses > st0.cache_misses) ? (uint32_t)(st1.cache_misses - st0.cache_misses) : 0u;
+                if (dh + dm > 0u) ds_adaptive_la_gate.observe_layer_access(dh, dm);
+            };
+
+            std::vector<uint32_t> wave_exps;
+            std::vector<int32_t> wave_slots;
+            std::vector<uint8_t> seen_exp(n_exp, 0u);
+            std::vector<int32_t> exp_to_slot(n_exp, -1);
+            uint32_t w_begin = 0u;
+            while (w_begin < M) {
+                wave_exps.clear();
+                uint32_t w_end = w_begin;
+                while (w_end < M) {
+                    uint32_t add_cnt = 0u;
+                    for (uint32_t k = 0u; k < tk; ++k) {
+                        int32_t rid = ids_ptr[(size_t)w_end * tk + k];
+                        uint32_t eid = (rid >= 0 && (uint32_t)rid < n_exp) ? (uint32_t)rid : 0u;
+                        if (!seen_exp[eid]) { seen_exp[eid] = 2u; ++add_cnt; }
+                    }
+                    if (wave_exps.size() + add_cnt > slot_cap && w_end > w_begin) {
+                        for (uint32_t k = 0u; k < tk; ++k) {
+                            int32_t rid = ids_ptr[(size_t)w_end * tk + k];
+                            uint32_t eid = (rid >= 0 && (uint32_t)rid < n_exp) ? (uint32_t)rid : 0u;
+                            if (seen_exp[eid] == 2u) seen_exp[eid] = 0u;
+                        }
+                        break;
+                    }
+                    for (uint32_t k = 0u; k < tk; ++k) {
+                        int32_t rid = ids_ptr[(size_t)w_end * tk + k];
+                        uint32_t eid = (rid >= 0 && (uint32_t)rid < n_exp) ? (uint32_t)rid : 0u;
+                        if (seen_exp[eid] == 2u) { seen_exp[eid] = 1u; wave_exps.push_back(eid); }
+                    }
+                    ++w_end;
+                }
+                for (uint32_t eid : wave_exps) seen_exp[eid] = 0u;
+                if (M > 1u) ds_prefill_hist.record_prefill_routes_batch(off_idx, wave_exps.data(), wave_exps.size());
+
+                ds_acquire_timed(wave_exps, wave_slots);
+                for (size_t wi = 0u; wi < wave_exps.size(); ++wi) exp_to_slot[wave_exps[wi]] = wave_slots[wi];
+
+                /* Online Markov transition + Dual-Stage L+1/L+2 Router-Predicted Lookahead behind wave compute! */
+                if (w_end == M) {
+                    if (ds_prev_off_ly < off_idx && !ds_prev_off_exps.empty()) {
+                        ds_dual_lookahead.observe_transition(ds_prev_off_ly, ds_prev_off_exps.data(),
+                                                             ds_prev_off_exps.size(), off_idx,
+                                                             wave_exps.data(), std::min<size_t>(wave_exps.size(), tk));
+                    }
+                    ds_prev_off_ly = off_idx;
+                    ds_prev_off_exps.assign(wave_exps.begin(), wave_exps.begin() + std::min<size_t>(wave_exps.size(), tk));
+                    if (ds_la_depth > 0u && M <= 16u) {
+                        double h_bits = 0.0;
+                        const float* w_last = w_ptr + (size_t)(M - 1u) * tk;
+                        double wsum = 0.0;
+                        for (uint32_t ki = 0u; ki < tk; ++ki) if (w_last[ki] > 0.0f) wsum += (double)w_last[ki];
+                        if (wsum > 1e-12) {
+                            for (uint32_t ki = 0u; ki < tk; ++ki) {
+                                double p = (double)w_last[ki] / wsum;
+                                if (p > 1e-12) h_bits -= p * log2(p);
+                            }
+                        }
+                        const BeLookaheadDecision la_dec = ds_adaptive_la_gate.evaluate(tk, n_exp, h_bits);
+                        uint32_t req_l1 = la_dec.enable_l1 ? la_dec.k_l1 : 0u;
+                        uint32_t req_l2 = (ds_la_depth >= 2u && la_dec.enable_l2) ? la_dec.k_l2 : 0u;
+                        if (ds_la_depth >= 2u && req_l1 > 0u && req_l2 == 0u && ds_offload_pct >= 50u && la_dec.regime != 0u) {
+                            req_l2 = std::max<uint32_t>(1u, tk / 2u);
+                        }
+                        if (req_l1 > 0u) {
+                            const float* h_last = x_host + (size_t)(M - 1u) * D;
+                            ds_dual_lookahead.trigger_dual_stage(
+                                off_idx, h_last, ds_prev_off_exps.data(), ds_prev_off_exps.size(),
+                                req_l1, req_l2, false, (req_l2 > 0u));
+                        }
+                    }
+                }
+
+                const uint32_t w_m = w_end - w_begin;
+                int32_t* slot_dst = (int32_t*)[b_ds_moe_slots contents];
+                for (uint32_t m_i = w_begin; m_i < w_end; ++m_i) {
+                    for (uint32_t k = 0u; k < tk; ++k) {
+                        int32_t rid = ids_ptr[(size_t)m_i * tk + k];
+                        slot_dst[(size_t)(m_i - w_begin) * tk + k] = (rid >= 0 && (uint32_t)rid < n_exp) ? exp_to_slot[(uint32_t)rid] : 0;
+                    }
+                }
+
+                id<MTLCommandBuffer> wcb = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> wenc = open_enc(wcb, conc);
+                const NSUInteger xw_off = (NSUInteger)w_begin * D * 4u;
+                const NSUInteger iw_off = (NSUInteger)w_begin * tk * 4u;
+
+                if (ex.mode == 1u && ds41.p_off_jang_pair != nil && ds41.p_off_jang_down != nil) {
+                    auto mk_ojp = [&](BeDS41ExpertCodec cd, uint32_t K, uint32_t N, uint32_t words, uint32_t nout, bool hcs) {
+                        struct {
+                            uint64_t slot_stride, off_g, off_u, off_d;
+                            uint32_t M, N, K, words, experts, topk, codec, mult;
+                            uint32_t outliers, has_cs, has_outliers, use_h32;
+                            float mean0, mean1, inv_std0, inv_std1, swiglu_limit;
+                            uint32_t pad0, pad1, pad2;
+                        } jp{};
+                        jp.slot_stride = ex.offload_stride; jp.off_g = ex.off_g; jp.off_u = ex.off_u; jp.off_d = ex.off_d;
+                        jp.M = w_m; jp.N = N; jp.K = K; jp.words = words;
+                        jp.experts = n_exp; jp.topk = tk; jp.codec = (uint32_t)cd;
+                        uint32_t bx2 = (jp.codec >= 2u && jp.codec <= 8u) ? jp.codec : 4u;
+                        jp.mult = be_ds41_jangt_mult(bx2);
+                        be_ds41_jangt_stats(bx2, jp.mean0, jp.mean1, jp.inv_std0, jp.inv_std1);
+                        jp.outliers = nout; jp.has_cs = hcs ? 1u : 0u;
+                        jp.has_outliers = (nout > 0u) ? 1u : 0u;
+                        jp.use_h32 = (jp.codec >= 12u) ? 1u : 0u;
+                        jp.swiglu_limit = c.swiglu_limit;
+                        return jp;
+                    };
+                    auto gup = mk_ojp(ex.gu_codec, D, I, ex.gu_words, ex.gu_out, false);
+                    const bool off_fast_gu = ((uint32_t)ex.gu_codec >= 2u && (uint32_t)ex.gu_codec <= 6u &&
+                                              ds41.p_jang_rot_dec != nil &&
+                                              ds41.p_off_jang_pair_fast[(uint32_t)ex.gu_codec] != nil);
+                    if (off_fast_gu) {
+                        BeDS41JangRotDecP rp_gu{ w_m, D, n_exp, tk, ex.gu_out, 0u, (ex.gu_out > 0u) ? 1u : 0u, 0u, 0u, 0u, 0u, 0u };
+                        [wenc setComputePipelineState:ds41.p_jang_rot_dec];
+                        [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:0];
+                        [wenc setBuffer:(ex.g_su ? ex.g_su : lin.b_dummy) offset:0 atIndex:1];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:2];
+                        [wenc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:3];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:4];
+                        [wenc setBuffer:b_moe_rot offset:0 atIndex:5];
+                        [wenc setBuffer:b_moe_rot_sc offset:0 atIndex:6];
+                        [wenc setBuffer:b_moe_sum_eo offset:0 atIndex:7];
+                        [wenc setBytes:&rp_gu length:sizeof(rp_gu) atIndex:8];
+                        [wenc dispatchThreadgroups:MTLSizeMake(w_m * tk, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                        conc_bar(wenc, conc);
+
+                        [wenc setComputePipelineState:ds41.p_off_jang_pair_fast[(uint32_t)ex.gu_codec]];
+                        [wenc setBuffer:b_moe_rot offset:0 atIndex:0];
+                        [wenc setBuffer:b_moe_rot_sc offset:0 atIndex:1];
+                        [wenc setBuffer:b_moe_sum_eo offset:0 atIndex:2];
+                        [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:3];
+                        [wenc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:4];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:5];
+                        [wenc setBuffer:ex.g_sc offset:0 atIndex:6];
+                        [wenc setBuffer:(ex.g_wo ? ex.g_wo : lin.b_dummy) offset:0 atIndex:7];
+                        [wenc setBuffer:ex.u_sc offset:0 atIndex:8];
+                        [wenc setBuffer:(ex.u_wo ? ex.u_wo : lin.b_dummy) offset:0 atIndex:9];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:10];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:11];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:12];
+                        [wenc setBytes:&gup length:sizeof(gup) atIndex:13];
+                        [wenc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, w_m * tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                    } else {
+                        [wenc setComputePipelineState:ds41.p_off_jang_pair];
+                        [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:0];
+                        [wenc setBuffer:(ex.g_su ? ex.g_su : lin.b_dummy) offset:0 atIndex:1];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:2];
+                        [wenc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:3];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:4];
+                        [wenc setBuffer:ex.g_sc offset:0 atIndex:5]; [wenc setBuffer:ex.g_sc offset:0 atIndex:6];
+                        [wenc setBuffer:(ex.g_wo ? ex.g_wo : lin.b_dummy) offset:0 atIndex:7];
+                        [wenc setBuffer:ex.u_sc offset:0 atIndex:8]; [wenc setBuffer:ex.u_sc offset:0 atIndex:9];
+                        [wenc setBuffer:(ex.u_wo ? ex.u_wo : lin.b_dummy) offset:0 atIndex:10];
+                        [wenc setBuffer:(ex.g_cb ? ex.g_cb : lin.b_dummy) offset:0 atIndex:11];
+                        [wenc setBuffer:(ex.u_cb ? ex.u_cb : lin.b_dummy) offset:0 atIndex:12];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:13];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:14];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:15];
+                        [wenc setBytes:&gup length:sizeof(gup) atIndex:16];
+                        [wenc dispatchThreadgroups:MTLSizeMake((I + 15u) / 16u, w_m * tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                    }
+                    conc_bar(wenc, conc);
+
+                    auto dnp = mk_ojp(ex.dn_codec, I, D, ex.dn_words, ex.dn_out, ex.d_cs != nil);
+                    const bool off_fast_dn = ((uint32_t)ex.dn_codec >= 2u && (uint32_t)ex.dn_codec <= 6u &&
+                                              ds41.p_jang_rot_dec != nil &&
+                                              ds41.p_off_jang_down_fast[(uint32_t)ex.dn_codec] != nil);
+                    if (off_fast_dn) {
+                        BeDS41JangRotDecP rp_dn{ w_m, I, n_exp, tk, ex.dn_out, ex.d_cs ? 1u : 0u, (ex.dn_out > 0u) ? 1u : 0u, 0u, 1u, 0u, 0u, 0u };
+                        [wenc setComputePipelineState:ds41.p_jang_rot_dec];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:0];
+                        [wenc setBuffer:(ex.d_su ? ex.d_su : lin.b_dummy) offset:0 atIndex:1];
+                        [wenc setBuffer:(ex.d_cs ? ex.d_cs : lin.b_dummy) offset:0 atIndex:2];
+                        [wenc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:3];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:4];
+                        [wenc setBuffer:b_moe_rot offset:0 atIndex:5];
+                        [wenc setBuffer:b_moe_rot_sc offset:0 atIndex:6];
+                        [wenc setBuffer:b_moe_sum_eo offset:0 atIndex:7];
+                        [wenc setBytes:&rp_dn length:sizeof(rp_dn) atIndex:8];
+                        [wenc dispatchThreadgroups:MTLSizeMake(w_m * tk, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                        conc_bar(wenc, conc);
+
+                        [wenc setComputePipelineState:ds41.p_off_jang_down_fast[(uint32_t)ex.dn_codec]];
+                        [wenc setBuffer:b_moe_rot offset:0 atIndex:0];
+                        [wenc setBuffer:b_moe_rot_sc offset:0 atIndex:1];
+                        [wenc setBuffer:b_moe_sum_eo offset:0 atIndex:2];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:3];
+                        [wenc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:4];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:5];
+                        [wenc setBuffer:ex.d_sc offset:0 atIndex:6];
+                        [wenc setBuffer:(ex.d_wo ? ex.d_wo : lin.b_dummy) offset:0 atIndex:7];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:8];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:9];
+                        [wenc setBuffer:b_rt_w offset:iw_off atIndex:10];
+                        [wenc setBuffer:b_moe_out offset:xw_off atIndex:11];
+                        [wenc setBytes:&dnp length:sizeof(dnp) atIndex:12];
+                        [wenc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                    } else {
+                        [wenc setComputePipelineState:ds41.p_off_jang_down];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:0];
+                        [wenc setBuffer:(ex.d_su ? ex.d_su : lin.b_dummy) offset:0 atIndex:1];
+                        [wenc setBuffer:(ex.d_cs ? ex.d_cs : lin.b_dummy) offset:0 atIndex:2];
+                        [wenc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:3];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:4];
+                        [wenc setBuffer:ex.d_sc offset:0 atIndex:5]; [wenc setBuffer:ex.d_sc offset:0 atIndex:6];
+                        [wenc setBuffer:(ex.d_wo ? ex.d_wo : lin.b_dummy) offset:0 atIndex:7];
+                        [wenc setBuffer:(ex.d_cb ? ex.d_cb : lin.b_dummy) offset:0 atIndex:8];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:9];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:10];
+                        [wenc setBuffer:b_rt_w offset:iw_off atIndex:11];
+                        [wenc setBuffer:b_moe_out offset:xw_off atIndex:12];
+                        [wenc setBytes:&dnp length:sizeof(dnp) atIndex:13];
+                        [wenc dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        prof_disp();
+                    }
+                } else if (ex.mode == 3u && exl3_ready && ex.e3_gu_tr_off != nil && ex.e3_d_tr_off != nil) {
+                    /* DS4.1 EXL3 384E Offload via dynamic byte-offset table pointing directly into ds_b_global_exp_pool! */
+                    uint64_t* gu_to = (uint64_t*)[ex.e3_gu_tr_off contents];
+                    uint64_t* u_to  = ex.e3_u_tr_off ? (uint64_t*)[ex.e3_u_tr_off contents] : nullptr;
+                    uint64_t* d_to  = (uint64_t*)[ex.e3_d_tr_off contents];
+                    for (size_t wi = 0u; wi < wave_exps.size(); ++wi) {
+                        uint32_t eid = wave_exps[wi];
+                        uint64_t sb = (uint64_t)wave_slots[wi] * ex.offload_stride;
+                        gu_to[eid]         = sb + ex.off_g;
+                        gu_to[n_exp + eid] = sb + ex.off_u;
+                        if (u_to) u_to[eid]= sb + ex.off_u;
+                        d_to[eid]          = sb + ex.off_d;
+                    }
+                    id<MTLBuffer> w_ids_b = b_rt_ids, w_w_b = b_rt_w;
+                    if (w_begin > 0u && b_ds_wave_ids != nil && b_ds_wave_w != nil) {
+                        memcpy([b_ds_wave_ids contents], ids_ptr + (size_t)w_begin * tk, (size_t)w_m * tk * 4u);
+                        memcpy([b_ds_wave_w contents],   w_ptr   + (size_t)w_begin * tk, (size_t)w_m * tk * 4u);
+                        w_ids_b = b_ds_wave_ids; w_w_b = b_ds_wave_w;
+                    }
+                    const uint32_t I_pad = ((I + 127u) / 128u) * 128u;
+                    const uint32_t D_pad = ((D + 127u) / 128u) * 128u;
+                    if (w_m == 1u) {
+                        exl3.encode_moe_fgu_gemv_m1(wenc, ex.offload_pool, ex.offload_pool, x_norm_f32, xw_off,
+                                                    ex.e3_g_su, ex.e3_u_su, ex.e3_g_sv, ex.e3_u_sv,
+                                                    w_ids_b, ex.e3_gu_tr_off, ex.e3_gu_su_off, ex.e3_gu_sv_off, ex.e3_gu_cb_off,
+                                                    b_moe_int, 0, 1u, D, I, I_pad, n_exp, tk, ex.exl3_gu_bits2, ex.exl3_gu_var,
+                                                    0u, c.swiglu_limit, true, ex.exl3_gu_hetero, 0, 0, 0, false, BE_EXL3_SIDE_F16, BE_EXL3_SIDE_F16, true);
+                        conc_bar(wenc, conc);
+                        exl3.encode_moe_down_reduce_m1(wenc, ex.offload_pool, b_moe_int, 0, ex.e3_d_su, ex.e3_d_sv,
+                                                       w_ids_b, w_w_b, ex.e3_d_tr_off, ex.e3_d_su_off, ex.e3_d_sv_off, ex.e3_d_cb_off,
+                                                       b_moe_out, xw_off, 1u, I, D, D_pad, n_exp, tk, ex.exl3_dn_bits2, ex.exl3_dn_var,
+                                                       true, ex.exl3_dn_hetero, 0, 0, 0, false, false, 1.0f, BE_EXL3_SIDE_F16, BE_EXL3_SIDE_F16, true);
+                    } else {
+                        exl3.encode_moe_fgu_gemv_m8(wenc, ex.offload_pool, ex.offload_pool, x_norm_f32, xw_off,
+                                                    ex.e3_g_su, ex.e3_u_su, ex.e3_g_sv, ex.e3_u_sv,
+                                                    w_ids_b, nil, nil, ex.e3_gu_tr_off, ex.e3_gu_su_off, ex.e3_gu_sv_off, ex.e3_gu_cb_off,
+                                                    b_moe_int, 0, w_m, D, I, I_pad, n_exp, tk, w_m * tk, ex.exl3_gu_bits2, ex.exl3_gu_var,
+                                                    0u, c.swiglu_limit, false, false, true, ex.exl3_gu_hetero, 0, 0, 0, false, BE_EXL3_SIDE_F16, BE_EXL3_SIDE_F16, true);
+                        conc_bar(wenc, conc);
+                        exl3.encode_moe_down_reduce_m8(wenc, ex.offload_pool, b_moe_int, 0, ex.e3_d_su, ex.e3_d_sv,
+                                                       w_ids_b, w_w_b, ex.e3_d_tr_off, ex.e3_d_su_off, ex.e3_d_sv_off, ex.e3_d_cb_off,
+                                                       b_moe_out, xw_off, w_m, I, D, D_pad, n_exp, tk, ex.exl3_dn_bits2, ex.exl3_dn_var,
+                                                       true, ex.exl3_dn_hetero, 0, 0, 0, false, false, 1.0f, BE_EXL3_SIDE_F16, BE_EXL3_SIDE_F16, true);
+                    }
+                    prof_disp(2);
+                } else if (ex.mode == 4u) {
+                    /* DS4.1 GGUF Offload (ALL 24 codecs incl. native Q1_0 gt==41, exact clamp-10 SwiGLU ak==2!) */
+                    if (ex.gguf_gu_gt == 41u && ds41.p_off_q1_0_gu != nil) {
+                        struct { uint64_t ss, o0, o1; uint32_t tk, N, K, bsz; float lim; uint32_t pad0; } qp = {
+                            ex.offload_stride, ex.off_g, ex.off_u, tk, I, D, ex.gguf_gu_bsz, c.swiglu_limit, 0u
+                        };
+                        [wenc setComputePipelineState:ds41.p_off_q1_0_gu];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:0];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:1];
+                        [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:2];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:3];
+                        [wenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                        [wenc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, w_m * tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        struct {
+                            uint64_t ss, o0, o1; uint32_t tk, N, K, bsz, ak;
+                            uint32_t ilv, hgb, hub, hdb; float rsc; uint32_t hsh, hsg, pad;
+                        } ggp = {
+                            ex.offload_stride, ex.off_g, ex.off_u, tk, I, D, ex.gguf_gu_bsz, 2u,
+                            0u, 0u, 0u, 0u, 1.0f, 0u, 0u, 0u
+                        };
+                        [wenc setComputePipelineState:lin.gf_eng.get_m_moe_offload_gu_gguf(ex.gguf_gu_gt)];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:0];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:1];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:2];
+                        [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:3];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:4];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:5];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:6];
+                        [wenc setBytes:&ggp length:sizeof(ggp) atIndex:7];
+                        [wenc setBuffer:lin.b_iq_grids offset:0 atIndex:8];
+                        [wenc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, w_m * tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    prof_disp();
+                    conc_bar(wenc, conc);
+                    if (ex.gguf_dn_gt == 41u && ds41.p_off_q1_0_dn != nil) {
+                        struct { uint64_t ss, o0, o1; uint32_t tk, N, K, bsz; float lim; uint32_t pad0; } qd = {
+                            ex.offload_stride, ex.off_d, 0ULL, tk, D, I, ex.gguf_dn_bsz, c.swiglu_limit, 0u
+                        };
+                        [wenc setComputePipelineState:ds41.p_off_q1_0_dn];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:0];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:1];
+                        [wenc setBuffer:b_rt_w offset:iw_off atIndex:2];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:3];
+                        [wenc setBuffer:b_moe_out offset:xw_off atIndex:4];
+                        [wenc setBytes:&qd length:sizeof(qd) atIndex:5];
+                        [wenc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        struct {
+                            uint64_t ss, o0, o1; uint32_t tk, N, K, bsz, ak;
+                            uint32_t ilv, hgb, hub, hdb; float rsc; uint32_t hsh, hsg, pad;
+                        } gdp = {
+                            ex.offload_stride, ex.off_d, 0ULL, tk, D, I, ex.gguf_dn_bsz, 0u,
+                            0u, 0u, 0u, 0u, 1.0f, 0u, 0u, 0u
+                        };
+                        [wenc setComputePipelineState:lin.gf_eng.get_m_moe_offload_dn_gguf(ex.gguf_dn_gt)];
+                        [wenc setBuffer:ex.offload_pool offset:0 atIndex:0];
+                        [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:1];
+                        [wenc setBuffer:b_rt_ids offset:iw_off atIndex:2];
+                        [wenc setBuffer:b_rt_w offset:iw_off atIndex:3];
+                        [wenc setBuffer:b_moe_int offset:0 atIndex:4];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:5];
+                        [wenc setBuffer:b_moe_out offset:xw_off atIndex:6];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:7];
+                        [wenc setBuffer:lin.b_dummy offset:0 atIndex:8];
+                        [wenc setBytes:&gdp length:sizeof(gdp) atIndex:9];
+                        [wenc setBuffer:lin.b_iq_grids offset:0 atIndex:10];
+                        [wenc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    prof_disp();
+                } else if (ds41.p_off_fp4_pair != nil && ds41.p_off_fp4_down != nil) {
+                    /* DS4.1 NVFP4 / MXFP4 Offload (mode == 2) */
+                    struct {
+                        uint64_t ss, ow0, os0, ow1, os1;
+                        uint32_t M, N, K, E, tk, is_nv; float lim; uint32_t pad0;
+                    } fp = {
+                        ex.offload_stride, ex.off_g, ex.off_gs, ex.off_u, ex.off_us,
+                        w_m, I, D, n_exp, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit, 0u
+                    };
+                    [wenc setComputePipelineState:ds41.p_off_fp4_pair];
+                    [wenc setBuffer:x_norm_f32 offset:xw_off atIndex:0];
+                    [wenc setBuffer:ex.offload_pool offset:0 atIndex:1];
+                    [wenc setBuffer:(ex.g_gs ? ex.g_gs : lin.b_dummy) offset:0 atIndex:2];
+                    [wenc setBuffer:(ex.u_gs ? ex.u_gs : lin.b_dummy) offset:0 atIndex:3];
+                    [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:4];
+                    [wenc setBuffer:b_rt_ids offset:iw_off atIndex:5];
+                    [wenc setBuffer:b_moe_int offset:0 atIndex:6];
+                    [wenc setBytes:&fp length:sizeof(fp) atIndex:7];
+                    [wenc dispatchThreadgroups:MTLSizeMake((I + 7u) / 8u, w_m * tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    prof_disp();
+                    conc_bar(wenc, conc);
+
+                    struct {
+                        uint64_t ss, ow0, os0, ow1, os1;
+                        uint32_t M, N, K, E, tk, is_nv; float lim; uint32_t pad0;
+                    } fd = {
+                        ex.offload_stride, ex.off_d, ex.off_ds, 0ULL, 0ULL,
+                        w_m, D, I, n_exp, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit, 0u
+                    };
+                    [wenc setComputePipelineState:ds41.p_off_fp4_down];
+                    [wenc setBuffer:b_moe_int offset:0 atIndex:0];
+                    [wenc setBuffer:ex.offload_pool offset:0 atIndex:1];
+                    [wenc setBuffer:(ex.d_gs ? ex.d_gs : lin.b_dummy) offset:0 atIndex:2];
+                    [wenc setBuffer:b_ds_moe_slots offset:0 atIndex:3];
+                    [wenc setBuffer:b_rt_ids offset:iw_off atIndex:4];
+                    [wenc setBuffer:b_rt_w offset:iw_off atIndex:5];
+                    [wenc setBuffer:b_moe_out offset:xw_off atIndex:6];
+                    [wenc setBytes:&fd length:sizeof(fd) atIndex:7];
+                    [wenc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, w_m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    prof_disp();
+                }
+
+                [wenc endEncoding]; [wcb commit];
+                (void)be_mtl_wait_checked(wcb, "ds41_offload_wave");
+                ds_global_exp_pool.release_experts(off_idx, wave_exps.data(), wave_exps.size());
+                w_begin = w_end;
+            }
+
+            /* Re-open command buffer & encoder seamlessly and emit F32 (+ shared expert) -> out_bf16 */
+            cb = [queue commandBufferWithUnretainedReferences];
+            enc = open_enc(cb, conc);
+            uint32_t md = M * D;
+            if (has_shared) {
+                [enc setComputePipelineState:ds41.p_add_f32_bf16];
+                [enc setBuffer:b_moe_out offset:0 atIndex:0]; [enc setBuffer:sh_out_opt offset:0 atIndex:1];
+                [enc setBuffer:out_bf16 offset:0 atIndex:2]; [enc setBytes:&md length:4 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_moe_out offset:0 atIndex:0]; [enc setBuffer:out_bf16 offset:0 atIndex:1];
+                [enc setBytes:&md length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            prof_disp();
+            return;
+        }
         if (M <= 16u && (ex.mode != 3u || M <= 8u)) {
             if (ex.mode == 1u) {
                 auto mk_p = [&](BeDS41ExpertCodec cd, uint32_t K, uint32_t N, uint32_t words, uint32_t nout, bool hcs, bool add_sh) {
@@ -12371,8 +13154,11 @@ static int be_metal_run_deepseek_v41(
     const bool ds41_fast_verify  = (getenv("BE_DS41_FAST_VERIFY") != nullptr && atoi(getenv("BE_DS41_FAST_VERIFY")) != 0) && ds41_bm16_nax_opt;
     auto ds41_forward = [&](const int32_t* toks, uint32_t M, uint32_t start_pos,
                             bool compute_logits, bool all_logits, bool commit_engram = true,
-                            bool save_swa_undo = false) -> int32_t {
+                            bool save_swa_undo = false,
+                            const int32_t* next_toks = nullptr, uint32_t next_M = 0u) -> int32_t {
         if (M == 0u) return -1;
+        ds_prev_off_ly = UINT32_MAX;
+        ds_prev_off_exps.clear();
         const bool allow_conc = (M <= 16u &&
                                  (getenv("BE_DS41_NO_CONC") == nullptr || atoi(getenv("BE_DS41_NO_CONC")) == 0));
         const bool use_linear_swa = (M <= 16u && ds41.p_swa_commit_linear != nil && ds41.p_swa_compact_linear != nil);
@@ -12837,7 +13623,7 @@ static int be_metal_run_deepseek_v41(
 
             /* --- C. FFN Sublayer (Shared Expert + 384E Top-6 MoE — CONCURRENT on M<=16!) --- */
             bool has_sh = (ly.sh_w1.w != nil && ly.sh_w2.w != nil && ly.sh_w3.w != nil);
-            bool sh_inlined_in_moe = (allow_conc && M <= 16u &&
+            bool sh_inlined_in_moe = (allow_conc && M <= 16u && !ly.ex.offloaded &&
                                       ly.ex.mode == 1u && has_sh &&
                                       ly.ex.gu_codec >= 2u && ly.ex.gu_codec <= 6u && ly.ex.dn_codec >= 2u && ly.ex.dn_codec <= 6u &&
                                       M * top_k <= 96u &&
@@ -12938,6 +13724,11 @@ static int be_metal_run_deepseek_v41(
                 auto tw0 = std::chrono::steady_clock::now();
                 auto eng_rows = engram_rt.wait_layer(l + 1u);
                 eng_wait_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                /* Cross-chunk c+1 L1 Engram read-ahead: overlap next chunk's L1 SSD gather behind L2..L39 GPU compute! */
+                if (next_toks != nullptr && next_M > 0u && !c.engram_layer_ids.empty() && (l + 1u) == c.engram_layer_ids[0]) {
+                    std::vector<int32_t> next_vec(next_toks, next_toks + next_M);
+                    engram_rt.begin_prefetch_next_chunk(c.engram_layer_ids[0], next_vec, start_pos + M, tok_vec, start_pos);
+                }
 
                 /* 3-slot UMA zero-copy BF16 Engram ring (zero CPU bf16->f32 loop!) */
                 const uint32_t eng_in = 3u * c.engram_n_heads * c.engram_head_dim;
@@ -13699,6 +14490,11 @@ static int be_metal_run_deepseek_v41(
                 b_idx_sc = nil; b_raw_cat = nil; b_dsp_cat = nil; dsp_taps_ring = nil;
                 b_e3_xi8 = nil; b_e3_xh_m3 = nil; b_e3_xsc = nil; b_e3_yh = nil;
                 if (engram_ready) { engram_rt.shutdown(); engram_ready = false; }
+                if (ds_global_pool_ready) {
+                    if (ds_la_depth > 0u) ds_dual_lookahead.wait_idle();
+                    ds_b_global_exp_pool = nil;
+                    ds_global_pool_ready = false;
+                }
                 kv_bytes = 0ULL; cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
                 v2_bridge->unloaded.store(true, std::memory_order_release);
             } else if (v2_bridge->unloaded.load(std::memory_order_acquire)) {
@@ -13724,17 +14520,24 @@ static int be_metal_run_deepseek_v41(
                 }
                 if (pl - off >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
                 uint32_t rem = (stop > off) ? stop - off : 0u; int32_t tok = -1;
+                uint32_t planned_ch = 0u;
                 while (rc == BE_OK && rem > 0u) {
-                    uint32_t ch = ds_pf_chunker.next(rem);
+                    uint32_t ch = (planned_ch > 0u && planned_ch <= rem) ? std::min(planned_ch, ds_pf_chunker.next(rem)) : ds_pf_chunker.next(rem);
+                    uint32_t nxt_ch = (rem > ch) ? ds_pf_chunker.next(rem - ch) : 0u;
                     auto tc0 = std::chrono::steady_clock::now();
-                    tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem && stop == pl, false, true);
+                    tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem && stop == pl, false, true, false,
+                                       nxt_ch > 0u ? (v2_bridge->prompt_ids + off + ch) : nullptr, nxt_ch);
                     double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
                     ds_pf_chunker.observe(ch, dt_s);
+                    planned_ch = nxt_ch;
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                         rc = BE_ERR_DISPATCH_FAILED; tok = -1; cur_pos = 0u; v2_toks.clear(); break;
                     }
                     v2_toks.insert(v2_toks.end(), v2_bridge->prompt_ids + off, v2_bridge->prompt_ids + off + ch);
                     cur_pos += ch; off += ch; rem -= ch;
+                }
+                if (rc == BE_OK && ds_global_pool_ready && stop == pl) {
+                    (void)ds_prefill_hist.execute_warmup_wave(ds_global_exp_pool);
                 }
                 v2_bridge->out_first_token = (stop == pl) ? tok : -1;
                 last_pf_tok = (off > 0u) ? v2_bridge->prompt_ids[off - 1u] : -1;
@@ -13839,6 +14642,7 @@ static int be_metal_run_deepseek_v41(
             { std::lock_guard<std::mutex> dlk(v2_bridge->mu); v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = rc; }
             v2_bridge->cv_done.notify_all();
         }
+        if (ds_global_pool_ready && ds_la_depth > 0u) ds_dual_lookahead.wait_idle();
         if (ds_has_scache) be_ssd_cache_free(&ds_scache);
         if (engram_ready) engram_rt.shutdown();
         return 0;
@@ -13883,14 +14687,21 @@ static int be_metal_run_deepseek_v41(
     cur_prof = opts.profile_ms ? &prof_pf : nullptr;
     auto tp0 = std::chrono::steady_clock::now();
     uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t cur_tok = -1;
+    uint32_t cli_planned_ch = 0u;
     while (rem > 0u) {
-        uint32_t ch = ds_pf_chunker.next(rem);
+        uint32_t ch = (cli_planned_ch > 0u && cli_planned_ch <= rem) ? std::min(cli_planned_ch, ds_pf_chunker.next(rem)) : ds_pf_chunker.next(rem);
+        uint32_t nxt_ch = (rem > ch) ? ds_pf_chunker.next(rem - ch) : 0u;
         auto tc0 = std::chrono::steady_clock::now();
-        cur_tok = ds41_forward(prompt.data() + off, ch, pos, ch == rem, false, true);
+        cur_tok = ds41_forward(prompt.data() + off, ch, pos, ch == rem, false, true, false,
+                               nxt_ch > 0u ? (prompt.data() + off + ch) : nullptr, nxt_ch);
         double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
         ds_pf_chunker.observe(ch, dt_s);
+        cli_planned_ch = nxt_ch;
         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) return 1;
         pos += ch; off += ch; rem -= ch;
+    }
+    if (ds_global_pool_ready) {
+        (void)ds_prefill_hist.execute_warmup_wave(ds_global_exp_pool);
     }
     double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     prof_pf.wall_ms = pf_ms;
@@ -14035,7 +14846,10 @@ static int be_metal_run_deepseek_v41(
             while (n_match < draft.size() && verified[n_match] == draft[n_match]) ++n_match;
             uint32_t n_commit = n_match + 1u; /* anchor + n_match matched draft tokens */
             int32_t bonus_tok = verified[n_match];
-            if (n_commit < vm) rollback_rejected(n_commit, vm, pos);
+            if (n_commit < vm) {
+                rollback_rejected(n_commit, vm, pos);
+                if (ds_global_pool_ready && ds_la_depth > 0u) ds_dual_lookahead.cancel_speculative();
+            }
             double vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vr0).count();
             if (opts.profile_ms) {
                 prof_dec.comp[DPC_DSPARK_VERIFY] += vr_ms;
@@ -14132,6 +14946,24 @@ static int be_metal_run_deepseek_v41(
         printf("METAL_SPEC drafter=dspark steps=%u accepted=%u avg_acc=%.2f parity=%s\n",
                spec_steps, spec_accepted, (double)spec_accepted / (double)spec_steps,
                opts.spec_parity ? (parity_ok ? "EXACT_0ULP" : "MISMATCH") : "N/A");
+    }
+    if (ds_global_pool_ready) {
+        if (ds_la_depth > 0u) ds_dual_lookahead.wait_idle();
+        BeGlobalHotPoolStats gs = ds_global_exp_pool.stats();
+        BeDualStageLookaheadStats ds = ds_dual_lookahead.stats();
+        uint64_t reqs = gs.cache_hits + gs.cache_misses;
+        double hr = reqs > 0ULL ? (100.0 * (double)gs.cache_hits / (double)reqs) : 100.0;
+        double gbps = ds_exp_ssd_io_ms > 0.001 ? (((double)ds_exp_ssd_io_bytes / (1024.0 * 1024.0 * 1024.0)) / (ds_exp_ssd_io_ms / 1000.0)) : 0.0;
+        const char* qos_str = ds.workers_qos_user_initiated ? "USER_INITIATED" : "DEFAULT";
+        printf("METAL_EXPERT_OFFLOAD resident_slots=%u total_experts=%u offload_pct=%u hit_rate=%.2f%% read_mb=%.2f read_amp=%.3f lookahead_hits=%llu inflight_hits=%llu prefetch_issued=%llu evictions=%llu ram_bytes=%llu ssd_io_ms=%.2f nvme_gbps=%.2f qos=%s\n",
+               ds_exp_resident_slots, ds_exp_total_experts, ds_offload_pct, hr,
+               (double)gs.bytes_read / (1024.0 * 1024.0), gs.read_amp(),
+               (unsigned long long)(gs.warmup_hits + gs.lookahead_l1_hits + gs.lookahead_l2_hits + gs.in_flight_dedup_hits),
+               (unsigned long long)gs.in_flight_dedup_hits,
+               (unsigned long long)(ds.l1_submitted + ds.l2_submitted),
+               (unsigned long long)gs.evictions,
+               (unsigned long long)gs.ram_bytes,
+               ds_exp_ssd_io_ms, gbps, qos_str);
     }
     printf("METAL_TOKENS");
     for (int32_t t : out_toks) printf(" %d", t);
