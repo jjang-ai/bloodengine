@@ -16575,19 +16575,19 @@ priv fn wait_for_client_io(srv: ConcurrentBatchServerLoop) needs { std.sys.Poll 
     }
     // A socket that can't be watched is looked at again after the 100 ms. So is the listener while no place is free.
     if srv.peers.len() < srv.max_tcp_peers.to_u64() {
-        let _ = try std.sys.Poll.register_fd(
-            mut poll, srv.listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))
+        std.sys.Poll.register_fd(
+            mut poll, srv.listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) ?? ()
     }
     let i: u64 = 0u64
     while i < srv.peers.len() {
         let writes = srv.peers[i].tx_offset < srv.peers[i].tx_buf.len()
         let want = if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-        let _ = try std.sys.Poll.register_fd(
-            mut poll, srv.peer_fds.view_linear()[i].borrow(), std.sys.Token { raw: i + 1u64 }, want)
+        std.sys.Poll.register_fd(
+            mut poll, srv.peer_fds.view_linear()[i].borrow(), std.sys.Token { raw: i + 1u64 }, want) ?? ()
         i += 1u64
     }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
-    let _ = try std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000u64))
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000u64)) ?? 0u64
     std.sys.Poll.close(mut poll) ?? ()
 }
 
