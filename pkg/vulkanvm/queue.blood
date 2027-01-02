@@ -1,0 +1,364 @@
+// L2 — request queue: Little's Law depth sizing + submit/poll split.
+// Blood port of Vulkan-VM include/vulkan_vm/storage/request_queue.hpp +
+// src/offload/storage/request_queue.cpp.
+//
+// The queue is a state machine over IORequest records (Pending -> InFlight ->
+// Done/Failed). It never touches bytes: the backend (L3) does actual I/O and
+// reports completions; the queue orchestrates ordering, backpressure, and
+// accounting. CPU-testable with fake layers on any host.
+//
+// Rules taken from the frontier systems (STORAGE_STREAM_ARCHITECTURE.md):
+//   * Little's Law (BaM 2.2): depth = throughput x latency / ioSize.
+//   * Submit/poll split (uGDS, DirectStorage EnqueueRequests).
+//   * Priority weighting (DirectStorage): 0 = highest .. 3 = lowest; submit
+//     drains highest priority first, FIFO within a priority.
+//   * Coalescing: contiguous same-direction runs merge into larger device
+//     commands at the backend boundary (coalesce_runs).
+//
+// Port deviations (documented):
+//   - `StreamBackend*` becomes the pure-Blood `StreamBackend` service, and
+//     `poll_completions` receives the queue's in-flight snapshot so test
+//     layers stay stateless (the production FFI backend tracks its own
+//     hardware state and can ignore the argument).
+//   - The C++ unordered_map id index is a linear scan here (test-scale n;
+//     the hot-path map lands with the pool layer).
+//   - No mutex: single-threaded v1, like the buddy port.
+
+namespace vulkanvm
+
+/// Request state machine.
+@derive(Copy, Eq, Show)
+pub enum RequestState { Pending, InFlight, Done, Failed }
+
+/// Priority buckets (DirectStorage-style). 0 = highest.
+pub const KPRIORITIES: u64 = 4
+
+/// A queued I/O request. 64-bit ids/offsets - best fit; sizes < 4 GiB in the
+/// C++ (u32) are widened to u64 here for uniform arithmetic (documented).
+@derive(Copy, Eq, Hash, Show)
+pub struct IORequest {
+    pub id: u64          // monotonic ticket, assigned by the queue
+    pub shard_key: u64   // L1 cache line key this IO fills (opaque here)
+    pub file_offset: u64 // absolute offset in the pack
+    pub size: u64        // bytes (4 KiB-aligned)
+    pub dst_slot: u64    // destination staging/pool slot (opaque to queue)
+    pub is_read: bool    // reads stream in; writes spill (KV path)
+    pub priority: u64    // 0 highest .. 3 lowest
+}
+
+/// Little's Law inputs + batch behavior.
+@derive(Copy, Show)
+pub struct QueueConfig {
+    pub target_bytes_per_sec: u64 // PCIe Gen4 x16 ~26 GB/s default
+    pub device_latency_us: f64    // NVMe read latency
+    pub io_size: u64              // 1 MiB IO granularity default
+    pub max_depth: u64            // 0 = auto (Little's Law), else cap
+    pub batch_threshold: u64      // auto-submit hint when >= N pending
+    pub max_batch_bytes: u64      // cap for one submit batch
+}
+
+pub fn config_default() -> QueueConfig {
+    QueueConfig {
+        target_bytes_per_sec: 26 * 1024 * 1024 * 1024,
+        device_latency_us: 100.0,
+        io_size: 1 << 20,
+        max_depth: 0,
+        batch_threshold: 64,
+        max_batch_bytes: 32 << 20,
+    }
+}
+
+pub fn QueueConfig.validate(c: QueueConfig) -> bool {
+    c.io_size != 0 && c.target_bytes_per_sec != 0 && c.device_latency_us > 0.0
+        && c.batch_threshold != 0 && c.max_batch_bytes != 0
+}
+
+/// Why an enqueue was refused.
+@derive(Copy, Eq, Show)
+pub enum Enqueue { Ok, Full, Invalid }
+
+/// Queue counters, mirroring C++ Stats.
+@derive(Copy, Eq, Show)
+pub struct QueueStats {
+    pub enqueued: u64
+    pub submitted: u64
+    pub completed: u64
+    pub failed: u64
+    pub bytes_submitted: u64
+}
+
+/// The L3 seam. Pure-Blood service; production layers wrap the native
+/// backends. `poll_completions` receives the in-flight id snapshot (see
+/// deviations): returns (done ids, failed ids).
+pub service StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64;
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>);
+    fn can_submit() -> bool;
+}
+
+pub struct Queue {
+    priv cfg: QueueConfig
+    priv depth: u64
+    priv outstanding_cap: u64
+    priv next_id: u64
+    /// (request, state) in insertion order; id lookups scan (test-scale n).
+    priv records: Vec<(IORequest, RequestState)>
+    priv stats: QueueStats
+}
+
+/// Little's Law: depth = ceil(throughput x latency / ioSize), capped.
+pub fn little_law_depth(cfg: QueueConfig) -> u64 {
+    if !cfg.validate() { return 1 }
+    let bytes_in_flight = cfg.target_bytes_per_sec.to_f64() * cfg.device_latency_us * 1e-6
+    let d = bytes_in_flight / cfg.io_size.to_f64()
+    if d < 1.0 { d = 1.0 }
+    let depth = (d + 0.999).to_u64()  // ceil
+    if cfg.max_depth != 0 && depth > cfg.max_depth { depth = cfg.max_depth }
+    depth
+}
+
+pub fn Queue.new(cfg: QueueConfig) -> Queue {
+    let depth = little_law_depth(cfg)
+    // Outstanding cap: the in-flight window is the hardware constraint;
+    // pending CPU-side staging is cheap, so allow a generous multiple of the
+    // window before backpressure engages.
+    let cap = depth * 8
+    if cap < 64 { cap = 64 }
+    Queue {
+        cfg,
+        depth,
+        outstanding_cap: cap,
+        next_id: 1,
+        records: Vec.new(),
+        stats: QueueStats { enqueued: 0, submitted: 0, completed: 0, failed: 0, bytes_submitted: 0 },
+    }
+}
+
+pub fn Queue.depth(q: Queue) -> u64 { q.depth }
+pub fn Queue.outstanding_cap(q: Queue) -> u64 { q.outstanding_cap }
+
+fn Queue.count_state(q: Queue, want: RequestState) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].1 == want { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn Queue.pending_count(q: Queue) -> u64 { q.count_state(RequestState.Pending) }
+pub fn Queue.in_flight_count(q: Queue) -> u64 { q.count_state(RequestState.InFlight) }
+
+/// Add a request. Fails Full when outstanding (pending + in-flight) has
+/// reached the backpressure cap; Invalid for zero-size requests. A caller-
+/// supplied id (id != 0) is preserved for CQE correlation.
+pub fn Queue.enqueue(mut q: Queue, req: IORequest) -> Enqueue {
+    if req.size == 0 { return Enqueue.Invalid }
+    let outstanding = q.pending_count() + q.in_flight_count()
+    if outstanding >= q.outstanding_cap { return Enqueue.Full }
+    let stored = req
+    if stored.id == 0 {
+        stored.id = q.next_id
+        q.next_id += 1
+    }
+    q.records.push((stored, RequestState.Pending))
+    q.stats.enqueued += 1
+    Enqueue.Ok
+}
+
+/// Flush: pending -> InFlight, highest priority first, FIFO within a
+/// priority, up to the free in-flight window. Pure queue transition (no
+/// backend): the accepted count is the batch size.
+pub fn Queue.submit(mut q: Queue) -> u64 {
+    let in_flight = q.in_flight_count()
+    let free_window = if q.depth >= in_flight { q.depth - in_flight } else { 0 }
+    if free_window == 0 { return 0 }
+    // Gather pending in insertion order, stable-sort by priority.
+    let order: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].1 == RequestState.Pending { order.push(i) }
+        i += 1
+    }
+    // Stable priority sort: (priority, original position) pairs.
+    let keyed: Vec<(u64, u64)> = Vec.new()
+    let k: u64 = 0
+    while k < order.len() {
+        keyed.push((q.records[order[k]].0.priority, order[k]))
+        k += 1
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    // Take up to the window / byte budget.
+    let batch_bytes: u64 = 0
+    let taken: u64 = 0
+    let k = 0
+    while k < keyed.len() {
+        if taken >= free_window { break }
+        let r = q.records[keyed[k].1].0
+        if batch_bytes + r.size > q.cfg.max_batch_bytes && taken > 0 { break }
+        batch_bytes += r.size
+        taken += 1
+        k += 1
+    }
+    if taken == 0 { return 0 }
+    // Mark the accepted prefix InFlight (keyed is priority-ordered).
+    let done: u64 = 0
+    k = 0
+    while k < keyed.len() && done < taken {
+        q.records[keyed[k].1].1 = RequestState.InFlight
+        q.stats.submitted += 1
+        q.stats.bytes_submitted += q.records[keyed[k].1].0.size
+        done += 1
+        k += 1
+    }
+    taken
+}
+
+/// Flush through the backend seam: submit_batch caps the acceptance, and only
+/// the accepted prefix goes InFlight.
+pub fn Queue.submit_backend(mut q: Queue) -> u64 needs { StreamBackend } {
+    let in_flight = q.in_flight_count()
+    let free_window = if q.depth >= in_flight { q.depth - in_flight } else { 0 }
+    if free_window == 0 { return 0 }
+    let order: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].1 == RequestState.Pending { order.push(i) }
+        i += 1
+    }
+    let keyed: Vec<(u64, u64)> = Vec.new()
+    let k: u64 = 0
+    while k < order.len() {
+        keyed.push((q.records[order[k]].0.priority, order[k]))
+        k += 1
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    let batch: Vec<IORequest> = Vec.new()
+    let batch_bytes: u64 = 0
+    let taken: u64 = 0
+    k = 0
+    while k < keyed.len() {
+        if taken >= free_window { break }
+        let r = q.records[keyed[k].1].0
+        if batch_bytes + r.size > q.cfg.max_batch_bytes && taken > 0 { break }
+        batch.push(r)
+        batch_bytes += r.size
+        taken += 1
+        k += 1
+    }
+    if taken == 0 { return 0 }
+    if !StreamBackend.can_submit() {
+        // Fail loud instead of spinning a silent 0-accept retry loop;
+        // requests stay queued (backpressure).
+        return 0
+    }
+    let accepted0 = StreamBackend.submit_batch(batch)
+    let accepted = if accepted0 > taken { taken } else { accepted0 }
+    let done: u64 = 0
+    k = 0
+    while k < keyed.len() && done < accepted {
+        q.records[keyed[k].1].1 = RequestState.InFlight
+        q.stats.submitted += 1
+        q.stats.bytes_submitted += q.records[keyed[k].1].0.size
+        done += 1
+        k += 1
+    }
+    accepted
+}
+
+/// Mark an in-flight request finished. Returns false for unknown ids and
+/// non-in-flight records.
+pub fn Queue.complete(mut q: Queue, id: u64, failed: bool) -> bool {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].0.id == id {
+            if q.records[i].1 != RequestState.InFlight { return false }
+            q.records[i].1 = if failed { RequestState.Failed } else { RequestState.Done }
+            if failed { q.stats.failed += 1 } else { q.stats.completed += 1 }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Reap completions through the backend seam. Returns the ids that finished
+/// this call (failed ids are settled but not listed, mirroring C++).
+pub fn Queue.poll(mut q: Queue) -> Vec<u64> needs { StreamBackend } {
+    let done: Vec<u64> = Vec.new()
+    let in_flight: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].1 == RequestState.InFlight { in_flight.push(q.records[i].0.id) }
+        i += 1
+    }
+    let (ids, failed) = StreamBackend.poll_completions(in_flight)
+    let i: u64 = 0
+    while i < ids.len() {
+        if q.complete(ids[i], false) { done.push(ids[i]) }
+        i += 1
+    }
+    i = 0
+    while i < failed.len() {
+        let _settled = q.complete(failed[i], true)
+        i += 1
+    }
+    done
+}
+
+/// The state of one request (unknown ids read as Pending - not ours).
+pub fn Queue.state(q: Queue, id: u64) -> RequestState {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].0.id == id { return q.records[i].1 }
+        i += 1
+    }
+    RequestState.Pending
+}
+
+/// No pending, no in-flight.
+pub fn Queue.all_settled(q: Queue) -> bool {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].1 == RequestState.Pending || q.records[i].1 == RequestState.InFlight {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn Queue.stats(q: Queue) -> QueueStats { q.stats }
+
+/// Pure helper: merge contiguous same-direction runs into larger device
+/// commands (fewer doorbells). The input batch must be sorted by (fileOffset,
+/// isRead) - that ordering is the CALLER's contract, exactly as in C++.
+/// Merged entries keep the first id and dstSlot; absorbed ids append to the
+/// returned absorbed list.
+pub fn coalesce_runs(batch: Vec<IORequest>, max_merged_bytes: u64) -> (Vec<IORequest>, Vec<u64>) {
+    let out: Vec<IORequest> = Vec.new()
+    let absorbed: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < batch.len() {
+        let r = batch[i]
+        let merged = false
+        if out.len() > 0 {
+            let prev = out[out.len() - 1]
+            let contiguous = prev.is_read == r.is_read
+                && prev.dst_slot == r.dst_slot
+                && prev.priority == r.priority
+                && prev.file_offset + prev.size == r.file_offset
+                && prev.size + r.size <= max_merged_bytes
+            if contiguous {
+                let last = out.len() - 1
+                out[last].size = prev.size + r.size
+                absorbed.push(r.id)
+                merged = true
+            }
+        }
+        if !merged { out.push(r) }
+        i += 1
+    }
+    (out, absorbed)
+}

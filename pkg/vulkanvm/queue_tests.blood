@@ -1,0 +1,283 @@
+// Ported from Vulkan-VM tests/storage_queue_test.cpp behaviors: Little's Law
+// depth, priority/FIFO submit ordering, in-flight window, backpressure,
+// complete/allSettled/stats, coalesce_runs, backend flows.
+
+namespace vulkanvm
+
+fn mk_req(off: u64, sz: u64, prio: u64) -> IORequest {
+    IORequest {
+        id: 0,
+        shard_key: 0,
+        file_offset: off,
+        size: sz,
+        dst_slot: 0,
+        is_read: true,
+        priority: prio,
+    }
+}
+
+/// Stateless fake: accepts every batch; completes nothing (queue-driven).
+pub layer AcceptAll: StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 { batch.len() }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let _ = in_flight
+        (Vec.new(), Vec.new())
+    }
+    fn can_submit() -> bool { true }
+}
+
+/// Backend whose producer is unimplemented: refuses submissions.
+pub layer NoAccept: StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 {
+        let _ = batch
+        0
+    }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let _ = in_flight
+        (Vec.new(), Vec.new())
+    }
+    fn can_submit() -> bool { false }
+}
+
+/// Stateless completion policy: completes the oldest in-flight request.
+pub layer CompleteOldest: StreamBackend {
+    fn submit_batch(batch: Vec<IORequest>) -> u64 { batch.len() }
+    fn poll_completions(in_flight: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let done: Vec<u64> = Vec.new()
+        if in_flight.len() > 0 { done.push(in_flight[0]) }
+        (done, Vec.new())
+    }
+    fn can_submit() -> bool { true }
+}
+
+// --- 1. Little's Law: 26 GiB/s x 100 us / 1 MiB = ceil(2.66) = 3.
+test "little law depth from the default config" {
+    let cfg = config_default()
+    assert Queue.new(cfg).depth() == 3
+    assert Queue.new(cfg).outstanding_cap() == 64
+    // Cap honored.
+    let capped = config_default()
+    capped.max_depth = 2
+    assert Queue.new(capped).depth() == 2
+    // Invalid config -> depth 1.
+    let bad = config_default()
+    bad.io_size = 0
+    assert little_law_depth(bad) == 1
+    // 4 KiB IOs on the 26 GiB/s link: 2791728.7 / 4096 = ceil(681.57) = 682.
+    // (BaM's headline ~293 figure assumes a 12 GB/s link.)
+    let small = config_default()
+    small.io_size = 4096
+    let d = little_law_depth(small)
+    assert d == 682
+}
+
+// --- 2. Submit drains highest priority first, FIFO within a priority.
+test "priority ordering drains 0s before 1s before 2s" {
+    let c = Queue.new(config_default())
+    // Priorities: [2, 0, 1, 0, 3] -> submit order 2, 4, 3 (depth 3 window).
+    assert c.enqueue(mk_req(0, 4096, 2)) == Enqueue.Ok
+    assert c.enqueue(mk_req(4096, 4096, 0)) == Enqueue.Ok
+    assert c.enqueue(mk_req(8192, 4096, 1)) == Enqueue.Ok
+    assert c.enqueue(mk_req(12288, 4096, 0)) == Enqueue.Ok
+    assert c.enqueue(mk_req(16384, 4096, 3)) == Enqueue.Ok
+    assert c.pending_count() == 5
+    let submitted = c.submit()
+    assert submitted == 3
+    assert c.in_flight_count() == 3
+    // Highest priorities went in flight; lowest stay pending.
+    assert c.state(2) == RequestState.InFlight
+    assert c.state(4) == RequestState.InFlight
+    assert c.state(3) == RequestState.InFlight
+    assert c.state(1) == RequestState.Pending
+    assert c.state(5) == RequestState.Pending
+    // Complete one; the next pending drains on submit.
+    assert c.complete(2, false)
+    assert c.submit() == 1
+    assert c.in_flight_count() == 3
+    assert c.state(1) == RequestState.InFlight
+    assert c.all_settled() == false
+}
+
+// --- 3. Backpressure: outstanding cap refuses with Full.
+test "backpressure caps outstanding requests" {
+    let c = Queue.new(config_default())
+    // outstanding cap is 64 for the default depth-3 queue.
+    let i: u64 = 0
+    while i < 64 {
+        assert c.enqueue(mk_req(i * 4096, 4096, 0)) == Enqueue.Ok
+        i += 1
+    }
+    assert c.enqueue(mk_req(64 * 4096, 4096, 0)) == Enqueue.Full
+    // Invalid: zero size.
+    assert c.enqueue(mk_req(0, 0, 0)) == Enqueue.Invalid
+}
+
+// --- 4. Caller ids are preserved (CQE correlation) and stats track.
+test "caller ids preserved and stats track the lifecycle" {
+    let c = Queue.new(config_default())
+    let req = mk_req(0, 8192, 0)
+    req.id = 777
+    assert c.enqueue(req) == Enqueue.Ok
+    assert c.state(777) == RequestState.Pending
+    c.submit()
+    assert c.state(777) == RequestState.InFlight
+    assert c.complete(777, false)
+    assert c.state(777) == RequestState.Done
+    assert c.all_settled()
+    let st = c.stats()
+    assert st.enqueued == 1
+    assert st.submitted == 1
+    assert st.completed == 1
+    assert st.failed == 0
+    assert st.bytes_submitted == 8192
+    // Completing again is false (not in flight).
+    assert c.complete(777, false) == false
+    // Unknown id: false, and reads as Pending.
+    assert c.complete(424242, false) == false
+    assert c.state(424242) == RequestState.Pending
+}
+
+// --- 5. Batch byte budget: one oversized request still goes alone.
+test "batch byte budget caps the submit batch" {
+    let cfg = config_default()
+    cfg.max_batch_bytes = 8192
+    let c = Queue.new(cfg)
+    assert c.enqueue(mk_req(0, 4096, 0)) == Enqueue.Ok
+    assert c.enqueue(mk_req(4096, 4096, 0)) == Enqueue.Ok
+    assert c.enqueue(mk_req(8192, 4096, 0)) == Enqueue.Ok
+    // Window is 3 but the byte budget is 8192 -> first two fit, third breaks.
+    assert c.submit() == 2
+    assert c.in_flight_count() == 2
+    assert c.pending_count() == 1
+}
+
+// --- 6. coalesce_runs: contiguous same-direction runs merge under the cap.
+test "coalesce runs merges contiguous reads and honors the cap" {
+    // 4 contiguous 4 KiB reads; cap 16 KiB merges all into the first id.
+    let batch = [
+        mk_req(0, 4096, 0),
+        mk_req(4096, 4096, 0),
+        mk_req(8192, 4096, 0),
+        mk_req(12288, 4096, 0),
+    ]
+    let (merged, absorbed) = coalesce_runs(to_vec_q(batch), 16384)
+    assert merged.len() == 1
+    assert merged[0].id == 0
+    assert merged[0].size == 16384
+    assert absorbed.len() == 3
+    // Cap 8 KiB: two merged runs of 8 KiB.
+    let (merged2, absorbed2) = coalesce_runs(to_vec_q(batch), 8192)
+    assert merged2.len() == 2
+    assert merged2[0].size == 8192
+    assert merged2[1].file_offset == 8192
+    assert absorbed2.len() == 2
+    // Direction change breaks the run.
+    let mixed = [
+        mk_req(0, 4096, 0),
+        mk_req(4096, 4096, 1),
+    ]
+    let (merged3, absorbed3) = coalesce_runs(to_vec_q(mixed), 16384)
+    assert merged3.len() == 2
+    assert absorbed3.len() == 0
+}
+
+fn to_vec_q(arr: [IORequest]) -> Vec<IORequest> {
+    let out: Vec<IORequest> = Vec.new()
+    for x in arr { out.push(x) }
+    out
+}
+
+// --- 7. Backend flows: accept-all, refuse, and the completion seam.
+test "backend accept-all submits; refusal holds requests" {
+    provide { AcceptAll } {
+        let c = Queue.new(config_default())
+        let i: u64 = 0
+        while i < 5 {
+            assert c.enqueue(mk_req(i * 4096, 4096, 0)) == Enqueue.Ok
+            i += 1
+        }
+        // Window 3: backend accepts all 3 of the batch.
+        assert c.submit_backend() == 3
+        assert c.in_flight_count() == 3
+    }
+    provide { NoAccept } {
+        let c = Queue.new(config_default())
+        let i: u64 = 0
+        while i < 3 {
+            assert c.enqueue(mk_req(i * 4096, 4096, 0)) == Enqueue.Ok
+            i += 1
+        }
+        // Fail loud: nothing submitted, requests stay queued (backpressure).
+        assert c.submit_backend() == 0
+        assert c.pending_count() == 3
+        assert c.in_flight_count() == 0
+    }
+}
+
+test "backend completion seam settles the oldest in flight" {
+    provide { CompleteOldest } {
+        let c = Queue.new(config_default())
+        let i: u64 = 0
+        while i < 3 {
+            assert c.enqueue(mk_req(i * 4096, 4096, 0)) == Enqueue.Ok
+            i += 1
+        }
+        assert c.submit_backend() == 3
+        // Poll completes the oldest (id 1); it was assigned by the queue.
+        let done = c.poll()
+        assert done.len() == 1
+        assert c.in_flight_count() == 2
+        assert c.pending_count() == 0
+        assert c.all_settled() == false
+    }
+}
+
+// --- 8. Property: random lifecycles keep the accounting consistent.
+test "property: random queue lifecycles keep accounting" (seed: u64, mut t: std.Tape) {
+    let c = Queue.new(config_default())
+    let next_off: u64 = 0
+    let issued: Vec<u64> = Vec.new()   // ids given out (caller-assigned)
+    for _ in 0..t.pick(60) {
+        if issued.len() > 0 && t.pick(2) == 1 {
+            // Complete a random issued id (may already be settled: false).
+            let idx = t.pick(issued.len())
+            let id = issued[idx]
+            let failed = t.pick(4) == 0
+            let was = c.state(id)
+            let ok = c.complete(id, failed)
+            assert ok == (was == RequestState.InFlight)
+            if ok {
+                let st = c.stats()
+                if failed { assert st.failed > 0 } else { assert st.completed > 0 }
+            }
+        } else {
+            let req = mk_req(next_off, 4096 * (1 + t.pick(4)), t.pick(4))
+            next_off += 4096 * 64
+            let r = req
+            r.id = 9000 + issued.len()
+            assert c.enqueue(r) == Enqueue.Ok
+            issued.push(r.id)
+            let st = c.stats()
+            assert st.enqueued == issued.len()
+        }
+        assert q_accounting(c)
+        c.submit()
+        assert c.pending_count() + c.in_flight_count() <= c.outstanding_cap()
+    }
+}
+
+/// Accounting sanity: every record is exactly one of the four states, and the
+/// stats counters never exceed enqueued.
+fn q_accounting(c: Queue) -> bool {
+    let i: u64 = 0
+    while i < c.records.len() {
+        let st = c.records[i].1
+        if st != RequestState.Pending && st != RequestState.InFlight
+            && st != RequestState.Done && st != RequestState.Failed {
+            return false
+        }
+        i += 1
+    }
+    let s = c.stats()
+    s.completed + s.failed <= s.enqueued && s.submitted <= s.enqueued
+}

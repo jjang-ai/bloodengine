@@ -1,0 +1,8 @@
+/// VulkanVM memory control plane - PR 4: L2 request queue (ported from
+/// XxChonkExX/Vulkan-VM include/vulkan_vm/storage/request_queue.hpp).
+Package {
+    name: "bloodengine.vulkanvm"
+    src: "."
+    caps: []
+    deps: []
+}
