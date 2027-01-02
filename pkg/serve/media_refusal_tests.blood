@@ -36,9 +36,9 @@ test "a picture, sound or video is refused while the engine gets only text" {
         assert std.text.from_utf8_lossy(r.body).contains("can't show pictures")
     }
     let reading = media_state(true, true)
-    assert extract_inference_request(reading, std.bytes.of_str(asks[0].1), false).is_ok()
+    assert extract_generation_request(reading, std.bytes.of_str(asks[0].1), false).is_ok()
     let plain = media_state(false, true)
-    assert extract_inference_request(plain, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":[${text}]}]}"), false).is_ok()
+    assert extract_generation_request(plain, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":[${text}]}]}"), false).is_ok()
 }
 
 test "a server whose engine gets only text doesn't offer pictures" {
@@ -61,7 +61,29 @@ test "the arguments of an earlier tool call are not searched for pictures" {
         ] {
             let .Ok(env) = extract_multimodal_envelope(std.bytes.of_str(body)) else { assert body == ""; return }
             assert env.attachments.is_empty() && env.file_count == 0u32
-            assert extract_inference_request(media_state(false, true), std.bytes.of_str(body), false).is_ok()
+            assert extract_generation_request(media_state(false, true), std.bytes.of_str(body), false).is_ok()
         }
+    }
+}
+
+test "a schema that names or defaults a file or picture is no upload" {
+    let defaults = ["{\"type\":\"file\",\"file_id\":\"file-1\"}", "{\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}", "{\"image\":\"nginx:latest\"}"]
+    for d in defaults {
+        let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"default\":${d}},\"image\":{\"type\":\"string\"}}}"
+        for (body, ollama) in [
+            ("{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"n\",\"schema\":${schema}}}}", false),
+            ("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"format\":${schema}}", true),
+            ("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"n\",\"schema\":${schema}}}}", false),
+        ] {
+            assert extract_generation_request(media_state(false, true), std.bytes.of_str(body), ollama).is_ok()
+        }
+    }
+}
+
+test "counting tokens and showing the template still take a picture" {
+    let body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"hi\"}]}]}"
+    for path in ["/v1/messages/count_tokens", "/v1/chat/apply-template"] {
+        let st = media_state(false, true)
+        assert dispatch_http_request(mut st, make_test_http_req(.Post, path, body, [], true)).status == 200u16
     }
 }

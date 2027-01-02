@@ -714,7 +714,12 @@ priv fn scan_multimodal_cursor(
             let .Some(f) = it.next_field()? else { break }
             let key = f.key_str()?
             let fk = f.value.kind()?
-            if key == "arguments" || key == "metadata" || key == "functions" || (is_tool_call && key == "input") { continue }
+            // Schemas may name or default anything as well (`format` is Ollama's, and the one in `text` of Responses).
+            match key {
+                "arguments" | "metadata" | "functions" | "format" | "json_schema" | "schema" | "guided_json" | "structured_outputs" | "chat_template_kwargs" => { continue },
+                _ => {},
+            }
+            if is_tool_call && key == "input" { continue }
             if key == "image_url" || key == "input_image" || key == "media_url" || key == "image" || key == "mask" {
                 if fk == .Str {
                     let u = f.value.as_str()?
