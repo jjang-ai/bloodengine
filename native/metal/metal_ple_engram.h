@@ -77,7 +77,8 @@ enum BePleElemDType : uint32_t {
     BE_PLE_DT_GGUF_Q8_0   = 3u,
     BE_PLE_DT_GGUF_IQ4_NL = 4u,
     BE_PLE_DT_GGUF_Q4_0   = 5u,
-    BE_PLE_DT_GGUF_Q5_1   = 6u
+    BE_PLE_DT_GGUF_Q5_1   = 6u,
+    BE_PLE_DT_FP8         = 8u  /* F8_E4M3; its scale comes separately (row_scale below) */
 };
 
 enum BePleGateMode : uint32_t {
@@ -98,7 +99,7 @@ struct BePleShardDescGpu {
     uint32_t w_dt = BE_PLE_DT_BF16;
     uint32_t s_dt = BE_PLE_DT_BF16;
     uint32_t b_dt = BE_PLE_DT_BF16;
-    uint32_t pad0 = 0u;
+    uint32_t row_scale = 0u; /* dense rows: 0 = none, 1 = sh_s holds one factor, 2 = one factor per row */
     uint32_t pad1 = 0u;
 };
 static_assert(sizeof(BePleShardDescGpu) == 64u, "BePleShardDescGpu must be 64 bytes");
@@ -146,7 +147,7 @@ struct BePleSsdStageParams {
     uint32_t b_dt = BE_PLE_DT_BF16;
     uint32_t has_weight_scale = 0u;
     float    weight_scale = 1.0f;
-    uint32_t pad0 = 0u;
+    uint32_t row_scale = 0u; /* dense rows: raw_s holds one factor for each staged row */
 };
 
 struct BePleGateConvInjectParams {
@@ -211,9 +212,17 @@ static inline __attribute__((always_inline)) float ple_fp16_to_f32(uint16_t u) {
     return float(as_type<half>(u));
 }
 
+static inline __attribute__((always_inline)) float ple_fp8_to_f32(uint8_t b) { /* E4M3, 0x7F/0xFF = NaN -> 0 */
+    uint e = (uint(b) >> 3u) & 15u, m = uint(b) & 7u;
+    float v = (e == 0u) ? (float(m) * (1.0f / 512.0f)) : as_type<float>(((e + 120u) << 23u) | (m << 20u));
+    if (e == 15u && m == 7u) v = 0.0f;
+    return (b & 0x80u) ? -v : v;
+}
+
 static inline __attribute__((always_inline)) float ple_rd_elem(device const uint8_t *buf, uint dt, ulong idx) {
     if (dt == 0u) return ((device const float *)buf)[idx];
     if (dt == 1u) return ple_bf16_to_f32(((device const uint16_t *)buf)[idx]);
+    if (dt == 8u) return ple_fp8_to_f32(buf[idx]);
     return ple_fp16_to_f32(((device const uint16_t *)buf)[idx]);
 }
 
@@ -285,7 +294,7 @@ struct PleEngramShardDesc {
     uint w_dt;
     uint s_dt;
     uint b_dt;
-    uint pad0;
+    uint row_scale;
     uint pad1;
 };
 
@@ -565,10 +574,11 @@ static inline __attribute__((always_inline)) float ple_dequant_elem(
         float sc = ple_rd_elem(sd.sh_s, sd.s_dt, grow * ulong(sd.gpr) + ulong(g));
         float bi = ple_rd_elem(sd.sh_b, sd.b_dt, grow * ulong(sd.gpr) + ulong(g));
         val = fma(float(q & mask), sc, bi);
-    } else if (sd.w_dt >= 3u) {
+    } else if (sd.w_dt >= 3u && sd.w_dt <= 6u) {
         val = ple_rd_gguf_row_elem(sd.sh_w, sd.w_dt, grow, head_dim, d);
     } else {
         val = ple_rd_elem(sd.sh_w, sd.w_dt, grow * ulong(head_dim) + ulong(d));
+        if (sd.row_scale != 0u) val *= ((device const float *)sd.sh_s)[(sd.row_scale == 2u) ? grow : 0ul];
     }
     return (has_wsc != 0u) ? (val * wsc) : val;
 }
@@ -732,7 +742,7 @@ struct PleEngramSsdStageP {
     uint b_dt;
     uint has_weight_scale;
     float weight_scale;
-    uint pad0;
+    uint row_scale;
 };
 
 kernel void be_m_ple_ssd_dequant_scatter(
@@ -787,10 +797,11 @@ kernel void be_m_ple_ssd_dequant_scatter(
             float sc = ple_rd_elem(raw_s, p.s_dt, uid64 * ulong(p.gpr) + ulong(g));
             float bi = ple_rd_elem(raw_b, p.b_dt, uid64 * ulong(p.gpr) + ulong(g));
             val = fma(float(q & mask), sc, bi);
-        } else if (p.w_dt >= 3u) {
+        } else if (p.w_dt >= 3u && p.w_dt <= 6u) {
             val = ple_rd_gguf_row_elem(raw_w, p.w_dt, uid64, p.head_dim, d);
         } else {
             val = ple_rd_elem(raw_w, p.w_dt, uid64 * ulong(p.head_dim) + ulong(d));
+            if (p.row_scale != 0u) val *= ((device const float *)raw_s)[uid64];
         }
         out_emb[tok_base + ulong(idx)] = (p.has_weight_scale != 0u) ? (val * p.weight_scale) : val;
     }
@@ -1677,7 +1688,7 @@ public:
         enc_ssd_dequant_scatter(
             enc,
             sbuf, s.comp_offset[0],
-            p.is_affine ? sbuf : nil, p.is_affine ? s.comp_offset[1] : 0u,
+            (p.is_affine || p.row_scale) ? sbuf : nil, (p.is_affine || p.row_scale) ? s.comp_offset[1] : 0u,
             p.is_affine ? sbuf : nil, p.is_affine ? s.comp_offset[2] : 0u,
             sbuf, s.comp_offset[3],
             b_out_emb, p);
