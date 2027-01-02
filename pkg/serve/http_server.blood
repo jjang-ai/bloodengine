@@ -6280,12 +6280,18 @@ priv struct PreparedPromptPlan {
     render_opts: ChatRenderOptions,
 }
 
-priv fn compute_cache_salt_hash(cache_group: str) -> u64 {
-    if cache_group.is_empty() {
-        return 0u64
+priv fn compute_cache_salt_hash(cache_group: str, media_hash: u64) -> u64 {
+    let base: u64 = if cache_group.is_empty() {
+        0u64
+    } else {
+        let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:${cache_group}"))
+        if h == 0u64 { 1u64 } else { h }
     }
-    let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:${cache_group}"))
-    if h == 0u64 { 1u64 } else { h }
+    if media_hash == 0u64 {
+        return base
+    }
+    let mh = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_media_salt_v1:${base}:${media_hash}"))
+    if mh == 0u64 { 1u64 } else { mh }
 }
 
 priv fn detect_trailing_thinking_strip_offset(prompt: str) -> u64 {
@@ -7185,7 +7191,7 @@ priv fn save_turn_prefix_ssd_checkpoint(
     if !should_save_ssd {
         return saved_key_hex
     }
-    let save_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let save_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     let sstats = match on_engine(.SavePrefixSsd {
         engine_handle: state.engine_handle,
         session_id: session_id,
@@ -7308,7 +7314,7 @@ priv fn execute_live_turn_seeded_with(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -7322,10 +7328,10 @@ priv fn execute_live_turn_seeded_with(
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
-    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+    // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+    // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+    // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+    if parsed.bypass_cache_read || (cache_salt_hash != 0u64 && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
@@ -12091,7 +12097,7 @@ priv fn try_stream_live_tcp_request(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -12105,10 +12111,10 @@ priv fn try_stream_live_tcp_request(
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
-    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+    // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+    // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+    // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+    if parsed.bypass_cache_read || (cache_salt_hash != 0u64 && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
@@ -13946,7 +13952,7 @@ priv fn close_peer_at(
                     sess_id,
                     st_rt.plan.full_prompt_key_hex,
                     st_rt.prompt_ids,
-                    compute_cache_salt_hash(st_rt.parsed.cache_group),
+                    compute_cache_salt_hash(st_rt.parsed.cache_group, st_rt.parsed.multimodal.combined_media_hash),
                     on_engine,
                 )
             }
@@ -14349,7 +14355,10 @@ priv fn close_batch_slot_thinking(
     if emitted >= limit {
         return false
     }
-    let rec_salt_hash = compute_cache_salt_hash(srv.peers[idx].stream_opt[0].parsed.cache_group)
+    let rec_salt_hash = compute_cache_salt_hash(
+        srv.peers[idx].stream_opt[0].parsed.cache_group,
+        srv.peers[idx].stream_opt[0].parsed.multimodal.combined_media_hash,
+    )
     let pf_rec = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
         session_id: srv.peers[idx].stream_opt[0].session_id,
@@ -14822,7 +14831,7 @@ priv fn try_admit_streaming_request_into_batch(
             session_id,
             plan,
             prompt_ids,
-            compute_cache_salt_hash(parsed.cache_group),
+            compute_cache_salt_hash(parsed.cache_group, parsed.multimodal.combined_media_hash),
             on_engine,
         )
     }
@@ -15495,7 +15504,10 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[pidx].stream_opt[0].try_fused_logprobs = false
                 srv.peers[pidx].stream_opt[0].try_logits_hook = true
                 let delta1: Vec<i32> = [seed_t]
-                let d1_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
+                let d1_salt_hash = compute_cache_salt_hash(
+                    srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                    srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+                )
                 let pf1 = match on_engine(.Prefill {
                     engine_handle: state.engine_handle,
                     session_id: sess_id,
@@ -15562,7 +15574,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 break
             }
             let bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
-            let salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
+            let part_salt_hash = compute_cache_salt_hash(
+                srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+            )
+            let salted = part_salt_hash != 0u64
             // The same cold start as before an ordinary first read below.
             if comp == 0u32 && !explicit_delta && (bypass || (salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
@@ -15572,7 +15588,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 session_id: sess_id,
                 prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.clone(),
                 end_pos: cut.end_pos,
-                cache_salt_hash: compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group),
+                cache_salt_hash: part_salt_hash,
                 bypass_cache_read: comp == 0u32 && bypass,
             }) {
                 .Prefill { res } => res,
@@ -15638,12 +15654,15 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
         if use_live {
             let slot_bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
-            let slot_salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
-            let slot_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
+            let slot_salt_hash = compute_cache_salt_hash(
+                srv.peers[pidx].stream_opt[0].parsed.cache_group,
+                srv.peers[pidx].stream_opt[0].parsed.multimodal.combined_media_hash,
+            )
+            let slot_salted = slot_salt_hash != 0u64
             // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
-            // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-            // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
-            // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
+            // is set or when a salted (`cache_salt` / `cache_group` / multimodal media) `LoadPrefixSsd` missed,
+            // so stale VRAM cannot leak across bypass/salted/cross-image requests; `cache_salt_hash` and
+            // `bypass_cache_read` are also threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
             if comp == 0u32 && !explicit_delta && (slot_bypass || (slot_salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
             }
