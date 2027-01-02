@@ -39,3 +39,21 @@ test "the library is never looked for in the folder the program is started from"
         assert !path.starts_with(".") && !path.starts_with("/tmp/")
     }
 }
+
+test "on Windows the engine library is looked for as a DLL beside the program" {
+    if std.os.target() is .Windows {
+        let paths = engine_lib_candidates()
+        // MSVC names the library bloodengine_vulkan.dll, MinGW libbloodengine_vulkan.dll.
+        assert paths.contains("$$ORIGIN/bloodengine_vulkan.dll")
+        assert paths.contains("$$ORIGIN/libbloodengine_vulkan.dll")
+        assert paths.contains("$$ORIGIN/lib/bloodengine_vulkan.dll")
+        assert paths.contains("$$ORIGIN/native/vulkan/build/bloodengine_vulkan.dll")
+        assert paths.contains("$$ORIGIN/native/vulkan/build/libbloodengine_vulkan.dll")
+        assert paths.contains("$$ORIGIN/build/bloodengine_vulkan.dll")
+    } else {
+        // Other systems keep looking for the .so only.
+        for path in engine_lib_candidates() {
+            assert !path.contains(".dll")
+        }
+    }
+}

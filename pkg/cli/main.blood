@@ -1917,7 +1917,8 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     if cfg.backend == "vulkan" {
         if load_vulkan_engine(cfg) { return run_metal_v2_generate(cfg, prompt, max_toks, tok_loaded)? }
-        write_line("Error: could not load libbloodengine_vulkan.so (build native/vulkan or pass --engine-lib / BLOODENGINE_VULKAN_LIB)")?
+        let vulkan_name = if std.os.target() is .Windows { "bloodengine_vulkan.dll" } else { "libbloodengine_vulkan.so" }
+        write_line("Error: could not load ${vulkan_name} (build native/vulkan or pass --engine-lib / BLOODENGINE_VULKAN_LIB)")?
         return 1u8
     }
     if try_v2_bridge {
@@ -2764,7 +2765,7 @@ priv fn missing_engine_problem(engine_lib: str, gpu: EngineGpu) -> str {
         .Spark => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=121a -DBE_BUILD_BLACKWELL=OFF && cmake --build native/cuda/build -j",
         .DesktopCard => "${cuda_lib} ${cmake} -DBE_SPARK_ARCHS=120a -DBE_BLACKWELL_ARCHS=120a && cmake --build native/cuda/build -j",
         .OtherCuda => "${cuda_lib} Build it for this card as described in docs/CUDA-BLACKWELL.md.",
-        .Vulkan => "the engine library libbloodengine_vulkan.so wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nOr name it with --engine-lib or BLOODENGINE_VULKAN_LIB. See docs/VULKAN.md.",
+        .Vulkan => "the engine library ${if std.os.target() is .Windows { "bloodengine_vulkan.dll" } else { "libbloodengine_vulkan.so" }} wasn't found or can't be loaded. Build it in the BloodEngine folder:\n  cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j\nOr name it with --engine-lib or BLOODENGINE_VULKAN_LIB. See docs/VULKAN.md.",
         .NoGpu => "no engine library was found, and no supported GPU either. See \"Find your machine\" in docs/ROADMAP.md for what runs on this one, and check the GPU driver with: bloodengine discover",
     }
 }

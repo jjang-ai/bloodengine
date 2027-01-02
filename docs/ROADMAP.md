@@ -244,7 +244,7 @@ The output must name your card, not `llvmpipe`. With two cards, run it again wit
 ./bloodengine serve --backend vulkan --model /path/to/model --max-batch 1 --max-context 4096 --port 8080
 ```
 
-On Windows, build `bloodengine.exe` [as for RTX 50](#rtx-50-in-windows-itself), without the two `cmake` lines there. Then add `--engine-lib native/vulkan/build/bloodengine_vulkan.dll` to `serve`, because it doesn't find that file by itself yet ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
+On Windows, build `bloodengine.exe` [as for RTX 50](#rtx-50-in-windows-itself), without the two `cmake` lines there. Then `serve` finds `native/vulkan/build/bloodengine_vulkan.dll` by itself, so `--engine-lib` isn't needed ([286](https://github.com/jjang-ai/bloodengine/issues/286)).
 
 Then [check the server](#check-the-server).
 
