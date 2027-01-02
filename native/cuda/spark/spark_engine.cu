@@ -5175,7 +5175,7 @@ static void run_linear(
 #endif
 
 #ifdef BE_HAS_BLACKWELL
-    if (e->bw_ctx && e->bw_caps.is_blackwell && M <= 16u && !w.d_signs && !std::getenv("BE_NO_BW_GEMV")) {
+    if (e->bw_ctx && e->bw_caps.is_blackwell && M <= 16u && !w.d_signs) {
         int32_t bw_rc = BE_ERR_UNAVAILABLE;
         if (w.kind == MAT_BF16) {
             bw_rc = be_bw_bf16_gemv_f32io(e->bw_ctx, e->stream, d_x, w.d_w, d_y, M, w.N, w.K);
@@ -7185,8 +7185,7 @@ static bool forward_causal_internal(
             }
             bool ran_bw_gdn = false;
 #ifdef BE_HAS_BLACKWELL
-            if (e->bw_ctx && e->bw_caps.is_blackwell && L.gdn_dk <= 128u && L.gdn_hk > 0u && (L.gdn_hv % L.gdn_hk) == 0u &&
-                !std::getenv("BE_NO_BW_GDN")) {
+            if (e->bw_ctx && e->bw_caps.is_blackwell && L.gdn_dk <= 128u && L.gdn_hk > 0u && (L.gdn_hv % L.gdn_hk) == 0u) {
                 /* Route BOTH prefill (M>=16 2-phase WY TC) and decode (M<16 recurrent) consistently through
                  * Blackwell so the [hv, dv, dk] GDN state layout is never mixed with Spark's [hv, dk, dv]. */
                 uint32_t bw_l = 0u;
@@ -7660,7 +7659,7 @@ static bool forward_causal_internal(
                     bool ran_split = false;
 #ifdef BE_HAS_BLACKWELL
                     if (e->bw_ctx && e->bw_caps.is_blackwell && M == 1u &&
-                        HD >= 32u && HD <= 256u && (HD & 31u) == 0u && !std::getenv("BE_NO_BW_ATTN")) {
+                        HD >= 32u && HD <= 256u && (HD & 31u) == 0u) {
                         if (be_bw_fp8_splitk_sdpa_f32(
                                 e->bw_ctx, e->stream, e->d_q,
                                 reinterpret_cast<const uint8_t*>(lk_cache), lk_scale,
