@@ -51,7 +51,7 @@ def require(ok, msg):
 
 
 class Engine:
-    def __init__(self, libc, model, prefix, slots):
+    def __init__(self, libc, model, prefix, slots, context=8192):
         def bind(s, ret, *a):
             fn = getattr(libc, "be_engine_v2_" + s)
             fn.restype, fn.argtypes = ret, a
@@ -63,7 +63,7 @@ class Engine:
         self.decode_impl = bind("decode_next", I, P, U64, I, F, F, U, U64, C.POINTER(I), U, C.POINTER(Stats))
         create = bind("create_configured", I, U, C.POINTER(Config), C.POINTER(P))
         self.h = P()
-        cfg = Config(abi_version=2, max_context=8192, max_batch=slots, prefix_cache_mode=prefix,
+        cfg = Config(abi_version=2, max_context=context, max_batch=slots, prefix_cache_mode=prefix,
                      expert_offload_mode=1, spec_mode=1, model_dir=str(model).encode())
         rc = create(4, C.byref(cfg), C.byref(self.h))
         require(rc == 0 and self.h.value, f"load failed: {rc}")

@@ -21,6 +21,7 @@ Usage:
   python3 scripts/benchmark.py --model /path/to/model --tier full  # +29k/58k prefill
   python3 scripts/benchmark.py --model /path/to/model --reps 5 --serve-args "--spec mtp"
   python3 scripts/benchmark.py --model /path/to/model.gguf --engine ./bloodengine --json
+  python3 scripts/benchmark.py --model /path/to/model --serve-args "--api-key KEY"
 
 Requires: Python 3.9+ (stdlib only), a built `bloodengine` binary
 (`blood build bloodengine.cli.main -o ./bloodengine`) and a model path.
@@ -49,10 +50,12 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+API_KEY = None
 
 # Fixed prompt corpus. Identical on every machine — do not "improve" it,
 # comparability depends on byte-identical prompts.
@@ -199,6 +202,12 @@ class Server:
                 http_json(self.base + "/v1/chat/completions", probe,
                           timeout=60)
                 return
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    raise RuntimeError(
+                        "serve rejected the API key (HTTP 401); pass the "
+                        "server's key as --serve-args \"--api-key ...\"")
+                time.sleep(2)
             except Exception:
                 time.sleep(2)
         raise RuntimeError("engine did not become ready within %ds; "
@@ -213,10 +222,35 @@ class Server:
                 self.proc.kill()
 
 
+def request_headers():
+    headers = {"Content-Type": "application/json"}
+    if API_KEY:
+        headers["Authorization"] = "Bearer " + API_KEY
+    return headers
+
+
+def serve_api_key(serve_args):
+    key = None
+    for i, arg in enumerate(serve_args[:-1]):
+        if arg == "--api-key":
+            key = serve_args[i + 1]
+    return key
+
+
+def redact_api_key(argv):
+    shown = list(argv)
+    for i, arg in enumerate(argv):
+        if arg == "--api-key" and i + 1 < len(shown):
+            shown[i + 1] = "<api-key>"
+        elif arg.startswith("--api-key="):
+            shown[i] = "--api-key=<api-key>"
+    return shown
+
+
 def http_json(path, payload, timeout=60):
     req = urllib.request.Request(
         path, data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"})
+        headers=request_headers())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
@@ -724,7 +758,7 @@ def chat(base, prompt, max_tokens, request_timeout, power_sensor=None, power_pha
             "stream_options": {"include_usage": True}}
     req = urllib.request.Request(base + "/v1/chat/completions",
                                  data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers=request_headers())
     power_token = None
     if power_sensor is not None:
         try:
@@ -879,7 +913,7 @@ def main():
                     help="print machine-readable JSON instead of a table")
     args = ap.parse_args()
 
-    global MODEL_ID
+    global MODEL_ID, API_KEY
     MODEL_ID = args.model
 
     # --- resolve engine binary ---
@@ -911,6 +945,8 @@ def main():
                             "bloodengine-bench-serve.log")
     srv = Server(serve_argv, log_path, args.load_timeout)
     srv.base = "http://127.0.0.1:%d" % port
+    API_KEY = serve_api_key(serve_tail)
+    shown_tail = redact_api_key(serve_tail)
 
     mi = machine_info()
     header = {
@@ -920,7 +956,7 @@ def main():
         "repo_commit": git_commit(),
         "binary": shorten(engine),
         "model": shorten(args.model),
-        "serve_args": shorten(" ".join(serve_tail[1:])),
+        "serve_args": shorten(" ".join(shown_tail[1:])),
         "tier": args.tier,
         "reps": args.reps,
         "timing_basis": "client TTFT/wall; server prefill/decode (null if unavailable)",
@@ -935,7 +971,7 @@ def main():
     try:
         power_sensor, power_sensor_label = detect_power_sensor(args.power, gpu_index=args.gpu_index)
         header["power_sensor"] = power_sensor_label
-        log("starting server: %s" % " ".join(serve_argv))
+        log("starting server: %s %s" % (engine, " ".join(shown_tail)))
         srv.start()
         log("server healthy on %s (log: %s)" % (srv.base, log_path))
 
