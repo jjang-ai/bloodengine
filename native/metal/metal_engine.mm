@@ -42757,7 +42757,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             if (be_ssd_cache_init(&scache, ssd_cache_dir.c_str(), b_bytes, 256u, direct_io ? 1u : 0u) == 0) {
                 has_scache = true;
                 const uint64_t eff_b_bytes = scache.budget_bytes;
-                if (want_async_ssd && mflash_async.init(&scache, 1u) == 0) {
+                const uint32_t async_ring_slots = (host_ram_early > (25ULL << 30)) ? 2u : 1u;
+                if (want_async_ssd && mflash_async.init(&scache, async_ring_slots) == 0) {
                     has_mflash_async = true;
                     (void)mflash_async.set_default_ssd_flags(ssd_put_flags);
                 }
@@ -42983,7 +42984,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             std::vector<int32_t> ple_hh;
             std::vector<int64_t> hy_tails;
         };
-        PrefixScalarBag async_bag;
+        struct AsyncTurnMetaSlot {
+            PrefixScalarBag bag;
+            uint64_t async_ticket = 0ULL;
+            uint64_t recycler_ticket = 0ULL;
+        };
+        std::array<AsyncTurnMetaSlot, BeMFlashKvMacAsync::kQueueCap> async_meta_ring{};
+        uint32_t async_meta_cursor = 0u;
         auto build_4k_block_iovs = [&](uint32_t tok_lo, uint32_t tok_cnt, std::vector<be_ssd_iov_t>& iovs) {
             iovs.clear();
             if (tok_cnt == 0u) return;
@@ -43651,6 +43658,142 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             return (s ? (s * 0x94D049BB133111EBULL) : 0ULL) ^ hy41_iso_salt;
         };
 
+        auto ssd_get_iov_safe = [&](uint64_t key_hash, uint64_t expected_model_tag,
+                                    uint64_t expected_lo, uint64_t expected_hi, uint32_t expected_tok,
+                                    const be_ssd_iov_t* iovs, size_t n_iovs,
+                                    size_t* out_bytes, uint32_t* out_tok) -> int {
+            if (has_mflash_async) {
+                return mflash_async.restore_turn_iov(
+                    key_hash, expected_model_tag, expected_lo, expected_hi, expected_tok,
+                    nullptr, 0u, iovs, n_iovs, out_bytes, out_tok, false);
+            }
+            return be_ssd_cache_get_iov(
+                &scache, key_hash, expected_model_tag, expected_lo, expected_hi, expected_tok,
+                iovs, n_iovs, out_bytes, out_tok);
+        };
+
+        /* Parallel scatter-gather Pure-SSD restore across all immutable full 4K blocks + the SINGLE
+         * contiguous tail slab (targeted per-key/per-block hazard joins, zero global drain_all(),
+         * zero sub-4K .bkb delta fan-out, 0-ULP safe for QSA in-place trailing pooling!). */
+        auto restore_ssd_checkpoint_parallel = [&](const int32_t* toks, uint32_t ck, uint64_t k_hash,
+                                                   uint64_t eff_tag, uint64_t lo, uint64_t hi,
+                                                   PrefixScalarBag& bag, size_t& out_read_bytes) -> bool {
+            out_read_bytes = 0u;
+            if (!has_scache || !scache.slots || !toks || ck == 0u) return false;
+            /* Targeted per-key hazard join (NEVER global drain_all()!) */
+            if (has_mflash_async && mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
+            if (has_mflash_recycler && mflash_recycler.has_key_in_flight(k_hash)) mflash_recycler.join_key(k_hash);
+
+            be_ssd_slot_meta_t smeta{};
+            if (has_mflash_async) {
+                if (!mflash_async.get_slot_meta_locked(k_hash, &smeta)) return false;
+            } else {
+                const uint32_t si = be_ssd_find_by_key(&scache, k_hash);
+                if (si == BE_SSD_NONE) return false;
+                smeta = scache.slots[si];
+            }
+
+            const uint32_t n_4k = ck / kMFlashBlkTok;
+            const uint32_t full_lo = n_4k * kMFlashBlkTok;
+
+            std::vector<be_ssd_iov_t> tail_iovs;
+            build_prefix_iovs(ck, full_lo, bag, tail_iovs);
+            bag.meta_v2.magic = 0u;
+            size_t want_b = 0u;
+            for (const auto& v : tail_iovs) want_b += v.len;
+            const size_t legacy_b = (want_b >= sizeof(PrefixBagMetaV2)) ? (want_b - sizeof(PrefixBagMetaV2)) : want_b;
+            if (want_b == 0u || (smeta.payload_bytes != (uint64_t)want_b && smeta.payload_bytes != (uint64_t)legacy_b)) return false;
+
+            std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(n_4k);
+            std::vector<BeMFlashBlockSpec> blk_specs;
+            blk_specs.reserve(n_4k);
+            size_t blk_bytes = 0u;
+            for (uint32_t b = 0u; b < n_4k; ++b) {
+                build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
+                if (blk_iov_vecs[b].empty()) continue;
+                for (const auto& v : blk_iov_vecs[b]) blk_bytes += v.len;
+                uint64_t blo = 0ULL, bhi = 0ULL;
+                be_ssd_hash_tokens_128(toks, (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
+                blk_specs.push_back(BeMFlashBlockSpec{ blo ^ bhi, blk_iov_vecs[b].data(), blk_iov_vecs[b].size(), BE_SSD_FLAG_NONE });
+            }
+
+            size_t got_b = 0u;
+            uint32_t got_tok = 0u;
+            bool recycler_tail_ok = false;
+            if (has_mflash_recycler && mflash_recycler.contains(k_hash)) {
+                BeMFlashRecyclerReadReq rreq{};
+                rreq.key_hash = k_hash;
+                rreq.expected_model_tag = eff_tag;
+                rreq.expected_token_hash_lo = lo;
+                rreq.expected_token_hash_hi = hi;
+                rreq.expected_token_count = ck;
+                rreq.iovs = tail_iovs.data();
+                rreq.n_iovs = tail_iovs.size();
+                rreq.out_bytes = &got_b;
+                rreq.out_token_count = &got_tok;
+                recycler_tail_ok = (mflash_recycler.read_slab_iov(rreq) == 0 && (got_b == want_b || got_b == legacy_b) && got_tok == ck);
+            }
+
+            if (recycler_tail_ok) {
+                bool blocks_ok = true;
+                if (!blk_specs.empty()) {
+                    if (has_mflash_async) {
+                        blocks_ok = (mflash_async.restore_turn_iov_parallel(
+                            0ULL, eff_tag, lo, hi, ck,
+                            blk_specs.data(), blk_specs.size(),
+                            nullptr, 0u, 4u) == 0);
+                    } else {
+                        std::vector<uint64_t> bhashes;
+                        std::vector<const be_ssd_iov_t*> bptrs;
+                        std::vector<size_t> bcnts;
+                        bhashes.reserve(blk_specs.size()); bptrs.reserve(blk_specs.size()); bcnts.reserve(blk_specs.size());
+                        for (const auto& bs : blk_specs) {
+                            bhashes.push_back(bs.block_hash); bptrs.push_back(bs.iovs); bcnts.push_back(bs.n_iovs);
+                        }
+                        blocks_ok = (be_ssd_block_get_iov_parallel(
+                            &scache, bhashes.data(), eff_tag, bptrs.data(), bcnts.data(), bhashes.size()) == 0);
+                    }
+                }
+                if (!blocks_ok) return false;
+                out_read_bytes = got_b + blk_bytes;
+                return true;
+            }
+
+            if (has_mflash_async) {
+                if (mflash_async.restore_turn_iov_parallel(
+                        k_hash, eff_tag, lo, hi, ck,
+                        blk_specs.empty() ? nullptr : blk_specs.data(), blk_specs.size(),
+                        tail_iovs.data(), tail_iovs.size(),
+                        4u, &got_b, &got_tok) == 0 &&
+                    (got_b == want_b || got_b == legacy_b) && got_tok == ck) {
+                    out_read_bytes = got_b + blk_bytes;
+                    return true;
+                }
+                return false;
+            }
+
+            if (be_ssd_cache_get_iov(&scache, k_hash, eff_tag, lo, hi, ck,
+                                     tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok) != 0 ||
+                (got_b != want_b && got_b != legacy_b) || got_tok != ck) {
+                return false;
+            }
+            if (!blk_specs.empty()) {
+                std::vector<uint64_t> bhashes;
+                std::vector<const be_ssd_iov_t*> bptrs;
+                std::vector<size_t> bcnts;
+                bhashes.reserve(blk_specs.size()); bptrs.reserve(blk_specs.size()); bcnts.reserve(blk_specs.size());
+                for (const auto& bs : blk_specs) {
+                    bhashes.push_back(bs.block_hash); bptrs.push_back(bs.iovs); bcnts.push_back(bs.n_iovs);
+                }
+                if (be_ssd_block_get_iov_parallel(
+                        &scache, bhashes.data(), eff_tag, bptrs.data(), bcnts.data(), bhashes.size()) != 0) {
+                    return false;
+                }
+            }
+            out_read_bytes = got_b + blk_bytes;
+            return true;
+        };
+
         auto lookup_prefix_lcp = [&](const std::vector<int32_t>& seq, uint32_t& out_hit, double& out_load_ms, const char*& out_tier,
                                      bool* out_df_restored = nullptr, size_t* out_ssd_read_bytes = nullptr) {
             out_hit = 0u; out_load_ms = 0.0; out_tier = "COLD";
@@ -43672,7 +43815,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 const uint64_t df_model = eff_tag ^ dsig ^ salt;
                 if (from_ssd && has_scache) {
                     size_t dgot_b = 0; uint32_t dgot_tok = 0;
-                    if (be_ssd_cache_get_iov(&scache, df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
+                    if (ssd_get_iov_safe(df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
                         dgot_b == dpay && dgot_tok == ck) {
                         if (out_ssd_read_bytes) *out_ssd_read_bytes += dgot_b;
                         if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
@@ -43739,98 +43882,22 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         uint64_t lo = 0, hi = 0;
                         be_ssd_hash_tokens_128(seq.data(), ck, eff_tag, &lo, &hi);
                         uint64_t k_hash = lo ^ hi;
-                        if (has_mflash_async) {
-                            if (mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
-                            if (!mflash_async.contains_key_locked(k_hash)) continue;
-                        } else {
-                            if (be_ssd_find_by_key(&scache, k_hash) == BE_SSD_NONE) continue;
-                        }
-                        if (has_mflash_recycler) mflash_recycler.drain_all();
-                        /* MFlashKV Zero-Concat Direct pread(F_NOCACHE) + GCD Parallel 4K Block Restore into GPU UMA! */
-                        const uint32_t n_4k = ck / kMFlashBlkTok;
-                        const uint32_t full_lo = n_4k * kMFlashBlkTok;
                         PrefixScalarBag bag;
-                        std::vector<be_ssd_iov_t> tail_iovs;
-                        build_prefix_iovs(ck, full_lo, bag, tail_iovs);
-                        bag.meta_v2.magic = 0u;
-                        size_t want_b = 0u;
-                        for (const auto& v : tail_iovs) want_b += v.len;
-                        const size_t legacy_b = (want_b >= sizeof(PrefixBagMetaV2)) ? (want_b - sizeof(PrefixBagMetaV2)) : want_b;
-                        size_t got_b = 0; uint32_t got_tok = 0;
-                        bool tail_ok = false;
-                        if (want_b > 0u && has_mflash_recycler && mflash_recycler.contains(k_hash)) {
-                            BeMFlashRecyclerReadReq rreq{};
-                            rreq.key_hash = k_hash;
-                            rreq.expected_model_tag = eff_tag;
-                            rreq.expected_token_hash_lo = lo;
-                            rreq.expected_token_hash_hi = hi;
-                            rreq.expected_token_count = ck;
-                            rreq.iovs = tail_iovs.data();
-                            rreq.n_iovs = tail_iovs.size();
-                            rreq.out_bytes = &got_b;
-                            rreq.out_token_count = &got_tok;
-                            tail_ok = (mflash_recycler.read_slab_iov(rreq) == 0 && (got_b == want_b || got_b == legacy_b) && got_tok == ck);
-                        }
-                        if (!tail_ok && want_b > 0u) {
-                            if (has_mflash_async) {
-                                tail_ok = (mflash_async.restore_turn_iov(
-                                    k_hash, eff_tag, lo, hi, ck, nullptr, 0u,
-                                    tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok, false) == 0 &&
-                                    (got_b == want_b || got_b == legacy_b) && got_tok == ck);
-                            } else {
-                                tail_ok = (be_ssd_cache_get_iov(&scache, k_hash, eff_tag, lo, hi, ck, tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok) == 0 &&
-                                           (got_b == want_b || got_b == legacy_b) && got_tok == ck);
+                        size_t rd_bytes = 0u;
+                        if (restore_ssd_checkpoint_parallel(seq.data(), ck, k_hash, eff_tag, lo, hi, bag, rd_bytes)) {
+                            if (out_ssd_read_bytes) *out_ssd_read_bytes += rd_bytes;
+                            apply_prefix_bag(bag, ck);
+                            const bool is_exact_trim = (ck == seq.size());
+                            const uint32_t eff_hit = is_exact_trim ? (ck - 1u) : ck;
+                            if (use_ram_cache) {
+                                save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck);
                             }
-                        }
-                        if (tail_ok) {
-                            bool blocks_ok = true;
-                            if (n_4k > 0u) {
-                                std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(n_4k);
-                                std::vector<uint64_t> blk_hashes;
-                                std::vector<const be_ssd_iov_t*> blk_ptrs;
-                                std::vector<size_t> blk_cnts;
-                                blk_hashes.reserve(n_4k);
-                                blk_ptrs.reserve(n_4k);
-                                blk_cnts.reserve(n_4k);
-                                for (uint32_t b = 0u; b < n_4k; ++b) {
-                                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
-                                    if (blk_iov_vecs[b].empty()) continue;
-                                    uint64_t blo = 0, bhi = 0;
-                                    be_ssd_hash_tokens_128(seq.data(), (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
-                                    uint64_t bh = blo ^ bhi;
-                                    if (has_mflash_async) mflash_async.join_block(bh);
-                                    blk_hashes.push_back(bh);
-                                    blk_ptrs.push_back(blk_iov_vecs[b].data());
-                                    blk_cnts.push_back(blk_iov_vecs[b].size());
-                                }
-                                if (!blk_hashes.empty()) {
-                                    blocks_ok = (be_ssd_block_get_iov_parallel(
-                                        &scache, blk_hashes.data(), eff_tag,
-                                        blk_ptrs.data(), blk_cnts.data(), blk_hashes.size()) == 0);
-                                }
-                            }
-                            if (blocks_ok) {
-                                size_t blk_bytes = 0u;
-                                if (n_4k > 0u) {
-                                    std::vector<be_ssd_iov_t> bi_tmp;
-                                    build_4k_block_iovs(0u, kMFlashBlkTok, bi_tmp);
-                                    for (const auto& v : bi_tmp) blk_bytes += v.len;
-                                    blk_bytes *= (size_t)n_4k;
-                                }
-                                if (out_ssd_read_bytes) *out_ssd_read_bytes += got_b + blk_bytes;
-                                apply_prefix_bag(bag, ck);
-                                const bool is_exact_trim = (ck == seq.size());
-                                const uint32_t eff_hit = is_exact_trim ? (ck - 1u) : ck;
-                                if (use_ram_cache) {
-                                    save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck);
-                                }
-                                bool d_ok = is_exact_trim ? false : try_restore_drafter(ck, k_hash, lo, hi, true);
-                                if (out_df_restored) *out_df_restored = d_ok;
-                                out_hit = eff_hit;
-                                out_tier = "SSD";
-                                out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
-                                return;
-                            }
+                            bool d_ok = is_exact_trim ? false : try_restore_drafter(ck, k_hash, lo, hi, true);
+                            if (out_df_restored) *out_df_restored = d_ok;
+                            out_hit = eff_hit;
+                            out_tier = "SSD";
+                            out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                            return;
                         }
                     }
                 }
@@ -43857,18 +43924,32 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     }
                     if (match_b > 0u && match_b * kMFlashBlkTok > ram_k) {
                         std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(match_b);
-                        std::vector<const be_ssd_iov_t*> blk_ptrs;
-                        std::vector<size_t> blk_cnts;
+                        std::vector<BeMFlashBlockSpec> blk_specs;
+                        blk_specs.reserve(match_b);
                         size_t blk_tot_b = 0u;
                         for (uint32_t b = 0u; b < match_b; ++b) {
                             build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
                             for (const auto& v : blk_iov_vecs[b]) blk_tot_b += v.len;
-                            blk_ptrs.push_back(blk_iov_vecs[b].data());
-                            blk_cnts.push_back(blk_iov_vecs[b].size());
+                            if (!blk_iov_vecs[b].empty()) {
+                                blk_specs.push_back(BeMFlashBlockSpec{ blk_hashes[b], blk_iov_vecs[b].data(), blk_iov_vecs[b].size(), BE_SSD_FLAG_NONE });
+                            }
                         }
-                        if (blk_tot_b > 0u &&
-                            be_ssd_block_get_iov_parallel(&scache, blk_hashes.data(), eff_tag,
-                                                          blk_ptrs.data(), blk_cnts.data(), match_b) == 0) {
+                        bool blks_ok = false;
+                        if (blk_tot_b > 0u && !blk_specs.empty()) {
+                            if (has_mflash_async) {
+                                blks_ok = (mflash_async.restore_turn_iov_parallel(
+                                    0ULL, eff_tag, 0ULL, 0ULL, match_b * kMFlashBlkTok,
+                                    blk_specs.data(), blk_specs.size(), nullptr, 0u, 4u) == 0);
+                            } else {
+                                std::vector<const be_ssd_iov_t*> blk_ptrs;
+                                std::vector<size_t> blk_cnts;
+                                blk_ptrs.reserve(blk_specs.size()); blk_cnts.reserve(blk_specs.size());
+                                for (const auto& bs : blk_specs) { blk_ptrs.push_back(bs.iovs); blk_cnts.push_back(bs.n_iovs); }
+                                blks_ok = (be_ssd_block_get_iov_parallel(&scache, blk_hashes.data(), eff_tag,
+                                                                         blk_ptrs.data(), blk_cnts.data(), match_b) == 0);
+                            }
+                        }
+                        if (blks_ok) {
                             for (auto& ly : layers) { ly.kv_deq_valid_len = 0u; ly.kv_deq_slot = UINT32_MAX; }
                             if (mtp.loaded) mtp.kv_len = 0u;
                             if (out_ssd_read_bytes) *out_ssd_read_bytes += blk_tot_b;
@@ -43923,7 +44004,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 const uint64_t df_model = eff_tag ^ dsig ^ salt;
                 if (from_ssd && has_scache) {
                     size_t dgot_b = 0; uint32_t dgot_tok = 0;
-                    if (be_ssd_cache_get_iov(&scache, df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
+                    if (ssd_get_iov_safe(df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
                         dgot_b == dpay && dgot_tok == ck) {
                         if (out_ssd_read_bytes) *out_ssd_read_bytes += dgot_b;
                         if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
@@ -43968,10 +44049,19 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     if (mflash_async.has_key_in_flight(ep_key)) mflash_async.join_key(ep_key);
                     if (mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
                 }
-                if (be_ssd_find_by_key(&scache, ep_key) != BE_SSD_NONE &&
-                    be_ssd_find_by_key(&scache, k_hash) != BE_SSD_NONE) {
+                be_ssd_slot_meta_t ep_meta{};
+                bool has_ep = false, has_main = false;
+                if (has_mflash_async) {
+                    has_ep = mflash_async.get_slot_meta_locked(ep_key, &ep_meta);
+                    has_main = mflash_async.contains_key_locked(k_hash);
+                } else {
                     const uint32_t ep_si = be_ssd_find_by_key(&scache, ep_key);
-                    const uint64_t ep_pay_b = (ep_si != BE_SSD_NONE) ? scache.slots[ep_si].payload_bytes : 0ULL;
+                    has_ep = (ep_si != BE_SSD_NONE);
+                    if (has_ep) ep_meta = scache.slots[ep_si];
+                    has_main = (be_ssd_find_by_key(&scache, k_hash) != BE_SSD_NONE);
+                }
+                if (has_ep && has_main) {
+                    const uint64_t ep_pay_b = ep_meta.payload_bytes;
                     const bool ep_has_logits = (b_log != nil) && (ep_pay_b == (uint64_t)(sizeof(BeMetalExactPred) + (size_t)V * sizeof(float)));
                     BeMetalExactPred pred{};
                     std::vector<float> ssd_logits;
@@ -43986,92 +44076,30 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         want_pb += (size_t)V * sizeof(float);
                     }
                     size_t pgot_b = 0u; uint32_t pgot_tok = 0u;
-                    if (be_ssd_cache_get_iov(&scache, ep_key, ep_tag, lo, hi, ck, piovs, n_piovs, &pgot_b, &pgot_tok) == 0 &&
+                    if (ssd_get_iov_safe(ep_key, ep_tag, lo, hi, ck, piovs, n_piovs, &pgot_b, &pgot_tok) == 0 &&
                         pgot_b == want_pb && pgot_tok == ck &&
                         pred.magic == 0x42455850u && pred.token_count == ck &&
                         pred.first_token >= 0 && (uint32_t)pred.first_token < V) {
-                        if (has_mflash_recycler) mflash_recycler.drain_all();
-                        const uint32_t n_4k = ck / kMFlashBlkTok;
-                        const uint32_t full_lo = n_4k * kMFlashBlkTok;
                         PrefixScalarBag bag;
-                        std::vector<be_ssd_iov_t> tail_iovs;
-                        build_prefix_iovs(ck, full_lo, bag, tail_iovs);
-                        bag.meta_v2.magic = 0u;
-                        size_t want_b = 0u;
-                        for (const auto& v : tail_iovs) want_b += v.len;
-                        const size_t legacy_b = (want_b >= sizeof(PrefixBagMetaV2)) ? (want_b - sizeof(PrefixBagMetaV2)) : want_b;
-                        size_t got_b = 0u; uint32_t got_tok = 0u;
-                        bool tail_ok = false;
-                        if (want_b > 0u && has_mflash_recycler && mflash_recycler.contains(k_hash)) {
-                            BeMFlashRecyclerReadReq rreq{};
-                            rreq.key_hash = k_hash; rreq.expected_model_tag = eff_tag;
-                            rreq.expected_token_hash_lo = lo; rreq.expected_token_hash_hi = hi;
-                            rreq.expected_token_count = ck; rreq.iovs = tail_iovs.data();
-                            rreq.n_iovs = tail_iovs.size(); rreq.out_bytes = &got_b; rreq.out_token_count = &got_tok;
-                            tail_ok = (mflash_recycler.read_slab_iov(rreq) == 0 && (got_b == want_b || got_b == legacy_b) && got_tok == ck);
-                        }
-                        if (!tail_ok && want_b > 0u) {
-                            if (has_mflash_async) {
-                                tail_ok = (mflash_async.restore_turn_iov(
-                                    k_hash, eff_tag, lo, hi, ck, nullptr, 0u,
-                                    tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok, false) == 0 &&
-                                    (got_b == want_b || got_b == legacy_b) && got_tok == ck);
-                            } else {
-                                tail_ok = (be_ssd_cache_get_iov(&scache, k_hash, eff_tag, lo, hi, ck, tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok) == 0 &&
-                                           (got_b == want_b || got_b == legacy_b) && got_tok == ck);
+                        size_t rd_bytes = 0u;
+                        if (restore_ssd_checkpoint_parallel(seq.data(), ck, k_hash, eff_tag, lo, hi, bag, rd_bytes)) {
+                            if (out_ssd_read_bytes) *out_ssd_read_bytes += pgot_b + rd_bytes;
+                            apply_prefix_bag(bag, ck);
+                            const bool got_log = ep_has_logits && ((pred.flags & 1u) != 0u) && (ssd_logits.size() == (size_t)V);
+                            if (got_log) {
+                                memcpy([b_log contents], ssd_logits.data(), (size_t)V * sizeof(float));
                             }
-                        }
-                        if (tail_ok) {
-                            bool blocks_ok = true;
-                            if (n_4k > 0u) {
-                                std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(n_4k);
-                                std::vector<uint64_t> blk_hashes;
-                                std::vector<const be_ssd_iov_t*> blk_ptrs;
-                                std::vector<size_t> blk_cnts;
-                                blk_hashes.reserve(n_4k); blk_ptrs.reserve(n_4k); blk_cnts.reserve(n_4k);
-                                for (uint32_t b = 0u; b < n_4k; ++b) {
-                                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
-                                    if (blk_iov_vecs[b].empty()) continue;
-                                    uint64_t blo = 0, bhi = 0;
-                                    be_ssd_hash_tokens_128(seq.data(), (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
-                                    uint64_t bh = blo ^ bhi;
-                                    if (has_mflash_async) mflash_async.join_block(bh);
-                                    blk_hashes.push_back(bh);
-                                    blk_ptrs.push_back(blk_iov_vecs[b].data());
-                                    blk_cnts.push_back(blk_iov_vecs[b].size());
-                                }
-                                if (!blk_hashes.empty()) {
-                                    blocks_ok = (be_ssd_block_get_iov_parallel(
-                                        &scache, blk_hashes.data(), eff_tag,
-                                        blk_ptrs.data(), blk_cnts.data(), blk_hashes.size()) == 0);
-                                }
+                            if (use_ram_cache) {
+                                save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck, pred.first_token,
+                                                 got_log ? ssd_logits.data() : nullptr, got_log ? V : 0u);
                             }
-                            if (blocks_ok) {
-                                size_t blk_bytes = 0u;
-                                if (n_4k > 0u) {
-                                    std::vector<be_ssd_iov_t> bi_tmp;
-                                    build_4k_block_iovs(0u, kMFlashBlkTok, bi_tmp);
-                                    for (const auto& v : bi_tmp) blk_bytes += v.len;
-                                    blk_bytes *= (size_t)n_4k;
-                                }
-                                if (out_ssd_read_bytes) *out_ssd_read_bytes += pgot_b + got_b + blk_bytes;
-                                apply_prefix_bag(bag, ck);
-                                const bool got_log = ep_has_logits && ((pred.flags & 1u) != 0u) && (ssd_logits.size() == (size_t)V);
-                                if (got_log) {
-                                    memcpy([b_log contents], ssd_logits.data(), (size_t)V * sizeof(float));
-                                }
-                                if (use_ram_cache) {
-                                    save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck, pred.first_token,
-                                                     got_log ? ssd_logits.data() : nullptr, got_log ? V : 0u);
-                                }
-                                bool d_ok = try_restore_drafter_ex(true);
-                                if (out_df_restored) *out_df_restored = d_ok;
-                                out_first_tok = pred.first_token;
-                                out_logits_restored = got_log;
-                                out_tier = "SSD";
-                                out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
-                                return true;
-                            }
+                            bool d_ok = try_restore_drafter_ex(true);
+                            if (out_df_restored) *out_df_restored = d_ok;
+                            out_first_tok = pred.first_token;
+                            out_logits_restored = got_log;
+                            out_tier = "SSD";
+                            out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                            return true;
                         }
                     }
                 }
@@ -44093,8 +44121,6 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 fprintf(stderr, "METAL_PFX_GUARD: refusing prefix save due to non-finite KV/recurrent state (n_tok=%u)\n", n_tok);
                 return 0ULL;
             }
-            if (has_mflash_async) mflash_async.drain_all();
-            if (has_mflash_recycler) mflash_recycler.drain_all();
             if (nax_eng.p_qsa_pool_blocks != nil) {
                 /* A committed draft path moves raw index keys; their blocks are pooled by the next step. Saving comes before it,
                  * and a 4K slab is never pooled again, so do it here. */
@@ -44118,21 +44144,37 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             bool ssd_saved = false;
             size_t tail_pay_bytes = 0u;
             if (has_scache && async_ok && has_mflash_async) {
-                /* Wave 15A-Core: Sub-millisecond Async Terminal-Wait 4K-Delta Flush via BeMFlashKvMacAsync (QOS_USER_INITIATED, 0 MB growth!) */
+                /* Wave 15A + Sprint 44B: Zero-Drain Async Terminal-Wait Full-4K + Single Contiguous Tail Flush!
+                 * Targeted per-key/per-ticket hazard sync ONLY (zero global drain_all()), bounded 64-slot metadata ring! */
+                AsyncTurnMetaSlot& mslot = async_meta_ring[async_meta_cursor];
+                async_meta_cursor = (async_meta_cursor + 1u) % BeMFlashKvMacAsync::kQueueCap;
+                if (mslot.async_ticket != 0ULL) {
+                    mflash_async.join_ticket(mslot.async_ticket);
+                    mslot.async_ticket = 0ULL;
+                }
+                if (mslot.recycler_ticket != 0ULL && has_mflash_recycler) {
+                    mflash_recycler.join_ticket(mslot.recycler_ticket);
+                    mslot.recycler_ticket = 0ULL;
+                }
+                if (mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
+                if (has_mflash_recycler && mflash_recycler.has_key_in_flight(k_hash)) mflash_recycler.join_key(k_hash);
+
                 const uint32_t n_4k = n_tok / kMFlashBlkTok;
                 const uint32_t full_lo = n_4k * kMFlashBlkTok;
                 std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(n_4k);
                 std::vector<BeMFlashBlockSpec> blk_specs;
                 blk_specs.reserve(n_4k);
                 for (uint32_t b = 0u; b < n_4k; ++b) {
-                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
-                    if (blk_iov_vecs[b].empty()) continue;
                     uint64_t blo = 0, bhi = 0;
                     be_ssd_hash_tokens_128(toks, (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
-                    blk_specs.push_back(BeMFlashBlockSpec{ blo ^ bhi, blk_iov_vecs[b].data(), blk_iov_vecs[b].size(), ssd_put_flags });
+                    const uint64_t bh = blo ^ bhi;
+                    if (mflash_async.is_block_known_or_inflight(bh, eff_tag)) continue;
+                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
+                    if (blk_iov_vecs[b].empty()) continue;
+                    blk_specs.push_back(BeMFlashBlockSpec{ bh, blk_iov_vecs[b].data(), blk_iov_vecs[b].size(), ssd_put_flags });
                 }
                 std::vector<be_ssd_iov_t> tail_iovs;
-                build_prefix_iovs(n_tok, full_lo, async_bag, tail_iovs, 0u, save_mtp_kv);
+                build_prefix_iovs(n_tok, full_lo, mslot.bag, tail_iovs, 0u, save_mtp_kv);
                 for (const auto& v : tail_iovs) tail_pay_bytes += v.len;
                 if (!tail_iovs.empty() || !blk_specs.empty()) {
                     BeMFlashTurnFlushReq req{};
@@ -44149,49 +44191,74 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     req.tail_iovs            = tail_iovs.empty() ? nullptr : tail_iovs.data();
                     req.n_tail_iovs          = tail_iovs.size();
                     req.ssd_flags            = ssd_put_flags;
-                    ssd_saved = (mflash_async.enqueue_turn_flush(req) != 0ULL);
-                    if (has_mflash_recycler && !tail_iovs.empty() && rslab_budget_cap > 0ULL) {
+                    mslot.async_ticket = mflash_async.enqueue_turn_flush(req);
+                    ssd_saved = (mslot.async_ticket != 0ULL);
+                    if (ssd_saved && has_mflash_recycler && !tail_iovs.empty() && rslab_budget_cap > 0ULL) {
                         const uint64_t est_tail = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + tail_pay_bytes);
-                        be_ssd_refresh_external_bytes(&scache);
-                        if (scache.external_bytes + est_tail <= rslab_budget_cap) {
+                        const uint64_t ext_b = mflash_async.refresh_external_bytes_locked();
+                        if (ext_b + est_tail <= rslab_budget_cap) {
                             BeMFlashRecyclerPutReq rpreq{};
                             rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
                             rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
                             rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
                             rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
-                            (void)mflash_recycler.enqueue_put_slab_iov(rpreq);
+                            mslot.recycler_ticket = mflash_recycler.enqueue_put_slab_iov(rpreq);
                         }
                     }
                 }
             } else if (has_scache) {
-                /* Zero-concat MFlashKV 4K-Block Delta + Direct-IO streaming + Wave 22A ELZ2 & Slab Recycler */
+                /* Synchronous MFlashKV Full-4K Block + Single Contiguous Tail + Targeted Hazard Join (no drain_all()!) */
                 const uint32_t n_4k = n_tok / kMFlashBlkTok;
                 const uint32_t full_lo = n_4k * kMFlashBlkTok;
                 std::vector<be_ssd_iov_t> blk_iovs;
                 for (uint32_t b = 0u; b < n_4k; ++b) {
-                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iovs);
-                    if (blk_iovs.empty()) continue;
                     uint64_t blo = 0, bhi = 0;
                     be_ssd_hash_tokens_128(toks, (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
-                    (void)be_ssd_block_put_iov_flags(&scache, blo ^ bhi, eff_tag, blk_iovs.data(), blk_iovs.size(), ssd_put_flags);
+                    const uint64_t bh = blo ^ bhi;
+                    if (has_mflash_async && mflash_async.is_block_known_or_inflight(bh, eff_tag)) {
+                        if (mflash_async.is_block_in_flight(bh)) mflash_async.join_block(bh);
+                        continue;
+                    }
+                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iovs);
+                    if (blk_iovs.empty()) continue;
+                    if (has_mflash_async) {
+                        (void)mflash_async.put_block_sync_locked(bh, eff_tag, blk_iovs.data(), blk_iovs.size(), ssd_put_flags);
+                    } else {
+                        (void)be_ssd_block_put_iov_flags(&scache, bh, eff_tag, blk_iovs.data(), blk_iovs.size(), ssd_put_flags);
+                    }
                 }
                 PrefixScalarBag bag;
                 std::vector<be_ssd_iov_t> tail_iovs;
                 build_prefix_iovs(n_tok, full_lo, bag, tail_iovs, 0u, save_mtp_kv);
                 for (const auto& v : tail_iovs) tail_pay_bytes += v.len;
                 if (!tail_iovs.empty()) {
-                    ssd_saved = (be_ssd_cache_put_iov_flags(&scache, k_hash, parent_h, n_tok, eff_tag, lo, hi, tail_iovs.data(), tail_iovs.size(), 0u, ssd_put_flags) == 0);
-                    if (has_mflash_recycler && rslab_budget_cap > 0ULL) {
+                    if (has_mflash_async) {
+                        ssd_saved = (mflash_async.put_iov_sync_locked(
+                            k_hash, parent_h, n_tok, eff_tag, lo, hi,
+                            tail_iovs.data(), tail_iovs.size(), 0u, ssd_put_flags) == 0);
+                    } else {
+                        ssd_saved = (be_ssd_cache_put_iov_flags(
+                            &scache, k_hash, parent_h, n_tok, eff_tag, lo, hi,
+                            tail_iovs.data(), tail_iovs.size(), 0u, ssd_put_flags) == 0);
+                    }
+                    if (ssd_saved && has_mflash_recycler && rslab_budget_cap > 0ULL) {
                         const uint64_t est_tail = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + tail_pay_bytes);
-                        be_ssd_refresh_external_bytes(&scache);
-                        if (scache.external_bytes + est_tail <= rslab_budget_cap) {
+                        uint64_t ext_b = 0ULL;
+                        if (has_mflash_async) {
+                            ext_b = mflash_async.refresh_external_bytes_locked();
+                        } else {
+                            be_ssd_refresh_external_bytes(&scache);
+                            ext_b = scache.external_bytes;
+                        }
+                        if (ext_b + est_tail <= rslab_budget_cap) {
                             BeMFlashRecyclerPutReq rpreq{};
                             rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
                             rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
                             rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
                             rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
                             (void)mflash_recycler.put_slab_iov(rpreq);
-                            (void)be_ssd_cache_enforce_quota(&scache, 0ULL, 0);
+                            if (has_mflash_async) mflash_async.enforce_quota_locked(0ULL, 0);
+                            else (void)be_ssd_cache_enforce_quota(&scache, 0ULL, 0);
                         }
                     }
                     if (has_recurrent_pfx) {
@@ -44199,14 +44266,19 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         if (n_tok >= BE_HYBRID_LONG_CTX_MIN_TOKENS && scache.slots) {
                             std::vector<uint64_t> pos_list;
                             pos_list.reserve(32);
-                            for (uint32_t si = 0u; si < scache.max_slots; ++si) {
-                                if (scache.slots[si].active && scache.slots[si].model_tag == eff_tag && !scache.slots[si].pinned)
-                                    pos_list.push_back(scache.slots[si].token_count);
+                            if (has_mflash_async) {
+                                mflash_async.collect_unpinned_token_counts_locked(eff_tag, pos_list);
+                            } else {
+                                for (uint32_t si = 0u; si < scache.max_slots; ++si) {
+                                    if (scache.slots[si].active && scache.slots[si].model_tag == eff_tag && !scache.slots[si].pinned)
+                                        pos_list.push_back(scache.slots[si].token_count);
+                                }
                             }
                             auto kept = hybrid_thin_plan.thin_positions(pos_list, n_tok);
                             thin_cap = (uint32_t)std::max<size_t>(1u, kept.size());
                         }
-                        be_ssd_cache_thin_checkpoints(&scache, thin_cap);
+                        if (has_mflash_async) mflash_async.thin_checkpoints_locked(thin_cap);
+                        else be_ssd_cache_thin_checkpoints(&scache, thin_cap);
                     }
                 }
             }
@@ -44225,8 +44297,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     piovs[1] = { const_cast<float*>(exact_logits), (size_t)log_b };
                     n_piovs = 2u;
                 }
-                (void)be_ssd_cache_put_iov_flags(&scache, ep_key, ep_parent, n_tok, ep_tag, lo, hi,
-                                                 piovs, n_piovs, 0u, BE_SSD_FLAG_NONE);
+                if (has_mflash_async) {
+                    (void)mflash_async.put_iov_sync_locked(ep_key, ep_parent, n_tok, ep_tag, lo, hi,
+                                                           piovs, n_piovs, 0u, BE_SSD_FLAG_NONE);
+                } else {
+                    (void)be_ssd_cache_put_iov_flags(&scache, ep_key, ep_parent, n_tok, ep_tag, lo, hi,
+                                                     piovs, n_piovs, 0u, BE_SSD_FLAG_NONE);
+                }
             }
             if (use_ram_cache) {
                 save_ram_slabbed(k_hash, eff_tag, lo, hi, toks, n_tok, exact_first_tok, exact_logits, exact_vocab, save_mtp_kv);
@@ -44248,6 +44325,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                               be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + dpay);
                         if (both <= scache.low_watermark_bytes) {
                             if (async_ok && has_mflash_async) {
+                                if (mflash_async.has_key_in_flight(df_key)) mflash_async.join_key(df_key);
                                 BeMFlashTurnFlushReq dreq{};
                                 dreq.key_hash      = df_key;
                                 dreq.parent_hash   = df_parent;
@@ -44259,6 +44337,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 dreq.n_tail_iovs   = diovs.size();
                                 dreq.ssd_flags     = df_ssd_flags;
                                 (void)mflash_async.enqueue_turn_flush(dreq);
+                            } else if (has_mflash_async) {
+                                (void)mflash_async.put_iov_sync_locked(df_key, df_parent, n_tok, df_model, lo, hi,
+                                                                       diovs.data(), diovs.size(), 0u, df_ssd_flags);
                             } else {
                                 (void)be_ssd_cache_put_iov_flags(&scache, df_key, df_parent, n_tok, df_model, lo, hi, diovs.data(), diovs.size(), 0u,
                                                                  df_ssd_flags);
@@ -45284,9 +45365,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         bool loaded_ok = false;
                         if (!bypass_rd && has_scache && scache.slots) {
                             if (has_mflash_async && mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
-                            uint32_t si = be_ssd_find_by_key(&scache, k_hash);
-                            if (si != BE_SSD_NONE) {
-                                const uint32_t ck = scache.slots[si].token_count;
+                            be_ssd_slot_meta_t v2_smeta{};
+                            bool v2_has_slot = false;
+                            if (has_mflash_async) {
+                                v2_has_slot = mflash_async.get_slot_meta_locked(k_hash, &v2_smeta);
+                            } else {
+                                uint32_t si = be_ssd_find_by_key(&scache, k_hash);
+                                v2_has_slot = (si != BE_SSD_NONE);
+                                if (v2_has_slot) v2_smeta = scache.slots[si];
+                            }
+                            if (v2_has_slot) {
+                                const uint32_t ck = v2_smeta.token_count;
                                 if (ck > 0u && ck < max_seq) {
                                     PrefixScalarBag bag;
                                     std::vector<be_ssd_iov_t> iovs;
@@ -45297,7 +45386,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     const size_t legacy_b = (want_b >= sizeof(PrefixBagMetaV2)) ? (want_b - sizeof(PrefixBagMetaV2)) : want_b;
                                     size_t got_b = 0u; uint32_t got_tok = 0u;
                                     if (want_b > 0u &&
-                                        be_ssd_cache_get_iov(&scache, k_hash, eff_v2_tag, k_lo, k_hi, ck, iovs.data(), iovs.size(), &got_b, &got_tok) == 0 &&
+                                        ssd_get_iov_safe(k_hash, eff_v2_tag, k_lo, k_hi, ck, iovs.data(), iovs.size(), &got_b, &got_tok) == 0 &&
                                         (got_b == want_b || got_b == legacy_b) && got_tok == ck) {
                                         apply_prefix_bag(bag, ck);
                                         if (mtp.loaded && bag.mkvl == 0u) v2_mtp_ready = false;
@@ -45312,8 +45401,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             const size_t dpay = dsig ? build_drafter_pfx_iovs(is_dsp, ck, diovs) : 0u;
                                             size_t dg_b = 0u; uint32_t dg_t = 0u;
                                             if (dpay > 0u &&
-                                                be_ssd_cache_get_iov(&scache, k_hash ^ salt, eff_v2_tag ^ dsig ^ salt, k_lo, k_hi, ck,
-                                                                     diovs.data(), diovs.size(), &dg_b, &dg_t) == 0 &&
+                                                ssd_get_iov_safe(k_hash ^ salt, eff_v2_tag ^ dsig ^ salt, k_lo, k_hi, ck,
+                                                                 diovs.data(), diovs.size(), &dg_b, &dg_t) == 0 &&
                                                 dg_b == dpay && dg_t == ck) {
                                                 if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
                                                 read_bytes += dg_b;
@@ -45327,11 +45416,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         if ((size_t)ck * sizeof(int32_t) <= (1u << 20)) {
                                             const uint64_t kt_key = k_hash ^ kKeyToksSalt;
                                             const uint64_t kt_tag = eff_v2_tag ^ kKeyToksSalt;
-                                            if (be_ssd_find_by_key(&scache, kt_key) != BE_SSD_NONE) {
+                                            const bool has_kt = has_mflash_async
+                                                ? mflash_async.contains_key_locked(kt_key)
+                                                : (be_ssd_find_by_key(&scache, kt_key) != BE_SSD_NONE);
+                                            if (has_kt) {
                                                 std::vector<int32_t> tmp_toks(ck);
                                                 be_ssd_iov_t tiov = { tmp_toks.data(), tmp_toks.size() * sizeof(int32_t) };
                                                 size_t tg_b = 0u; uint32_t tg_t = 0u;
-                                                if (be_ssd_cache_get_iov(&scache, kt_key, kt_tag, k_lo, k_hi, ck, &tiov, 1u, &tg_b, &tg_t) == 0 &&
+                                                if (ssd_get_iov_safe(kt_key, kt_tag, k_lo, k_hi, ck, &tiov, 1u, &tg_b, &tg_t) == 0 &&
                                                     tg_b == tmp_toks.size() * sizeof(int32_t) && tg_t == ck) {
                                                     v2_sess_tokens = std::move(tmp_toks);
                                                 }
@@ -46727,16 +46819,28 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 }
                                 bool ssd_ok = false;
                                 if (has_scache && !pay_ptr->empty()) {
-                                    ssd_ok = (be_ssd_cache_put_tagged_flags(&scache, k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
-                                                                            pay_ptr->data(), pay_ptr->size(), 0u, ssd_put_flags) == 0);
+                                    be_ssd_iov_t piov = { pay_ptr->data(), pay_ptr->size() };
+                                    if (has_mflash_async) {
+                                        ssd_ok = (mflash_async.put_iov_sync_locked(k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
+                                                                                   &piov, 1u, 0u, ssd_put_flags) == 0);
+                                    } else {
+                                        ssd_ok = (be_ssd_cache_put_iov_flags(&scache, k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
+                                                                             &piov, 1u, 0u, ssd_put_flags) == 0);
+                                    }
                                     if (ssd_ok) {
                                         written_b += pay_ptr->size();
                                         if (save_sl == 0u) v2_explicit_saved_this_turn = true;
                                         if (save_toks_ptr && (size_t)n_tok * sizeof(int32_t) <= (1u << 20)) {
-                                            (void)be_ssd_cache_put_tagged_flags(&scache, k_hash ^ kKeyToksSalt, 0ULL, n_tok,
-                                                                                eff_v2_tag ^ kKeyToksSalt, k_lo, k_hi,
-                                                                                save_toks_ptr, (size_t)n_tok * sizeof(int32_t),
-                                                                                0u, BE_SSD_FLAG_NONE);
+                                            be_ssd_iov_t ktiov = { const_cast<int32_t*>(save_toks_ptr), (size_t)n_tok * sizeof(int32_t) };
+                                            if (has_mflash_async) {
+                                                (void)mflash_async.put_iov_sync_locked(k_hash ^ kKeyToksSalt, 0ULL, n_tok,
+                                                                                       eff_v2_tag ^ kKeyToksSalt, k_lo, k_hi,
+                                                                                       &ktiov, 1u, 0u, BE_SSD_FLAG_NONE);
+                                            } else {
+                                                (void)be_ssd_cache_put_iov_flags(&scache, k_hash ^ kKeyToksSalt, 0ULL, n_tok,
+                                                                                 eff_v2_tag ^ kKeyToksSalt, k_lo, k_hi,
+                                                                                 &ktiov, 1u, 0u, BE_SSD_FLAG_NONE);
+                                            }
                                         }
                                     }
                                 }
@@ -46759,10 +46863,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         if (ssd_ok && has_scache) {
                                             const uint64_t both = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay_ptr->size()) +
                                                                   be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + v2_staged_df_pfx.size());
-                                            if (both <= scache.low_watermark_bytes &&
-                                                be_ssd_cache_put_tagged_flags(&scache, k_hash ^ salt, 0ULL, n_tok, eff_v2_tag ^ dsig ^ salt,
-                                                                              k_lo, k_hi, v2_staged_df_pfx.data(), v2_staged_df_pfx.size(), 0u,
-                                                                              allow_expsplit ? BE_SSD_FLAG_EXPSPLIT_BF16 : BE_SSD_FLAG_NONE) == 0) {
+                                            const uint32_t v2_df_fl = allow_expsplit ? BE_SSD_FLAG_EXPSPLIT_BF16 : BE_SSD_FLAG_NONE;
+                                            be_ssd_iov_t dfiov = { v2_staged_df_pfx.data(), v2_staged_df_pfx.size() };
+                                            const int dput_rc = (both <= scache.low_watermark_bytes)
+                                                ? (has_mflash_async
+                                                    ? mflash_async.put_iov_sync_locked(k_hash ^ salt, 0ULL, n_tok, eff_v2_tag ^ dsig ^ salt,
+                                                                                       k_lo, k_hi, &dfiov, 1u, 0u, v2_df_fl)
+                                                    : be_ssd_cache_put_iov_flags(&scache, k_hash ^ salt, 0ULL, n_tok, eff_v2_tag ^ dsig ^ salt,
+                                                                                 k_lo, k_hi, &dfiov, 1u, 0u, v2_df_fl))
+                                                : -1;
+                                            if (dput_rc == 0) {
                                                 written_b += v2_staged_df_pfx.size();
                                             }
                                         }
@@ -47557,7 +47667,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         double ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
         double pf_tok_s = (ttft_ms > 0.0) ? ((double)(prompt.size() - pfx_hit) / (ttft_ms / 1000.0)) : 0.0;
         be_ssd_cache_stats_t sst{};
-        if (has_scache) be_ssd_cache_get_stats(&scache, &sst);
+        if (has_scache) {
+            if (has_mflash_async) mflash_async.get_stats_locked(&sst);
+            else be_ssd_cache_get_stats(&scache, &sst);
+        }
 
         std::vector<int32_t> out_ids; out_ids.push_back(tok);
         std::vector<int32_t> full_hist = prompt;
