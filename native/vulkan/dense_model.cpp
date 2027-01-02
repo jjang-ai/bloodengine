@@ -568,6 +568,8 @@ void DenseModel::step(const int32_t* tokens, const uint32_t* positions, uint32_t
         if (rope_local_.buf) fill_rope_row(inv_freq_local_, positions[m], reinterpret_cast<float*>(rope_local_.mapped) + static_cast<size_t>(m) * half * 2, rope_local_scale_);
     }
 
+    /* Cooperative matrices round differently. They read prompts, but many chats in one step keep their own words. */
+    ctx_.coopmat_allowed = ng == 1;
     const uint32_t sets = sets_fixed_ + 2 * ng * L_;
     if (M == 1 && outputs == 1 && replay_) {
         /* Token, position and rotation come from buffers, so one recording serves every later step. */

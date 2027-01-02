@@ -132,7 +132,8 @@ public:
     be_device_info_t info{};
     Caps caps{};
     uint32_t cm_m = 0, cm_n = 0, cm_k = 0, cm_sg = 0;
-    bool coopmat_ready = false;
+    bool coopmat_ready = false;   /* the card offers cooperative matrices and they aren't switched off */
+    bool coopmat_allowed = false; /* set by a model for a step that only reads a prompt */
 
     explicit Context(bool with_device = true) {
         try { init(with_device); } catch (...) { destroy(); throw; }
@@ -499,7 +500,7 @@ private:
         bool want_cm = false, use_sg_ctrl = false;
         std::vector<const char*> dev_exts;
         const uint32_t eff_api = std::min(inst_ver_, caps.api_version);
-        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 0) != 0 &&
+        if (!software_ && env_u64("BE_VULKAN_PLAIN", 0) == 0 && env_u64("BE_VULKAN_COOPMAT", 1) != 0 &&
             eff_api >= VK_API_VERSION_1_2 && caps.coop_matrix && caps.shader_fp16 && caps.vulkan_memory_model) {
             for (const auto& c : caps.coop_shapes) {
                 if (c.a_type == VK_COMPONENT_TYPE_FLOAT16_KHR && c.b_type == VK_COMPONENT_TYPE_FLOAT16_KHR &&
