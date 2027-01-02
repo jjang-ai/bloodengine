@@ -28364,8 +28364,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 const uint32_t th_u = p_bk32 ? 64u : 128u;
                 uint32_t sk = 1u;
                 const uint32_t base_tgs16 = ((w.N + bn_u - 1u) / bn_u) * ((M + 15u) / 16u);
-                if (!p_bk32 && base_tgs16 < 80u && w.N >= 33u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
-                    uint32_t want_sk = ((w.N < 1024u) || (w.K >= 8192u && w.N <= 2048u)) ? 8u : 4u;
+                // Qwen4 verification has just 64 threadgroups for the 4096 -> 2048
+                // projection. Split K across eight groups per tile to hide weight latency.
+                const bool split_verify = p_bk32 && M <= 6u && w.bits == 8u && w.gs == 32u &&
+                                          w.N == 2048u && w.K == 4096u;
+                if ((!p_bk32 || split_verify) && base_tgs16 < 80u && w.N >= 33u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
+                    uint32_t want_sk = (split_verify || (w.N < 1024u) || (w.K >= 8192u && w.N <= 2048u)) ? 8u : 4u;
                     if ((size_t)want_sk * M * w.N <= (size_t)16u * 64u * 4096u) sk = want_sk;
                 }
                 struct { uint32_t M, N, K, bits, wpr, gsh, sk, cs; } n16p = { M, w.N, w.K, w.bits, w.wpr, gsh, sk, 0u };
