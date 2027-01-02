@@ -17319,6 +17319,15 @@ static int be_metal_run_nemochonk(
             (void)draft_out_off;
         }
     };
+    /* Reads rows whose next words are in b_mtp_tok into the MTP head's KV. Experts in a plain GGUF format (moe_fmt 4)
+     * only have a path for up to 8 rows. */
+    auto nc_mtp_sync = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h_buf, NSUInteger h_off, uint32_t rows, uint32_t first_pos) {
+        const uint32_t step = (mtp.blk.moe_fmt == 4u) ? 8u : std::max(1u, rows);
+        for (uint32_t i = 0u; i < rows; i += step) {
+            nc_mtp_encode_step(enc, b_mtp_tok, (NSUInteger)i * 4u, h_buf, h_off + (NSUInteger)i * D * 4u,
+                               std::min(step, rows - i), first_pos + i, b_mtp_h, false, nil, 0);
+        }
+    };
     /* 4 tiny 4-byte draft output buffers for ZERO-SYNC GPU chaining inside ONE single CB! */
     id<MTLBuffer> b_draft_out[4] = { nil, nil, nil, nil };
     if (mtp.loaded) {
@@ -17765,7 +17774,7 @@ static int be_metal_run_nemochonk(
                 while (mtp_kv_pos + 1u < pos) {
                     uint32_t ch = std::min<uint32_t>((pos - 1u) - mtp_kv_pos, sync_chunk);
                     memcpy([b_mtp_tok contents], mtp_hist_ids.data() + mtp_kv_pos + 1u, (size_t)ch * 4u);
-                    nc_mtp_encode_step(denc, b_mtp_tok, 0, b_mtp_hist, (NSUInteger)mtp_kv_pos * D * 4u, ch, mtp_kv_pos, b_mtp_h, false, nil, 0);
+                    nc_mtp_sync(denc, b_mtp_hist, (NSUInteger)mtp_kv_pos * D * 4u, ch, mtp_kv_pos);
                     mtp_kv_pos += ch;
                     if (mtp_kv_pos + 1u < pos) {
                         [denc endEncoding]; [dcb commit];
@@ -17776,7 +17785,7 @@ static int be_metal_run_nemochonk(
                 }
             } else if (pending_sync_acc > 0u && pending_sync_pos + pending_sync_acc <= max_seq) {
                 memcpy([b_mtp_tok contents], pending_sync_ids, (size_t)pending_sync_acc * 4u);
-                nc_mtp_encode_step(denc, b_mtp_tok, 0, b_h_raw, 0, pending_sync_acc, pending_sync_pos, b_mtp_h, false, nil, 0);
+                nc_mtp_sync(denc, b_h_raw, 0, pending_sync_acc, pending_sync_pos);
                 pending_sync_acc = 0u;
             }
             /* Chain d = 0..K-1 entirely on GPU using b_draft_out[d] directly as next step's ids_buf! */
@@ -21064,6 +21073,25 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
             std::string arch = gstr["general.architecture"];
+            /* These need LayerNorm, another activation, or aren't chat models at all. Read as Llama they'd write
+             * wrong words without an error. */
+            static const char* const k_not_ours[] = {
+                "command-r", "cohere2", "cohere2moe", "apertus", "starcoder", "starcoder2", "gpt2", "gptj", "gptneox", "mpt",
+                "bloom", "falcon", "phi2", "stablelm", "refact", "codeshell", "orion", "dbrx", "plamo", "jais", "nemotron",
+                "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7", "t5", "t5encoder", "bert", "modern-bert", "nomic-bert",
+                "nomic-bert-moe", "neo-bert", "jina-bert-v2", "jina-bert-v3", "eurobert"
+            };
+            for (const char* n : k_not_ours) {
+                if (arch == n) {
+                    fprintf(stderr, "METAL_LOAD_ERR: GGUF files of the architecture '%s' aren't supported on a Mac yet\n", n);
+                    return 1;
+                }
+            }
+            /* Inkling 2's loops are only set up from a config file, so a plain GGUF would run as an ordinary decoder. */
+            if ((arch == "inkling2" || arch == "inkling2_loop") && ts.count("model.layers.0.input_layernorm.weight") == 0u) {
+                fprintf(stderr, "METAL_LOAD_ERR: Inkling 2 GGUF files aren't supported on a Mac yet; use the model's safetensors folder\n");
+                return 1;
+            }
             if (arch == "nemochonk" || arch == "mistral5") {
                 std::unordered_map<std::string, std::string> all_kv = gstr;
                 for (const auto& kv : gu64) all_kv[kv.first] = std::to_string(kv.second);
@@ -45563,6 +45591,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             for (const auto& ly : layers) {
                 if (ly.use_loopcd) { v2_has_single_slot_state = true; }
                 if (ly.has_hy41_dsa_idx) { v2_has_single_slot_state = true; }
+                /* KDA (Ling 3.3), GLA and Inkling's own states: the kernels always get the state of seat 0. */
+                if (ly.kind == 4 || ly.kind == 7 || ly.ink_post_attn_st != nil) { v2_has_single_slot_state = true; }
             }
             const uint32_t v2_eff_batch_slots = v2_has_single_slot_state ? 1u : std::max<uint32_t>(1u, max_batch);
             std::unordered_map<uint64_t, V2SlotState> v2_sessions;
