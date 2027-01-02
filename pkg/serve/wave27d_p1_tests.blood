@@ -1057,3 +1057,22 @@ test "wave27d-p1-7: SystemOne HTTP API wiring, per-request speculative_decoding 
     assert std.text.from_utf8_lossy(r_icancel.body).contains("\"cancelled\":true")
     assert st_smoke.image_cancellations == 1u64
 }
+
+test "a request without a seed gets its own, a named seed is kept" {
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "seedless", model_arch: "qwen3" })
+    let plain = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.7}"
+    let .Ok(a) = extract_inference_request(st, std.bytes.of_str(plain), false) else { assert false; return }
+    let .Ok(b) = extract_inference_request(st, std.bytes.of_str(plain), false) else { assert false; return }
+    assert a.seed != b.seed
+    assert a.seed <= 0xffffffffu64 && b.seed <= 0xffffffffu64
+
+    let named = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.7,\"seed\":0}"
+    let .Ok(c) = extract_inference_request(st, std.bytes.of_str(named), false) else { assert false; return }
+    assert c.seed == 0u64
+
+    // Two nodes that share a model each parse the request: without a seed they must still agree.
+    let shared = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "seedless", model_arch: "qwen3", default_seed: .Some(42u64) })
+    let .Ok(d) = extract_inference_request(shared, std.bytes.of_str(plain), false) else { assert false; return }
+    let .Ok(e) = extract_inference_request(shared, std.bytes.of_str(named), false) else { assert false; return }
+    assert d.seed == 42u64 && e.seed == 0u64
+}

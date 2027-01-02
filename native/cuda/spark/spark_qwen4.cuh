@@ -6197,7 +6197,8 @@ inline void q4_ple_compute_rows(
     const uint64_t* shard_rows,  /* nullable [n_shards] rows per shard */
     uint32_t n_shards,
     uint32_t* out_shard_idx,     /* nullable [M * n_heads] */
-    uint32_t* out_local_row)     /* nullable [M * n_heads] */
+    uint32_t* out_local_row,     /* nullable [M * n_heads] */
+    const uint8_t* row_image_mask = nullptr) /* nullable [M]: 1 = VL image/video token (mask & reset N-gram) */
 {
     if (M == 0u || tokens == nullptr || hist_state == nullptr ||
         mults == nullptr || primes == nullptr || n_heads == 0u) {
@@ -6208,9 +6209,10 @@ inline void q4_ple_compute_rows(
     int32_t p1 = hist_state->prev1;
 
     for (uint32_t m = 0u; m < M; ++m) {
-        const int32_t s0 = tokens[m];
-        const int32_t s1 = (p1 == eos_id) ? eos_id : p1;
-        const int32_t s2 = (p1 == eos_id || p2 == eos_id) ? eos_id : p2;
+        const bool is_img = (row_image_mask != nullptr && row_image_mask[m] != 0u);
+        const int32_t s0 = is_img ? eos_id : tokens[m];
+        const int32_t s1 = (is_img || p1 == eos_id) ? eos_id : p1;
+        const int32_t s2 = (is_img || p1 == eos_id || p2 == eos_id) ? eos_id : p2;
 
         const uint64_t u0 = static_cast<uint64_t>(static_cast<int64_t>(s0)) *
                             static_cast<uint64_t>(mults[0]);
@@ -8269,6 +8271,7 @@ __global__ __launch_bounds__(1024, 1) void k_q4_fused_router_topk_pdl(
                 my_v = -INFINITY;
                 my_i = 0x7fffffff;
             }
+            __syncthreads();
         }
 
         if (tid < d.top_k) {
@@ -9187,6 +9190,7 @@ void k_q4_qsa_sparse_tc_prefill_pdl(
                     }
                 }
             }
+            __syncthreads();
         }
 
         /* Part B: Tail tokens [ncb_min * block_size .. q_pos_max] */

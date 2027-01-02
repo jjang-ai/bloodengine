@@ -24,6 +24,11 @@ set(BE_CUDA_COMMON_FLAGS
     -Werror=all-warnings
 )
 
+if(BE_BUILD_BLACKWELL AND NOT BE_BUILD_SPARK)
+    message(WARNING "BE_BUILD_SPARK=OFF builds the Blackwell kernels without the engine: 'run' and 'serve' "
+                    "need libbloodengine_cuda_spark.so on every CUDA card. Leave it ON and set BE_SPARK_ARCHS.")
+endif()
+
 set(BE_ALL_BLACKWELL_ARCHS "${BE_BLACKWELL_ARCHS}")
 if(BE_BUILD_SPARK)
     list(APPEND BE_ALL_BLACKWELL_ARCHS ${BE_SPARK_ARCHS})

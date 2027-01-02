@@ -4455,6 +4455,8 @@ struct Ling33Runtime {
         max_seq         = std::max<uint32_t>(e->opts.max_seq_len, 64u);
         max_blocks      = (max_seq + kCsaBlockSize - 1u) / kCsaBlockSize;
         use_bf16_kv     = (e->opts.kv_mode == BE_KV_BF16);
+        const char* pf_mixed = std::getenv("BE_L33_PF_MIXED");
+        moe_sc.pf_mixed_jangt = pf_mixed && std::strcmp(pf_mixed, "1") == 0;
 
         /* Allocate backbone CUDA Graph dynamic-pos + pinned staging */
         if (!l33_cuda_malloc(d_graph_pos, 1ULL) ||

@@ -1272,15 +1272,19 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
     __shared__ int32_t s_pid[32];
     __shared__ float s_pw[32];
 
-    const uint32_t tid = threadIdx.x;
+    const uint32_t m    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
+    const float* xm       = x + static_cast<size_t>(m) * H;
+    int32_t* out_ids_m    = out_ids + static_cast<size_t>(m) * top_k;
+    float* out_weights_m  = out_weights + static_cast<size_t>(m) * top_k;
 
     for (uint32_t e = warp; e < E; e += 8u) {
         float acc = 0.0f;
         if (router_fmt == 1u && (H & 7u) == 0u) {
             const uint4* w4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(w_router) + static_cast<size_t>(e) * H);
-            const float4* x4 = reinterpret_cast<const float4*>(x);
+            const float4* x4 = reinterpret_cast<const float4*>(xm);
             const uint32_t h8 = H >> 3u;
             for (uint32_t g = lane; g < h8; g += 32u) {
                 uint4 v = load_u4_l1_noalloc(w4, g);
@@ -1297,7 +1301,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
         } else if (router_fmt == 2u && (H & 7u) == 0u) {
             const uint32_t groups = H >> 3u;
             const uint32_t* wr = reinterpret_cast<const uint32_t*>(w_router) + static_cast<size_t>(e) * (groups * 3u);
-            const float4* x4 = reinterpret_cast<const float4*>(x);
+            const float4* x4 = reinterpret_cast<const float4*>(xm);
             for (uint32_t g = lane; g < groups; g += 32u) {
                 uint32_t w0 = load_u32_l1_noalloc(wr, g * 3u + 0u);
                 uint32_t w1 = load_u32_l1_noalloc(wr, g * 3u + 1u);
@@ -1314,7 +1318,7 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
             }
         } else {
             const float* wr = reinterpret_cast<const float*>(w_router) + static_cast<size_t>(e) * H;
-            for (uint32_t c = lane; c < H; c += 32u) acc = fmaf(wr[c], x[c], acc);
+            for (uint32_t c = lane; c < H; c += 32u) acc = fmaf(wr[c], xm[c], acc);
         }
         float sum = warp_reduce_sum(acc);
         if (lane == 0u) s_scores[e] = sum + (r_bias ? r_bias[e] : 0.0f);
@@ -1386,8 +1390,8 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
             inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
         }
         for (uint32_t r = 0u; r < top_k; ++r) {
-            out_ids[r] = s_pid[r];
-            out_weights[r] = s_pw[r] * inv;
+            out_ids_m[r] = s_pid[r];
+            out_weights_m[r] = s_pw[r] * inv;
         }
     }
 }
@@ -1408,11 +1412,13 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_bf1
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
     const uint32_t slot = blockIdx.y;
+    const uint32_t m = blockIdx.z;
     if (row >= N || slot >= top_k) return;
-    const int32_t eid = moe_ids[slot];
+    const size_t mk = static_cast<size_t>(m) * top_k + slot;
+    const int32_t eid = moe_ids[mk];
     const uint4* g4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(gate_ptrs[eid]) + static_cast<size_t>(row) * K);
     const uint4* u4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(up_ptrs[eid])   + static_cast<size_t>(row) * K);
-    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
     const uint32_t k8 = K >> 3u;
     float ag = 0.0f, au = 0.0f;
     for (uint32_t c8 = lane; c8 < k8; c8 += 32u) {
@@ -1437,7 +1443,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_bf1
         au = fmaf(__uint_as_float(vu.w & 0xFFFF0000u),     a1.w, au);
     }
     float sg = warp_reduce_sum(ag), su = warp_reduce_sum(au);
-    if (lane == 0) act_topk[static_cast<size_t>(slot) * N + row] = apply_mlp_act_scalar(sg, su, act_kind, clamp_limit);
+    if (lane == 0) act_topk[mk * N + row] = apply_mlp_act_scalar(sg, su, act_kind, clamp_limit);
 }
 
 static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_bf12(
@@ -1451,12 +1457,14 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_bf1
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
     const uint32_t slot = blockIdx.y;
+    const uint32_t m = blockIdx.z;
     if (row >= N || slot >= top_k) return;
-    const int32_t eid = moe_ids[slot];
+    const size_t mk = static_cast<size_t>(m) * top_k + slot;
+    const int32_t eid = moe_ids[mk];
     const uint32_t groups = K >> 3u;
     const uint32_t* wgr = reinterpret_cast<const uint32_t*>(gate_ptrs[eid]) + static_cast<size_t>(row) * (groups * 3u);
     const uint32_t* wur = reinterpret_cast<const uint32_t*>(up_ptrs[eid])   + static_cast<size_t>(row) * (groups * 3u);
-    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
     float ag = 0.0f, au = 0.0f;
     for (uint32_t g = lane; g < groups; g += 32u) {
         uint32_t g0 = load_u32_l1_noalloc(wgr, g * 3u + 0u), g1 = load_u32_l1_noalloc(wgr, g * 3u + 1u), g2 = load_u32_l1_noalloc(wgr, g * 3u + 2u);
@@ -1480,7 +1488,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_bf1
         au = fmaf(unpack_bf12_to_f32(u2 >> 20), a1.w, au);
     }
     float sg = warp_reduce_sum(ag), su = warp_reduce_sum(au);
-    if (lane == 0) act_topk[static_cast<size_t>(slot) * N + row] = apply_mlp_act_scalar(sg, su, act_kind, clamp_limit);
+    if (lane == 0) act_topk[mk * N + row] = apply_mlp_act_scalar(sg, su, act_kind, clamp_limit);
 }
 
 /* Fused Multi-Expert Down Projection + Weighted Sum across ALL top_k experts in ONE launch! (Zero atomics!) */
@@ -1488,20 +1496,24 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_bf16(
     const void* const* __restrict__ down_ptrs,
     const int32_t* __restrict__ moe_ids,
     const float* __restrict__ moe_w,
-    const float* __restrict__ act_topk, /* [top_k, K] */
-    float* __restrict__ y_out,          /* [N] */
+    const float* __restrict__ act_topk, /* [M, top_k, K] */
+    float* __restrict__ y_out,          /* [M, N] */
     uint32_t top_k, uint32_t N, uint32_t K)
 {
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
     if (row >= N) return;
+    const int32_t* ids_m = moe_ids + static_cast<size_t>(m) * top_k;
+    const float*   w_m   = moe_w   + static_cast<size_t>(m) * top_k;
+    const float*   act_m = act_topk + static_cast<size_t>(m) * top_k * K;
     const uint32_t k8 = K >> 3u;
     float total = 0.0f;
     for (uint32_t slot = 0; slot < top_k; ++slot) {
-        const int32_t eid = moe_ids[slot];
-        const float wt = moe_w[slot];
+        const int32_t eid = ids_m[slot];
+        const float wt = w_m[slot];
         const uint4* w4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(down_ptrs[eid]) + static_cast<size_t>(row) * K);
-        const float4* x4 = reinterpret_cast<const float4*>(act_topk + static_cast<size_t>(slot) * K);
+        const float4* x4 = reinterpret_cast<const float4*>(act_m + static_cast<size_t>(slot) * K);
         float acc = 0.0f;
         for (uint32_t c8 = lane; c8 < k8; c8 += 32u) {
             uint4 v = load_u4_l1_noalloc(w4, c8);
@@ -1517,7 +1529,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_bf16(
         }
         total = fmaf(warp_reduce_sum(acc), wt, total);
     }
-    if (lane == 0) y_out[row] = total;
+    if (lane == 0) y_out[static_cast<size_t>(m) * N + row] = total;
 }
 
 static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_bf12(
@@ -1530,14 +1542,18 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_bf12(
 {
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
     if (row >= N) return;
+    const int32_t* ids_m = moe_ids + static_cast<size_t>(m) * top_k;
+    const float*   w_m   = moe_w   + static_cast<size_t>(m) * top_k;
+    const float*   act_m = act_topk + static_cast<size_t>(m) * top_k * K;
     const uint32_t groups = K >> 3u;
     float total = 0.0f;
     for (uint32_t slot = 0; slot < top_k; ++slot) {
-        const int32_t eid = moe_ids[slot];
-        const float wt = moe_w[slot];
+        const int32_t eid = ids_m[slot];
+        const float wt = w_m[slot];
         const uint32_t* wr = reinterpret_cast<const uint32_t*>(down_ptrs[eid]) + static_cast<size_t>(row) * (groups * 3u);
-        const float4* x4 = reinterpret_cast<const float4*>(act_topk + static_cast<size_t>(slot) * K);
+        const float4* x4 = reinterpret_cast<const float4*>(act_m + static_cast<size_t>(slot) * K);
         float acc = 0.0f;
         for (uint32_t g = lane; g < groups; g += 32u) {
             uint32_t w0 = load_u32_l1_noalloc(wr, g * 3u + 0u), w1 = load_u32_l1_noalloc(wr, g * 3u + 1u), w2 = load_u32_l1_noalloc(wr, g * 3u + 2u);
@@ -1553,7 +1569,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_bf12(
         }
         total = fmaf(warp_reduce_sum(acc), wt, total);
     }
-    if (lane == 0) y_out[row] = total;
+    if (lane == 0) y_out[static_cast<size_t>(m) * N + row] = total;
 }
 
 /* Zero-Host-Sync Contiguous 3D Quantized Affine (4/6/8-bit JANG / MLX / GPTQ / AWQ) Sparse MoE! */
@@ -1562,7 +1578,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
     const uint32_t* __restrict__ wu_all, const __nv_bfloat16* __restrict__ su_all, const __nv_bfloat16* __restrict__ bu_all,
     const int32_t* __restrict__ moe_ids,
     const float* __restrict__ x,
-    float* __restrict__ act_topk, /* [top_k, N] */
+    float* __restrict__ act_topk, /* [M, top_k, N] */
     uint32_t top_k, uint32_t N, uint32_t K, uint32_t bits, uint32_t gs, uint32_t wpr,
     uint32_t act_kind, float clamp_limit)
 {
@@ -1570,8 +1586,11 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
     const uint32_t slot = blockIdx.y;
+    const uint32_t m = blockIdx.z;
     if (row >= N || slot >= top_k) return;
-    const uint32_t eid = static_cast<uint32_t>(moe_ids[slot]);
+    const size_t mk = static_cast<size_t>(m) * top_k + slot;
+    const uint32_t eid = static_cast<uint32_t>(moe_ids[mk]);
+    const float* xm = x + static_cast<size_t>(m) * K;
     const uint32_t gsh = static_cast<uint32_t>(__ffs(static_cast<int>(gs)) - 1);
     const uint32_t gpr = K >> gsh;
     const size_t erow = static_cast<size_t>(eid) * N + row;
@@ -1590,8 +1609,8 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
         for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
             uint4 vg = load_u4_l1_noalloc(g4, i4), vu = load_u4_l1_noalloc(u4, i4);
             uint32_t c0 = i4 << 5u, g = c0 >> gsh;
-            ag += dot_affine_4b_u4(vg, x, c0, __bfloat162float(__ldg(&sgr[g])), __bfloat162float(__ldg(&bgr[g])));
-            au += dot_affine_4b_u4(vu, x, c0, __bfloat162float(__ldg(&sur[g])), __bfloat162float(__ldg(&bur[g])));
+            ag += dot_affine_4b_u4(vg, xm, c0, __bfloat162float(__ldg(&sgr[g])), __bfloat162float(__ldg(&bgr[g])));
+            au += dot_affine_4b_u4(vu, xm, c0, __bfloat162float(__ldg(&sur[g])), __bfloat162float(__ldg(&bur[g])));
         }
     } else if (bits == 8u && (K & 15u) == 0u && (gs & 15u) == 0u && ((wpr & 3u) == 0u)) {
         const uint32_t n4 = K >> 4u;
@@ -1600,8 +1619,8 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
         for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
             uint4 vg = load_u4_l1_noalloc(g4, i4), vu = load_u4_l1_noalloc(u4, i4);
             uint32_t c0 = i4 << 4u, g = c0 >> gsh;
-            ag += dot_affine_8b_u4(vg, x, c0, __bfloat162float(__ldg(&sgr[g])), __bfloat162float(__ldg(&bgr[g])));
-            au += dot_affine_8b_u4(vu, x, c0, __bfloat162float(__ldg(&sur[g])), __bfloat162float(__ldg(&bur[g])));
+            ag += dot_affine_8b_u4(vg, xm, c0, __bfloat162float(__ldg(&sgr[g])), __bfloat162float(__ldg(&bgr[g])));
+            au += dot_affine_8b_u4(vu, xm, c0, __bfloat162float(__ldg(&sur[g])), __bfloat162float(__ldg(&bur[g])));
         }
     } else if (bits == 6u && (K & 15u) == 0u && (gs & 15u) == 0u) {
         const uint32_t ng = K >> 4u;
@@ -1609,7 +1628,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
             uint32_t g0 = load_u32_l1_noalloc(wgr, ig*3u+0u), g1 = load_u32_l1_noalloc(wgr, ig*3u+1u), g2 = load_u32_l1_noalloc(wgr, ig*3u+2u);
             uint32_t u0 = load_u32_l1_noalloc(wur, ig*3u+0u), u1 = load_u32_l1_noalloc(wur, ig*3u+1u), u2 = load_u32_l1_noalloc(wur, ig*3u+2u);
             uint32_t c0 = ig << 4u, g = c0 >> gsh;
-            const float4* x4 = reinterpret_cast<const float4*>(x + c0);
+            const float4* x4 = reinterpret_cast<const float4*>(xm + c0);
             float4 a0 = x4[0], a1 = x4[1], a2 = x4[2], a3 = x4[3];
             float sx = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
                        (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
@@ -1623,7 +1642,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
             uint32_t g0 = load_u32_l1_noalloc(wgr, o+0), g1 = load_u32_l1_noalloc(wgr, o+1), g2 = load_u32_l1_noalloc(wgr, o+2);
             uint32_t u0 = load_u32_l1_noalloc(wur, o+0), u1 = load_u32_l1_noalloc(wur, o+1), u2 = load_u32_l1_noalloc(wur, o+2);
             uint32_t c0 = ig << 5u, g = c0 >> gsh;
-            const float4* x4 = reinterpret_cast<const float4*>(x + c0);
+            const float4* x4 = reinterpret_cast<const float4*>(xm + c0);
             float sx = 0.0f;
             #pragma unroll
             for (int k = 0; k < 8; ++k) { float4 a = x4[k]; sx += (a.x + a.y) + (a.z + a.w); }
@@ -1635,7 +1654,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
         for (uint32_t wi = lane; wi < nw; wi += 32u) {
             uint32_t gw = load_u32_l1_noalloc(wgr, wi), uw = load_u32_l1_noalloc(wur, wi);
             uint32_t c0 = wi << 4u, g = c0 >> gsh;
-            const float4* x4 = reinterpret_cast<const float4*>(x + c0);
+            const float4* x4 = reinterpret_cast<const float4*>(xm + c0);
             float4 a0 = x4[0], a1 = x4[1], a2 = x4[2], a3 = x4[3];
             float sx = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
                        (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
@@ -1648,38 +1667,42 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_fused_gate_up_act_aff
             uint32_t bit = c * bits, wi = bit >> 5u, sh = bit & 31u;
             uint32_t qg = load_u32_l1_noalloc(wgr, wi) >> sh, qu = load_u32_l1_noalloc(wur, wi) >> sh;
             if (sh + bits > 32u) { qg |= load_u32_l1_noalloc(wgr, wi + 1u) << (32u - sh); qu |= load_u32_l1_noalloc(wur, wi + 1u) << (32u - sh); }
-            uint32_t g = c >> gsh; float xv = x[c];
+            uint32_t g = c >> gsh; float xv = xm[c];
             ag = fmaf(fmaf(static_cast<float>(qg & mask), __bfloat162float(__ldg(&sgr[g])), __bfloat162float(__ldg(&bgr[g]))), xv, ag);
             au = fmaf(fmaf(static_cast<float>(qu & mask), __bfloat162float(__ldg(&sur[g])), __bfloat162float(__ldg(&bur[g]))), xv, au);
         }
     }
     float rg = warp_reduce_sum(ag), ru = warp_reduce_sum(au);
-    if (lane == 0) act_topk[static_cast<size_t>(slot) * N + row] = apply_mlp_act_scalar(rg, ru, act_kind, clamp_limit);
+    if (lane == 0) act_topk[mk * N + row] = apply_mlp_act_scalar(rg, ru, act_kind, clamp_limit);
 }
 
 static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_affine(
     const uint32_t* __restrict__ wd_all, const __nv_bfloat16* __restrict__ sd_all, const __nv_bfloat16* __restrict__ bd_all,
     const int32_t* __restrict__ moe_ids,
     const float* __restrict__ moe_w,
-    const float* __restrict__ act_topk, /* [top_k, K] */
-    float* __restrict__ y_out,          /* [N] */
+    const float* __restrict__ act_topk, /* [M, top_k, K] */
+    float* __restrict__ y_out,          /* [M, N] */
     uint32_t top_k, uint32_t N, uint32_t K, uint32_t bits, uint32_t gs, uint32_t wpr)
 {
     BE_PDL_ENTRY();
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
     if (row >= N) return;
+    const int32_t* ids_m = moe_ids + static_cast<size_t>(m) * top_k;
+    const float*   w_m   = moe_w   + static_cast<size_t>(m) * top_k;
+    const float*   act_m = act_topk + static_cast<size_t>(m) * top_k * K;
     const uint32_t gsh = static_cast<uint32_t>(__ffs(static_cast<int>(gs)) - 1);
     const uint32_t gpr = K >> gsh;
     float total = 0.0f;
     for (uint32_t slot = 0; slot < top_k; ++slot) {
-        const uint32_t eid = static_cast<uint32_t>(moe_ids[slot]);
-        const float wt = moe_w[slot];
+        const uint32_t eid = static_cast<uint32_t>(ids_m[slot]);
+        const float wt = w_m[slot];
         const size_t erow = static_cast<size_t>(eid) * N + row;
         const uint32_t* wr = wd_all + erow * wpr;
         const __nv_bfloat16* sr = sd_all + erow * gpr;
         const __nv_bfloat16* br = bd_all + erow * gpr;
-        const float* xr = act_topk + static_cast<size_t>(slot) * K;
+        const float* xr = act_m + static_cast<size_t>(slot) * K;
         float acc = 0.0f;
         if (bits == 4u && (K & 31u) == 0u && (gs & 31u) == 0u && ((wpr & 3u) == 0u)) {
             const uint32_t n4 = K >> 5u;
@@ -1743,7 +1766,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_down_weighted_affine(
         }
         total = fmaf(warp_reduce_sum(acc), wt, total);
     }
-    if (lane == 0) y_out[row] = total;
+    if (lane == 0) y_out[static_cast<size_t>(m) * N + row] = total;
 }
 
 /* Pre-transform input rows via FWHT-32 ONCE per JANGH2 projection (eliminates 20,000+ redundant per-row warp FWHTs!) */
@@ -3951,6 +3974,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_kda_rows(
         __syncthreads();
         const float go = 1.0f / (1.0f + expf(-g_out[hbase + col]));
         out[hbase + col] = (sy[col] * sq[0] * o_norm[col]) * go;
+        __syncthreads();
     }
 }
 
@@ -5351,6 +5375,20 @@ static __global__ __launch_bounds__(256, 4) void k_eng_gather_rows_f32(
     }
 }
 
+/* Expert-Grouped Scatter: dst[idx[r], c] = src[r, c] (distinct idx per expert!) */
+static __global__ __launch_bounds__(256, 4) void k_eng_scatter_rows_f32(
+    const float*   __restrict__ src,
+    const int32_t* __restrict__ idx,
+    float*         __restrict__ dst,
+    uint32_t R, uint32_t H)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (r < R && c < H) {
+        dst[static_cast<size_t>(idx[r]) * H + c] = src[static_cast<size_t>(r) * H + c];
+    }
+}
+
 /* Expert-Grouped Weighted Scatter-Add: dst[idx[r], c] += wts[r] * src[r, c] (distinct idx per expert!) */
 static __global__ __launch_bounds__(256, 4) void k_eng_scatter_add_weighted_f32(
     const float*   __restrict__ src,
@@ -5551,12 +5589,15 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_gate_up_act(
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * 4u + warp;
     const uint32_t slot = blockIdx.y;
+    const uint32_t m    = blockIdx.z;
     if (row >= N || slot >= top_k) return;
-    const int32_t eid = __ldg(&exp_ids[slot]);
-    const float g_val = eng_moe_row_dot_f32(gate_ptrs[eid], __ldg(&gate_fmts[eid]), row, x, K, lane);
-    const float u_val = eng_moe_row_dot_f32(up_ptrs[eid],   __ldg(&up_fmts[eid]),   row, x, K, lane);
+    const size_t mk   = static_cast<size_t>(m) * top_k + slot;
+    const int32_t eid = __ldg(&exp_ids[mk]);
+    const float* xm   = x + static_cast<size_t>(m) * K;
+    const float g_val = eng_moe_row_dot_f32(gate_ptrs[eid], __ldg(&gate_fmts[eid]), row, xm, K, lane);
+    const float u_val = eng_moe_row_dot_f32(up_ptrs[eid],   __ldg(&up_fmts[eid]),   row, xm, K, lane);
     if (lane == 0u) {
-        act_out[static_cast<size_t>(slot) * N + row] = apply_mlp_act_scalar(g_val, u_val, act_kind, clamp_limit);
+        act_out[mk * N + row] = apply_mlp_act_scalar(g_val, u_val, act_kind, clamp_limit);
     }
 }
 
@@ -5571,16 +5612,20 @@ static __global__ __launch_bounds__(128, 4) void k_eng_moe_gguf_down_weighted(
 {
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * 4u + warp;
+    const uint32_t m    = blockIdx.y;
     if (row >= N) return;
+    const int32_t* ids_m = exp_ids + static_cast<size_t>(m) * top_k;
+    const float*   w_m   = exp_wts + static_cast<size_t>(m) * top_k;
+    const float*   act_m = act_in  + static_cast<size_t>(m) * top_k * K;
     float total = 0.0f;
     for (uint32_t slot = 0u; slot < top_k; ++slot) {
-        const int32_t eid = __ldg(&exp_ids[slot]);
-        const float   wt  = __ldg(&exp_wts[slot]);
-        const float*  xr  = act_in + static_cast<size_t>(slot) * K;
+        const int32_t eid = __ldg(&ids_m[slot]);
+        const float   wt  = __ldg(&w_m[slot]);
+        const float*  xr  = act_m + static_cast<size_t>(slot) * K;
         const float   val = eng_moe_row_dot_f32(down_ptrs[eid], __ldg(&down_fmts[eid]), row, xr, K, lane);
         total = fmaf(val, wt, total);
     }
-    if (lane == 0u) y_out[row] = total;
+    if (lane == 0u) y_out[static_cast<size_t>(m) * N + row] = total;
 }
 
 } // namespace bloodengine::spark::eng

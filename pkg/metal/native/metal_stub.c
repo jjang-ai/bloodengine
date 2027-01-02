@@ -644,13 +644,16 @@ static int32_t sample_logits_f32(
  * Dynamic Library Discovery & Dual-Mode (V2 / V1->V2 Adapter) Binding
  * ============================================================================ */
 
-static int32_t try_bind_stub_lib_locked(const char *path) {
+static int32_t bind_one_lib_locked(const char *path) {
     if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
     void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (!h) return BE_ERR_UNAVAILABLE;
 
-    int is_blackwell = contains_icase(path, "blackwell");
-    int is_spark = contains_icase(path, "spark");
+    /* Only the file name says which CUDA library this is; a folder may be called anything. */
+    const char *slash = strrchr(path, '/');
+    const char *file_name = slash ? slash + 1 : path;
+    int is_blackwell = contains_icase(file_name, "blackwell");
+    int is_spark = contains_icase(file_name, "spark");
     int is_metal = contains_icase(path, "metal");
 
     /* Mode 1: Direct C ABI v2 */
@@ -744,6 +747,25 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
 
     dlclose(h);
     return BE_ERR_ABI_MISMATCH;
+}
+
+/* libbloodengine_cuda_blackwell.so holds kernels only. The engine that calls them on every CUDA
+ * card (be_engine_v2_*) is in libbloodengine_cuda_spark.so, which the same build puts next to it. */
+static int32_t try_bind_stub_lib_locked(const char *path) {
+    static const char kKernels[] = "libbloodengine_cuda_blackwell.so";
+    static const char kEngine[] = "libbloodengine_cuda_spark.so";
+    int32_t rc = bind_one_lib_locked(path);
+    if (rc != BE_ERR_ABI_MISMATCH) return rc;
+
+    const char *slash = strrchr(path, '/');
+    const char *file_name = slash ? slash + 1 : path;
+    if (strcmp(file_name, kKernels) != 0) return rc;
+    char sibling[PATH_MAX];
+    int w = snprintf(sibling, sizeof(sibling), "%.*s%s", (int)(file_name - path), path, kEngine);
+    if (w <= 0 || (size_t)w >= sizeof(sibling)) return rc;
+    if (bind_one_lib_locked(sibling) != BE_OK) return rc;
+    snprintf(g_stub_api.loaded_path, sizeof(g_stub_api.loaded_path), "%s", path);
+    return BE_OK;
 }
 
 int32_t be_metal_v2_load_dylib(const char *explicit_path) {

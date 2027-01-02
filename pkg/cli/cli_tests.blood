@@ -986,3 +986,10 @@ test "serve: a named context stays the limit when the engine holds more, and shr
     assert context_to_serve(4096u32, 0u32) == 4096u32
     assert context_to_serve(0u32, 0u32) == 0u32
 }
+
+test "servers that share a model keep one seed, however the node count was given" {
+    assert default_request_seed(1u32, "") is .None
+    assert default_request_seed(1u32, "0") is .None && default_request_seed(1u32, "1") is .None
+    assert default_request_seed(2u32, "") is .Some(42u64)
+    assert default_request_seed(1u32, "2") is .Some(42u64)
+}

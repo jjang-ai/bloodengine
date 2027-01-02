@@ -81,6 +81,8 @@ pub struct HttpServerConfig {
     pub allowed_media_dir: str = "",
     pub prefer_fused_decode_logprobs: bool = false,
     pub chat_template: str = "",
+    /// Seed for requests that name none. Empty: a fresh one each time. Servers that share a model (`--tp`) need the same.
+    pub default_seed: Option<u64> = .None,
     pub abort_on_visible_repetition: bool = false,
 }
 
@@ -401,6 +403,9 @@ priv fn generate_boot_nonce() -> u64 {
     let mixed = std.rand.splitmix_mix(z0 ^ 0x517cc1b727220a95u64)
     if mixed == 0u64 { 0x9e3779b97f4a7c15u64 } else { mixed }
 }
+
+/// Seed for a request that names none, so asking again gives another reply (32 bits: later steps add to it).
+pub fn fresh_request_seed() -> u64 { generate_boot_nonce() & 0xffffffffu64 }
 
 priv fn format_u64_hex12(val: u64) -> str {
     let hex_chars: [u8] = "0123456789abcdef"
@@ -3872,7 +3877,7 @@ priv fn extract_inference_request(
         n: 1u32,
         max_tokens: .None,
         max_completion_tokens: .None,
-        seed: .Some(42u64),
+        seed: .None,
         logit_bias: [],
         typical_p: 1.0,
         tfs_z: 1.0,
@@ -3905,7 +3910,7 @@ priv fn extract_inference_request(
     let rep_pen_f64 = validated_sampling.repetition_penalty.to_f64()
     let freq_pen_f64 = validated_sampling.frequency_penalty.to_f64()
     let pres_pen_f64 = validated_sampling.presence_penalty.to_f64()
-    let seed = validated_sampling.seed ?? 42u64
+    let seed = validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()
 
     // Parse declared `tools` preserving full JSON schemas + declared property order + parameter schema types!
     let declared_tools: Vec<str> = []

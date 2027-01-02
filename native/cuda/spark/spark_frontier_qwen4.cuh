@@ -32,7 +32,9 @@
 #include <chrono>
 #include <dirent.h>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #if defined(__has_include) && __has_include(<linux/io_uring.h>)
 #define Q4_HAS_RAW_URING 1
@@ -987,6 +989,26 @@ struct Q4RawUring {
     ~Q4RawUring() { destroy(); }
 };
 
+/* Query exact kernel O_DIRECT alignment via Linux STATX_DIOALIGN (512B on NVMe, fallback 4096B). */
+static inline size_t q4_ple_query_dio_align(int fd) noexcept {
+#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(__NR_statx) && defined(AT_EMPTY_PATH)
+    if (fd >= 0) {
+        struct statx stx{};
+        if (::syscall(__NR_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
+            (stx.stx_mask & STATX_DIOALIGN) != 0u &&
+            stx.stx_dio_offset_align > 0u && stx.stx_dio_mem_align > 0u) {
+            const uint32_t a = std::max<uint32_t>(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+            if (a >= 512u && a <= 65536u && (a & (a - 1u)) == 0u) {
+                return static_cast<size_t>(a);
+            }
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return 4096u;
+}
+
 /* Batched io_uring O_DIRECT + Hot-Row RAM LRU + Unique-Row Prefill Dedup + Monotonic Offset Sorting
  * SSD PLE Gather!
  *   1. Hot-Row RAM LRU (`Q4PleTokenLruCache`, `BE_PLE_RAM_MB`, default 128 MB): 0 us hits on repeated N-grams.
@@ -1775,11 +1797,28 @@ struct Qwen4Runtime {
         bool      hist_gpu_dirty   = false;
         bool      graph_may_mutate_hist = false;
 
-        /* Reusable host staging for O_DIRECT / hash indices */
+        /* Reusable host staging for O_DIRECT / hash indices & VL image-token gating */
+        int32_t image_token_id = -1;
+        int32_t video_token_id = -1;
+        bool    dio_align_probed = false;
         std::vector<uint32_t> h_sidx;
         std::vector<uint32_t> h_lrow;
         std::vector<float>    h_emb;
+        std::vector<uint8_t>  h_row_image_mask;
         std::vector<std::vector<float>> fp8_scales; /* per shard: empty, [1] or [rows] (dense F8_E4M3 tables) */
+
+        const uint8_t* build_row_image_mask(const int32_t* ids, uint32_t M) {
+            if (!ids || M == 0u || (image_token_id < 0 && video_token_id < 0)) return nullptr;
+            bool any_img = false;
+            if (h_row_image_mask.size() < M) h_row_image_mask.resize(M);
+            for (uint32_t m = 0u; m < M; ++m) {
+                const bool is_img = (image_token_id >= 0 && ids[m] == image_token_id) ||
+                                    (video_token_id >= 0 && ids[m] == video_token_id);
+                h_row_image_mask[m] = is_img ? 1u : 0u;
+                if (is_img) any_img = true;
+            }
+            return any_img ? h_row_image_mask.data() : nullptr;
+        }
 
         bool sync_hist_to_gpu(cudaStream_t stream) {
             if (d_ple_hist != nullptr) {
@@ -1825,6 +1864,8 @@ struct Qwen4Runtime {
             raw_uring.destroy();
             if (dio_slab) { free(dio_slab); dio_slab = nullptr; dio_slab_cap = 0u; }
             dio_align = 512u;
+            dio_align_probed = false;
+            h_row_image_mask.clear();
             ssd_stats = {};
             for (auto& kv : file_fds) {
                 if (kv.second >= 0) {
@@ -2370,6 +2411,42 @@ struct Qwen4Runtime {
         return ok;
     }
 
+    void decode_exl3_embed_host(const int32_t* ids, uint32_t M, float embed_scale) {
+        if (exl3_emb.stage.size() < static_cast<size_t>(M) * H) {
+            exl3_emb.stage.resize(static_cast<size_t>(M) * H);
+        }
+        auto decode_one = [&](uint32_t m) {
+            const uint32_t tok = (ids[m] >= 0 && static_cast<uint32_t>(ids[m]) < exl3_emb.V)
+                ? static_cast<uint32_t>(ids[m]) : 0u;
+            const uint16_t* row_pk = exl3_emb.trellis.data() + static_cast<size_t>(tok) * exl3_emb.words_per_row;
+            const float* gsc = exl3_emb.group_scales.empty()
+                ? nullptr : (exl3_emb.group_scales.data() + static_cast<size_t>(tok) * exl3_emb.num_groups);
+            const float* sf32 = exl3_emb.signs_f32.empty() ? nullptr : exl3_emb.signs_f32.data();
+            const uint16_t* sbits = exl3_emb.signs_bits.empty() ? nullptr : exl3_emb.signs_bits.data();
+            float* dst = exl3_emb.stage.data() + static_cast<size_t>(m) * H;
+            bloodengine::spark::qwen4::q4_exl3_dequant_row_trellis_1d(
+                row_pk, exl3_emb.num_groups, exl3_emb.group_size, exl3_emb.bits2,
+                exl3_emb.variant, /*apply_hadamard=*/1u,
+                gsc, sf32, sbits, nullptr, dst, exl3_emb.bit_order);
+            if (embed_scale != 1.0f) {
+                for (uint32_t d = 0u; d < H; ++d) dst[d] *= embed_scale;
+            }
+        };
+        if (M >= 32u) {
+            const uint32_t nth = std::min<uint32_t>(8u, M);
+            std::vector<std::thread> pool;
+            pool.reserve(nth);
+            for (uint32_t th = 0u; th < nth; ++th) {
+                pool.emplace_back([&, th]() {
+                    for (uint32_t m = th; m < M; m += nth) decode_one(m);
+                });
+            }
+            for (auto& t : pool) t.join();
+        } else {
+            for (uint32_t idx = 0u; idx < M; ++idx) decode_one(idx);
+        }
+    }
+
     /* Embedding lookup into d_out [M, H] supporting ALL formats incl. EXL3 1D row-trellis! */
     bool embed_rows(be_engine* e, const int32_t* d_ids, const int32_t* h_ids, uint32_t M, float* d_out) {
         if (M == 0u) return true;
@@ -2382,39 +2459,7 @@ struct Qwen4Runtime {
                 cudaMemcpy(tmp_ids.data(), d_ids, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
                 ids = tmp_ids.data();
             }
-            if (exl3_emb.stage.size() < static_cast<size_t>(M) * H) {
-                exl3_emb.stage.resize(static_cast<size_t>(M) * H);
-            }
-            auto decode_one = [&](uint32_t m) {
-                const uint32_t tok = (ids[m] >= 0 && static_cast<uint32_t>(ids[m]) < exl3_emb.V)
-                    ? static_cast<uint32_t>(ids[m]) : 0u;
-                const uint16_t* row_pk = exl3_emb.trellis.data() + static_cast<size_t>(tok) * exl3_emb.words_per_row;
-                const float* gsc = exl3_emb.group_scales.empty()
-                    ? nullptr : (exl3_emb.group_scales.data() + static_cast<size_t>(tok) * exl3_emb.num_groups);
-                const float* sf32 = exl3_emb.signs_f32.empty() ? nullptr : exl3_emb.signs_f32.data();
-                const uint16_t* sbits = exl3_emb.signs_bits.empty() ? nullptr : exl3_emb.signs_bits.data();
-                float* dst = exl3_emb.stage.data() + static_cast<size_t>(m) * H;
-                bloodengine::spark::qwen4::q4_exl3_dequant_row_trellis_1d(
-                    row_pk, exl3_emb.num_groups, exl3_emb.group_size, exl3_emb.bits2,
-                    exl3_emb.variant, /*apply_hadamard=*/1u,
-                    gsc, sf32, sbits, nullptr, dst, exl3_emb.bit_order);
-                if (e->embed_scale != 1.0f) {
-                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= e->embed_scale;
-                }
-            };
-            if (M >= 32u) {
-                const uint32_t nth = std::min<uint32_t>(8u, M);
-                std::vector<std::thread> pool;
-                pool.reserve(nth);
-                for (uint32_t th = 0u; th < nth; ++th) {
-                    pool.emplace_back([&, th]() {
-                        for (uint32_t m = th; m < M; m += nth) decode_one(m);
-                    });
-                }
-                for (auto& t : pool) t.join();
-            } else {
-                for (uint32_t m = 0u; m < M; ++m) decode_one(m);
-            }
+            decode_exl3_embed_host(ids, M, e->embed_scale);
             cudaMemcpyAsync(d_out, exl3_emb.stage.data(), static_cast<size_t>(M) * H * sizeof(float),
                             cudaMemcpyHostToDevice, e->stream);
             return true;
@@ -2673,13 +2718,14 @@ struct Qwen4Runtime {
         if (ple.h_sidx.size() < n_slots) ple.h_sidx.resize(n_slots);
         if (ple.h_lrow.size() < n_slots) ple.h_lrow.resize(n_slots);
 
+        const uint8_t* row_image_mask = ple.build_row_image_mask(ids, M);
         q4_ple_compute_rows(
             ids, M, &ple.hist,
             ple.mults.data(), ple.sizes.data(),
             ple.offsets.empty() ? nullptr : ple.offsets.data(),
             ple.num_heads, ple.heads_per_ngram, ple.eos_id, ple.is_unsigned,
             nullptr, ple.shard_rows.data(), n_shards,
-            ple.h_sidx.data(), ple.h_lrow.data());
+            ple.h_sidx.data(), ple.h_lrow.data(), row_image_mask);
 
         const size_t emb_elems = static_cast<size_t>(M) * ple.ple_dim;
         if (ple.h_emb.size() < emb_elems) ple.h_emb.resize(emb_elems);
@@ -2739,13 +2785,14 @@ struct Qwen4Runtime {
             if (ple.h_sidx.size() < n_slots) ple.h_sidx.resize(n_slots);
             if (ple.h_lrow.size() < n_slots) ple.h_lrow.resize(n_slots);
 
+            const uint8_t* row_image_mask = ple.build_row_image_mask(ids, M);
             q4_ple_compute_rows(
                 ids, M, &ple.hist,
                 ple.mults.data(), ple.sizes.data(),
                 ple.offsets.empty() ? nullptr : ple.offsets.data(),
                 ple.num_heads, ple.heads_per_ngram, ple.eos_id, ple.is_unsigned,
                 nullptr, ple.shard_rows.data(), n_shards,
-                ple.h_sidx.data(), ple.h_lrow.data());
+                ple.h_sidx.data(), ple.h_lrow.data(), row_image_mask);
             if (ple.vram_mode && ple.d_ple_hist != nullptr) {
                 ple.sync_hist_to_gpu(e->stream);
             }
@@ -4252,6 +4299,8 @@ struct Qwen4Runtime {
             ple.heads_per_ngram = static_cast<uint32_t>(c->get_i64("heads_per_ngram", kQwen4PleHeadsPerN));
             ple.ple_dim = static_cast<uint32_t>(c->get_i64("ple_embed_dim", H));
             ple.conv_k = static_cast<uint32_t>(c->get_i64("ple_conv_kernel_size", kQwen4PleConvK));
+            ple.image_token_id = static_cast<int32_t>(root_cfg.get_i64("image_token_id", c->get_i64("image_token_id", -1)));
+            ple.video_token_id = static_cast<int32_t>(root_cfg.get_i64("video_token_id", c->get_i64("video_token_id", -1)));
         }
 
         if (hc_count == 0u) hc_count = kQwen4HcStreams;
@@ -5239,7 +5288,7 @@ struct Qwen4Runtime {
                     }
                 }
 
-                /* Helper to open shard file O_DIRECT (cached by path + fstat size for EOF-safe io_uring!) */
+                /* Helper to open shard file O_DIRECT (cached by path + fstat size + STATX_DIOALIGN 512B probe!) */
                 auto open_ple_fd = [&](const std::string& fpath) -> int {
                     auto it = ple.file_fds.find(fpath);
                     if (it != ple.file_fds.end()) return it->second;
@@ -5251,6 +5300,13 @@ struct Qwen4Runtime {
                         struct stat fst{};
                         if (fstat(fd, &fst) == 0 && fst.st_size > 0) {
                             ple.fd_sizes[fd] = static_cast<uint64_t>(fst.st_size);
+                        }
+                        const size_t probed = qwen4_rt_detail::q4_ple_query_dio_align(fd);
+                        if (!ple.dio_align_probed) {
+                            ple.dio_align = probed;
+                            ple.dio_align_probed = true;
+                        } else {
+                            ple.dio_align = std::max<size_t>(ple.dio_align, probed);
                         }
                     }
                     ple.file_fds[fpath] = fd;
@@ -7309,11 +7365,22 @@ struct Qwen4Runtime {
                 e->d_xhad = saved_xhad;
             } else {
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
-                if (need_mk > e->moe_grp_mk_cap) {
-                    if (e->d_moe_grp_ids) cudaFree(e->d_moe_grp_ids);
-                    if (e->d_moe_grp_wts) cudaFree(e->d_moe_grp_wts);
-                    cudaMalloc(&e->d_moe_grp_ids, need_mk * sizeof(int32_t));
-                    cudaMalloc(&e->d_moe_grp_wts, need_mk * sizeof(float));
+                const size_t need_x  = static_cast<size_t>(M) * H;
+                if (need_x > e->moe_grp_x_cap) {
+                    if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
+                    cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
+                    e->moe_grp_x_cap = need_x;
+                }
+                if (need_mk > e->moe_grp_mk_cap || !e->d_moe_grp_ids || !e->d_moe_grp_wts ||
+                    !e->d_moe_grp_toks || !e->d_moe_grp_ewts) {
+                    if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
+                    if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
+                    if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
+                    if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
+                    cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
+                    cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
+                    cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
+                    cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
                     e->moe_grp_mk_cap = need_mk;
                 }
                 Qwen4RouterWeightKind rk{};
@@ -7349,21 +7416,53 @@ struct Qwen4Runtime {
                 cudaStreamSynchronize(e->stream);
                 cudaMemcpy(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
                 cudaMemcpy(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost);
-                for (uint32_t m = 0u; m < M; ++m) {
-                    const float* xm = d_x_blk + static_cast<size_t>(m) * H;
-                    float* ym = d_o_buf + static_cast<size_t>(m) * H;
-                    cudaMemsetAsync(ym, 0, static_cast<size_t>(H) * sizeof(float), e->stream);
-                    for (uint32_t k = 0u; k < top_k; ++k) {
-                        const size_t idx = static_cast<size_t>(m) * top_k + k;
+                cudaMemsetAsync(d_o_buf, 0, static_cast<size_t>(M) * H * sizeof(float), e->stream);
+
+                const uint32_t ep_cnt = (ep_end > ep_start) ? (ep_end - ep_start) : 0u;
+                std::vector<uint32_t> counts(ep_cnt, 0u);
+                for (size_t idx = 0u; idx < need_mk; ++idx) {
+                    const int32_t eid = h_ids[idx];
+                    if (eid >= static_cast<int32_t>(ep_start) && eid < static_cast<int32_t>(ep_end)) {
+                        counts[static_cast<uint32_t>(eid) - ep_start]++;
+                    }
+                }
+                std::vector<uint32_t> offsets(ep_cnt + 1u, 0u);
+                for (uint32_t le = 0u; le < ep_cnt; ++le) offsets[le + 1u] = offsets[le] + counts[le];
+                const size_t tot_local = offsets[ep_cnt];
+                if (tot_local > 0u) {
+                    std::vector<uint32_t> curs = offsets;
+                    std::vector<int32_t> h_toks(tot_local, 0);
+                    std::vector<float>   h_ewts(tot_local, 0.0f);
+                    for (size_t idx = 0u; idx < need_mk; ++idx) {
                         const int32_t eid = h_ids[idx];
-                        if (eid < static_cast<int32_t>(ep_start) || eid >= static_cast<int32_t>(ep_end)) continue;
-                        const uint32_t le = static_cast<uint32_t>(eid) - ep_start;
-                        const uint32_t ei = L.exp_gate[le].N;
-                        run_linear_safe(e, L.exp_gate[le], xm, d_bank0, 1u, false);
-                        run_linear_safe(e, L.exp_up[le],   xm, d_bank1, 1u, false);
-                        k_eng_mlp_act_f32<<<(ei + 255u) / 256u, 256, 0, e->stream>>>(d_bank0, d_bank1, d_bank2, ei, 0u, 0.0f);
-                        run_linear_safe(e, L.exp_down[le], d_bank2, d_bank3, 1u, false);
-                        k_eng_add_scaled_f32<<<(H + 255u) / 256u, 256, 0, e->stream>>>(ym, d_bank3, h_wts[idx], H);
+                        if (eid >= static_cast<int32_t>(ep_start) && eid < static_cast<int32_t>(ep_end)) {
+                            const uint32_t le = static_cast<uint32_t>(eid) - ep_start;
+                            const uint32_t dst = curs[le]++;
+                            h_toks[dst] = static_cast<int32_t>(idx / top_k);
+                            h_ewts[dst] = h_wts[idx];
+                        }
+                    }
+                    cudaMemcpyAsync(e->d_moe_grp_toks, h_toks.data(), tot_local * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(e->d_moe_grp_ewts, h_ewts.data(), tot_local * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
+                    const uint32_t hb = (H + 255u) / 256u;
+                    for (uint32_t le = 0u; le < ep_cnt; ++le) {
+                        const uint32_t me = counts[le];
+                        if (me == 0u) continue;
+                        const uint32_t off = offsets[le];
+                        const uint32_t ei  = L.exp_gate[le].N;
+                        k_eng_gather_rows_f32<<<dim3(hb, me), 256, 0, e->stream>>>(
+                            d_x_blk, e->d_moe_grp_toks + off, e->d_moe_grp_x, me, H);
+                        qwen4_rt_detail::q4_invalidate_fp8_x(e);
+                        run_linear_safe(e, L.exp_gate[le], e->d_moe_grp_x, d_bank0, me, false);
+                        run_linear_safe(e, L.exp_up[le],   e->d_moe_grp_x, d_bank1, me, false);
+                        const size_t mid = static_cast<size_t>(me) * ei;
+                        k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                            d_bank0, d_bank1, d_bank2, mid, 0u, 0.0f);
+                        qwen4_rt_detail::q4_invalidate_fp8_x(e);
+                        run_linear_safe(e, L.exp_down[le], d_bank2, d_bank3, me, false);
+                        k_eng_scatter_add_weighted_f32<<<dim3(hb, me), 256, 0, e->stream>>>(
+                            d_bank3, e->d_moe_grp_toks + off, e->d_moe_grp_ewts + off, d_o_buf, me, H);
+                        e->cur_launches += 3u;
                     }
                 }
             }

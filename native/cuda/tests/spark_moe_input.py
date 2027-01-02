@@ -45,6 +45,11 @@ template <class... A> static void fused6(const void* g, const void* u, const voi
 #define launch_gguf_dp4a_q4_0 one
 #define launch_gguf_dp4a_q8_0 one
 #define launch_gguf_dp4a_iq4_nl one
+#define launch_gguf_dp4a_q2_k one
+#define launch_gguf_dp4a_q3_k one
+#define launch_gguf_dp4a_q4_1 one
+#define launch_gguf_dp4a_q5_0 one
+#define launch_gguf_dp4a_q5_1 one
 #define launch_gguf_dp4a_fused_gu_swiglu_q4_k fused4
 #define launch_gguf_dp4a_fused_gu_swiglu_q6_k fused6
 """

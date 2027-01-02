@@ -56,7 +56,7 @@ void cudaGraphExecDestroy(Graph*) {}
 void cudaGraphDestroy(Graph* g) { delete g; }
 struct be_engine {
     struct { unsigned use_cuda_graph=1; } opts;
-    bool prof_enabled=false, roce=false, graph_ready=false, cert_head_ready=false;
+    bool prof_enabled=false, roce=false, graph_ready=false, cert_head_ready=false, need_all_logits=false;
     Graph *decode_exec=nullptr, *decode_graph=nullptr;
     int stream=0, cur_launches=0;
 };

@@ -2978,6 +2978,12 @@ priv fn context_to_serve(named: u32, engine: u32) -> u32 {
     if engine == 0u32 || (named > 0u32 && named < engine) { named } else { engine }
 }
 
+/// Nodes that share a model each parse the request themselves and must draw the same words, so they keep one fixed
+/// seed. The engines take the node count from `--tp` or, without it, from `BE_TP_WORLD_SIZE`.
+pub fn default_request_seed(tp: u32, env_world: str) -> Option<u64> {
+    if tp > 1u32 || (!env_world.is_empty() && env_world != "0" && env_world != "1") { .Some(42u64) } else { .None }
+}
+
 priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -3062,6 +3068,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         has_reranker: true,
         metal_backend_name: backend_name,
         kv_precision: kv_label,
+        default_seed: default_request_seed(cfg.tp, std.sys.Env.var("BE_TP_WORLD_SIZE") ?? ""),
         prefix_cache_mode: cfg.prefix_cache.clone(),
         pure_ssd_zero_ram: cfg.prefix_cache == "pure-ssd",
         ram_cache_mb: if cfg.prefix_cache == "pure-ssd" { 0u32 } else if cfg.ram_cache_mb > 0u32 { cfg.ram_cache_mb } else { 512u32 },
@@ -3232,7 +3239,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             if explicit_gpu_backend || !cfg.metal_dylib.is_empty() {
                 let hint = match cfg.backend {
                     "metal" => "libbloodengine_metal.dylib (build native/metal or pass --engine-lib / BLOODENGINE_ENGINE_LIB)",
-                    "blackwell" => "libbloodengine_cuda_blackwell.so (build native/cuda or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
+                    "blackwell" => "libbloodengine_cuda_spark.so, the engine for every CUDA card (build native/cuda with BE_BUILD_SPARK=ON, or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
                     _ => "libbloodengine_cuda_spark.so (build native/cuda or pass --engine-lib / BLOODENGINE_SPARK_LIB)",
                 }
                 write_line("Warning: --backend ${cfg.backend} requested for '${cfg.model}' but could not load ${hint}")?

@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -501,6 +502,94 @@ static inline void be_ds41_build_vision_inv_freq(float out_inv_freq[16]) noexcep
         out_inv_freq[i] = static_cast<float>(1.0 / std::pow(static_cast<double>(kVisionRopeTheta), exp_arg));
     }
 }
+
+/* ============================================================================
+ * 1b. Host-Testable (M_bucket, N, K, dtype) cuBLASLt Heuristic Cache Primitives
+ * ============================================================================ */
+
+static inline uint32_t be_ds41v_lt_m_bucket(uint32_t M) noexcept {
+    if (M <= 16u)   return 16u;
+    if (M <= 32u)   return 32u;
+    if (M <= 64u)   return 64u;
+    if (M <= 128u)  return 128u;
+    if (M <= 256u)  return 256u;
+    if (M <= 512u)  return 512u;
+    if (M <= 1024u) return 1024u;
+    if (M <= 2048u) return 2048u;
+    if (M <= 4096u) return 4096u;
+    return (M + 4095u) & ~4095u;
+}
+
+static inline uint32_t be_ds41v_lt_m_align_class(uint32_t M) noexcept {
+    if ((M & 7u) == 0u) return 8u;
+    if ((M & 3u) == 0u) return 4u;
+    if ((M & 1u) == 0u) return 2u;
+    return 1u;
+}
+
+struct Ds41VisionLtAlgoKey {
+    uint32_t m_bucket;
+    uint32_t n;
+    uint32_t k;
+    uint32_t dtype_tag; /* encodes (dtype << 4) | align_class(M) */
+
+    static inline Ds41VisionLtAlgoKey make(uint32_t M, uint32_t N, uint32_t K, uint32_t dtype) noexcept {
+        return Ds41VisionLtAlgoKey{
+            be_ds41v_lt_m_bucket(M),
+            N,
+            K,
+            (dtype << 4u) | be_ds41v_lt_m_align_class(M)
+        };
+    }
+
+    bool operator==(const Ds41VisionLtAlgoKey& o) const noexcept {
+        return m_bucket == o.m_bucket && n == o.n && k == o.k && dtype_tag == o.dtype_tag;
+    }
+};
+
+struct Ds41VisionLtAlgoKeyHash {
+    size_t operator()(const Ds41VisionLtAlgoKey& x) const noexcept {
+        uint64_t h = static_cast<uint64_t>(x.m_bucket) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(x.n) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<uint64_t>(x.k) * 0x94D049BB133111EBULL;
+        h ^= static_cast<uint64_t>(x.dtype_tag) * 0xD6E8FEB86659FD93ULL;
+        return static_cast<size_t>(h ^ (h >> 30u));
+    }
+};
+
+template <typename AlgoT>
+struct Ds41VisionLtAlgoCacheMap {
+    struct Entry {
+        AlgoT algo{};
+        bool  valid = false;
+    };
+    static constexpr size_t kMaxEntries = 256u;
+    std::unordered_map<Ds41VisionLtAlgoKey, Entry, Ds41VisionLtAlgoKeyHash> entries;
+    uint64_t hits   = 0ULL;
+    uint64_t misses = 0ULL;
+
+    bool lookup(const Ds41VisionLtAlgoKey& key, AlgoT* out_algo) noexcept {
+        auto it = entries.find(key);
+        if (it != entries.end() && it->second.valid) {
+            if (out_algo) *out_algo = it->second.algo;
+            ++hits;
+            return true;
+        }
+        ++misses;
+        return false;
+    }
+
+    void store(const Ds41VisionLtAlgoKey& key, const AlgoT& algo) {
+        if (entries.size() >= kMaxEntries) entries.clear();
+        entries[key] = Entry{algo, true};
+    }
+
+    void clear() noexcept {
+        entries.clear();
+        hits   = 0ULL;
+        misses = 0ULL;
+    }
+};
 
 /* ============================================================================
  * 2. CUDA Kernels, Persistent Workspace & Rank-0 RoCEv2 Broadcast Runtime
@@ -1259,6 +1348,97 @@ struct Ds41VisionWeights {
     }
 };
 
+struct Ds41VisionLtLayoutKey {
+    uint32_t dtype;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t ld;
+    bool operator==(const Ds41VisionLtLayoutKey& o) const noexcept {
+        return dtype == o.dtype && rows == o.rows && cols == o.cols && ld == o.ld;
+    }
+};
+
+struct Ds41VisionLtLayoutKeyHash {
+    size_t operator()(const Ds41VisionLtLayoutKey& x) const noexcept {
+        uint64_t h = static_cast<uint64_t>(x.dtype) * 0x9E3779B97F4A7C15ULL;
+        h ^= (static_cast<uint64_t>(x.rows) << 32u) | static_cast<uint64_t>(x.cols);
+        h ^= static_cast<uint64_t>(x.ld) * 0x94D049BB133111EBULL;
+        return static_cast<size_t>(h ^ (h >> 29u));
+    }
+};
+
+struct Ds41VisionLtAlgoCache {
+    cublasLtHandle_t           bound_lt   = nullptr;
+    cublasLtMatmulDesc_t       op_desc    = nullptr;
+    cublasLtMatmulPreference_t pref_desc  = nullptr;
+    size_t                     pref_ws    = 0u;
+    Ds41VisionLtAlgoCacheMap<cublasLtMatmulAlgo_t> algo_map;
+    std::unordered_map<Ds41VisionLtLayoutKey, cublasLtMatrixLayout_t, Ds41VisionLtLayoutKeyHash> layouts;
+
+    ~Ds41VisionLtAlgoCache() { destroy(); }
+
+    void destroy() noexcept {
+        for (auto& kv : layouts) {
+            if (kv.second) (void)cublasLtMatrixLayoutDestroy(kv.second);
+        }
+        layouts.clear();
+        algo_map.clear();
+        if (pref_desc) { (void)cublasLtMatmulPreferenceDestroy(pref_desc); pref_desc = nullptr; }
+        if (op_desc)   { (void)cublasLtMatmulDescDestroy(op_desc);         op_desc   = nullptr; }
+        pref_ws  = 0u;
+        bound_lt = nullptr;
+    }
+
+    bool ensure_descriptors(cublasLtHandle_t lt, size_t ws_bytes) {
+        if (bound_lt != lt) {
+            destroy();
+            bound_lt = lt;
+        }
+        if (!op_desc) {
+            if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+                op_desc = nullptr;
+                return false;
+            }
+            const cublasOperation_t trans_a = CUBLAS_OP_T;
+            const cublasOperation_t trans_b = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+        }
+        if (!pref_desc) {
+            if (cublasLtMatmulPreferenceCreate(&pref_desc) != CUBLAS_STATUS_SUCCESS) {
+                pref_desc = nullptr;
+                return false;
+            }
+            pref_ws = ~size_t(0);
+        }
+        if (pref_ws != ws_bytes) {
+            cublasLtMatmulPreferenceSetAttribute(
+                pref_desc, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            pref_ws = ws_bytes;
+            algo_map.clear();
+        }
+        return true;
+    }
+
+    cublasLtMatrixLayout_t get_layout(cudaDataType_t dtype, uint32_t rows, uint32_t cols, uint32_t ld) {
+        const Ds41VisionLtLayoutKey lk{static_cast<uint32_t>(dtype), rows, cols, ld};
+        auto it = layouts.find(lk);
+        if (it != layouts.end()) return it->second;
+        if (layouts.size() >= 256u) {
+            for (auto& kv : layouts) {
+                if (kv.second) (void)cublasLtMatrixLayoutDestroy(kv.second);
+            }
+            layouts.clear();
+        }
+        cublasLtMatrixLayout_t desc = nullptr;
+        if (cublasLtMatrixLayoutCreate(&desc, dtype, rows, cols, ld) != CUBLAS_STATUS_SUCCESS || !desc) {
+            return nullptr;
+        }
+        layouts.emplace(lk, desc);
+        return desc;
+    }
+};
+
 struct Ds41VisionWorkspace {
     uint32_t       max_patches_cap = 0u;
     size_t         lt_ws_bytes     = 0u;
@@ -1280,8 +1460,10 @@ struct Ds41VisionWorkspace {
     __nv_bfloat16* d_al2           = nullptr; /* [max_llm, 5120] */
     __nv_bfloat16* d_wtmp          = nullptr; /* [5120, 9216] reusable affine dequant buffer */
     void*          d_lt_ws         = nullptr; /* 8 MiB cuBLASLt workspace */
+    Ds41VisionLtAlgoCache lt_cache;
 
     void free() {
+        lt_cache.destroy();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         if (h_patches_pin) { cudaFreeHost(h_patches_pin); h_patches_pin = nullptr; }
         cf(d_inv_freq_16);
@@ -1361,61 +1543,69 @@ struct Ds41VisionWorkspace {
     }
 };
 
-/* cuBLASLt BF16 Row-Major GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ optional BF16 bias[N]). */
+/* cuBLASLt BF16 Row-Major GEMM with persistent (M_bucket, N, K, dtype) heuristic & descriptor cache:
+ *   Y[M, N] = X[M, K] @ W[N, K]^T (+ optional BF16 bias[N]). */
 static inline bool ds41v_cublaslt_bf16_linear(
-    cublasLtHandle_t     lt,
-    void*                d_lt_ws,
-    size_t               lt_ws_bytes,
-    const __nv_bfloat16* d_x,
-    const __nv_bfloat16* d_w,
-    __nv_bfloat16*       d_y,
+    cublasLtHandle_t       lt,
+    void*                  d_lt_ws,
+    size_t                 lt_ws_bytes,
+    const __nv_bfloat16*   d_x,
+    const __nv_bfloat16*   d_w,
+    __nv_bfloat16*         d_y,
     int M, int N, int K,
-    cudaStream_t         stream,
-    const __nv_bfloat16* d_bias = nullptr)
+    cudaStream_t           stream,
+    const __nv_bfloat16*   d_bias = nullptr,
+    Ds41VisionLtAlgoCache* lt_cache = nullptr)
 {
     if (!lt || !d_x || !d_w || !d_y || M <= 0 || N <= 0 || K <= 0) return false;
-    cublasLtMatmulDesc_t op_desc = nullptr;
-    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-    if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
-
-    const cublasOperation_t trans_a = CUBLAS_OP_T;
-    const cublasOperation_t trans_b = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    Ds41VisionLtAlgoCache local_cache;
+    Ds41VisionLtAlgoCache& cache = lt_cache ? *lt_cache : local_cache;
+    if (!cache.ensure_descriptors(lt, lt_ws_bytes)) return false;
 
     /* Column-major equivalence of row-major Y[M,N] = X[M,K] @ W[N,K]^T:
      *   Y^T[N,M] = W^T[N,K]^T @ X^T[K,M] -> A = W (col-maj K x N, op T), B = X (col-maj K x M, op N), C = Y (col-maj N x M). */
-    const bool ok_lay =
-        (cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, K, N, K) == CUBLAS_STATUS_SUCCESS) &&
-        (cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, K) == CUBLAS_STATUS_SUCCESS) &&
-        (cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N) == CUBLAS_STATUS_SUCCESS);
+    cublasLtMatrixLayout_t a_desc = cache.get_layout(CUDA_R_16BF, static_cast<uint32_t>(K), static_cast<uint32_t>(N), static_cast<uint32_t>(K));
+    cublasLtMatrixLayout_t b_desc = cache.get_layout(CUDA_R_16BF, static_cast<uint32_t>(K), static_cast<uint32_t>(M), static_cast<uint32_t>(K));
+    cublasLtMatrixLayout_t c_desc = cache.get_layout(CUDA_R_16BF, static_cast<uint32_t>(N), static_cast<uint32_t>(M), static_cast<uint32_t>(N));
+    if (!a_desc || !b_desc || !c_desc) return false;
 
-    bool ok = false;
-    if (ok_lay) {
-        const float alpha = 1.0f, beta = 0.0f;
-        cublasLtMatmulPreference_t pref = nullptr;
+    constexpr uint32_t kDtypeBf16Bf16 = 2u;
+    const Ds41VisionLtAlgoKey akey = Ds41VisionLtAlgoKey::make(
+        static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K), kDtypeBf16Bf16);
+    cublasLtMatmulAlgo_t algo{};
+    bool found = cache.algo_map.lookup(akey, &algo);
+    if (!found) {
         cublasLtMatmulHeuristicResult_t heur{};
         int returned = 0;
-        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-            cublasLtMatmulPreferenceSetAttribute(
-                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
-            if (cublasLtMatmulAlgoGetHeuristic(lt, op_desc, a_desc, b_desc, c_desc, c_desc,
-                                               pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                ok = (cublasLtMatmul(lt, op_desc, &alpha, d_w, a_desc, d_x, b_desc,
-                                     &beta, d_y, c_desc, d_y, c_desc,
-                                     &heur.algo, d_lt_ws, lt_ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
-            } else {
-                ok = (cublasLtMatmul(lt, op_desc, &alpha, d_w, a_desc, d_x, b_desc,
-                                     &beta, d_y, c_desc, d_y, c_desc,
-                                     nullptr, d_lt_ws, lt_ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
-            }
-            cublasLtMatmulPreferenceDestroy(pref);
+        if (cublasLtMatmulAlgoGetHeuristic(lt, cache.op_desc, a_desc, b_desc, c_desc, c_desc,
+                                           cache.pref_desc, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            algo = heur.algo;
+            cache.algo_map.store(akey, algo);
+            found = true;
         }
     }
-    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
-    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
-    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatmulDescDestroy(op_desc);
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        lt, cache.op_desc, &alpha, d_w, a_desc, d_x, b_desc,
+        &beta, d_y, c_desc, d_y, c_desc,
+        found ? &algo : nullptr, d_lt_ws, lt_ws_bytes, stream);
+    if (st != CUBLAS_STATUS_SUCCESS && found) {
+        cublasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, cache.op_desc, a_desc, b_desc, c_desc, c_desc,
+                                           cache.pref_desc, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            cache.algo_map.store(akey, heur.algo);
+            st = cublasLtMatmul(lt, cache.op_desc, &alpha, d_w, a_desc, d_x, b_desc,
+                                &beta, d_y, c_desc, d_y, c_desc,
+                                &heur.algo, d_lt_ws, lt_ws_bytes, stream);
+        } else {
+            st = cublasLtMatmul(lt, cache.op_desc, &alpha, d_w, a_desc, d_x, b_desc,
+                                &beta, d_y, c_desc, d_y, c_desc,
+                                nullptr, d_lt_ws, lt_ws_bytes, stream);
+        }
+    }
+    const bool ok = (st == CUBLAS_STATUS_SUCCESS);
 
     if (ok && d_bias != nullptr) {
         const size_t tot = static_cast<size_t>(M) * N;
@@ -1507,7 +1697,7 @@ struct Ds41VisionRuntime {
         if (!ds41v_cublaslt_bf16_linear(lt_handle, ws.d_lt_ws, ws.lt_ws_bytes,
                                         ws.d_p_bf16, weights.d_patch_w, ws.d_x,
                                         static_cast<int>(N), kVisionHidden, kVisionPatchDim,
-                                        stream, weights.d_patch_bias)) {
+                                        stream, weights.d_patch_bias, &ws.lt_cache)) {
             return false;
         }
 
@@ -1526,7 +1716,7 @@ struct Ds41VisionRuntime {
             return ds41v_cublaslt_bf16_linear(lt_handle, ws.d_lt_ws, ws.lt_ws_bytes,
                                               x_in, w_bf16, y_out,
                                               static_cast<int>(rows), static_cast<int>(w.N), static_cast<int>(w.K),
-                                              stream, w.d_add_bias);
+                                              stream, w.d_add_bias, &ws.lt_cache);
         };
 
         /* 2. 32 ViT Blocks (RMSNorm -> QKV -> 2D Axial RoPE -> TC FlashAttention SDPA -> Wo -> MLP SwiGLU) */
