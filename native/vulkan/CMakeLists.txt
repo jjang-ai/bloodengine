@@ -31,6 +31,7 @@ add_custom_target(be_vulkan_shaders DEPENDS "${BE_VK_SPV_HEADER}")
 
 add_library(bloodengine_vulkan SHARED
     dense_model.cpp
+    weights.cpp
     vulkan_engine_abi_v2.cpp
 )
 add_dependencies(bloodengine_vulkan be_vulkan_shaders)
@@ -56,7 +57,7 @@ elseif(WIN32)
 endif()
 
 # Runs every shader on its own against FP64 arithmetic.
-add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp)
+add_executable(be_vulkan_ops_test tests/vulkan_ops_test.cpp dense_model.cpp weights.cpp)
 add_dependencies(be_vulkan_ops_test be_vulkan_shaders)
 target_include_directories(be_vulkan_ops_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -93,5 +94,34 @@ if(UNIX AND NOT APPLE)
 elseif(WIN32)
     target_link_libraries(be_vulkan_config_test PRIVATE psapi)
 endif()
+# Qwen4 GDN shaders (conv1d/SiLU, Gated DeltaNet recurrence, gated RMSNorm) against FP64 references.
+add_executable(be_vulkan_qwen4_gdn_test tests/vulkan_qwen4_gdn_test.cpp)
+add_dependencies(be_vulkan_qwen4_gdn_test be_vulkan_shaders)
+target_include_directories(be_vulkan_qwen4_gdn_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+if(MSVC)
+    target_compile_options(be_vulkan_qwen4_gdn_test PRIVATE /O2 /W3 /utf-8)
+    target_compile_definitions(be_vulkan_qwen4_gdn_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(be_vulkan_qwen4_gdn_test PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(be_vulkan_qwen4_gdn_test PRIVATE dl m)
+endif()
+
 enable_testing()
 add_test(NAME be_vulkan_config_test COMMAND be_vulkan_config_test)
+
+# The GGUF index and Q8_0 block repacking can be checked without a Vulkan device.
+add_executable(be_vulkan_gguf_q8_test tests/vulkan_gguf_q8_test.cpp)
+target_include_directories(be_vulkan_gguf_q8_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(MSVC)
+    target_compile_options(be_vulkan_gguf_q8_test PRIVATE /W3 /utf-8)
+    target_compile_definitions(be_vulkan_gguf_q8_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(be_vulkan_gguf_q8_test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME be_vulkan_gguf_q8_test COMMAND be_vulkan_gguf_q8_test "${CMAKE_CURRENT_BINARY_DIR}/q8_test_fixture.gguf")

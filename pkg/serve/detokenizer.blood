@@ -209,64 +209,19 @@ pub fn is_unicode_whitespace(cp: u32) -> bool {
         || cp == 0x3000u32
 }
 
-/// Unicode `\p{N}` (Decimal/Letter/Other Number) check for HF pre-tokenizer regexes.
+/// Unicode `\p{N}` check for HF pre-tokenizer regexes.
 @inline
 pub fn is_unicode_number(cp: u32) -> bool {
     if cp <= 0x7Fu32 {
         return cp >= 0x30u32 && cp <= 0x39u32
     }
-    if cp <= 0xFFu32 {
-        return cp == 0xB2u32 || cp == 0xB3u32 || cp == 0xB9u32 || (cp >= 0xBCu32 && cp <= 0xBEu32)
-    }
-    (cp >= 0x0660u32 && cp <= 0x0669u32)
-        || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
-        || (cp >= 0x07C0u32 && cp <= 0x07C9u32)
-        || (cp >= 0x0966u32 && cp <= 0x096Fu32)
-        || (cp >= 0x09E6u32 && cp <= 0x09EFu32)
-        || (cp >= 0x0A66u32 && cp <= 0x0A6Fu32)
-        || (cp >= 0x0AE6u32 && cp <= 0x0AEFu32)
-        || (cp >= 0x0B66u32 && cp <= 0x0B6Fu32)
-        || (cp >= 0x0BE6u32 && cp <= 0x0BEFu32)
-        || (cp >= 0x0C66u32 && cp <= 0x0C6Fu32)
-        || (cp >= 0x0CE6u32 && cp <= 0x0CEFu32)
-        || (cp >= 0x0D66u32 && cp <= 0x0D6Fu32)
-        || (cp >= 0x0E50u32 && cp <= 0x0E59u32)
-        || (cp >= 0x0ED0u32 && cp <= 0x0ED9u32)
-        || (cp >= 0x0F20u32 && cp <= 0x0F29u32)
-        || (cp >= 0x1040u32 && cp <= 0x1049u32)
-        || cp == 0x2070u32
-        || (cp >= 0x2074u32 && cp <= 0x2079u32)
-        || (cp >= 0x2080u32 && cp <= 0x2089u32)
-        || (cp >= 0x2150u32 && cp <= 0x218Bu32)
-        || (cp >= 0x2460u32 && cp <= 0x249Bu32)
-        || (cp >= 0x24EAu32 && cp <= 0x24FFu32)
-        || (cp >= 0x2776u32 && cp <= 0x2793u32)
-        || cp == 0x3007u32
-        || (cp >= 0x3021u32 && cp <= 0x3029u32)
-        || (cp >= 0x3038u32 && cp <= 0x303Au32)
-        || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
-        || (cp >= 0x1D7CEu32 && cp <= 0x1D7FFu32)
+    unicode_class(cp) == 5u32
 }
 
 /// Unicode `\p{M}` Combining Mark check.
 @inline
 pub fn is_unicode_mark(cp: u32) -> bool {
-    if cp < 0x0300u32 {
-        return false
-    }
-    (cp >= 0x0300u32 && cp <= 0x036Fu32)
-        || (cp >= 0x0483u32 && cp <= 0x0489u32)
-        || (cp >= 0x0591u32 && cp <= 0x05BDu32)
-        || (cp >= 0x064Bu32 && cp <= 0x065Fu32)
-        || cp == 0x0670u32
-        || (cp >= 0x0900u32 && cp <= 0x0903u32)
-        || (cp >= 0x093Au32 && cp <= 0x094Fu32)
-        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
-        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
-        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
-        || (cp >= 0x3099u32 && cp <= 0x309Au32)
-        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
-        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+    cp >= 0x0300u32 && unicode_class(cp) == 4u32
 }
 
 /// Unicode `\p{Lu}` / `\p{Lt}` Uppercase & Titlecase Letter check (for `o200k` CamelCase splitting).
@@ -275,15 +230,7 @@ pub fn is_unicode_upper_letter(cp: u32) -> bool {
     if cp <= 0x7Fu32 {
         return cp >= 0x41u32 && cp <= 0x5Au32
     }
-    if cp <= 0xFFu32 {
-        return (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32)
-    }
-    if cp >= 0x0100u32 && cp <= 0x0177u32 {
-        return (cp & 1u32) == 0u32
-    }
-    (cp >= 0x0391u32 && cp <= 0x03A9u32 && cp != 0x03A2u32)
-        || (cp >= 0x0410u32 && cp <= 0x042Fu32)
-        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
+    unicode_class(cp) == 1u32
 }
 
 /// Unicode `\p{Ll}` Lowercase Letter check (for `o200k` CamelCase splitting).
@@ -292,133 +239,32 @@ pub fn is_unicode_lower_letter(cp: u32) -> bool {
     if cp <= 0x7Fu32 {
         return cp >= 0x61u32 && cp <= 0x7Au32
     }
-    if cp <= 0xFFu32 {
-        return (cp >= 0xDFu32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0xFFu32)
-    }
-    if cp >= 0x0100u32 && cp <= 0x0177u32 {
-        return (cp & 1u32) == 1u32
-    }
-    (cp >= 0x03B1u32 && cp <= 0x03C9u32)
-        || (cp >= 0x0430u32 && cp <= 0x044Fu32)
-        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
+    unicode_class(cp) == 2u32
 }
 
-/// Unicode `\p{L}` Letter check across ASCII, Latin/Greek/Cyrillic/Arabic/Hebrew/Indic/SEA,
-/// Hiragana, Katakana, Hangul Jamo & Syllables, and CJK Unified Ideographs (BMP + Ext A–I),
-/// strictly excluding CJK/Fullwidth punctuation (`，`, `。`, `！`, `？`, `、`, `「`, `」`, `【`, `】`) and Emoji!
+/// Unicode `\p{L}` Letter check.
 @inline
 pub fn is_unicode_letter(cp: u32) -> bool {
     if cp <= 0x7Fu32 {
         return (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
     }
-    if cp <= 0xFFu32 {
-        return cp == 0xAAu32
-            || cp == 0xB5u32
-            || cp == 0xBAu32
-            || (cp >= 0xC0u32 && cp <= 0xD6u32)
-            || (cp >= 0xD8u32 && cp <= 0xF6u32)
-            || (cp >= 0xF8u32 && cp <= 0xFFu32)
-    }
-    if is_unicode_whitespace(cp) || is_unicode_number(cp) || is_unicode_mark(cp) {
-        return false
-    }
-    if cp >= 0x0100u32 && cp <= 0x02C1u32 {
-        return true
-    }
-    if (cp >= 0x02C6u32 && cp <= 0x02D1u32) || (cp >= 0x02E0u32 && cp <= 0x02E4u32) || cp == 0x02ECu32 || cp == 0x02EEu32 {
-        return true
-    }
-    if cp >= 0x0370u32 && cp <= 0x1CFFu32 {
-        // Exclude punctuation inside Greek/Armenian/Hebrew/Arabic/Devanagari/Thai/Tibetan blocks
-        if cp == 0x037Eu32 || cp == 0x0387u32 || (cp >= 0x0589u32 && cp <= 0x058Au32)
-            || cp == 0x05BEu32 || cp == 0x05C0u32 || cp == 0x05C3u32 || cp == 0x05C6u32
-            || (cp >= 0x0600u32 && cp <= 0x061Fu32) || (cp >= 0x066Au32 && cp <= 0x066Du32)
-            || cp == 0x06D4u32 || (cp >= 0x0964u32 && cp <= 0x0965u32) || cp == 0x0E3Fu32
-            || (cp >= 0x0E4Fu32 && cp <= 0x0E5Bu32) || (cp >= 0x0F01u32 && cp <= 0x0F1Fu32)
-        {
-            return false
-        }
-        return true
-    }
-    if cp >= 0x1E00u32 && cp <= 0x1FFFu32 {
-        return true
-    }
-    if cp == 0x2102u32 || cp == 0x2107u32 || (cp >= 0x210Au32 && cp <= 0x2113u32)
-        || cp == 0x2115u32 || (cp >= 0x2119u32 && cp <= 0x211Du32) || cp == 0x2124u32
-        || cp == 0x2126u32 || cp == 0x2128u32 || (cp >= 0x212Au32 && cp <= 0x212Du32)
-        || (cp >= 0x212Fu32 && cp <= 0x2139u32) || (cp >= 0x213Cu32 && cp <= 0x213Fu32)
-        || (cp >= 0x2145u32 && cp <= 0x2149u32)
-    {
-        return true
-    }
-    // CJK Symbols block (0x3000..=0x303F): only iteration marks are letters; punctuation excluded!
-    if (cp >= 0x3005u32 && cp <= 0x3006u32) || (cp >= 0x3031u32 && cp <= 0x3035u32) || (cp >= 0x303Bu32 && cp <= 0x303Cu32) {
-        return true
-    }
-    // Hiragana (0x3041..=0x3096, 0x309D..=0x309F)
-    if (cp >= 0x3041u32 && cp <= 0x3096u32) || (cp >= 0x309Du32 && cp <= 0x309Fu32) {
-        return true
-    }
-    // Katakana (0x30A1..=0x30FA, 0x30FC..=0x30FF; note 0x30A0 `=` and 0x30FB `・` are punctuation!)
-    if (cp >= 0x30A1u32 && cp <= 0x30FAu32) || (cp >= 0x30FCu32 && cp <= 0x30FFu32) || (cp >= 0x31F0u32 && cp <= 0x31FFu32) {
-        return true
-    }
-    // Bopomofo & Hangul Compatibility Jamo
-    if (cp >= 0x3105u32 && cp <= 0x312Fu32) || (cp >= 0x3131u32 && cp <= 0x318Eu32) || (cp >= 0x31A0u32 && cp <= 0x31BFu32) {
-        return true
-    }
-    // CJK Unified Ideographs Ext A (0x3400..=0x4DBF) & Main (0x4E00..=0x9FFF)
-    if (cp >= 0x3400u32 && cp <= 0x4DBFu32) || (cp >= 0x4E00u32 && cp <= 0x9FFFu32) {
-        return true
-    }
-    // Yi, Lisu, Vai, Bamum, Hangul Syllables (0xAC00..=0xD7A3), Hangul Jamo Ext-B
-    if (cp >= 0xA000u32 && cp <= 0xA4CFu32)
-        || (cp >= 0xA500u32 && cp <= 0xA62Bu32)
-        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
-        || (cp >= 0xD7B0u32 && cp <= 0xD7FBu32)
-    {
-        return true
-    }
-    // CJK Compatibility Ideographs & Alphabetic Presentation Forms
-    if (cp >= 0xF900u32 && cp <= 0xFAFFu32)
-        || (cp >= 0xFB00u32 && cp <= 0xFD3Du32)
-        || (cp >= 0xFD50u32 && cp <= 0xFDFBu32)
-        || (cp >= 0xFE70u32 && cp <= 0xFEFCu32)
-    {
-        return true
-    }
-    // Fullwidth Latin Letters & Halfwidth Katakana (excluding Fullwidth Punctuation 0xFF01..=0xFF0F, 0xFF1A..=0xFF20, etc.)
-    if (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
-        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
-        || (cp >= 0xFF66u32 && cp <= 0xFF9Fu32)
-        || (cp >= 0xFFA0u32 && cp <= 0xFFDCu32)
-    {
-        return true
-    }
-    // Supplementary scripts + Mathematical Alphanumeric Letters + CJK Unified Ideographs Ext B–I (excluding 0x1F000..=0x1FFFF Emoji!)
-    if (cp >= 0x10000u32 && cp <= 0x1467Fu32)
-        || (cp >= 0x16800u32 && cp <= 0x18AFFu32)
-        || (cp >= 0x1B000u32 && cp <= 0x1B2FFu32)
-        || (cp >= 0x1D400u32 && cp <= 0x1D7CBu32)
-        || (cp >= 0x1E000u32 && cp <= 0x1EFFFu32)
-        || (cp >= 0x20000u32 && cp <= 0x323AFu32)
-    {
-        return true
-    }
-    false
+    let kind = unicode_class(cp)
+    kind >= 1u32 && kind <= 3u32
 }
 
 @inline
 pub fn is_unicode_letter_or_mark(cp: u32) -> bool {
-    is_unicode_letter(cp) || is_unicode_mark(cp)
+    if cp <= 0x7Fu32 {
+        return is_unicode_letter(cp)
+    }
+    let kind = unicode_class(cp)
+    kind >= 1u32 && kind <= 4u32
 }
 
+/// Unicode `[\p{P}\p{S}]` Punctuation & Symbol check.
 @inline
 pub fn is_unicode_punct_or_symbol(cp: u32) -> bool {
-    if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) {
-        return false
-    }
-    !is_unicode_whitespace(cp) && !is_unicode_letter_or_mark(cp) && !is_unicode_number(cp)
+    unicode_class(cp) == 6u32
 }
 
 /// Returns `true` iff a trailing Unicode scalar MUST be deferred from immediate SSE emission:

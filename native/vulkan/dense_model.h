@@ -6,28 +6,13 @@
 #ifndef BLOODENGINE_VULKAN_DENSE_MODEL_H
 #define BLOODENGINE_VULKAN_DENSE_MODEL_H
 
-#include "safetensors_map.h"
-#include "vk_context.h"
+#include "weights.h"
 
 #include <map>
 #include <string>
 #include <vector>
 
 namespace bloodengine::vulkan {
-
-enum WeightFormat : uint32_t { FMT_BF16 = 0, FMT_F16 = 1, FMT_F32 = 2, FMT_AFFINE = 3, FMT_FP8 = 4 };
-
-/* One weight matrix. A matrix over the device's buffer limit is cut into row ranges. */
-struct Matrix {
-    struct Part { Buf w, s, b; uint32_t row0 = 0, rows = 0; };
-    uint32_t N = 0, K = 0;
-    uint32_t fmt = FMT_BF16, bits = 0, gs = 1, wpr = 0, gpr = 0, sb_fmt = 0;
-    std::vector<Part> parts;
-    Buf bias; /* FP32, empty without a bias */
-};
-
-void record_linear(Context& ctx, VkCommandBuffer cb, VkDescriptorPool pool, const Matrix& m,
-                   const Buf& x, const Buf& y, uint32_t M, uint32_t x_row0, float y_scale = 1.0f);
 
 /* inv_freq[d] for d < head_dim / 2, plus rows of (cos, sin) pairs, all worked out in FP64. */
 void fill_rope_row(const std::vector<double>& inv_freq, uint32_t pos, float* out, double attention_scale = 1.0);
@@ -96,9 +81,6 @@ private:
 
     void release();
     void load(const std::string& dir, uint32_t max_context, uint32_t max_slots);
-    Matrix load_matrix(SafetensorsModel& st, const std::string& base, uint64_t N, uint64_t K, bool need_bias);
-    Matrix load_stack(SafetensorsModel& st, const std::vector<std::string>& bases, uint64_t N, uint64_t K, bool need_bias);
-    Buf load_vector(SafetensorsModel& st, const std::string& name, uint64_t n);
     void open_slot(uint32_t slot);
     void record_experts(VkCommandBuffer cb, VkDescriptorPool pool, const Layer& l, uint32_t M);
     void record_front(VkCommandBuffer cb, VkDescriptorPool pool, uint32_t M);

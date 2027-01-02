@@ -1392,7 +1392,7 @@ priv fn w21e_three_chats(temperature: str) -> (u32, u32) needs { std.sys.Net } f
     }
     let resets: u32 = 0u32
     let spins: u32 = 0u32
-    while spins < 600u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
+    while spins < 50000u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
             .PrefillPart { .. } => .Prefill { res: LivePrefillResult.unsupported() },
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },

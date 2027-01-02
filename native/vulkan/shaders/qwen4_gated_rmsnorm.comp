@@ -1,0 +1,48 @@
+#version 450
+// Per-head gated RMSNorm: one workgroup per (value head, row). The raw norm weight is used as-is (no +1
+// offset); the gate is sigmoid(z) for Qwen4 (z_sigmoid = 1) or SiLU(z) otherwise.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InY { float y_in[]; };
+layout(set = 0, binding = 1) readonly buffer InZ { float z_gate[]; };
+layout(set = 0, binding = 2) readonly buffer InW { float norm_w[]; };
+layout(set = 0, binding = 3) writeonly buffer OutY { float out_y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint H_v;
+    uint D_v;
+    float eps;
+    uint z_sigmoid; // 1 = sigmoid(z) (Qwen4), 0 = silu(z)
+} p;
+
+shared float s_red[64];
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M || hv >= p.H_v || p.D_v == 0u) return;
+
+    uint base = (m * p.H_v + hv) * p.D_v;
+    float ss = 0.0;
+    for (uint d = tid; d < p.D_v; d += 64u) {
+        float v = y_in[base + d];
+        ss = fma(v, v, ss);
+    }
+    s_red[tid] = ss;
+    barrier();
+
+    float tot = 0.0;
+    for (uint i = 0u; i < 64u; ++i) tot += s_red[i];
+    float inv_rms = inversesqrt(tot / float(p.D_v) + p.eps);
+
+    for (uint d = tid; d < p.D_v; d += 64u) {
+        float v = y_in[base + d];
+        float zv = z_gate[base + d];
+        float gv = (p.z_sigmoid != 0u)
+            ? ((zv >= 0.0) ? (1.0 / (1.0 + exp(-zv))) : (exp(zv) / (1.0 + exp(zv))))
+            : ((zv >= 0.0) ? (zv / (1.0 + exp(-zv))) : (zv * exp(zv) / (1.0 + exp(zv))));
+        out_y[base + d] = (v * inv_rms * norm_w[d]) * gv;
+    }
+}

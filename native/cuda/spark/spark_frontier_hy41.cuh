@@ -917,9 +917,10 @@ struct Hy41Runtime {
     __nv_bfloat16* d_dsa_tc_tmp = nullptr; /* [32, 1024, 768] BF16 (48 MiB) */
     static constexpr uint32_t kDsaTcChunkM = 1024u;
 
-    /* Wave 10A MXFP8 cuBLASLt workspace + Dedicated Blackwell NVFP4 LatentMoE scratch */
-    bloodengine::spark::hy41::Hy41MxFp8Workspace  mx_ws;
-    bloodengine::spark::hy41::Hy41Nvfp4MoeScratch nvfp4_sc;
+    /* Wave 10A MXFP8 cuBLASLt workspace + Dedicated Blackwell NVFP4 / JANGH2 LatentMoE scratch */
+    bloodengine::spark::hy41::Hy41MxFp8Workspace   mx_ws;
+    bloodengine::spark::hy41::Hy41Nvfp4MoeScratch  nvfp4_sc;
+    bloodengine::spark::hy41::Hy41Jangh2MoeScratch jangh2_sc;
 
     /* Lazy Unabsorbed SWA BF16 TC Prefill scratch (allocated ONLY when M >= 64) */
     uint32_t       swa_unabs_m_cap  = 0u;
@@ -1053,7 +1054,8 @@ struct Hy41Runtime {
     __nv_bfloat16* d_eng_bf16        = nullptr; /* [M, 16*96] */
     std::vector<uint32_t> h_eng_rows[4];
     std::vector<uint8_t>  h_eng_mask;
-    uint16_t*      h_eng_bf16_pin[4]{}; /* pinned host staging [M, 1536] per Engram slot */
+    uint16_t*      h_eng_bf16_pin[4][2]{}; /* double-buffered pinned host staging [M, 1536] per Engram slot */
+    uint8_t        eng_cur_buf[4]{};       /* active buffer index (0 or 1) per Engram slot */
 
     /* A long prompt is read in parts without a wait between them. The GPU copies pinned staging only when it gets
      * there, so the host must not write it again before that copy is done. */
@@ -1075,7 +1077,115 @@ struct Hy41Runtime {
             done = nullptr;
         }
     };
-    StagingUse eng_staging_use[4]; /* h_eng_bf16_pin */
+    StagingUse eng_staging_use[4][2]; /* h_eng_bf16_pin[s][b] */
+    struct EngPresub {
+        bool     valid      = false;
+        uint32_t pos        = 0u;
+        uint32_t W          = 0u;
+        int32_t  ids[16]{};
+        uint8_t  ssd_mask   = 0u;
+        int32_t  first_slot = -1;
+        bool     inflight[4]{};
+    } eng_presub;
+
+    void drain_presub_engram() {
+        if (!eng_presub.valid) return;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            if (eng_presub.inflight[s]) {
+                engram_pool.wait(s);
+                eng_presub.inflight[s] = false;
+            }
+        }
+        eng_presub.valid      = false;
+        eng_presub.first_slot = -1;
+        eng_presub.ssd_mask   = 0u;
+        eng_presub.W          = 0u;
+    }
+
+    void submit_next_ssd_engram(uint32_t after_slot, uint32_t M, bool* inflight_arr) {
+        namespace hy = bloodengine::spark::hy41;
+        if (!inflight_arr) return;
+        for (uint32_t ns = after_slot + 1u; ns < hy::kNumEngramLayers; ++ns) {
+            if (!engram[ns].active) continue;
+            if (engram[ns].reader.d_vram != nullptr || eng_slot_ram[ns]) continue;
+            if (eng_owner[ns] >= 0 && eng_owner[ns] != static_cast<int>(tp_rank)) continue;
+            if (inflight_arr[ns]) return; /* already submitted */
+            const uint32_t* rsrc = (M <= 16u && h_eng_rows_pin[ns]) ? h_eng_rows_pin[ns] : h_eng_rows[ns].data();
+            const uint8_t nb = static_cast<uint8_t>(eng_cur_buf[ns] ^ 1u);
+            eng_staging_use[ns][nb].wait();
+            eng_cur_buf[ns] = nb;
+            engram_pool.submit(ns, &engram[ns].reader, rsrc,
+                               static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[ns][nb]);
+            inflight_arr[ns] = true;
+            return; /* 1 SSD slot in flight at a time -> 0 NVMe queue contention! */
+        }
+    }
+
+    void presubmit_engram_for_verify(uint32_t pos, int32_t anchor_tok, const std::vector<int32_t>& draft) {
+        namespace hy = bloodengine::spark::hy41;
+        drain_presub_engram();
+        if (!any_engram_active) return;
+        const uint32_t W = 1u + static_cast<uint32_t>(draft.size());
+        if (W == 0u || W > 16u || eng_m_cap < W || !h_eng_mask_pin) return;
+
+        int32_t ids[16];
+        ids[0] = anchor_tok;
+        for (uint32_t i = 0u; i + 1u < W; ++i) ids[i + 1u] = draft[i];
+
+        const int32_t t_m2 = (pos >= 2u && (pos - 2u) < eng_tok_history.size()) ? eng_tok_history[pos - 2u] : hy::kEngramPadId;
+        const int32_t t_m1 = (pos >= 1u && (pos - 1u) < eng_tok_history.size()) ? eng_tok_history[pos - 1u] : hy::kEngramPadId;
+        auto compress_id = [&](int32_t tok) -> int64_t {
+            if (!engram_lookup.empty() && tok >= 0 && static_cast<uint32_t>(tok) < engram_lookup.size()) {
+                return static_cast<int64_t>(engram_lookup[static_cast<size_t>(tok)]);
+            }
+            if (!engram_lookup.empty() && static_cast<uint32_t>(hy::kEngramPadId) < engram_lookup.size()) {
+                return static_cast<int64_t>(engram_lookup[static_cast<size_t>(hy::kEngramPadId)]);
+            }
+            return static_cast<int64_t>(tok);
+        };
+        const Hy41EngramTail eng_prev_tail{{compress_id(t_m2), compress_id(t_m1)}};
+
+        const uint8_t* row_image_mask = build_row_image_mask(ids, W);
+        uint8_t ssd_mask = 0u;
+        int32_t first_ssd = -1;
+        bool mask_written = false;
+        for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+            if (!engram[s].active) continue;
+            if (!h_eng_rows_pin[s]) return;
+            hy::hy41_engram_compute_rows(
+                static_cast<int>(s), ids, W,
+                engram_lookup.empty() ? nullptr : engram_lookup.data(),
+                static_cast<uint32_t>(engram_lookup.size()),
+                engram[s].primes, eng_prev_tail,
+                h_eng_rows_pin[s], mask_written ? nullptr : h_eng_mask_pin,
+                nullptr, nullptr, row_image_mask);
+            std::memcpy(h_eng_rows[s].data(), h_eng_rows_pin[s], static_cast<size_t>(W) * hy::kEngramHeads * sizeof(uint32_t));
+            mask_written = true;
+            if (engram[s].reader.d_vram == nullptr && !eng_slot_ram[s]) {
+                ssd_mask |= static_cast<uint8_t>(1u << s);
+                if (first_ssd < 0 && (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank))) {
+                    first_ssd = static_cast<int32_t>(s);
+                }
+            }
+        }
+        if (first_ssd < 0) return;
+
+        eng_presub.valid      = true;
+        eng_presub.pos        = pos;
+        eng_presub.W          = W;
+        std::memcpy(eng_presub.ids, ids, static_cast<size_t>(W) * sizeof(int32_t));
+        eng_presub.ssd_mask   = ssd_mask;
+        eng_presub.first_slot = first_ssd;
+        for (uint32_t s = 0u; s < 4u; ++s) eng_presub.inflight[s] = false;
+
+        const uint32_t s0 = static_cast<uint32_t>(first_ssd);
+        const uint8_t  b0 = static_cast<uint8_t>(eng_cur_buf[s0] ^ 1u);
+        eng_staging_use[s0][b0].wait();
+        eng_cur_buf[s0] = b0;
+        engram_pool.submit(s0, &engram[s0].reader, h_eng_rows_pin[s0],
+                           static_cast<size_t>(W) * hy::kEngramHeads, h_eng_bf16_pin[s0][b0]);
+        eng_presub.inflight[s0] = true;
+    }
     std::vector<int32_t>  h_ids_fallback;
 
     /* 3D MoE scratch (owned and freed via `frontier_free_moe3d_scratch`) */
@@ -3171,22 +3281,28 @@ struct Hy41Runtime {
 
     void ensure_engram_scratch(uint32_t M) {
         if (M <= eng_m_cap) return;
+        drain_presub_engram();
         invalidate_graphs();
         if (d_eng_rows) cudaFree(d_eng_rows);
         if (d_eng_mask) cudaFree(d_eng_mask);
         if (d_eng_bf16) cudaFree(d_eng_bf16);
         for (uint32_t s = 0u; s < 4u; ++s) {
-            eng_staging_use[s].wait();
-            if (h_eng_bf16_pin[s]) { cudaFreeHost(h_eng_bf16_pin[s]); h_eng_bf16_pin[s] = nullptr; }
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                eng_staging_use[s][b].wait();
+                if (h_eng_bf16_pin[s][b]) { cudaFreeHost(h_eng_bf16_pin[s][b]); h_eng_bf16_pin[s][b] = nullptr; }
+            }
+            eng_cur_buf[s] = 0u;
         }
         cudaMalloc(&d_eng_rows, static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramHeads * sizeof(uint32_t));
         cudaMalloc(&d_eng_mask, static_cast<size_t>(M) * sizeof(uint8_t));
         cudaMalloc(&d_eng_bf16, static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramDim * sizeof(__nv_bfloat16));
         for (uint32_t s = 0u; s < 4u; ++s) {
             h_eng_rows[s].resize(static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramHeads);
-            cudaHostAlloc(&h_eng_bf16_pin[s],
-                          static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramDim * sizeof(uint16_t),
-                          cudaHostAllocDefault);
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                cudaHostAlloc(&h_eng_bf16_pin[s][b],
+                              static_cast<size_t>(M) * bloodengine::spark::hy41::kEngramDim * sizeof(uint16_t),
+                              cudaHostAllocDefault);
+            }
         }
         h_eng_mask.resize(M);
         eng_m_cap = M;
@@ -3828,7 +3944,7 @@ struct Hy41Runtime {
                 (void)load_vec_f32_any(ts, {mp + ".combine_output_norm.weight", lp + ".combine_output_norm.weight"},
                                        &L.d_post_mlp_norm, nullptr, &tot_bytes);
                 make_norm_bf16(L.d_post_mlp_norm, L.d_post_mlp_norm_bf16, hidden_size, e->stream);
-                /* Pack BF16 LatentMoE dense projections (router, lat_dn+sh_gu, lat_up, sh_dn) & free BF16 originals! */
+                /* Pack BF16 LatentMoE dense projections (router for NVFP4; JANGH2 router packed after BF16Act gate!) */
                 if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4 &&
                     L.moe_router.kind == MAT_BF16 && !L.moe_router.d_bias) {
                     BeMatrix* rt_p[1] = {&L.moe_router};
@@ -3960,9 +4076,10 @@ struct Hy41Runtime {
         trim_short_row_aff8();
         const double avail_pre = parse_meminfo_avail_gib();
         if (!std::getenv("BE_PREFILL_CHUNK") && tp_ws == 1u &&
-            detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4 &&
+            (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4 ||
+             detected_moe_kind == bloodengine::spark::moe3d::MOE3D_JANGH2) &&
             max_seq >= 4096u && avail_pre >= 10.0 && e->max_m < 4096u) {
-            /* Single-shot PF4096 on 1x Spark: reads 83.6 GB NVFP4 MoE weights ONCE instead of 2x2048! */
+            /* Single-shot PF4096 on 1x Spark: reads dense/MoE weights ONCE instead of 2x2048! */
             e->max_m = std::min<uint32_t>(4096u, max_seq);
         }
         const uint32_t pre_cap = ((tp_ws >= 2u && avail_pre >= 45.0) ||
@@ -3974,6 +4091,9 @@ struct Hy41Runtime {
         if (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
             dfly.is_nvfp4_moe = true;
             nvfp4_sc.ensure(pre_m, moe_inter / tp_ws);
+        } else if (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+            nvfp4_sc.ensure(pre_m, moe_inter / tp_ws);
+            jangh2_sc.ensure(std::min<uint32_t>(pre_m, 64u), moe_inter / tp_ws);
         }
         if (!ensure_scratch(pre_m)) return false;
         if (pre_m >= 64u && dense_kind == hy::HY41_DENSE_MXFP8) {
@@ -4053,10 +4173,15 @@ struct Hy41Runtime {
         /* Enable Wave 10E End-to-End BF16 Activation Megakernel Suite when all weights are eligible */
         {
             const char* f32_env = std::getenv("BE_HY41_F32_ACT");
+            const bool moe_bf16_ok =
+                (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4) ||
+                (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_JANGH2);
+            const bool emb_bf16_ok =
+                ((e->embed_tokens.kind == MAT_BF16) && (!e->embed_tokens.d_signs) && (e->embed_scale == 1.0f)) ||
+                (e->embed_tokens.kind == MAT_JANG_AFFINE);
             bool ok_bf16 = !(f32_env && f32_env[0] == '1') &&
                 (dense_kind == hy::HY41_DENSE_MXFP8) &&
-                (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4) &&
-                (e->embed_tokens.kind == MAT_BF16) && (!e->embed_tokens.d_signs) && (e->embed_scale == 1.0f) &&
+                moe_bf16_ok && emb_bf16_ok &&
                 (d_final_norm_bf16 != nullptr) && (d_hc_head_fn_bf16 != nullptr) && ((hidden_size & 7u) == 0u);
             if (ok_bf16) {
                 for (const auto& L : layers) {
@@ -4068,9 +4193,24 @@ struct Hy41Runtime {
                         ok_bf16 = false; break;
                     }
                     if (L.is_moe) {
-                        if (!L.router_dw.valid() || !L.lat_sh_gu_dw.valid() ||
+                        const bool router_ok = L.router_dw.valid() ||
+                            (L.moe_router.kind == MAT_BF16 && !L.moe_router.d_bias);
+                        if (!router_ok || !L.lat_sh_gu_dw.valid() ||
                             !L.lat_up_dw.valid() || !L.sh_dn_dw.valid()) {
                             ok_bf16 = false; break;
+                        }
+                        if (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+                            const uint32_t il = L.moe_gate.N;
+                            if (L.moe_gate.kind != bloodengine::spark::moe3d::MOE3D_JANGH2 ||
+                                L.moe_up.kind   != bloodengine::spark::moe3d::MOE3D_JANGH2 ||
+                                L.moe_down.kind != bloodengine::spark::moe3d::MOE3D_JANGH2 ||
+                                L.moe_gate.bits != 2u || L.moe_up.bits != 2u ||
+                                (L.moe_down.bits != 2u && L.moe_down.bits != 3u) ||
+                                (il != 384u && il != 768u && il != 1536u) ||
+                                L.moe_down.row_offset != 0u ||
+                                L.moe_down.eff_stride_n() != hy::kLatentDim) {
+                                ok_bf16 = false; break;
+                            }
                         }
                     } else {
                         if (!L.l0_gu_dw.valid() || !L.l0_dn_dw.valid()) {
@@ -4090,13 +4230,32 @@ struct Hy41Runtime {
                     if (engram[s].active && !engram[s].vk_dw.valid()) { ok_bf16 = false; break; }
                 }
             }
+            if (ok_bf16) {
+                for (auto& L : layers) {
+                    if (L.is_moe && !L.router_dw.valid()) {
+                        BeMatrix* rt_p[1] = {&L.moe_router};
+                        if (!pack_dense_from_bf16(rt_p, 1u, L.router_dw, e->stream)) {
+                            ok_bf16 = false;
+                            break;
+                        }
+                        if (weight_pool.page_kinds_active()) hy41_relocate_dw(L.router_dw, e->stream);
+                    }
+                }
+            }
             use_bf16_act = ok_bf16;
             if (use_bf16_act) free_short_row_aff8();
             trim_short_row_aff8();
             if (use_bf16_act) {
-                snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Hy4.1 NVFP4 + MXFP8-BF16Act (Wave10E)");
-                if (tp_rank == 0u) {
-                    fprintf(stderr, "[Hy41] Wave 10E End-to-End BF16 Activation Megakernel Suite ENABLED (fused RoCE AR+RMSNorm, 384t 1-CTA Super-iHC, BM=256 NVFP4).\n");
+                if (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+                    snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Hy4.1 JANGH2 + MXFP8-BF16Act (Wave29D)");
+                    if (tp_rank == 0u) {
+                        fprintf(stderr, "[Hy41] Wave 10E End-to-End BF16 Activation Megakernel Suite ENABLED for JANGH2 (Q8-g64 H32 MoE + 384t Super-iHC + MXFP8).\n");
+                    }
+                } else {
+                    snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Hy4.1 NVFP4 + MXFP8-BF16Act (Wave10E)");
+                    if (tp_rank == 0u) {
+                        fprintf(stderr, "[Hy41] Wave 10E End-to-End BF16 Activation Megakernel Suite ENABLED (fused RoCE AR+RMSNorm, 384t 1-CTA Super-iHC, BM=256 NVFP4).\n");
+                    }
                 }
             } else {
                 fprintf(stderr, "[Hy41] rank=%u Wave 10E BF16Act disabled (dense_kind=%u moe_kind=%u emb_kind=%u).\n",
@@ -4110,7 +4269,8 @@ struct Hy41Runtime {
          * or any rank-local fallback NEVER desynchronizes BE_LOAD_READY_V1! */
         if (e->roce != nullptr && (tp_ws == 2u || tp_ws == 4u)) {
             const char* dp_env = std::getenv("BE_HY41_DP_PREFILL");
-            const bool want_dp = (dp_env == nullptr || dp_env[0] != '0') && use_bf16_act;
+            const bool want_dp = (dp_env == nullptr || dp_env[0] != '0') && use_bf16_act &&
+                                 (detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4);
             uint8_t dp_sync[64]{};
             memcpy(dp_sync, want_dp ? "BE_HY41_DP_YES_" : "BE_HY41_DP_NO__", 15);
             int agree = 0;
@@ -4749,18 +4909,21 @@ struct Hy41Runtime {
                     }
                 } else if (eng_owner[eslot] >= 0) {
                     if (eng_owner[eslot] == static_cast<int>(tp_rank)) {
+                        uint8_t eb = eng_cur_buf[eslot];
                         if (eng_slot_ram[eslot]) {
-                            eng_staging_use[eslot].wait();
+                            eb = static_cast<uint8_t>(eng_cur_buf[eslot] ^ 1u);
+                            eng_staging_use[eslot][eb].wait();
+                            eng_cur_buf[eslot] = eb;
                             ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
-                                                     h_eng_bf16_pin[eslot]);
+                                                     h_eng_bf16_pin[eslot][eb]);
                         } else if (eng_async_inflight && eng_async_inflight[eslot]) {
                             engram_pool.wait(eslot);
                             eng_async_inflight[eslot] = false;
                         }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[eslot].copied(e->stream);
+                        eng_staging_use[eslot][eb].copied(e->stream);
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
                             e->roce, d_eng_bf16, static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
@@ -4773,16 +4936,17 @@ struct Hy41Runtime {
                         e->cur_launches += 2u;
                     }
                 } else {
+                    const uint8_t eb = eng_cur_buf[eslot];
                     if (eng_async_inflight && eng_async_inflight[eslot]) {
                         engram_pool.wait(eslot);
                         eng_async_inflight[eslot] = false;
                     }
                     if (valid_loc > 0u) {
                         cudaMemcpyAsync(d_eng_bf16,
-                                        h_eng_bf16_pin[eslot] + static_cast<size_t>(m_beg) * hy::kEngramDim,
+                                        h_eng_bf16_pin[eslot][eb] + static_cast<size_t>(m_beg) * hy::kEngramDim,
                                         static_cast<size_t>(valid_loc) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[eslot].copied(e->stream);
+                        eng_staging_use[eslot][eb].copied(e->stream);
                         hy::launch_hy41_engram_per_head_norm_bf16(
                             d_eng_bf16, ES.d_head_norms, d_eng_norm_b, valid_loc, e->stream);
                         e->cur_launches++;
@@ -6724,13 +6888,19 @@ struct Hy41Runtime {
             return true;
         };
 
-        /* 1. Fused 1-Launch BF16 Embed -> 4-Stream BF16 d_H [M, 4, D] */
+        /* 1. Fused 1-Launch BF16 Embed (or Affine/Generic fallback) -> 4-Stream BF16 d_H [M, 4, D] */
         if (do_embed) {
             mark(be_engine::PB_EMBED);
-            (void)hy::hy41_launch_pdl(e->stream, dim3(((D >> 3u) + 255u) / 256u, M), dim3(256u), 0u, true,
-                hy::k_hy41_embed_init_4stream_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_w), d_ids, d_H, M, D, vocab_size);
-            e->cur_launches++;
+            if (e->embed_tokens.kind == MAT_BF16 && !e->embed_tokens.d_signs && e->embed_scale == 1.0f) {
+                (void)hy::hy41_launch_pdl(e->stream, dim3(((D >> 3u) + 255u) / 256u, M), dim3(256u), 0u, true,
+                    hy::k_hy41_embed_init_4stream_bf16,
+                    reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_w), d_ids, d_H, M, D, vocab_size);
+                e->cur_launches++;
+            } else {
+                embed_lookup(e, d_ids, d_xnorm, M);
+                hy::launch_hy41_init_4stream(d_xnorm, d_H, M, D, e->stream);
+                e->cur_launches++;
+            }
         }
 
         /* Non-overlapping BF16 scratch views carved from existing F32 scratch buffers */
@@ -6807,23 +6977,27 @@ struct Hy41Runtime {
                     if (!graph_capturing && eng_owner[eslot] == static_cast<int>(tp_rank)) {
                         if (eng_slot_ram[eslot]) {
                             if (M > 16u) {
-                                eng_staging_use[eslot].wait();
+                                const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[eslot] ^ 1u);
+                                eng_staging_use[eslot][eb].wait();
+                                eng_cur_buf[eslot] = eb;
                                 ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
-                                                         h_eng_bf16_pin[eslot]);
-                                cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                                                         h_eng_bf16_pin[eslot][eb]);
+                                cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                                 static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                                 cudaMemcpyHostToDevice, e->stream);
-                                eng_staging_use[eslot].copied(e->stream);
+                                eng_staging_use[eslot][eb].copied(e->stream);
                             }
                         } else {
+                            const uint8_t eb = eng_cur_buf[eslot];
                             if (eng_async_inflight && eng_async_inflight[eslot]) {
                                 engram_pool.wait(eslot);
                                 eng_async_inflight[eslot] = false;
                             }
-                            cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                            cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                             static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, e->stream);
-                            eng_staging_use[eslot].copied(e->stream);
+                            eng_staging_use[eslot][eb].copied(e->stream);
+                            if (M <= 16u) submit_next_ssd_engram(eslot, M, eng_async_inflight);
                         }
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
@@ -6836,14 +7010,16 @@ struct Hy41Runtime {
                     e->cur_launches += 2u;
                 } else {
                     if (!graph_capturing) {
+                        const uint8_t eb = eng_cur_buf[eslot];
                         if (eng_async_inflight && eng_async_inflight[eslot]) {
                             engram_pool.wait(eslot);
                             eng_async_inflight[eslot] = false;
                         }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[eslot].copied(e->stream);
+                        eng_staging_use[eslot][eb].copied(e->stream);
+                        if (M <= 16u) submit_next_ssd_engram(eslot, M, eng_async_inflight);
                     }
                     hy::launch_hy41_engram_per_head_norm_bf16(
                         d_eng_bf16, ES.d_head_norms, d_eng_norm_b, M, e->stream);
@@ -7250,7 +7426,12 @@ struct Hy41Runtime {
                     return false;
                 }
             } else {
-                if (!graph_capturing) nvfp4_sc.ensure(M, L.moe_gate.N);
+                if (!graph_capturing) {
+                    nvfp4_sc.ensure(M, L.moe_gate.N);
+                    if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+                        jangh2_sc.ensure(std::min<uint32_t>(M, 64u), L.moe_gate.N);
+                    }
+                }
                 if (M > 16u || use_qmma_sm) {
                     /* Share BF16->MXFP8 act quant between router_dw and lat_sh_gu_dw on BOTH M > 16 AND QMMA M <= 16! */
                     if (M > 16u) hy::launch_hy41_mxfp8_quantize_act_bf16(d_xnorm_b, mx_ws, M, D, e->stream);
@@ -7268,12 +7449,93 @@ struct Hy41Runtime {
                     hy::k_hy41_moe_router_topk16, nvfp4_sc.d_router_lg, L.d_router_bias, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w, M, routed_scale);
                 e->cur_launches += 2u;
 
-                e->cur_launches += hy::launch_hy41_nvfp4_latent_moe_bf16(
-                    d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
-                    reinterpret_cast<const uint8_t*>(L.moe_gate.d_w), reinterpret_cast<const uint8_t*>(L.moe_gate.d_s), reinterpret_cast<const float*>(L.moe_gate.d_b),
-                    reinterpret_cast<const uint8_t*>(L.moe_up.d_w),   reinterpret_cast<const uint8_t*>(L.moe_up.d_s),   reinterpret_cast<const float*>(L.moe_up.d_b),
-                    reinterpret_cast<const uint8_t*>(L.moe_down.d_w), reinterpret_cast<const uint8_t*>(L.moe_down.d_s), reinterpret_cast<const float*>(L.moe_down.d_b),
-                    d_lat_out_b, nvfp4_sc, M, L.moe_gate.N, clamp_limit, e->stream);
+                if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
+                    e->cur_launches += hy::launch_hy41_nvfp4_latent_moe_bf16(
+                        d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
+                        reinterpret_cast<const uint8_t*>(L.moe_gate.d_w), reinterpret_cast<const uint8_t*>(L.moe_gate.d_s), reinterpret_cast<const float*>(L.moe_gate.d_b),
+                        reinterpret_cast<const uint8_t*>(L.moe_up.d_w),   reinterpret_cast<const uint8_t*>(L.moe_up.d_s),   reinterpret_cast<const float*>(L.moe_up.d_b),
+                        reinterpret_cast<const uint8_t*>(L.moe_down.d_w), reinterpret_cast<const uint8_t*>(L.moe_down.d_s), reinterpret_cast<const float*>(L.moe_down.d_b),
+                        d_lat_out_b, nvfp4_sc, M, L.moe_gate.N, clamp_limit, e->stream);
+                } else if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+                    if (M <= 64u) {
+                        e->cur_launches += hy::launch_hy41_jangh2_latent_moe_bf16(
+                            d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
+                            reinterpret_cast<const uint32_t*>(L.moe_gate.d_w), reinterpret_cast<const __half*>(L.moe_gate.d_s),
+                            L.moe_gate.row_offset, L.moe_gate.eff_stride_n(),
+                            reinterpret_cast<const uint32_t*>(L.moe_up.d_w),   reinterpret_cast<const __half*>(L.moe_up.d_s),
+                            L.moe_up.row_offset, L.moe_up.eff_stride_n(),
+                            reinterpret_cast<const uint32_t*>(L.moe_down.d_w), reinterpret_cast<const __half*>(L.moe_down.d_s),
+                            L.moe_down.bits,
+                            d_lat_out_b, nvfp4_sc, jangh2_sc, M, L.moe_gate.N, clamp_limit, e->stream);
+                    } else {
+                        namespace m3 = bloodengine::spark::moe3d;
+                        uint32_t kDetChunk = 2048u;
+                        if (const char* env_dc = std::getenv("BE_HY41_DET_CHUNK")) {
+                            const long v = std::strtol(env_dc, nullptr, 10);
+                            if (v >= 64L && v <= 4096L) kDetChunk = static_cast<uint32_t>(v);
+                        }
+                        uint32_t max_mc = std::min<uint32_t>(M, kDetChunk);
+                        const uint32_t K_in  = L.moe_gate.K;
+                        const uint32_t I_loc = L.moe_gate.N;
+                        const uint32_t H_out = L.moe_down.N;
+                        const uint32_t E_loc = num_experts;
+                        if (!ensure_hy41_det_scratch(max_mc, H_out) && kDetChunk > 512u) {
+                            kDetChunk = 512u;
+                            max_mc    = std::min<uint32_t>(M, kDetChunk);
+                            (void)ensure_hy41_det_scratch(max_mc, H_out);
+                        }
+                        for (uint32_t m0 = 0u; m0 < M; m0 += kDetChunk) {
+                            const uint32_t mc = std::min<uint32_t>(kDetChunk, M - m0);
+                            if (mc <= 64u) {
+                                e->cur_launches += hy::launch_hy41_jangh2_latent_moe_bf16(
+                                    d_lat_in_b + static_cast<size_t>(m0) * K_in,
+                                    nvfp4_sc.d_route_ids + static_cast<size_t>(m0) * top_k,
+                                    nvfp4_sc.d_route_w   + static_cast<size_t>(m0) * top_k,
+                                    reinterpret_cast<const uint32_t*>(L.moe_gate.d_w), reinterpret_cast<const __half*>(L.moe_gate.d_s),
+                                    L.moe_gate.row_offset, L.moe_gate.eff_stride_n(),
+                                    reinterpret_cast<const uint32_t*>(L.moe_up.d_w),   reinterpret_cast<const __half*>(L.moe_up.d_s),
+                                    L.moe_up.row_offset, L.moe_up.eff_stride_n(),
+                                    reinterpret_cast<const uint32_t*>(L.moe_down.d_w), reinterpret_cast<const __half*>(L.moe_down.d_s),
+                                    L.moe_down.bits,
+                                    d_lat_out_b + static_cast<size_t>(m0) * H_out,
+                                    nvfp4_sc, jangh2_sc, mc, I_loc, clamp_limit, e->stream);
+                                continue;
+                            }
+                            const uint32_t n_mk      = mc * top_k;
+                            const uint32_t max_tiles = (n_mk / 96u) + ((E_loc < n_mk) ? E_loc : n_mk) + 1u;
+                            m3::moe3d_ensure_prefill_scratch(moe_sc, mc, E_loc, top_k, K_in, I_loc,
+                                                             false, false, false, false, false);
+                            m3::k_moe3d_build_tiles_bm96<<<1, 256, 0, e->stream>>>(
+                                nvfp4_sc.d_route_ids + static_cast<size_t>(m0) * top_k,
+                                nvfp4_sc.d_route_w   + static_cast<size_t>(m0) * top_k,
+                                moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_slot_le,
+                                moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
+                                mc, top_k, E_loc, 0u, E_loc);
+                            (void)hy::hy41_launch_pdl(e->stream, dim3((mc + 3u) >> 2u), dim3(128u), 0u, true,
+                                hy::k_hy41_jh2_bf16_to_rot32_bf16,
+                                d_lat_in_b + static_cast<size_t>(m0) * K_in,
+                                moe_sc.d_pf_x_bf16_g, moe_sc.d_pf_x_scale_g, mc, K_in);
+                            const dim3 gu_grid((I_loc + 63u) >> 6u, max_tiles);
+                            m3::k_moe3d_grp_gu_jangh2_tc<<<gu_grid, 256, 0, e->stream>>>(
+                                L.moe_gate, L.moe_up, moe_sc.d_pf_x_bf16_g, moe_sc.d_pf_x_scale_g,
+                                moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
+                                moe_sc.d_pf_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, 1u);
+                            const dim3 dn_grid64((H_out + 63u) >> 6u, max_tiles);
+                            m3::k_moe3d_grp_single_jangh2_tc<false><<<dn_grid64, 256, 0, e->stream>>>(
+                                L.moe_down, moe_sc.d_pf_act_bf16, nullptr,
+                                moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
+                                moe_sc.d_pf_tiles, moe_sc.d_pf_counters, d_moe3d_det_slots, 1u);
+                            cudaMemsetAsync(d_moe3d_tok_cnt, 0, static_cast<size_t>(mc) * sizeof(int32_t), e->stream);
+                            hy::k_hy41_moe3d_index_tok_slots<<<(n_mk + 255u) / 256u, 256, 0, e->stream>>>(
+                                moe_sc.d_pf_slot_tok, moe_sc.d_pf_counters, d_moe3d_tok_slots, d_moe3d_tok_cnt, top_k);
+                            (void)hy::hy41_launch_pdl(e->stream, dim3(((H_out >> 2u) + 63u) / 64u, mc), dim3(64u), 0u, true,
+                                hy::k_hy41_moe3d_det_reduce_bf16,
+                                d_moe3d_det_slots, moe_sc.d_pf_slot_wt, d_moe3d_tok_slots, d_moe3d_tok_cnt,
+                                d_lat_out_b + static_cast<size_t>(m0) * H_out, mc, top_k, H_out);
+                            e->cur_launches += 6u;
+                        }
+                    }
+                }
 
                 if (M <= 16u) {
                     hy::launch_hy41_mxfp8_dual_add_bf16(
@@ -7465,23 +7727,27 @@ struct Hy41Runtime {
                     if (!graph_capturing && eng_owner[eslot] == static_cast<int>(tp_rank)) {
                         if (eng_slot_ram[eslot]) {
                             if (M > 16u) {
-                                eng_staging_use[eslot].wait();
+                                const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[eslot] ^ 1u);
+                                eng_staging_use[eslot][eb].wait();
+                                eng_cur_buf[eslot] = eb;
                                 ES.reader.read_rows_bf16(h_eng_rows[eslot].data(), static_cast<size_t>(M) * hy::kEngramHeads,
-                                                         h_eng_bf16_pin[eslot]);
-                                cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                                                         h_eng_bf16_pin[eslot][eb]);
+                                cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                                 static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                                 cudaMemcpyHostToDevice, e->stream);
-                                eng_staging_use[eslot].copied(e->stream);
+                                eng_staging_use[eslot][eb].copied(e->stream);
                             }
                         } else {
+                            const uint8_t eb = eng_cur_buf[eslot];
                             if (eng_async_inflight && eng_async_inflight[eslot]) {
                                 engram_pool.wait(eslot);
                                 eng_async_inflight[eslot] = false;
                             }
-                            cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                            cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                             static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, e->stream);
-                            eng_staging_use[eslot].copied(e->stream);
+                            eng_staging_use[eslot][eb].copied(e->stream);
+                            if (M <= 16u) submit_next_ssd_engram(eslot, M, eng_async_inflight);
                         }
                     }
                     if (!check_roce_rc(e, be_roce_broadcast_bytes(
@@ -7493,14 +7759,16 @@ struct Hy41Runtime {
                     e->cur_launches += 2u;
                 } else {
                     if (!graph_capturing) {
+                        const uint8_t eb = eng_cur_buf[eslot];
                         if (eng_async_inflight && eng_async_inflight[eslot]) {
                             engram_pool.wait(eslot);
                             eng_async_inflight[eslot] = false;
                         }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[eslot].copied(e->stream);
+                        eng_staging_use[eslot][eb].copied(e->stream);
+                        if (M <= 16u) submit_next_ssd_engram(eslot, M, eng_async_inflight);
                     }
                     hy::launch_hy41_engram_per_head_norm(d_eng_bf16, ES.d_head_norms, d_eng_norm, M, e->stream);
                     e->cur_launches++;
@@ -8340,48 +8608,87 @@ struct Hy41Runtime {
 
         uint8_t ssd_engram_mask = 0u;
         if (any_engram_active) {
-            ensure_engram_scratch(M);
-            const uint8_t* row_image_mask = build_row_image_mask(ids_host, M);
-            bool mask_written = false;
-            for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
-                if (!engram[s].active) continue;
-                uint32_t* rows_dst = (M <= 16u && h_eng_rows_pin[s]) ? h_eng_rows_pin[s] : h_eng_rows[s].data();
-                uint8_t*  mask_dst = (M <= 16u && h_eng_mask_pin)    ? h_eng_mask_pin    : h_eng_mask.data();
-                hy::hy41_engram_compute_rows(
-                    static_cast<int>(s), ids_host, M,
-                    engram_lookup.empty() ? nullptr : engram_lookup.data(),
-                    static_cast<uint32_t>(engram_lookup.size()),
-                    engram[s].primes, eng_prev_tail,
-                    rows_dst, mask_written ? nullptr : mask_dst, nullptr, nullptr, row_image_mask);
-                if (rows_dst == h_eng_rows_pin[s]) {
-                    std::memcpy(h_eng_rows[s].data(), rows_dst, static_cast<size_t>(M) * hy::kEngramHeads * sizeof(uint32_t));
+            bool presub_hit = false;
+            if (eng_presub.valid && eng_presub.pos == eff_pos && eng_presub.W == M && ids_host != nullptr && M <= 16u) {
+                presub_hit = (std::memcmp(eng_presub.ids, ids_host, static_cast<size_t>(M) * sizeof(int32_t)) == 0);
+            }
+            if (presub_hit) {
+                ssd_engram_mask = eng_presub.ssd_mask;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    eng_async_inflight[s]  = eng_presub.inflight[s];
+                    eng_presub.inflight[s] = false;
                 }
-                mask_written = true;
-                if (engram[s].reader.d_vram != nullptr) {
-                    /* VRAM-resident: zero host IO, zero graph split */
-                } else if (eng_slot_ram[s]) {
-                    /* Partial-RAM pinned on eng_owner[s]: pre-gather into d_eng_slot_bf16[s] on owner rank -> zero graph split! */
-                    if (M <= 16u && eng_owner[s] == static_cast<int>(tp_rank)) {
-                        eng_staging_use[s].wait();
-                        engram[s].reader.read_rows_bf16(rows_dst, static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s]);
-                        cudaMemcpyAsync(d_eng_slot_bf16[s], h_eng_bf16_pin[s],
+                eng_presub.valid = false;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    if (!engram[s].active) continue;
+                    if (engram[s].reader.d_vram == nullptr && eng_slot_ram[s] &&
+                        eng_owner[s] == static_cast<int>(tp_rank)) {
+                        const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[s] ^ 1u);
+                        eng_staging_use[s][eb].wait();
+                        eng_cur_buf[s] = eb;
+                        engram[s].reader.read_rows_bf16(h_eng_rows_pin[s], static_cast<size_t>(M) * hy::kEngramHeads,
+                                                        h_eng_bf16_pin[s][eb]);
+                        cudaMemcpyAsync(d_eng_slot_bf16[s], h_eng_bf16_pin[s][eb],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[s].copied(e->stream);
-                    }
-                } else {
-                    ssd_engram_mask |= static_cast<uint8_t>(1u << s);
-                    if (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank)) {
-                        eng_staging_use[s].wait();
-                        engram_pool.submit(s, &engram[s].reader, rows_dst,
-                                           static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s]);
-                        eng_async_inflight[s] = true;
+                        eng_staging_use[s][eb].copied(e->stream);
                     }
                 }
-            }
-            if (mask_written) {
-                const uint8_t* mask_src = (M <= 16u && h_eng_mask_pin) ? h_eng_mask_pin : h_eng_mask.data();
-                cudaMemcpyAsync(d_eng_mask, mask_src, static_cast<size_t>(M), cudaMemcpyHostToDevice, e->stream);
+                cudaMemcpyAsync(d_eng_mask, h_eng_mask_pin, static_cast<size_t>(M), cudaMemcpyHostToDevice, e->stream);
+            } else {
+                drain_presub_engram();
+                ensure_engram_scratch(M);
+                const uint8_t* row_image_mask = build_row_image_mask(ids_host, M);
+                bool mask_written = false;
+                bool submitted_first_ssd = false;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    if (!engram[s].active) continue;
+                    uint32_t* rows_dst = (M <= 16u && h_eng_rows_pin[s]) ? h_eng_rows_pin[s] : h_eng_rows[s].data();
+                    uint8_t*  mask_dst = (M <= 16u && h_eng_mask_pin)    ? h_eng_mask_pin    : h_eng_mask.data();
+                    hy::hy41_engram_compute_rows(
+                        static_cast<int>(s), ids_host, M,
+                        engram_lookup.empty() ? nullptr : engram_lookup.data(),
+                        static_cast<uint32_t>(engram_lookup.size()),
+                        engram[s].primes, eng_prev_tail,
+                        rows_dst, mask_written ? nullptr : mask_dst, nullptr, nullptr, row_image_mask);
+                    if (rows_dst == h_eng_rows_pin[s]) {
+                        std::memcpy(h_eng_rows[s].data(), rows_dst, static_cast<size_t>(M) * hy::kEngramHeads * sizeof(uint32_t));
+                    }
+                    mask_written = true;
+                    if (engram[s].reader.d_vram != nullptr) {
+                        /* VRAM-resident: zero host IO, zero graph split */
+                    } else if (eng_slot_ram[s]) {
+                        /* Partial-RAM pinned on eng_owner[s]: pre-gather into d_eng_slot_bf16[s] on owner rank -> zero graph split! */
+                        if (M <= 16u && eng_owner[s] == static_cast<int>(tp_rank)) {
+                            const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[s] ^ 1u);
+                            eng_staging_use[s][eb].wait();
+                            eng_cur_buf[s] = eb;
+                            engram[s].reader.read_rows_bf16(rows_dst, static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s][eb]);
+                            cudaMemcpyAsync(d_eng_slot_bf16[s], h_eng_bf16_pin[s][eb],
+                                            static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
+                                            cudaMemcpyHostToDevice, e->stream);
+                            eng_staging_use[s][eb].copied(e->stream);
+                        }
+                    } else {
+                        ssd_engram_mask |= static_cast<uint8_t>(1u << s);
+                        if (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank)) {
+                            /* For M <= 16, cascade 1 SSD slot at a time (0 NVMe queue contention); for M > 16 prefill, pipeline all */
+                            if (M > 16u || !submitted_first_ssd) {
+                                const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[s] ^ 1u);
+                                eng_staging_use[s][eb].wait();
+                                eng_cur_buf[s] = eb;
+                                engram_pool.submit(s, &engram[s].reader, rows_dst,
+                                                   static_cast<size_t>(M) * hy::kEngramHeads, h_eng_bf16_pin[s][eb]);
+                                eng_async_inflight[s] = true;
+                                submitted_first_ssd   = true;
+                            }
+                        }
+                    }
+                }
+                if (mask_written) {
+                    const uint8_t* mask_src = (M <= 16u && h_eng_mask_pin) ? h_eng_mask_pin : h_eng_mask.data();
+                    cudaMemcpyAsync(d_eng_mask, mask_src, static_cast<size_t>(M), cudaMemcpyHostToDevice, e->stream);
+                }
             }
         }
 
@@ -8407,6 +8714,9 @@ struct Hy41Runtime {
                 if (!L.is_moe) continue;
                 if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
                     nvfp4_sc.ensure(16u, L.moe_gate.N);
+                } else if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2 && use_bf16_act) {
+                    nvfp4_sc.ensure(16u, L.moe_gate.N);
+                    jangh2_sc.ensure(16u, L.moe_gate.N);
                 } else {
                     const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(16u, e->alloc_m_rows)) * num_experts;
                     (void)spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
@@ -8534,18 +8844,24 @@ struct Hy41Runtime {
                 e->cur_launches += 1u;
                 for (uint32_t seg = 1u; seg < B.num_segs; ++seg) {
                     const int32_t s = B.split_slots[seg - 1u];
-                    if (s >= 0 && s < 4 && (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank))) {
-                        if (eng_async_inflight[s]) {
-                            engram_pool.wait(static_cast<uint32_t>(s));
-                            eng_async_inflight[s] = false;
+                    const bool local_ssd = (s >= 0 && s < 4 && (eng_owner[s] < 0 || eng_owner[s] == static_cast<int>(tp_rank)));
+                    if (local_ssd) {
+                        const uint32_t us = static_cast<uint32_t>(s);
+                        const uint8_t  eb = eng_cur_buf[us];
+                        if (eng_async_inflight[us]) {
+                            engram_pool.wait(us);
+                            eng_async_inflight[us] = false;
                         }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[us][eb],
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[s].copied(e->stream);
+                        eng_staging_use[us][eb].copied(e->stream);
                     }
                     cudaGraphLaunch(B.execs[seg], e->stream);
                     e->cur_launches += 1u;
+                    if (local_ssd) {
+                        submit_next_ssd_engram(static_cast<uint32_t>(s), M, eng_async_inflight);
+                    }
                 }
                 if (e->prof_enabled && !compute_logits) e->prof_mark(be_engine::PB_NONE);
 
@@ -8598,6 +8914,7 @@ struct Hy41Runtime {
      * ============================================================================ */
     void reset_state(be_engine* e) {
         namespace hy = bloodengine::spark::hy41;
+        drain_presub_engram();
         eng_tok_history.clear();
         dfly.sam.reset();
         last_fwd_start_pos = 0u;
@@ -9234,6 +9551,7 @@ struct Hy41Runtime {
                     dfly.prev_prop_pos = pos;
                     dfly.prev_prop_sam = true;
                     dfly.prev_prop_k   = static_cast<uint32_t>(out_draft.size());
+                    presubmit_engram_for_verify(pos, anchor_tok, out_draft);
                     return true;
                 }
             }
@@ -9357,7 +9675,8 @@ struct Hy41Runtime {
                 const bool hi_acc = (dfly.ema_acc_rate >= 0.65f);
                 const float eff_slope = (env_slope >= 0.0f) ? env_slope
                     : ((tp_ws >= 2u) ? 0.08f
-                       : (dfly.is_nvfp4_moe ? (hi_acc ? 0.21f : 0.33f) : (hi_acc ? 0.24f : 0.34f)));
+                       : (dfly.is_nvfp4_moe ? (hi_acc ? 0.21f : 0.33f)
+                          : (use_bf16_act ? (hi_acc ? 0.16f : 0.20f) : (hi_acc ? 0.24f : 0.34f))));
                 if (eff_slope > 0.0f) {
                     float best_util = -1.0f;
                     uint32_t best_k = 1u;
@@ -9403,6 +9722,7 @@ struct Hy41Runtime {
             }
             out_draft.assign(dfly.h_draft_out_pin, dfly.h_draft_out_pin + take_k);
             dfly.prev_prop_k = static_cast<uint32_t>(out_draft.size());
+            if (!out_draft.empty()) presubmit_engram_for_verify(pos, anchor_tok, out_draft);
             return !out_draft.empty();
         }
 
@@ -9520,6 +9840,7 @@ struct Hy41Runtime {
         }
         e->prof_mark(be_engine::PB_NONE);
         e->prof_flush_synced();
+        if (!out_draft.empty()) presubmit_engram_for_verify(pos, anchor_tok, out_draft);
         return !out_draft.empty();
     }
 
@@ -9823,9 +10144,14 @@ struct Hy41Runtime {
         };
 
         if (do_embed) {
-            (void)hy::hy41_launch_pdl(e->stream, dim3(((D >> 3u) + 255u) / 256u, B), dim3(256u), 0u, true,
-                hy::k_hy41_embed_init_4stream_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_w), batch.d_ids, d_H, B, D, vocab_size);
+            if (e->embed_tokens.kind == MAT_BF16 && !e->embed_tokens.d_signs && e->embed_scale == 1.0f) {
+                (void)hy::hy41_launch_pdl(e->stream, dim3(((D >> 3u) + 255u) / 256u, B), dim3(256u), 0u, true,
+                    hy::k_hy41_embed_init_4stream_bf16,
+                    reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_w), batch.d_ids, d_H, B, D, vocab_size);
+            } else {
+                embed_lookup(e, batch.d_ids, d_xnorm, B);
+                hy::launch_hy41_init_4stream(d_xnorm, d_H, B, D, e->stream);
+            }
         }
 
         __nv_bfloat16* const d_xnorm_b     = reinterpret_cast<__nv_bfloat16*>(d_xnorm);
@@ -9887,14 +10213,15 @@ struct Hy41Runtime {
                         ES.reader.d_vram, rows_dev, ES.d_head_norms, d_eng_norm_b, B, ES.reader.total_rows, e->stream);
                 } else {
                     if (!graph_capturing) {
+                        const uint8_t eb = eng_cur_buf[eslot];
                         if (eng_async_inflight && eng_async_inflight[eslot]) {
                             engram_pool.wait(eslot);
                             eng_async_inflight[eslot] = false;
                         }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot],
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[eslot][eb],
                                         static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[eslot].copied(e->stream);
+                        eng_staging_use[eslot][eb].copied(e->stream);
                     }
                     hy::launch_hy41_engram_per_head_norm_bf16(d_eng_bf16, ES.d_head_norms, d_eng_norm_b, B, e->stream);
                 }
@@ -9963,12 +10290,24 @@ struct Hy41Runtime {
                     hy::k_hy41_split_lat_sh_swiglu_bf16, d_lat_sh_gu_b, d_lat_in_b, d_sh_act_b, B, latent_dim, L.sh_inter_loc);
                 (void)hy::hy41_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, true,
                     hy::k_hy41_moe_router_topk16, nvfp4_sc.d_router_lg, L.d_router_bias, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w, B, routed_scale);
-                (void)hy::launch_hy41_nvfp4_latent_moe_bf16(
-                    d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
-                    reinterpret_cast<const uint8_t*>(L.moe_gate.d_w), reinterpret_cast<const uint8_t*>(L.moe_gate.d_s), reinterpret_cast<const float*>(L.moe_gate.d_b),
-                    reinterpret_cast<const uint8_t*>(L.moe_up.d_w),   reinterpret_cast<const uint8_t*>(L.moe_up.d_s),   reinterpret_cast<const float*>(L.moe_up.d_b),
-                    reinterpret_cast<const uint8_t*>(L.moe_down.d_w), reinterpret_cast<const uint8_t*>(L.moe_down.d_s), reinterpret_cast<const float*>(L.moe_down.d_b),
-                    d_lat_out_b, nvfp4_sc, B, L.moe_gate.N, clamp_limit, e->stream);
+                if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
+                    (void)hy::launch_hy41_nvfp4_latent_moe_bf16(
+                        d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
+                        reinterpret_cast<const uint8_t*>(L.moe_gate.d_w), reinterpret_cast<const uint8_t*>(L.moe_gate.d_s), reinterpret_cast<const float*>(L.moe_gate.d_b),
+                        reinterpret_cast<const uint8_t*>(L.moe_up.d_w),   reinterpret_cast<const uint8_t*>(L.moe_up.d_s),   reinterpret_cast<const float*>(L.moe_up.d_b),
+                        reinterpret_cast<const uint8_t*>(L.moe_down.d_w), reinterpret_cast<const uint8_t*>(L.moe_down.d_s), reinterpret_cast<const float*>(L.moe_down.d_b),
+                        d_lat_out_b, nvfp4_sc, B, L.moe_gate.N, clamp_limit, e->stream);
+                } else if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
+                    (void)hy::launch_hy41_jangh2_latent_moe_bf16(
+                        d_lat_in_b, nvfp4_sc.d_route_ids, nvfp4_sc.d_route_w,
+                        reinterpret_cast<const uint32_t*>(L.moe_gate.d_w), reinterpret_cast<const __half*>(L.moe_gate.d_s),
+                        L.moe_gate.row_offset, L.moe_gate.eff_stride_n(),
+                        reinterpret_cast<const uint32_t*>(L.moe_up.d_w),   reinterpret_cast<const __half*>(L.moe_up.d_s),
+                        L.moe_up.row_offset, L.moe_up.eff_stride_n(),
+                        reinterpret_cast<const uint32_t*>(L.moe_down.d_w), reinterpret_cast<const __half*>(L.moe_down.d_s),
+                        L.moe_down.bits,
+                        d_lat_out_b, nvfp4_sc, jangh2_sc, B, L.moe_gate.N, clamp_limit, e->stream);
+                }
                 hy::launch_hy41_mxfp8_dual_add_bf16(
                     d_lat_out_b, L.lat_up_dw, d_sh_act_b, L.sh_dn_dw, d_branch_local_bf16, B, mx_ws, e->stream);
                 (void)hy::hy41_launch_pdl(e->stream, dim3(B), dim3(256u), 0u, true,
@@ -10042,6 +10381,7 @@ struct Hy41Runtime {
 
         uint8_t ssd_engram_mask = 0u;
         if (any_engram_active) {
+            drain_presub_engram();
             ensure_engram_scratch(B);
             const uint8_t* row_image_mask = build_row_image_mask(toks_host, B);
             auto compress_id = [&](int32_t tok) -> int64_t {
@@ -10086,8 +10426,11 @@ struct Hy41Runtime {
                                     cudaMemcpyHostToDevice, e->stream);
                 } else {
                     ssd_engram_mask |= static_cast<uint8_t>(1u << s);
+                    const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[s] ^ 1u);
+                    eng_staging_use[s][eb].wait();
+                    eng_cur_buf[s] = eb;
                     engram_pool.submit(s, &engram[s].reader, rows_dst,
-                                       static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s]);
+                                       static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s][eb]);
                     eng_async_inflight[s] = true;
                 }
             }
@@ -10111,8 +10454,10 @@ struct Hy41Runtime {
         cudaMemcpyAsync(batch.d_slots, batch.h_slots_pin, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
 
         for (const auto& L : layers) {
-            if (L.is_moe && L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
+            if (L.is_moe && (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4 ||
+                             L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2)) {
                 nvfp4_sc.ensure(16u, L.moe_gate.N);
+                if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) jangh2_sc.ensure(16u, L.moe_gate.N);
                 break;
             }
         }
@@ -10165,10 +10510,13 @@ struct Hy41Runtime {
                 for (uint32_t seg = 1u; seg < BG.num_segs; ++seg) {
                     const int32_t s = BG.split_slots[seg - 1u];
                     if (s >= 0 && s < 4) {
-                        if (eng_async_inflight[s]) { engram_pool.wait(static_cast<uint32_t>(s)); eng_async_inflight[s] = false; }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
+                        const uint32_t us = static_cast<uint32_t>(s);
+                        const uint8_t  eb = eng_cur_buf[us];
+                        if (eng_async_inflight[us]) { engram_pool.wait(us); eng_async_inflight[us] = false; }
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[us][eb],
                                         static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
+                        eng_staging_use[us][eb].copied(e->stream);
                     }
                     cudaGraphLaunch(BG.execs[seg], e->stream);
                 }
@@ -10214,6 +10562,7 @@ struct Hy41Runtime {
 
         uint8_t ssd_engram_mask = 0u;
         if (any_engram_active) {
+            drain_presub_engram();
             ensure_engram_scratch(B);
             const uint8_t* row_image_mask = build_row_image_mask(h_toks, B);
             auto compress_id = [&](int32_t tok) -> int64_t {
@@ -10256,9 +10605,11 @@ struct Hy41Runtime {
                                     cudaMemcpyHostToDevice, e->stream);
                 } else {
                     ssd_engram_mask |= static_cast<uint8_t>(1u << s);
-                    eng_staging_use[s].wait();
+                    const uint8_t eb = static_cast<uint8_t>(eng_cur_buf[s] ^ 1u);
+                    eng_staging_use[s][eb].wait();
+                    eng_cur_buf[s] = eb;
                     engram_pool.submit(s, &engram[s].reader, rows_dst,
-                                       static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s]);
+                                       static_cast<size_t>(B) * hy::kEngramHeads, h_eng_bf16_pin[s][eb]);
                     eng_async_inflight[s] = true;
                 }
             }
@@ -10279,8 +10630,10 @@ struct Hy41Runtime {
         cudaMemcpyAsync(batch.d_slots, batch.h_slots_pin, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
 
         for (const auto& L : layers) {
-            if (L.is_moe && L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
+            if (L.is_moe && (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4 ||
+                             L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2)) {
                 nvfp4_sc.ensure(16u, L.moe_gate.N);
+                if (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) jangh2_sc.ensure(16u, L.moe_gate.N);
                 break;
             }
         }
@@ -10332,11 +10685,13 @@ struct Hy41Runtime {
                 for (uint32_t seg = 1u; seg < BG.num_segs; ++seg) {
                     const int32_t s = BG.split_slots[seg - 1u];
                     if (s >= 0 && s < 4) {
-                        if (eng_async_inflight[s]) { engram_pool.wait(static_cast<uint32_t>(s)); eng_async_inflight[s] = false; }
-                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[s],
+                        const uint32_t us = static_cast<uint32_t>(s);
+                        const uint8_t  eb = eng_cur_buf[us];
+                        if (eng_async_inflight[us]) { engram_pool.wait(us); eng_async_inflight[us] = false; }
+                        cudaMemcpyAsync(d_eng_bf16, h_eng_bf16_pin[us][eb],
                                         static_cast<size_t>(B) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        eng_staging_use[s].copied(e->stream);
+                        eng_staging_use[us][eb].copied(e->stream);
                     }
                     cudaGraphLaunch(BG.execs[seg], e->stream);
                 }
@@ -10354,6 +10709,7 @@ struct Hy41Runtime {
     }
 
     void free_gpu() {
+        drain_presub_engram();
         free_batch_slots();
         invalidate_graphs();
         engram_pool.shutdown();
@@ -10458,6 +10814,7 @@ struct Hy41Runtime {
 
         mx_ws.free_gpu();
         nvfp4_sc.free_gpu();
+        jangh2_sc.free_gpu();
         freep(d_swa_ckv_f32); freep(d_swa_ckv_bf16); freep(d_swa_kpe_bf16); freep(d_swa_q_bf16);
         freep(d_swa_knope_bf16); freep(d_swa_v_bf16);
         swa_unabs_m_cap = swa_unabs_kv_cap = 0u;
@@ -10487,8 +10844,11 @@ struct Hy41Runtime {
         eng_m_cap = 0u;
         for (uint32_t s = 0u; s < 4u; ++s) {
             h_eng_rows[s].clear();
-            eng_staging_use[s].free();
-            if (h_eng_bf16_pin[s]) { cudaFreeHost(h_eng_bf16_pin[s]); h_eng_bf16_pin[s] = nullptr; }
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                eng_staging_use[s][b].free();
+                if (h_eng_bf16_pin[s][b]) { cudaFreeHost(h_eng_bf16_pin[s][b]); h_eng_bf16_pin[s][b] = nullptr; }
+            }
+            eng_cur_buf[s] = 0u;
         }
         h_eng_mask.clear(); h_ids_fallback.clear();
 

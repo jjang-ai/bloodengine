@@ -1382,6 +1382,8 @@ priv fn feed_inkling_channels(
 /// Absorbs an optional single leading space immediately before `to=<recipient><|message|>` so
 /// header stripping is 100% invariant across 1-byte, 7-byte, and 1000-byte chunks, and holds when
 /// `<|message|` sits at buffer end during streaming so a trailing `>` never leaks into output!
+/// Visible text goes through `emit_visible_tracking_non_ws`: white space that opened the reply waits there, and a
+/// direct push would put everything after it in front of it.
 priv fn feed_muse_glimmer(
     mut parser: StreamingReasoningParser,
     mut out_reasoning: Vec<u8>,
@@ -1441,7 +1443,8 @@ priv fn feed_muse_glimmer(
             let before_eom = match eom_hit { .Some(ep) => sp < ep, .None => true }
             let before_hdr = hdr_eff_pos == std.u64.MAX || sp < hdr_eff_pos
             if before_eom && before_hdr {
-                push_slice_bytes(mut out_visible, parser.holdback[0u64..sp])
+                emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..sp], mut out_visible)
+                flush_pre_think_ws_if_any(mut parser, mut out_visible)
                 parser.matched_stop = parser.stop_strs[sidx].clone()
                 parser.state = .StoppedBySequence
                 parser.holdback.clear()
@@ -1461,7 +1464,7 @@ priv fn feed_muse_glimmer(
                     if parser.state == .InReasoning {
                         emit_reasoning_slice(mut parser, parser.holdback[0u64..ep], mut out_reasoning)
                     } else {
-                        push_slice_bytes(mut out_visible, parser.holdback[0u64..ep])
+                        emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..ep], mut out_visible)
                     }
                 }
                 if parser.state == .InReasoning {
@@ -1483,7 +1486,7 @@ priv fn feed_muse_glimmer(
                 if parser.state == .InReasoning {
                     emit_reasoning_slice(mut parser, parser.holdback[0u64..hdr_eff_pos], mut out_reasoning)
                 } else {
-                    push_slice_bytes(mut out_visible, parser.holdback[0u64..hdr_eff_pos])
+                    emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..hdr_eff_pos], mut out_visible)
                 }
                 shift_left_in_place(mut parser.holdback, hdr_eff_pos)
                 keep_looping = true
@@ -1497,7 +1500,7 @@ priv fn feed_muse_glimmer(
                 let total_consume = leading_ws + hdr_len
                 let rec = bytes_to_str_lossless(parser.holdback[rec_start..(rec_start + hdr_rec_len)])
                 if parser.muse_after_commentary && rec != "self" {
-                    push_slice_bytes(mut out_visible, if rec == "user" || rec == "commentary" { "\n\n" } else { "\n" })
+                    emit_visible_tracking_non_ws(mut parser, if rec == "user" || rec == "commentary" { "\n\n" } else { "\n" }, mut out_visible)
                     parser.muse_after_commentary = false
                 }
                 if rec == "commentary" { parser.muse_after_commentary = true }
@@ -1508,6 +1511,7 @@ priv fn feed_muse_glimmer(
                     }
                     shift_left_in_place(mut parser.holdback, total_consume)
                     parser.pending_think_ws.clear()
+                    parser.pre_think_ws_buf.clear()
                     parser.saw_non_ws_reasoning = false
                     parser.state = .InReasoning
                 } else if rec == "user" || rec == "commentary" {
@@ -1535,7 +1539,7 @@ priv fn feed_muse_glimmer(
                         parser.pending_think_ws.clear()
                         parser.provisional_reasoning_buf.clear()
                     }
-                    push_slice_bytes(mut out_visible, parser.holdback[hdr_tok_pos..total_consume])
+                    emit_visible_tracking_non_ws(mut parser, parser.holdback[hdr_tok_pos..total_consume], mut out_visible)
                     shift_left_in_place(mut parser.holdback, total_consume)
                     parser.muse_in_tool_recipient = true
                     parser.state = .PostThink
@@ -1562,7 +1566,7 @@ priv fn feed_muse_glimmer(
                 if parser.state == .InReasoning {
                     emit_reasoning_slice(mut parser, parser.holdback[0u64..safe_utf8], mut out_reasoning)
                 } else {
-                    push_slice_bytes(mut out_visible, parser.holdback[0u64..safe_utf8])
+                    emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..safe_utf8], mut out_visible)
                 }
                 shift_left_in_place(mut parser.holdback, safe_utf8)
             }
@@ -2168,7 +2172,7 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
     let v_buf: Vec<u8> = []
     let pre_ws: Vec<u8> = []
 
-    if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
+    if !parser.consumes_recipient_headers && parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
         push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
         parser.pre_think_ws_buf.clear()
     }
@@ -2214,6 +2218,11 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
         } else if parser.syntax == .Gemma4Thought && parser.state != .InReasoning {
             drop_incomplete_trailing_gemma4_header(mut parser.holdback)
         }
+    }
+    // Muse's held-back end goes out above, behind the white space that opened the reply; what is left is all there was.
+    if parser.consumes_recipient_headers && parser.state != .InReasoning {
+        push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
+        parser.pre_think_ws_buf.clear()
     }
 
     let is_unclosed = parser.state == .InReasoning
@@ -2309,7 +2318,7 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
     let v_buf: Vec<u8> = []
     let pre_ws: Vec<u8> = []
 
-    if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
+    if !parser.consumes_recipient_headers && parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
         push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
         parser.pre_think_ws_buf.clear()
     }
@@ -2351,6 +2360,11 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
         } else if parser.syntax == .Gemma4Thought && parser.state != .InReasoning {
             drop_incomplete_trailing_gemma4_header(mut parser.holdback)
         }
+    }
+    // Muse's held-back end goes out above, behind the white space that opened the reply; what is left is all there was.
+    if parser.consumes_recipient_headers && parser.state != .InReasoning {
+        push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
+        parser.pre_think_ws_buf.clear()
     }
 
     let is_unclosed = parser.state == .InReasoning

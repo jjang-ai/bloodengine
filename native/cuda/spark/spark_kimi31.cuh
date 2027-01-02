@@ -364,13 +364,39 @@ static __device__ __forceinline__ void k31_warp_fwht128(
     a3 *= kKdaInvSqrtD;
 }
 
-static __device__ __forceinline__ float2 k31_jangt_decode_norm_f2(uint32_t st12) {
-    const uint32_t pk = (((st12 & 0xFFFu) * kJangtMult) & kJangtMask) | kJangtOrb;
+static __device__ __forceinline__ float2 k31_jangt_decode_raw_f2(uint32_t st12) {
+    uint32_t pk;
+    const uint32_t prod = (st12 & 0xFFFu) * kJangtMult;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
+        : "=r"(pk) : "r"(prod), "r"(kJangtMask), "r"(kJangtOrb));
     __half2 h2;
     memcpy(&h2, &pk, 4);
-    const float2 raw = __half22float2(h2);
+    return __half22float2(h2);
+}
+
+static __device__ __forceinline__ float2 k31_jangt_decode_norm_f2(uint32_t st12) {
+    const float2 raw = k31_jangt_decode_raw_f2(st12);
     return make_float2((raw.x - kJangtMu0) * kJangtInvSd0,
                        (raw.y - kJangtMu1) * kJangtInvSd1);
+}
+
+/* Safe 16B-aligned LDG.128 loader for a 4B-aligned JANGT weight row [W words] inside [N, W]. */
+static __device__ __forceinline__ uint4 k31_load_jangt_row_u4(
+    const uint32_t* __restrict__ row_ptr,
+    const uint4*    __restrict__ base_u4,
+    uint32_t u4_idx, uint32_t num_u4, uint32_t pre_words, uint32_t W,
+    bool safe_first, bool safe_last)
+{
+    if ((u4_idx > 0u || safe_first) && (u4_idx + 1u < num_u4 || safe_last)) {
+        return k31_ld_stream_u4(base_u4 + u4_idx);
+    }
+    const int32_t w0 = static_cast<int32_t>(u4_idx * 4u) - static_cast<int32_t>(pre_words);
+    uint4 out;
+    out.x = (w0 + 0 >= 0 && static_cast<uint32_t>(w0 + 0) < W) ? k31_ld_stream_u32(row_ptr + (w0 + 0)) : 0u;
+    out.y = (w0 + 1 >= 0 && static_cast<uint32_t>(w0 + 1) < W) ? k31_ld_stream_u32(row_ptr + (w0 + 1)) : 0u;
+    out.z = (w0 + 2 >= 0 && static_cast<uint32_t>(w0 + 2) < W) ? k31_ld_stream_u32(row_ptr + (w0 + 2)) : 0u;
+    out.w = (w0 + 3 >= 0 && static_cast<uint32_t>(w0 + 3) < W) ? k31_ld_stream_u32(row_ptr + (w0 + 3)) : 0u;
+    return out;
 }
 
 /* ============================================================================
@@ -393,7 +419,23 @@ void k_k31_fold_res_cw(
     BE_PDL_TAIL();
 }
 
-/* 1B. 1-Launch Zero-Spill Block Attention Residual Step (FP32 Bank, arbitrary H & nvb <= 16).
+static __device__ __forceinline__ void k31_prefetch_l2(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+    (void)p;
+#endif
+}
+
+static __device__ __forceinline__ float k31_sum8_exact(const float s[8]) {
+    const float a0 = __fadd_rn(s[0], s[1]);
+    const float a1 = __fadd_rn(s[2], s[3]);
+    const float b0 = __fadd_rn(s[4], s[5]);
+    const float b1 = __fadd_rn(s[6], s[7]);
+    return __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(b0, b1));
+}
+
+/* 1B. 1-Launch Zero-Spill Vectorized Block Attention Residual Step (FP32 Bank, arbitrary H & nvb <= 16).
  *     Fuses:
  *       1) Optional deferred add: prefix = (pb != nullptr) ? (pa + pb) : pa; optional write pout
  *       2) Optional bank push:    if (write_bank) bank[m, nvb, :] = prefix
@@ -401,8 +443,10 @@ void k_k31_fold_res_cw(
  *                                 for v_0..v_{nvb-1} = bank[m, 0..nvb-1], v_{nvb} = prefix
  *       4) Softmax weighted mix:  mixed = sum_{r=0..nvb} softmax(score)[r] * v_r
  *       5) Optional output norm:  if (out_norm_w) out = RMSNorm(mixed, out_norm_w, out_eps)
- *     Grid: M blocks, Block: 256 threads. 0 spills, 0 local arrays, Law-7 0-ULP M=1 == M=8! */
-__global__ __launch_bounds__(256, 2)
+ *     Low-SMEM (1.3 KiB -> full L1 cache preserved, 4 CTAs/SM), Cycle-1 L2 prefetch, branchless
+ *     2-bank paired scoring (3 barriers total instead of 19!), 4-way unrolled coalesced MLP,
+ *     float4 LDG.128/STG.128 output norm, and literal 0-ULP bit-exact parity! */
+__global__ __launch_bounds__(256, 4)
 void k_k31_attn_res_step_f32(
     const float* __restrict__ pa,         /* [M, H] current prefix_sum (or embed) */
     const float* __restrict__ pb,         /* [M, H] optional addend (nullable) */
@@ -428,123 +472,257 @@ void k_k31_attn_res_step_f32(
         float* bank_r     = bank ? (bank + static_cast<size_t>(row) * max_banks * H) : nullptr;
         float* out_r      = out + static_cast<size_t>(row) * H;
 
-        __shared__ float s_red0[8];
-        __shared__ float s_red1[8];
+        __shared__ float s_red0[17][8];
+        __shared__ float s_red1[17][8];
         __shared__ float s_score[17];
         __shared__ float s_prob[17];
-        __shared__ float s_mix_smem[8192]; /* 32 KiB: caches mixed vector for single-pass out_norm when H <= 8192 */
+        __shared__ float s_msq[8];
 
-        /* Pass 1a: prefix = pa (+ pb), optional pout write, optional bank[nvb] write, + prefix score */
+        /* Cycle-1 L2 prefetch of cw, out_norm_w, and resident bank vectors */
+        if (nvb > 0u && cw) {
+            for (uint32_t off = tid * 32u; off < H; off += 256u * 32u) k31_prefetch_l2(cw + off);
+        }
+        if (out_norm_w) {
+            for (uint32_t off = tid * 32u; off < H; off += 256u * 32u) k31_prefetch_l2(out_norm_w + off);
+        }
+        if (nvb > 0u && bank_r) {
+            for (uint32_t r = 0u; r < nvb; ++r) {
+                const float* br = bank_r + static_cast<size_t>(r) * H;
+                for (uint32_t off = tid * 32u; off < H; off += 256u * 32u) k31_prefetch_l2(br + off);
+            }
+        }
+
+        const bool do_wb = (write_bank != 0u && bank_r != nullptr && nvb < max_banks);
+        float* wb_dst = do_wb ? (bank_r + static_cast<size_t>(nvb) * H) : nullptr;
+
+        /* Pass 1a: prefix = pa (+ pb), write pout & bank, score prefix (bit-exact c = tid + k*256u order) */
         float sq_p = 0.0f;
         float dt_p = 0.0f;
-        for (uint32_t c = tid; c < H; c += 256u) {
+        uint32_t c = tid;
+        for (; c + 768u < H; c += 1024u) {
+            float p0 = pa_r[c],        p1 = pa_r[c + 256u];
+            float p2 = pa_r[c + 512u], p3 = pa_r[c + 768u];
+            if (pb_r) {
+                p0 += pb_r[c];        p1 += pb_r[c + 256u];
+                p2 += pb_r[c + 512u]; p3 += pb_r[c + 768u];
+            }
+            if (pout_r) {
+                pout_r[c] = p0; pout_r[c + 256u] = p1; pout_r[c + 512u] = p2; pout_r[c + 768u] = p3;
+            }
+            if (wb_dst) {
+                wb_dst[c] = p0; wb_dst[c + 256u] = p1; wb_dst[c + 512u] = p2; wb_dst[c + 768u] = p3;
+            }
+            sq_p = fmaf(p0, p0, sq_p);
+            sq_p = fmaf(p1, p1, sq_p);
+            sq_p = fmaf(p2, p2, sq_p);
+            sq_p = fmaf(p3, p3, sq_p);
+            if (nvb > 0u && cw != nullptr) {
+                const float w0 = __ldg(&cw[c]),        w1 = __ldg(&cw[c + 256u]);
+                const float w2 = __ldg(&cw[c + 512u]), w3 = __ldg(&cw[c + 768u]);
+                dt_p = fmaf(p0, w0, dt_p);
+                dt_p = fmaf(p1, w1, dt_p);
+                dt_p = fmaf(p2, w2, dt_p);
+                dt_p = fmaf(p3, w3, dt_p);
+            } else if (nvb == 0u && pout_r == nullptr) {
+                out_r[c] = p0; out_r[c + 256u] = p1; out_r[c + 512u] = p2; out_r[c + 768u] = p3;
+            }
+        }
+        for (; c < H; c += 256u) {
             float pv = pa_r[c];
             if (pb_r) pv += pb_r[c];
             if (pout_r) pout_r[c] = pv;
-            if (write_bank && bank_r && nvb < max_banks) {
-                bank_r[static_cast<size_t>(nvb) * H + c] = pv;
-            }
+            if (wb_dst) wb_dst[c] = pv;
             sq_p = fmaf(pv, pv, sq_p);
             if (nvb > 0u && cw != nullptr) {
                 dt_p = fmaf(pv, __ldg(&cw[c]), dt_p);
-            } else if (H <= 8192u) {
-                s_mix_smem[c] = pv;
+            } else if (nvb == 0u && pout_r == nullptr) {
+                out_r[c] = pv;
             }
         }
-        const float w_sq = k31_warp_sum(sq_p);
-        const float w_dt = k31_warp_sum(dt_p);
-        if (lane == 0u) {
-            s_red0[wid] = w_sq;
-            s_red1[wid] = w_dt;
+        {
+            const float ws = k31_warp_sum(sq_p);
+            const float wd = k31_warp_sum(dt_p);
+            if (lane == 0u) { s_red0[nvb][wid] = ws; s_red1[nvb][wid] = wd; }
         }
-        __syncthreads();
 
         if (nvb == 0u) {
-            const float tot_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                 ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
+            __syncthreads();
+            const float tot_sq = k31_sum8_exact(s_red0[0]);
             const float rrms = out_norm_w ? rsqrtf(tot_sq * inv_h + out_eps) : 1.0f;
-            for (uint32_t c = tid; c < H; c += 256u) {
-                float mv = (H <= 8192u) ? s_mix_smem[c]
-                         : (pout_r ? pout_r[c] : (pa_r[c] + (pb_r ? pb_r[c] : 0.0f)));
-                if (out_norm_w) mv = mv * rrms * __ldg(&out_norm_w[c]);
-                out_r[c] = mv;
+            const float* src_v = pout_r ? pout_r : out_r;
+            const bool f4_ok = ((H & 3u) == 0u)
+                            && ((reinterpret_cast<uintptr_t>(src_v) & 15ULL) == 0ULL)
+                            && ((reinterpret_cast<uintptr_t>(out_r) & 15ULL) == 0ULL)
+                            && (!out_norm_w || ((reinterpret_cast<uintptr_t>(out_norm_w) & 15ULL) == 0ULL));
+            if (f4_ok) {
+                const uint32_t H4 = H >> 2u;
+                const float4* s4 = reinterpret_cast<const float4*>(src_v);
+                float4*       o4 = reinterpret_cast<float4*>(out_r);
+                const float4* n4 = reinterpret_cast<const float4*>(out_norm_w);
+                for (uint32_t i = tid; i < H4; i += 256u) {
+                    const float4 mv = s4[i];
+                    if (n4) {
+                        const float4 nw = __ldg(n4 + i);
+                        o4[i] = make_float4(mv.x * rrms * nw.x, mv.y * rrms * nw.y,
+                                            mv.z * rrms * nw.z, mv.w * rrms * nw.w);
+                    } else {
+                        o4[i] = mv;
+                    }
+                }
+            } else {
+                for (uint32_t i = tid; i < H; i += 256u) {
+                    float mv = src_v[i];
+                    if (out_norm_w) mv = mv * rrms * __ldg(&out_norm_w[i]);
+                    out_r[i] = mv;
+                }
             }
         } else {
-            if (tid == 0u) {
-                const float tot_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                     ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
-                const float tot_dt = ((s_red1[0] + s_red1[1]) + (s_red1[2] + s_red1[3])) +
-                                     ((s_red1[4] + s_red1[5]) + (s_red1[6] + s_red1[7]));
-                s_score[nvb] = tot_dt * rsqrtf(tot_sq * inv_h + score_eps);
+            /* Pass 1b: Score resident bank vectors in branchless pairs (ZERO per-bank barriers, 0-ULP!) */
+            uint32_t r = 0u;
+            for (; r + 1u < nvb; r += 2u) {
+                const float* br0 = bank_r + static_cast<size_t>(r) * H;
+                const float* br1 = bank_r + static_cast<size_t>(r + 1u) * H;
+                float sq0 = 0.0f, dt0 = 0.0f, sq1 = 0.0f, dt1 = 0.0f;
+                uint32_t k = tid;
+                for (; k + 768u < H; k += 1024u) {
+                    const float w0 = __ldg(&cw[k]),        w1 = __ldg(&cw[k + 256u]);
+                    const float w2 = __ldg(&cw[k + 512u]), w3 = __ldg(&cw[k + 768u]);
+                    const float a0 = __ldg(&br0[k]),        a1 = __ldg(&br0[k + 256u]);
+                    const float a2 = __ldg(&br0[k + 512u]), a3 = __ldg(&br0[k + 768u]);
+                    const float b0 = __ldg(&br1[k]),        b1 = __ldg(&br1[k + 256u]);
+                    const float b2 = __ldg(&br1[k + 512u]), b3 = __ldg(&br1[k + 768u]);
+                    sq0 = fmaf(a0, a0, sq0); dt0 = fmaf(a0, w0, dt0);
+                    sq0 = fmaf(a1, a1, sq0); dt0 = fmaf(a1, w1, dt0);
+                    sq0 = fmaf(a2, a2, sq0); dt0 = fmaf(a2, w2, dt0);
+                    sq0 = fmaf(a3, a3, sq0); dt0 = fmaf(a3, w3, dt0);
+                    sq1 = fmaf(b0, b0, sq1); dt1 = fmaf(b0, w0, dt1);
+                    sq1 = fmaf(b1, b1, sq1); dt1 = fmaf(b1, w1, dt1);
+                    sq1 = fmaf(b2, b2, sq1); dt1 = fmaf(b2, w2, dt1);
+                    sq1 = fmaf(b3, b3, sq1); dt1 = fmaf(b3, w3, dt1);
+                }
+                for (; k < H; k += 256u) {
+                    const float w  = __ldg(&cw[k]);
+                    const float a  = __ldg(&br0[k]);
+                    const float b  = __ldg(&br1[k]);
+                    sq0 = fmaf(a, a, sq0); dt0 = fmaf(a, w, dt0);
+                    sq1 = fmaf(b, b, sq1); dt1 = fmaf(b, w, dt1);
+                }
+                const float ws0 = k31_warp_sum(sq0), wd0 = k31_warp_sum(dt0);
+                const float ws1 = k31_warp_sum(sq1), wd1 = k31_warp_sum(dt1);
+                if (lane == 0u) {
+                    s_red0[r][wid]      = ws0; s_red1[r][wid]      = wd0;
+                    s_red0[r + 1u][wid] = ws1; s_red1[r + 1u][wid] = wd1;
+                }
+            }
+            if (r < nvb) {
+                const float* br0 = bank_r + static_cast<size_t>(r) * H;
+                float sq0 = 0.0f, dt0 = 0.0f;
+                uint32_t k = tid;
+                for (; k + 768u < H; k += 1024u) {
+                    const float w0 = __ldg(&cw[k]),        w1 = __ldg(&cw[k + 256u]);
+                    const float w2 = __ldg(&cw[k + 512u]), w3 = __ldg(&cw[k + 768u]);
+                    const float a0 = __ldg(&br0[k]),        a1 = __ldg(&br0[k + 256u]);
+                    const float a2 = __ldg(&br0[k + 512u]), a3 = __ldg(&br0[k + 768u]);
+                    sq0 = fmaf(a0, a0, sq0); dt0 = fmaf(a0, w0, dt0);
+                    sq0 = fmaf(a1, a1, sq0); dt0 = fmaf(a1, w1, dt0);
+                    sq0 = fmaf(a2, a2, sq0); dt0 = fmaf(a2, w2, dt0);
+                    sq0 = fmaf(a3, a3, sq0); dt0 = fmaf(a3, w3, dt0);
+                }
+                for (; k < H; k += 256u) {
+                    const float a = __ldg(&br0[k]);
+                    sq0 = fmaf(a, a, sq0);
+                    dt0 = fmaf(a, __ldg(&cw[k]), dt0);
+                }
+                const float ws0 = k31_warp_sum(sq0), wd0 = k31_warp_sum(dt0);
+                if (lane == 0u) { s_red0[r][wid] = ws0; s_red1[r][wid] = wd0; }
             }
             __syncthreads();
 
-            /* Pass 1b: Score each banked checkpoint r = 0 .. nvb-1 */
-            for (uint32_t r = 0u; r < nvb; ++r) {
-                const float* br = bank_r + static_cast<size_t>(r) * H;
-                float sq = 0.0f;
-                float dt = 0.0f;
-                for (uint32_t c = tid; c < H; c += 256u) {
-                    const float bv = br[c];
-                    sq = fmaf(bv, bv, sq);
-                    dt = fmaf(bv, __ldg(&cw[c]), dt);
-                }
-                const float ws = k31_warp_sum(sq);
-                const float wd = k31_warp_sum(dt);
-                if (lane == 0u) {
-                    s_red0[wid] = ws;
-                    s_red1[wid] = wd;
-                }
-                __syncthreads();
-                if (tid == 0u) {
-                    const float t_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                       ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
-                    const float t_dt = ((s_red1[0] + s_red1[1]) + (s_red1[2] + s_red1[3])) +
-                                       ((s_red1[4] + s_red1[5]) + (s_red1[6] + s_red1[7]));
-                    s_score[r] = t_dt * rsqrtf(t_sq * inv_h + score_eps);
-                }
-                __syncthreads();
-            }
-
-            /* Softmax over 0..nvb in thread 0 (nvb <= 16 -> exact & deterministic) */
             if (tid == 0u) {
-                float mx = s_score[0];
-                for (uint32_t r = 1u; r <= nvb; ++r) mx = fmaxf(mx, s_score[r]);
+                float mx = -CUDART_INF_F;
+                for (uint32_t b = 0u; b <= nvb; ++b) {
+                    const float t_sq = k31_sum8_exact(s_red0[b]);
+                    const float t_dt = k31_sum8_exact(s_red1[b]);
+                    const float sc = t_dt * rsqrtf(t_sq * inv_h + score_eps);
+                    s_score[b] = sc;
+                    mx = fmaxf(mx, sc);
+                }
                 float esum = 0.0f;
-                for (uint32_t r = 0u; r <= nvb; ++r) {
-                    const float ex = expf(s_score[r] - mx);
-                    s_prob[r] = ex;
+                for (uint32_t b = 0u; b <= nvb; ++b) {
+                    const float ex = expf(s_score[b] - mx);
+                    s_prob[b] = ex;
                     esum += ex;
                 }
                 const float inv_e = 1.0f / esum;
-                for (uint32_t r = 0u; r <= nvb; ++r) s_prob[r] *= inv_e;
+                for (uint32_t b = 0u; b <= nvb; ++b) s_prob[b] *= inv_e;
             }
             __syncthreads();
 
-            /* Pass 2: Weighted mix across {bank[0..nvb-1], prefix} (+ fused output RMSNorm) */
+            /* Pass 2: Weighted mix across banks + current prefix (exact order, 4-way unrolled) */
             const float p_cur = s_prob[nvb];
             float mix_sq = 0.0f;
-            for (uint32_t c = tid; c < H; c += 256u) {
-                float acc = 0.0f;
-                for (uint32_t r = 0u; r < nvb; ++r) {
-                    acc = fmaf(s_prob[r], bank_r[static_cast<size_t>(r) * H + c], acc);
+            uint32_t k = tid;
+            for (; k + 768u < H; k += 1024u) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint32_t b = 0u; b < nvb; ++b) {
+                    const float pb_w = s_prob[b];
+                    const float* br  = bank_r + static_cast<size_t>(b) * H;
+                    a0 = fmaf(pb_w, __ldg(&br[k]),        a0);
+                    a1 = fmaf(pb_w, __ldg(&br[k + 256u]), a1);
+                    a2 = fmaf(pb_w, __ldg(&br[k + 512u]), a2);
+                    a3 = fmaf(pb_w, __ldg(&br[k + 768u]), a3);
                 }
-                const float pv = pout_r ? pout_r[c] : (pa_r[c] + (pb_r ? pb_r[c] : 0.0f));
-                acc = fmaf(p_cur, pv, acc);
-                if (out_norm_w == nullptr) {
-                    out_r[c] = acc;
-                } else {
-                    if (H <= 8192u) s_mix_smem[c] = acc;
-                    else            out_r[c]      = acc;
-                    mix_sq = fmaf(acc, acc, mix_sq);
+                const float pv0 = pout_r ? pout_r[k]        : (pa_r[k]        + (pb_r ? pb_r[k]        : 0.0f));
+                const float pv1 = pout_r ? pout_r[k + 256u] : (pa_r[k + 256u] + (pb_r ? pb_r[k + 256u] : 0.0f));
+                const float pv2 = pout_r ? pout_r[k + 512u] : (pa_r[k + 512u] + (pb_r ? pb_r[k + 512u] : 0.0f));
+                const float pv3 = pout_r ? pout_r[k + 768u] : (pa_r[k + 768u] + (pb_r ? pb_r[k + 768u] : 0.0f));
+                a0 = fmaf(p_cur, pv0, a0);
+                a1 = fmaf(p_cur, pv1, a1);
+                a2 = fmaf(p_cur, pv2, a2);
+                a3 = fmaf(p_cur, pv3, a3);
+                out_r[k] = a0; out_r[k + 256u] = a1; out_r[k + 512u] = a2; out_r[k + 768u] = a3;
+                if (out_norm_w != nullptr) {
+                    mix_sq = fmaf(a0, a0, mix_sq);
+                    mix_sq = fmaf(a1, a1, mix_sq);
+                    mix_sq = fmaf(a2, a2, mix_sq);
+                    mix_sq = fmaf(a3, a3, mix_sq);
                 }
             }
+            for (; k < H; k += 256u) {
+                float acc = 0.0f;
+                for (uint32_t b = 0u; b < nvb; ++b) {
+                    acc = fmaf(s_prob[b], __ldg(&bank_r[static_cast<size_t>(b) * H + k]), acc);
+                }
+                const float pv = pout_r ? pout_r[k] : (pa_r[k] + (pb_r ? pb_r[k] : 0.0f));
+                acc = fmaf(p_cur, pv, acc);
+                out_r[k] = acc;
+                if (out_norm_w != nullptr) mix_sq = fmaf(acc, acc, mix_sq);
+            }
+
+            /* Pass 3: Vectorized float4 output RMSNorm (1 barrier total, 0-ULP elementwise!) */
             if (out_norm_w != nullptr) {
-                const float tot_msq = k31_block_sum_256(mix_sq);
+                const float wm = k31_warp_sum(mix_sq);
+                if (lane == 0u) s_msq[wid] = wm;
+                __syncthreads();
+                const float tot_msq = k31_sum8_exact(s_msq);
                 const float rrms = rsqrtf(tot_msq * inv_h + out_eps);
-                for (uint32_t c = tid; c < H; c += 256u) {
-                    const float mv = (H <= 8192u) ? s_mix_smem[c] : out_r[c];
-                    out_r[c] = mv * rrms * __ldg(&out_norm_w[c]);
+                const bool f4_ok = ((H & 3u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(out_r) & 15ULL) == 0ULL)
+                                && ((reinterpret_cast<uintptr_t>(out_norm_w) & 15ULL) == 0ULL);
+                if (f4_ok) {
+                    const uint32_t H4 = H >> 2u;
+                    float4*       o4 = reinterpret_cast<float4*>(out_r);
+                    const float4* n4 = reinterpret_cast<const float4*>(out_norm_w);
+                    for (uint32_t i = tid; i < H4; i += 256u) {
+                        const float4 mv = o4[i];
+                        const float4 nw = __ldg(n4 + i);
+                        o4[i] = make_float4(mv.x * rrms * nw.x, mv.y * rrms * nw.y,
+                                            mv.z * rrms * nw.z, mv.w * rrms * nw.w);
+                    }
+                } else {
+                    for (uint32_t i = tid; i < H; i += 256u) {
+                        out_r[i] = out_r[i] * rrms * __ldg(&out_norm_w[i]);
+                    }
                 }
             }
         }
@@ -553,8 +731,8 @@ void k_k31_attn_res_step_f32(
     BE_PDL_TAIL();
 }
 
-/* 1C. Compact BF16-Bank Variant of Block Attention Residual Step (2x lower prefill bank memory!). */
-__global__ __launch_bounds__(256, 2)
+/* 1C. Compact BF16-Bank Vectorized Variant of Block Attention Residual Step (2x lower prefill bank memory!). */
+__global__ __launch_bounds__(256, 4)
 void k_k31_attn_res_step_bf16bank(
     const float*   __restrict__ pa,
     const float*   __restrict__ pb,
@@ -580,113 +758,255 @@ void k_k31_attn_res_step_bf16bank(
         __nv_bfloat16* bank_r = bank_bf16 ? (bank_bf16 + static_cast<size_t>(row) * max_banks * H) : nullptr;
         float* out_r      = out + static_cast<size_t>(row) * H;
 
-        __shared__ float s_red0[8];
-        __shared__ float s_red1[8];
+        __shared__ float s_red0[17][8];
+        __shared__ float s_red1[17][8];
         __shared__ float s_score[17];
         __shared__ float s_prob[17];
-        __shared__ float s_mix_smem[8192];
+        __shared__ float s_msq[8];
+
+        if (nvb > 0u && cw) {
+            for (uint32_t off = tid * 32u; off < H; off += 256u * 32u) k31_prefetch_l2(cw + off);
+        }
+        if (out_norm_w) {
+            for (uint32_t off = tid * 32u; off < H; off += 256u * 32u) k31_prefetch_l2(out_norm_w + off);
+        }
+        if (nvb > 0u && bank_r) {
+            for (uint32_t r = 0u; r < nvb; ++r) {
+                const __nv_bfloat16* br = bank_r + static_cast<size_t>(r) * H;
+                for (uint32_t off = tid * 64u; off < H; off += 256u * 64u) k31_prefetch_l2(br + off);
+            }
+        }
+
+        const bool do_wb = (write_bank != 0u && bank_r != nullptr && nvb < max_banks);
+        __nv_bfloat16* wb_dst = do_wb ? (bank_r + static_cast<size_t>(nvb) * H) : nullptr;
 
         float sq_p = 0.0f;
         float dt_p = 0.0f;
-        for (uint32_t c = tid; c < H; c += 256u) {
+        uint32_t c = tid;
+        for (; c + 768u < H; c += 1024u) {
+            float p0 = pa_r[c],        p1 = pa_r[c + 256u];
+            float p2 = pa_r[c + 512u], p3 = pa_r[c + 768u];
+            if (pb_r) {
+                p0 += pb_r[c];        p1 += pb_r[c + 256u];
+                p2 += pb_r[c + 512u]; p3 += pb_r[c + 768u];
+            }
+            if (pout_r) {
+                pout_r[c] = p0; pout_r[c + 256u] = p1; pout_r[c + 512u] = p2; pout_r[c + 768u] = p3;
+            }
+            if (wb_dst) {
+                wb_dst[c]        = __float2bfloat16_rn(p0);
+                wb_dst[c + 256u] = __float2bfloat16_rn(p1);
+                wb_dst[c + 512u] = __float2bfloat16_rn(p2);
+                wb_dst[c + 768u] = __float2bfloat16_rn(p3);
+            }
+            sq_p = fmaf(p0, p0, sq_p);
+            sq_p = fmaf(p1, p1, sq_p);
+            sq_p = fmaf(p2, p2, sq_p);
+            sq_p = fmaf(p3, p3, sq_p);
+            if (nvb > 0u && cw != nullptr) {
+                const float w0 = __ldg(&cw[c]),        w1 = __ldg(&cw[c + 256u]);
+                const float w2 = __ldg(&cw[c + 512u]), w3 = __ldg(&cw[c + 768u]);
+                dt_p = fmaf(p0, w0, dt_p);
+                dt_p = fmaf(p1, w1, dt_p);
+                dt_p = fmaf(p2, w2, dt_p);
+                dt_p = fmaf(p3, w3, dt_p);
+            } else if (nvb == 0u && pout_r == nullptr) {
+                out_r[c] = p0; out_r[c + 256u] = p1; out_r[c + 512u] = p2; out_r[c + 768u] = p3;
+            }
+        }
+        for (; c < H; c += 256u) {
             float pv = pa_r[c];
             if (pb_r) pv += pb_r[c];
             if (pout_r) pout_r[c] = pv;
-            if (write_bank && bank_r && nvb < max_banks) {
-                bank_r[static_cast<size_t>(nvb) * H + c] = __float2bfloat16_rn(pv);
-            }
+            if (wb_dst) wb_dst[c] = __float2bfloat16_rn(pv);
             sq_p = fmaf(pv, pv, sq_p);
             if (nvb > 0u && cw != nullptr) {
                 dt_p = fmaf(pv, __ldg(&cw[c]), dt_p);
-            } else if (H <= 8192u) {
-                s_mix_smem[c] = pv;
+            } else if (nvb == 0u && pout_r == nullptr) {
+                out_r[c] = pv;
             }
         }
-        const float w_sq = k31_warp_sum(sq_p);
-        const float w_dt = k31_warp_sum(dt_p);
-        if (lane == 0u) { s_red0[wid] = w_sq; s_red1[wid] = w_dt; }
-        __syncthreads();
+        {
+            const float ws = k31_warp_sum(sq_p);
+            const float wd = k31_warp_sum(dt_p);
+            if (lane == 0u) { s_red0[nvb][wid] = ws; s_red1[nvb][wid] = wd; }
+        }
 
         if (nvb == 0u) {
-            const float tot_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                 ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
+            __syncthreads();
+            const float tot_sq = k31_sum8_exact(s_red0[0]);
             const float rrms = out_norm_w ? rsqrtf(tot_sq * inv_h + out_eps) : 1.0f;
-            for (uint32_t c = tid; c < H; c += 256u) {
-                float mv = (H <= 8192u) ? s_mix_smem[c]
-                         : (pout_r ? pout_r[c] : (pa_r[c] + (pb_r ? pb_r[c] : 0.0f)));
-                if (out_norm_w) mv = mv * rrms * __ldg(&out_norm_w[c]);
-                out_r[c] = mv;
+            const float* src_v = pout_r ? pout_r : out_r;
+            const bool f4_ok = ((H & 3u) == 0u)
+                            && ((reinterpret_cast<uintptr_t>(src_v) & 15ULL) == 0ULL)
+                            && ((reinterpret_cast<uintptr_t>(out_r) & 15ULL) == 0ULL)
+                            && (!out_norm_w || ((reinterpret_cast<uintptr_t>(out_norm_w) & 15ULL) == 0ULL));
+            if (f4_ok) {
+                const uint32_t H4 = H >> 2u;
+                const float4* s4 = reinterpret_cast<const float4*>(src_v);
+                float4*       o4 = reinterpret_cast<float4*>(out_r);
+                const float4* n4 = reinterpret_cast<const float4*>(out_norm_w);
+                for (uint32_t i = tid; i < H4; i += 256u) {
+                    const float4 mv = s4[i];
+                    if (n4) {
+                        const float4 nw = __ldg(n4 + i);
+                        o4[i] = make_float4(mv.x * rrms * nw.x, mv.y * rrms * nw.y,
+                                            mv.z * rrms * nw.z, mv.w * rrms * nw.w);
+                    } else {
+                        o4[i] = mv;
+                    }
+                }
+            } else {
+                for (uint32_t i = tid; i < H; i += 256u) {
+                    float mv = src_v[i];
+                    if (out_norm_w) mv = mv * rrms * __ldg(&out_norm_w[i]);
+                    out_r[i] = mv;
+                }
             }
         } else {
-            if (tid == 0u) {
-                const float tot_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                     ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
-                const float tot_dt = ((s_red1[0] + s_red1[1]) + (s_red1[2] + s_red1[3])) +
-                                     ((s_red1[4] + s_red1[5]) + (s_red1[6] + s_red1[7]));
-                s_score[nvb] = tot_dt * rsqrtf(tot_sq * inv_h + score_eps);
+            uint32_t r = 0u;
+            for (; r + 1u < nvb; r += 2u) {
+                const __nv_bfloat16* br0 = bank_r + static_cast<size_t>(r) * H;
+                const __nv_bfloat16* br1 = bank_r + static_cast<size_t>(r + 1u) * H;
+                float sq0 = 0.0f, dt0 = 0.0f, sq1 = 0.0f, dt1 = 0.0f;
+                uint32_t k = tid;
+                for (; k + 768u < H; k += 1024u) {
+                    const float w0 = __ldg(&cw[k]),        w1 = __ldg(&cw[k + 256u]);
+                    const float w2 = __ldg(&cw[k + 512u]), w3 = __ldg(&cw[k + 768u]);
+                    const float a0 = __bfloat162float(__ldg(&br0[k])),        a1 = __bfloat162float(__ldg(&br0[k + 256u]));
+                    const float a2 = __bfloat162float(__ldg(&br0[k + 512u])), a3 = __bfloat162float(__ldg(&br0[k + 768u]));
+                    const float b0 = __bfloat162float(__ldg(&br1[k])),        b1 = __bfloat162float(__ldg(&br1[k + 256u]));
+                    const float b2 = __bfloat162float(__ldg(&br1[k + 512u])), b3 = __bfloat162float(__ldg(&br1[k + 768u]));
+                    sq0 = fmaf(a0, a0, sq0); dt0 = fmaf(a0, w0, dt0);
+                    sq0 = fmaf(a1, a1, sq0); dt0 = fmaf(a1, w1, dt0);
+                    sq0 = fmaf(a2, a2, sq0); dt0 = fmaf(a2, w2, dt0);
+                    sq0 = fmaf(a3, a3, sq0); dt0 = fmaf(a3, w3, dt0);
+                    sq1 = fmaf(b0, b0, sq1); dt1 = fmaf(b0, w0, dt1);
+                    sq1 = fmaf(b1, b1, sq1); dt1 = fmaf(b1, w1, dt1);
+                    sq1 = fmaf(b2, b2, sq1); dt1 = fmaf(b2, w2, dt1);
+                    sq1 = fmaf(b3, b3, sq1); dt1 = fmaf(b3, w3, dt1);
+                }
+                for (; k < H; k += 256u) {
+                    const float w  = __ldg(&cw[k]);
+                    const float a  = __bfloat162float(__ldg(&br0[k]));
+                    const float b  = __bfloat162float(__ldg(&br1[k]));
+                    sq0 = fmaf(a, a, sq0); dt0 = fmaf(a, w, dt0);
+                    sq1 = fmaf(b, b, sq1); dt1 = fmaf(b, w, dt1);
+                }
+                const float ws0 = k31_warp_sum(sq0), wd0 = k31_warp_sum(dt0);
+                const float ws1 = k31_warp_sum(sq1), wd1 = k31_warp_sum(dt1);
+                if (lane == 0u) {
+                    s_red0[r][wid]      = ws0; s_red1[r][wid]      = wd0;
+                    s_red0[r + 1u][wid] = ws1; s_red1[r + 1u][wid] = wd1;
+                }
+            }
+            if (r < nvb) {
+                const __nv_bfloat16* br0 = bank_r + static_cast<size_t>(r) * H;
+                float sq0 = 0.0f, dt0 = 0.0f;
+                uint32_t k = tid;
+                for (; k + 768u < H; k += 1024u) {
+                    const float w0 = __ldg(&cw[k]),        w1 = __ldg(&cw[k + 256u]);
+                    const float w2 = __ldg(&cw[k + 512u]), w3 = __ldg(&cw[k + 768u]);
+                    const float a0 = __bfloat162float(__ldg(&br0[k])),        a1 = __bfloat162float(__ldg(&br0[k + 256u]));
+                    const float a2 = __bfloat162float(__ldg(&br0[k + 512u])), a3 = __bfloat162float(__ldg(&br0[k + 768u]));
+                    sq0 = fmaf(a0, a0, sq0); dt0 = fmaf(a0, w0, dt0);
+                    sq0 = fmaf(a1, a1, sq0); dt0 = fmaf(a1, w1, dt0);
+                    sq0 = fmaf(a2, a2, sq0); dt0 = fmaf(a2, w2, dt0);
+                    sq0 = fmaf(a3, a3, sq0); dt0 = fmaf(a3, w3, dt0);
+                }
+                for (; k < H; k += 256u) {
+                    const float a = __bfloat162float(__ldg(&br0[k]));
+                    sq0 = fmaf(a, a, sq0);
+                    dt0 = fmaf(a, __ldg(&cw[k]), dt0);
+                }
+                const float ws0 = k31_warp_sum(sq0), wd0 = k31_warp_sum(dt0);
+                if (lane == 0u) { s_red0[r][wid] = ws0; s_red1[r][wid] = wd0; }
             }
             __syncthreads();
 
-            for (uint32_t r = 0u; r < nvb; ++r) {
-                const __nv_bfloat16* br = bank_r + static_cast<size_t>(r) * H;
-                float sq = 0.0f;
-                float dt = 0.0f;
-                for (uint32_t c = tid; c < H; c += 256u) {
-                    const float bv = __bfloat162float(br[c]);
-                    sq = fmaf(bv, bv, sq);
-                    dt = fmaf(bv, __ldg(&cw[c]), dt);
-                }
-                const float ws = k31_warp_sum(sq);
-                const float wd = k31_warp_sum(dt);
-                if (lane == 0u) { s_red0[wid] = ws; s_red1[wid] = wd; }
-                __syncthreads();
-                if (tid == 0u) {
-                    const float t_sq = ((s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3])) +
-                                       ((s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]));
-                    const float t_dt = ((s_red1[0] + s_red1[1]) + (s_red1[2] + s_red1[3])) +
-                                       ((s_red1[4] + s_red1[5]) + (s_red1[6] + s_red1[7]));
-                    s_score[r] = t_dt * rsqrtf(t_sq * inv_h + score_eps);
-                }
-                __syncthreads();
-            }
-
             if (tid == 0u) {
-                float mx = s_score[0];
-                for (uint32_t r = 1u; r <= nvb; ++r) mx = fmaxf(mx, s_score[r]);
+                float mx = -CUDART_INF_F;
+                for (uint32_t b = 0u; b <= nvb; ++b) {
+                    const float t_sq = k31_sum8_exact(s_red0[b]);
+                    const float t_dt = k31_sum8_exact(s_red1[b]);
+                    const float sc = t_dt * rsqrtf(t_sq * inv_h + score_eps);
+                    s_score[b] = sc;
+                    mx = fmaxf(mx, sc);
+                }
                 float esum = 0.0f;
-                for (uint32_t r = 0u; r <= nvb; ++r) {
-                    const float ex = expf(s_score[r] - mx);
-                    s_prob[r] = ex;
+                for (uint32_t b = 0u; b <= nvb; ++b) {
+                    const float ex = expf(s_score[b] - mx);
+                    s_prob[b] = ex;
                     esum += ex;
                 }
                 const float inv_e = 1.0f / esum;
-                for (uint32_t r = 0u; r <= nvb; ++r) s_prob[r] *= inv_e;
+                for (uint32_t b = 0u; b <= nvb; ++b) s_prob[b] *= inv_e;
             }
             __syncthreads();
 
             const float p_cur = s_prob[nvb];
             float mix_sq = 0.0f;
-            for (uint32_t c = tid; c < H; c += 256u) {
-                float acc = 0.0f;
-                for (uint32_t r = 0u; r < nvb; ++r) {
-                    acc = fmaf(s_prob[r], __bfloat162float(bank_r[static_cast<size_t>(r) * H + c]), acc);
+            uint32_t k = tid;
+            for (; k + 768u < H; k += 1024u) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint32_t b = 0u; b < nvb; ++b) {
+                    const float pb_w = s_prob[b];
+                    const __nv_bfloat16* br = bank_r + static_cast<size_t>(b) * H;
+                    a0 = fmaf(pb_w, __bfloat162float(__ldg(&br[k])),        a0);
+                    a1 = fmaf(pb_w, __bfloat162float(__ldg(&br[k + 256u])), a1);
+                    a2 = fmaf(pb_w, __bfloat162float(__ldg(&br[k + 512u])), a2);
+                    a3 = fmaf(pb_w, __bfloat162float(__ldg(&br[k + 768u])), a3);
                 }
-                const float pv = pout_r ? pout_r[c] : (pa_r[c] + (pb_r ? pb_r[c] : 0.0f));
-                acc = fmaf(p_cur, pv, acc);
-                if (out_norm_w == nullptr) {
-                    out_r[c] = acc;
-                } else {
-                    if (H <= 8192u) s_mix_smem[c] = acc;
-                    else            out_r[c]      = acc;
-                    mix_sq = fmaf(acc, acc, mix_sq);
+                const float pv0 = pout_r ? pout_r[k]        : (pa_r[k]        + (pb_r ? pb_r[k]        : 0.0f));
+                const float pv1 = pout_r ? pout_r[k + 256u] : (pa_r[k + 256u] + (pb_r ? pb_r[k + 256u] : 0.0f));
+                const float pv2 = pout_r ? pout_r[k + 512u] : (pa_r[k + 512u] + (pb_r ? pb_r[k + 512u] : 0.0f));
+                const float pv3 = pout_r ? pout_r[k + 768u] : (pa_r[k + 768u] + (pb_r ? pb_r[k + 768u] : 0.0f));
+                a0 = fmaf(p_cur, pv0, a0);
+                a1 = fmaf(p_cur, pv1, a1);
+                a2 = fmaf(p_cur, pv2, a2);
+                a3 = fmaf(p_cur, pv3, a3);
+                out_r[k] = a0; out_r[k + 256u] = a1; out_r[k + 512u] = a2; out_r[k + 768u] = a3;
+                if (out_norm_w != nullptr) {
+                    mix_sq = fmaf(a0, a0, mix_sq);
+                    mix_sq = fmaf(a1, a1, mix_sq);
+                    mix_sq = fmaf(a2, a2, mix_sq);
+                    mix_sq = fmaf(a3, a3, mix_sq);
                 }
             }
+            for (; k < H; k += 256u) {
+                float acc = 0.0f;
+                for (uint32_t b = 0u; b < nvb; ++b) {
+                    acc = fmaf(s_prob[b], __bfloat162float(__ldg(&bank_r[static_cast<size_t>(b) * H + k])), acc);
+                }
+                const float pv = pout_r ? pout_r[k] : (pa_r[k] + (pb_r ? pb_r[k] : 0.0f));
+                acc = fmaf(p_cur, pv, acc);
+                out_r[k] = acc;
+                if (out_norm_w != nullptr) mix_sq = fmaf(acc, acc, mix_sq);
+            }
+
             if (out_norm_w != nullptr) {
-                const float tot_msq = k31_block_sum_256(mix_sq);
+                const float wm = k31_warp_sum(mix_sq);
+                if (lane == 0u) s_msq[wid] = wm;
+                __syncthreads();
+                const float tot_msq = k31_sum8_exact(s_msq);
                 const float rrms = rsqrtf(tot_msq * inv_h + out_eps);
-                for (uint32_t c = tid; c < H; c += 256u) {
-                    const float mv = (H <= 8192u) ? s_mix_smem[c] : out_r[c];
-                    out_r[c] = mv * rrms * __ldg(&out_norm_w[c]);
+                const bool f4_ok = ((H & 3u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(out_r) & 15ULL) == 0ULL)
+                                && ((reinterpret_cast<uintptr_t>(out_norm_w) & 15ULL) == 0ULL);
+                if (f4_ok) {
+                    const uint32_t H4 = H >> 2u;
+                    float4*       o4 = reinterpret_cast<float4*>(out_r);
+                    const float4* n4 = reinterpret_cast<const float4*>(out_norm_w);
+                    for (uint32_t i = tid; i < H4; i += 256u) {
+                        const float4 mv = o4[i];
+                        const float4 nw = __ldg(n4 + i);
+                        o4[i] = make_float4(mv.x * rrms * nw.x, mv.y * rrms * nw.y,
+                                            mv.z * rrms * nw.z, mv.w * rrms * nw.w);
+                    }
+                } else {
+                    for (uint32_t i = tid; i < H; i += 256u) {
+                        out_r[i] = out_r[i] * rrms * __ldg(&out_norm_w[i]);
+                    }
                 }
             }
         }
@@ -2518,9 +2838,9 @@ void k_k31_ragged_jangt_prep_fwht128(
 }
 
 /* 4G. Ragged JANGT L=12 V=2 Fused W1 + W3 + SiTU + optional W2 inv_su multiply.
- *     Grid: dim3((N_ff + 7) / 8, M * top_k), Block: 256 (8 warps = 8 rows/CTA).
- *     Supports ALL 6 ragged bitrates (p0, p1) in {(1,1),(2,1),(2,2),(3,2),(3,3),(4,4)},
- *     exact FP32 accumulation, 0 LUT, 0 spills, warp-uniform __shfl_sync, Law-7 0-ULP! */
+ *     16B-aligned LDG.128 streaming into per-warp SMEM + pre-scaled XOR-swizzled s_x + fused lop3.b32
+ *     (ZERO inner barriers, ZERO SHFL.IDX, ZERO -mu/*inv_sd in inner loop, 4 CTAs/SM, Law-7 0-ULP!).
+ *     Grid: dim3((N_ff + 7) / 8, M * top_k), Block: 256 (8 warps = 8 rows/CTA). */
 __global__ __launch_bounds__(256, 4)
 void k_k31_ragged_jangt_w13_situ(
     const float*   __restrict__ x_rot,     /* [M*top_k, K_in] FP32 (K_in <= 4096, K_in % 128 == 0) */
@@ -2549,61 +2869,208 @@ void k_k31_ragged_jangt_w13_situ(
         const int32_t gid = topk_ids[slot];
         if (gid >= static_cast<int32_t>(ep_start) && gid < static_cast<int32_t>(ep_end)) {
             const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
-            __shared__ float s_x[4096]; /* 16 KiB: covers K_in=3584 with 0 bank conflicts */
+            __shared__ __align__(16) float4   s_x[1024];    /* 16 KiB: XOR-swizzled x_rot (0 bank conflicts) */
+            __shared__ __align__(16) uint32_t s_w[8][240];  /* 7.5 KiB: per-warp weight row buffer */
+
             const float4* xs = reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(slot) * K_in);
             const uint32_t k4 = K_in >> 2u;
             for (uint32_t i = tid; i < k4; i += 256u) {
-                *reinterpret_cast<float4*>(&s_x[i << 2u]) = xs[i];
+                const uint32_t swz = i ^ ((i >> 3u) & 1u);
+                s_x[swz] = xs[i];
             }
             __syncthreads();
 
-            if (row < N_ff) {
-                const uint32_t W  = static_cast<uint32_t>(w1_W[le]);
-                const uint32_t p0 = static_cast<uint32_t>(p0_arr[le]);
-                const uint32_t p1 = static_cast<uint32_t>(p1_arr[le]);
-                const uint32_t step_bits = 2u * (p0 + p1);
-                const uint32_t sh1 = p1;
-                const uint32_t sh2 = p0 + p1;
-                const uint32_t sh3 = p0 + 2u * p1;
-                const uint32_t Q_in = K_in >> 3u;
+            const uint32_t W  = static_cast<uint32_t>(__ldg(&w1_W[le]));
+            const uint32_t p0 = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+            const uint32_t p1 = static_cast<uint32_t>(__ldg(&p1_arr[le]));
+            const uint32_t step_bits = 2u * (p0 + p1);
+            const uint32_t sh1 = p1;
+            const uint32_t sh2 = p0 + p1;
+            const uint32_t sh3 = p0 + 2u * p1;
+            const uint32_t Q_in = K_in >> 3u;
+            const bool     row_ok = (row < N_ff);
+
+            const uint32_t* w1r = row_ok ? (reinterpret_cast<const uint32_t*>(__ldg(&w1_ptrs[le])) + static_cast<size_t>(row) * W) : nullptr;
+            const uint32_t* w3r = row_ok ? (reinterpret_cast<const uint32_t*>(__ldg(&w3_ptrs[le])) + static_cast<size_t>(row) * W) : nullptr;
+
+            float ag = 0.0f;
+            float au = 0.0f;
+
+            if (W <= 115u) {
+                /* Both W1 and W3 fit simultaneously in s_w[warp][0..119] & [120..239] -> 1 pass, 0 inner barriers! */
+                if (row_ok) {
+                    const uintptr_t a1 = reinterpret_cast<uintptr_t>(w1r);
+                    const uint32_t  pre1 = static_cast<uint32_t>((a1 >> 2u) & 3u);
+                    const uint4*    b1 = reinterpret_cast<const uint4*>(a1 & ~15ULL);
+                    const uint32_t  tot1 = pre1 + W;
+                    const uint32_t  nu1 = (tot1 + 3u) >> 2u;
+                    const bool      sf1 = (row > 0u || pre1 == 0u);
+                    const bool      sl1 = (row + 1u < N_ff) || ((tot1 & 3u) == 0u);
+
+                    const uintptr_t a3 = reinterpret_cast<uintptr_t>(w3r);
+                    const uint32_t  pre3 = static_cast<uint32_t>((a3 >> 2u) & 3u);
+                    const uint4*    b3 = reinterpret_cast<const uint4*>(a3 & ~15ULL);
+                    const uint32_t  tot3 = pre3 + W;
+                    const uint32_t  nu3 = (tot3 + 3u) >> 2u;
+                    const bool      sf3 = (row > 0u || pre3 == 0u);
+                    const bool      sl3 = (row + 1u < N_ff) || ((tot3 & 3u) == 0u);
+
+                    const uint4 v1 = (lane < nu1) ? k31_load_jangt_row_u4(w1r, b1, lane, nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v3 = (lane < nu3) ? k31_load_jangt_row_u4(w3r, b3, lane, nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+                    if (lane < 30u) {
+                        *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v1;
+                        *reinterpret_cast<uint4*>(&s_w[warp][120u + lane * 4u])  = v3;
+                    }
+                    if (lane == 0u) {
+                        s_w[warp][pre1 + W]        = 0u;
+                        s_w[warp][120u + pre3 + W] = 0u;
+                    }
+                    __syncwarp();
+
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = bit0 >> 5u;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo1  = s_w[warp][pre1 + wi];
+                            const uint32_t hi1  = s_w[warp][pre1 + wi + 1u];
+                            const uint32_t lo3  = s_w[warp][120u + pre3 + wi];
+                            const uint32_t hi3  = s_w[warp][120u + pre3 + wi + 1u];
+                            const uint32_t k1   = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                            const uint32_t k3   = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = s_x[f4_a];
+                            const float4 xb = s_x[f4_a ^ 1u];
+
+                            const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                            const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                            const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                            const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                            ag = fmaf(g0.x, xa.x, fmaf(g0.y, xa.y, fmaf(g1.x, xa.z, fmaf(g1.y, xa.w, ag))));
+                            ag = fmaf(g2.x, xb.x, fmaf(g2.y, xb.y, fmaf(g3.x, xb.z, fmaf(g3.y, xb.w, ag))));
+
+                            const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                            const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                            const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                            const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                            au = fmaf(u0.x, xa.x, fmaf(u0.y, xa.y, fmaf(u1.x, xa.z, fmaf(u1.y, xa.w, au))));
+                            au = fmaf(u2.x, xb.x, fmaf(u2.y, xb.y, fmaf(u3.x, xb.z, fmaf(u3.y, xb.w, au))));
+                        }
+                    }
+                }
+            } else if (W <= 235u) {
+                /* Issue ALL 4 LDG.128s (W1 + W3) concurrently into registers -> 0 inner barriers! */
+                uint4 v3_0 = make_uint4(0u, 0u, 0u, 0u), v3_1 = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t pre3 = 0u, nu3 = 0u;
+                if (row_ok) {
+                    const uintptr_t a1 = reinterpret_cast<uintptr_t>(w1r);
+                    const uint32_t  pre1 = static_cast<uint32_t>((a1 >> 2u) & 3u);
+                    const uint4*    b1 = reinterpret_cast<const uint4*>(a1 & ~15ULL);
+                    const uint32_t  tot1 = pre1 + W;
+                    const uint32_t  nu1 = (tot1 + 3u) >> 2u;
+                    const bool      sf1 = (row > 0u || pre1 == 0u);
+                    const bool      sl1 = (row + 1u < N_ff) || ((tot1 & 3u) == 0u);
+
+                    const uintptr_t a3 = reinterpret_cast<uintptr_t>(w3r);
+                    pre3 = static_cast<uint32_t>((a3 >> 2u) & 3u);
+                    const uint4*    b3 = reinterpret_cast<const uint4*>(a3 & ~15ULL);
+                    const uint32_t  tot3 = pre3 + W;
+                    nu3 = (tot3 + 3u) >> 2u;
+                    const bool      sf3 = (row > 0u || pre3 == 0u);
+                    const bool      sl3 = (row + 1u < N_ff) || ((tot3 & 3u) == 0u);
+
+                    const uint4 v1_0 = (lane < nu1)       ? k31_load_jangt_row_u4(w1r, b1, lane,       nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v1_1 = (lane + 32u < nu1) ? k31_load_jangt_row_u4(w1r, b1, lane + 32u, nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    v3_0             = (lane < nu3)       ? k31_load_jangt_row_u4(w3r, b3, lane,       nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+                    v3_1             = (lane + 32u < nu3) ? k31_load_jangt_row_u4(w3r, b3, lane + 32u, nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+
+                    if (lane < nu1)             *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v1_0;
+                    if (lane + 32u < nu1)       *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v1_1;
+                    if (lane == 0u)             s_w[warp][pre1 + W] = 0u;
+                    __syncwarp();
+
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = (bit0 >> 5u) + pre1;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo1  = s_w[warp][wi];
+                            const uint32_t hi1  = s_w[warp][wi + 1u];
+                            const uint32_t k1   = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = s_x[f4_a];
+                            const float4 xb = s_x[f4_a ^ 1u];
+                            const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                            const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                            const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                            const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                            ag = fmaf(g0.x, xa.x, fmaf(g0.y, xa.y, fmaf(g1.x, xa.z, fmaf(g1.y, xa.w, ag))));
+                            ag = fmaf(g2.x, xb.x, fmaf(g2.y, xb.y, fmaf(g3.x, xb.z, fmaf(g3.y, xb.w, ag))));
+                        }
+                    }
+                }
+                __syncthreads();
+                if (row_ok) {
+                    if (lane < nu3)             *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v3_0;
+                    if (lane + 32u < nu3)       *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v3_1;
+                    if (lane == 0u)             s_w[warp][pre3 + W] = 0u;
+                    __syncwarp();
+
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = (bit0 >> 5u) + pre3;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo3  = s_w[warp][wi];
+                            const uint32_t hi3  = s_w[warp][wi + 1u];
+                            const uint32_t k3   = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = s_x[f4_a];
+                            const float4 xb = s_x[f4_a ^ 1u];
+                            const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                            const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                            const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                            const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                            au = fmaf(u0.x, xa.x, fmaf(u0.y, xa.y, fmaf(u1.x, xa.z, fmaf(u1.y, xa.w, au))));
+                            au = fmaf(u2.x, xb.x, fmaf(u2.y, xb.y, fmaf(u3.x, xb.z, fmaf(u3.y, xb.w, au))));
+                        }
+                    }
+                }
+            } else if (row_ok) {
                 const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
-
-                const uint32_t* w1r = reinterpret_cast<const uint32_t*>(w1_ptrs[le]) + static_cast<size_t>(row) * W;
-                const uint32_t* w3r = reinterpret_cast<const uint32_t*>(w3_ptrs[le]) + static_cast<size_t>(row) * W;
-
-                float ag = 0.0f;
-                float au = 0.0f;
                 for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
                     const uint32_t w_base  = (q0 * step_bits) >> 5u;
                     const uint32_t wi_load = w_base + lane;
                     const bool do_ld       = (lane <= max_span) && (wi_load < W);
                     const uint32_t rw1     = do_ld ? k31_ld_stream_u32(w1r + wi_load) : 0u;
                     const uint32_t rw3     = do_ld ? k31_ld_stream_u32(w3r + wi_load) : 0u;
-
-                    const uint32_t q     = q0 + lane;
-                    const uint32_t bit0  = q * step_bits;
-                    const uint32_t w_rel = (bit0 >> 5u) - w_base;
-                    const uint32_t sh    = bit0 & 31u;
-
-                    const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel));
-                    const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel + 1u));
-                    const uint32_t lo3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel));
-                    const uint32_t hi3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel + 1u));
-
+                    const uint32_t q       = q0 + lane;
+                    const uint32_t bit0    = q * step_bits;
+                    const uint32_t w_rel   = (bit0 >> 5u) - w_base;
+                    const uint32_t sh      = bit0 & 31u;
+                    const uint32_t lo1     = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel));
+                    const uint32_t hi1     = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel + 1u));
+                    const uint32_t lo3     = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel));
+                    const uint32_t hi3     = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel + 1u));
                     if (q < Q_in) {
                         const uint32_t k1 = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
                         const uint32_t k3 = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
-
-                        const float4 xa = *reinterpret_cast<const float4*>(&s_x[(q << 3u) + 0u]);
-                        const float4 xb = *reinterpret_cast<const float4*>(&s_x[(q << 3u) + 4u]);
-
+                        const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                        const float4 xa = s_x[f4_a];
+                        const float4 xb = s_x[f4_a ^ 1u];
                         const float2 g0 = k31_jangt_decode_norm_f2(k1);
                         const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
                         const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
                         const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
                         ag = fmaf(g0.x, xa.x, fmaf(g0.y, xa.y, fmaf(g1.x, xa.z, fmaf(g1.y, xa.w, ag))));
                         ag = fmaf(g2.x, xb.x, fmaf(g2.y, xb.y, fmaf(g3.x, xb.z, fmaf(g3.y, xb.w, ag))));
-
                         const float2 u0 = k31_jangt_decode_norm_f2(k3);
                         const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
                         const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
@@ -2612,6 +3079,9 @@ void k_k31_ragged_jangt_w13_situ(
                         au = fmaf(u2.x, xb.x, fmaf(u2.y, xb.y, fmaf(u3.x, xb.z, fmaf(u3.y, xb.w, au))));
                     }
                 }
+            }
+
+            if (row_ok) {
                 const float g_sum = k31_warp_sum(ag);
                 const float u_sum = k31_warp_sum(au);
                 if (lane == 0u) {
@@ -2632,6 +3102,7 @@ void k_k31_ragged_jangt_w13_situ(
 }
 
 /* 4H. Ragged JANGT L=12 V=2 W2 Per-Slot Projection (paired with deterministic weighted reduce).
+ *     16B-aligned LDG.128 full-row streaming + XOR-swizzled s_m + fused lop3.b32!
  *     Grid: dim3((N_lat + 7) / 8, M * top_k), Block: 256 (8 warps = 8 rows/CTA). Law-7 0-ULP! */
 __global__ __launch_bounds__(256, 4)
 void k_k31_ragged_jangt_w2_slots(
@@ -2657,52 +3128,91 @@ void k_k31_ragged_jangt_w2_slots(
         const int32_t gid = topk_ids[slot];
         if (gid >= static_cast<int32_t>(ep_start) && gid < static_cast<int32_t>(ep_end)) {
             const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
-            __shared__ float s_m[4096];
+            __shared__ __align__(16) float4   s_m[1024];    /* 16 KiB: XOR-swizzled mid_rot */
+            __shared__ __align__(16) uint32_t s_w[8][240];  /* 7.5 KiB: per-warp weight row buffer */
+
             const float4* ms = reinterpret_cast<const float4*>(mid_rot + static_cast<size_t>(slot) * K_ff);
             const uint32_t k4 = K_ff >> 2u;
             for (uint32_t i = tid; i < k4; i += 256u) {
-                *reinterpret_cast<float4*>(&s_m[i << 2u]) = ms[i];
+                const uint32_t swz = i ^ ((i >> 3u) & 1u);
+                s_m[swz] = ms[i];
             }
             __syncthreads();
 
             if (row < N_lat) {
-                const uint32_t W  = static_cast<uint32_t>(w2_W[le]);
-                const uint32_t p0 = static_cast<uint32_t>(p0_arr[le]);
-                const uint32_t p1 = static_cast<uint32_t>(p1_arr[le]);
+                const uint32_t W  = static_cast<uint32_t>(__ldg(&w2_W[le]));
+                const uint32_t p0 = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+                const uint32_t p1 = static_cast<uint32_t>(__ldg(&p1_arr[le]));
                 const uint32_t step_bits = 2u * (p0 + p1);
                 const uint32_t sh1 = p1;
                 const uint32_t sh2 = p0 + p1;
                 const uint32_t sh3 = p0 + 2u * p1;
                 const uint32_t Q_ff = K_ff >> 3u;
-                const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
-
-                const uint32_t* w2r = reinterpret_cast<const uint32_t*>(w2_ptrs[le]) + static_cast<size_t>(row) * W;
+                const uint32_t* w2r = reinterpret_cast<const uint32_t*>(__ldg(&w2_ptrs[le])) + static_cast<size_t>(row) * W;
 
                 float acc = 0.0f;
-                for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
-                    const uint32_t w_base  = (q0 * step_bits) >> 5u;
-                    const uint32_t wi_load = w_base + lane;
-                    const bool do_ld       = (lane <= max_span) && (wi_load < W);
-                    const uint32_t rw2     = do_ld ? k31_ld_stream_u32(w2r + wi_load) : 0u;
+                if (W <= 235u) {
+                    const uintptr_t a2   = reinterpret_cast<uintptr_t>(w2r);
+                    const uint32_t  pre2 = static_cast<uint32_t>((a2 >> 2u) & 3u);
+                    const uint4*    b2   = reinterpret_cast<const uint4*>(a2 & ~15ULL);
+                    const uint32_t  tot2 = pre2 + W;
+                    const uint32_t  nu2  = (tot2 + 3u) >> 2u;
+                    const bool      sf2  = (row > 0u || pre2 == 0u);
+                    const bool      sl2  = (row + 1u < N_lat) || ((tot2 & 3u) == 0u);
 
-                    const uint32_t q     = q0 + lane;
-                    const uint32_t bit0  = q * step_bits;
-                    const uint32_t w_rel = (bit0 >> 5u) - w_base;
-                    const uint32_t sh    = bit0 & 31u;
+                    const uint4 v2_0 = (lane < nu2)       ? k31_load_jangt_row_u4(w2r, b2, lane,       nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v2_1 = (lane + 32u < nu2) ? k31_load_jangt_row_u4(w2r, b2, lane + 32u, nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                    if (lane < nu2)       *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v2_0;
+                    if (lane + 32u < nu2) *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v2_1;
+                    if (lane == 0u)       s_w[warp][pre2 + W] = 0u;
+                    __syncwarp();
 
-                    const uint32_t lo2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel));
-                    const uint32_t hi2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel + 1u));
-
-                    if (q < Q_ff) {
-                        const uint32_t k2 = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
-                        const float4 xa = *reinterpret_cast<const float4*>(&s_m[(q << 3u) + 0u]);
-                        const float4 xb = *reinterpret_cast<const float4*>(&s_m[(q << 3u) + 4u]);
-                        const float2 d0 = k31_jangt_decode_norm_f2(k2);
-                        const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
-                        const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
-                        const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
-                        acc = fmaf(d0.x, xa.x, fmaf(d0.y, xa.y, fmaf(d1.x, xa.z, fmaf(d1.y, xa.w, acc))));
-                        acc = fmaf(d2.x, xb.x, fmaf(d2.y, xb.y, fmaf(d3.x, xb.z, fmaf(d3.y, xb.w, acc))));
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_ff) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = (bit0 >> 5u) + pre2;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo2  = s_w[warp][wi];
+                            const uint32_t hi2  = s_w[warp][wi + 1u];
+                            const uint32_t k2   = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = s_m[f4_a];
+                            const float4 xb = s_m[f4_a ^ 1u];
+                            const float2 d0 = k31_jangt_decode_norm_f2(k2);
+                            const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
+                            const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
+                            const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
+                            acc = fmaf(d0.x, xa.x, fmaf(d0.y, xa.y, fmaf(d1.x, xa.z, fmaf(d1.y, xa.w, acc))));
+                            acc = fmaf(d2.x, xb.x, fmaf(d2.y, xb.y, fmaf(d3.x, xb.z, fmaf(d3.y, xb.w, acc))));
+                        }
+                    }
+                } else {
+                    const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+                    for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
+                        const uint32_t w_base  = (q0 * step_bits) >> 5u;
+                        const uint32_t wi_load = w_base + lane;
+                        const bool do_ld       = (lane <= max_span) && (wi_load < W);
+                        const uint32_t rw2     = do_ld ? k31_ld_stream_u32(w2r + wi_load) : 0u;
+                        const uint32_t q       = q0 + lane;
+                        const uint32_t bit0    = q * step_bits;
+                        const uint32_t w_rel   = (bit0 >> 5u) - w_base;
+                        const uint32_t sh      = bit0 & 31u;
+                        const uint32_t lo2     = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel));
+                        const uint32_t hi2     = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel + 1u));
+                        if (q < Q_ff) {
+                            const uint32_t k2 = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = s_m[f4_a];
+                            const float4 xb = s_m[f4_a ^ 1u];
+                            const float2 d0 = k31_jangt_decode_norm_f2(k2);
+                            const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
+                            const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
+                            const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
+                            acc = fmaf(d0.x, xa.x, fmaf(d0.y, xa.y, fmaf(d1.x, xa.z, fmaf(d1.y, xa.w, acc))));
+                            acc = fmaf(d2.x, xb.x, fmaf(d2.y, xb.y, fmaf(d3.x, xb.z, fmaf(d3.y, xb.w, acc))));
+                        }
                     }
                 }
                 const float dot = k31_warp_sum(acc);
@@ -2803,10 +3313,15 @@ void k_k31_group_local_slots_m16(
     BE_PDL_TAIL();
 }
 
-/* 4H2. Tiled-SMEM Expert-Deduplicated Ragged JANGT W1 + W3 + SiTU-GLU (G <= 4 slots/group).
- *      Uses 4 KiB bank-conflict-free tiled SMEM (s_xt[4][64] float4) instead of 16 KiB s_x[4096],
- *      decodes w1/w3 ONCE per q0 tile, and accumulates ag0..3 / au0..3 in the EXACT FP32 fmaf
- *      order as k_k31_ragged_jangt_w13_situ -> 0-ULP Law-7 bit-identical!
+/* 4H2. Streaming LDG.128 Expert-Deduplicated Ragged JANGT W1 + W3 + SiTU-GLU (G <= 4 slots/group).
+ *      - cnt == 1 fast path (100% of M=1 decode, K_in <= 4096, W <= 235):
+ *          * Loads entire pre-scaled XOR-swizzled x_rot into 16 KiB SMEM ONCE (ZERO inner barriers!)
+ *          * 16B-aligned LDG.128 (L1::no_allocate) loads entire W1 + W3 rows concurrently into
+ *            per-warp s_w[8][240] (7.5 KiB -> 23.5 KiB total = 4 CTAs/SM, 0 SHFL.IDX, 0 BRA.DIV!)
+ *          * W <= 115 (0.50..1.00 bpw = 75% of Kimi-K3.1 experts): W1 + W3 co-resident in s_w -> 1 pass!
+ *          * Fused lop3.b32 0xEA + factored (inv_sd, bias) eliminates 4 redundant FP32 ops/pair!
+ *      - cnt > 1 path (M=2..16 verify/batching):
+ *          * Same pre-scaled s_xt + s_bias + LDG.128 streaming + exact FP32 fmaf order -> 0-ULP Law-7!
  *      Grid: dim3((N_ff + 7) / 8, max_groups), Block: 256 (8 warps = 8 rows/CTA). */
 __global__ __launch_bounds__(256, 4)
 void k_k31_ragged_jangt_w13_situ_grp4(
@@ -2839,28 +3354,21 @@ void k_k31_ragged_jangt_w13_situ_grp4(
         const uint32_t le       = static_cast<uint32_t>(__ldg(&grp_le[g]));
         const uint32_t cnt      = __ldg(&grp_cnt[g]);
 
-        /* 4 KiB bank-conflict-free tiled SMEM: 4 slots x 64 float4 (256 floats/tile) */
-        __shared__ float4 s_xt[4][64];
+        __shared__ __align__(16) union {
+            float4 s_x1[1024];    /* 16 KiB: full XOR-swizzled x_rot for cnt == 1 (K <= 4096) */
+            float4 s_xt[4][64];   /*  4 KiB: 4 slots x 64 float4 (256 floats/tile) for cnt > 1 */
+        } x_smem;
+        __shared__ __align__(16) uint32_t s_w[8][240]; /* 7.5 KiB: per-warp weight buffer (W <= 235) */
 
-        const uint32_t load_s   = tid >> 6u;
-        const uint32_t load_f4  = tid & 63u;
-        const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
-        const float*   my_x     = (load_s < cnt)
-            ? (x_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_in)
-            : nullptr;
-
-        const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
-        const uint32_t f4_b     = f4_a ^ 1u;
-
-        const uint32_t W        = static_cast<uint32_t>(__ldg(&w1_W[le]));
-        const uint32_t p0       = static_cast<uint32_t>(__ldg(&p0_arr[le]));
-        const uint32_t p1       = static_cast<uint32_t>(__ldg(&p1_arr[le]));
+        const uint32_t W         = static_cast<uint32_t>(__ldg(&w1_W[le]));
+        const uint32_t p0        = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+        const uint32_t p1        = static_cast<uint32_t>(__ldg(&p1_arr[le]));
         const uint32_t step_bits = 2u * (p0 + p1);
-        const uint32_t sh1      = p1;
-        const uint32_t sh2      = p0 + p1;
-        const uint32_t sh3      = p0 + 2u * p1;
-        const uint32_t Q_in     = K_in >> 3u;
-        const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+        const uint32_t sh1       = p1;
+        const uint32_t sh2       = p0 + p1;
+        const uint32_t sh3       = p0 + 2u * p1;
+        const uint32_t Q_in      = K_in >> 3u;
+        const uint32_t k4        = K_in >> 2u;
 
         const uint32_t* w1r = row_ok
             ? (reinterpret_cast<const uint32_t*>(__ldg(&w1_ptrs[le])) + static_cast<size_t>(row) * W)
@@ -2872,118 +3380,283 @@ void k_k31_ragged_jangt_w13_situ_grp4(
         float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
         float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
 
-        for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
-            if (load_s < cnt) {
-                const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
-                if (col < K_in) {
-                    s_xt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_x + col);
-                }
-            }
-            const uint32_t w_base = (q0 * step_bits) >> 5u;
-            uint32_t rw1 = 0u;
-            uint32_t rw3 = 0u;
-            if (row_ok) {
-                const uint32_t wi_load = w_base + lane;
-                if ((lane <= max_span) && (wi_load < W)) {
-                    rw1 = k31_ld_stream_u32(w1r + wi_load);
-                    rw3 = k31_ld_stream_u32(w3r + wi_load);
-                }
+        if (cnt == 1u && K_in <= 4096u && W <= 235u) {
+            const uint32_t s0 = __ldg(&grp_slots[g * 4u + 0u]);
+            const float4*  xs = reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(s0) * K_in);
+            for (uint32_t i = tid; i < k4; i += 256u) {
+                const uint32_t swz = i ^ ((i >> 3u) & 1u);
+                x_smem.s_x1[swz] = xs[i];
             }
             __syncthreads();
 
-            if (row_ok) {
-                const uint32_t q     = q0 + lane;
-                const uint32_t bit0  = q * step_bits;
-                const uint32_t w_rel = (bit0 >> 5u) - w_base;
-                const uint32_t sh    = bit0 & 31u;
+            if (W <= 115u) {
+                if (row_ok) {
+                    const uintptr_t a1   = reinterpret_cast<uintptr_t>(w1r);
+                    const uint32_t  pre1 = static_cast<uint32_t>((a1 >> 2u) & 3u);
+                    const uint4*    b1   = reinterpret_cast<const uint4*>(a1 & ~15ULL);
+                    const uint32_t  tot1 = pre1 + W;
+                    const uint32_t  nu1  = (tot1 + 3u) >> 2u;
+                    const bool      sf1  = (row > 0u || pre1 == 0u);
+                    const bool      sl1  = (row + 1u < N_ff) || ((tot1 & 3u) == 0u);
 
-                const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel));
-                const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel + 1u));
-                const uint32_t lo3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel));
-                const uint32_t hi3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel + 1u));
+                    const uintptr_t a3   = reinterpret_cast<uintptr_t>(w3r);
+                    const uint32_t  pre3 = static_cast<uint32_t>((a3 >> 2u) & 3u);
+                    const uint4*    b3   = reinterpret_cast<const uint4*>(a3 & ~15ULL);
+                    const uint32_t  tot3 = pre3 + W;
+                    const uint32_t  nu3  = (tot3 + 3u) >> 2u;
+                    const bool      sf3  = (row > 0u || pre3 == 0u);
+                    const bool      sl3  = (row + 1u < N_ff) || ((tot3 & 3u) == 0u);
 
-                if (q < Q_in) {
-                    const uint32_t k1 = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
-                    const uint32_t k3 = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+                    const uint4 v1 = (lane < nu1) ? k31_load_jangt_row_u4(w1r, b1, lane, nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v3 = (lane < nu3) ? k31_load_jangt_row_u4(w3r, b3, lane, nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+                    if (lane < 30u) {
+                        *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])        = v1;
+                        *reinterpret_cast<uint4*>(&s_w[warp][120u + lane * 4u]) = v3;
+                    }
+                    if (lane == 0u) {
+                        s_w[warp][pre1 + W]        = 0u;
+                        s_w[warp][120u + pre3 + W] = 0u;
+                    }
+                    __syncwarp();
 
-                    /* Decode W1 quads once -> accumulate ag0..ag3 in exact baseline FP32 fmaf order */
-                    {
-                        const float2 g0 = k31_jangt_decode_norm_f2(k1);
-                        const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
-                        const float4 xa0 = s_xt[0][f4_a];
-                        ag0 = fmaf(g0.x, xa0.x, fmaf(g0.y, xa0.y, fmaf(g1.x, xa0.z, fmaf(g1.y, xa0.w, ag0))));
-                        if (cnt > 1u) {
-                            const float4 xa1 = s_xt[1][f4_a];
-                            ag1 = fmaf(g0.x, xa1.x, fmaf(g0.y, xa1.y, fmaf(g1.x, xa1.z, fmaf(g1.y, xa1.w, ag1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xa2 = s_xt[2][f4_a];
-                            ag2 = fmaf(g0.x, xa2.x, fmaf(g0.y, xa2.y, fmaf(g1.x, xa2.z, fmaf(g1.y, xa2.w, ag2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xa3 = s_xt[3][f4_a];
-                            ag3 = fmaf(g0.x, xa3.x, fmaf(g0.y, xa3.y, fmaf(g1.x, xa3.z, fmaf(g1.y, xa3.w, ag3))));
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = bit0 >> 5u;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo1  = s_w[warp][pre1 + wi];
+                            const uint32_t hi1  = s_w[warp][pre1 + wi + 1u];
+                            const uint32_t lo3  = s_w[warp][120u + pre3 + wi];
+                            const uint32_t hi3  = s_w[warp][120u + pre3 + wi + 1u];
+                            const uint32_t k1   = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                            const uint32_t k3   = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = x_smem.s_x1[f4_a];
+                            const float4 xb = x_smem.s_x1[f4_a ^ 1u];
+
+                            const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                            const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                            const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                            const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                            ag0 = fmaf(g0.x, xa.x, fmaf(g0.y, xa.y, fmaf(g1.x, xa.z, fmaf(g1.y, xa.w, ag0))));
+                            ag0 = fmaf(g2.x, xb.x, fmaf(g2.y, xb.y, fmaf(g3.x, xb.z, fmaf(g3.y, xb.w, ag0))));
+
+                            const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                            const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                            const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                            const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                            au0 = fmaf(u0.x, xa.x, fmaf(u0.y, xa.y, fmaf(u1.x, xa.z, fmaf(u1.y, xa.w, au0))));
+                            au0 = fmaf(u2.x, xb.x, fmaf(u2.y, xb.y, fmaf(u3.x, xb.z, fmaf(u3.y, xb.w, au0))));
                         }
                     }
-                    {
-                        const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
-                        const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
-                        const float4 xb0 = s_xt[0][f4_b];
-                        ag0 = fmaf(g2.x, xb0.x, fmaf(g2.y, xb0.y, fmaf(g3.x, xb0.z, fmaf(g3.y, xb0.w, ag0))));
-                        if (cnt > 1u) {
-                            const float4 xb1 = s_xt[1][f4_b];
-                            ag1 = fmaf(g2.x, xb1.x, fmaf(g2.y, xb1.y, fmaf(g3.x, xb1.z, fmaf(g3.y, xb1.w, ag1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xb2 = s_xt[2][f4_b];
-                            ag2 = fmaf(g2.x, xb2.x, fmaf(g2.y, xb2.y, fmaf(g3.x, xb2.z, fmaf(g3.y, xb2.w, ag2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xb3 = s_xt[3][f4_b];
-                            ag3 = fmaf(g2.x, xb3.x, fmaf(g2.y, xb3.y, fmaf(g3.x, xb3.z, fmaf(g3.y, xb3.w, ag3))));
-                        }
-                    }
+                }
+            } else {
+                uint4 v3_0 = make_uint4(0u, 0u, 0u, 0u), v3_1 = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t pre3 = 0u, nu3 = 0u;
+                if (row_ok) {
+                    const uintptr_t a1   = reinterpret_cast<uintptr_t>(w1r);
+                    const uint32_t  pre1 = static_cast<uint32_t>((a1 >> 2u) & 3u);
+                    const uint4*    b1   = reinterpret_cast<const uint4*>(a1 & ~15ULL);
+                    const uint32_t  tot1 = pre1 + W;
+                    const uint32_t  nu1  = (tot1 + 3u) >> 2u;
+                    const bool      sf1  = (row > 0u || pre1 == 0u);
+                    const bool      sl1  = (row + 1u < N_ff) || ((tot1 & 3u) == 0u);
 
-                    /* Decode W3 quads once -> accumulate au0..au3 in exact baseline FP32 fmaf order */
-                    {
-                        const float2 u0 = k31_jangt_decode_norm_f2(k3);
-                        const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
-                        const float4 xa0 = s_xt[0][f4_a];
-                        au0 = fmaf(u0.x, xa0.x, fmaf(u0.y, xa0.y, fmaf(u1.x, xa0.z, fmaf(u1.y, xa0.w, au0))));
-                        if (cnt > 1u) {
-                            const float4 xa1 = s_xt[1][f4_a];
-                            au1 = fmaf(u0.x, xa1.x, fmaf(u0.y, xa1.y, fmaf(u1.x, xa1.z, fmaf(u1.y, xa1.w, au1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xa2 = s_xt[2][f4_a];
-                            au2 = fmaf(u0.x, xa2.x, fmaf(u0.y, xa2.y, fmaf(u1.x, xa2.z, fmaf(u1.y, xa2.w, au2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xa3 = s_xt[3][f4_a];
-                            au3 = fmaf(u0.x, xa3.x, fmaf(u0.y, xa3.y, fmaf(u1.x, xa3.z, fmaf(u1.y, xa3.w, au3))));
+                    const uintptr_t a3   = reinterpret_cast<uintptr_t>(w3r);
+                    pre3 = static_cast<uint32_t>((a3 >> 2u) & 3u);
+                    const uint4*    b3   = reinterpret_cast<const uint4*>(a3 & ~15ULL);
+                    const uint32_t  tot3 = pre3 + W;
+                    nu3  = (tot3 + 3u) >> 2u;
+                    const bool      sf3  = (row > 0u || pre3 == 0u);
+                    const bool      sl3  = (row + 1u < N_ff) || ((tot3 & 3u) == 0u);
+
+                    const uint4 v1_0 = (lane < nu1)       ? k31_load_jangt_row_u4(w1r, b1, lane,       nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v1_1 = (lane + 32u < nu1) ? k31_load_jangt_row_u4(w1r, b1, lane + 32u, nu1, pre1, W, sf1, sl1) : make_uint4(0u, 0u, 0u, 0u);
+                    v3_0             = (lane < nu3)       ? k31_load_jangt_row_u4(w3r, b3, lane,       nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+                    v3_1             = (lane + 32u < nu3) ? k31_load_jangt_row_u4(w3r, b3, lane + 32u, nu3, pre3, W, sf3, sl3) : make_uint4(0u, 0u, 0u, 0u);
+
+                    if (lane < nu1)       *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v1_0;
+                    if (lane + 32u < nu1) *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v1_1;
+                    if (lane == 0u)       s_w[warp][pre1 + W] = 0u;
+                    __syncwarp();
+
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = (bit0 >> 5u) + pre1;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo1  = s_w[warp][wi];
+                            const uint32_t hi1  = s_w[warp][wi + 1u];
+                            const uint32_t k1   = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = x_smem.s_x1[f4_a];
+                            const float4 xb = x_smem.s_x1[f4_a ^ 1u];
+                            const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                            const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                            const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                            const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                            ag0 = fmaf(g0.x, xa.x, fmaf(g0.y, xa.y, fmaf(g1.x, xa.z, fmaf(g1.y, xa.w, ag0))));
+                            ag0 = fmaf(g2.x, xb.x, fmaf(g2.y, xb.y, fmaf(g3.x, xb.z, fmaf(g3.y, xb.w, ag0))));
                         }
                     }
-                    {
-                        const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
-                        const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
-                        const float4 xb0 = s_xt[0][f4_b];
-                        au0 = fmaf(u2.x, xb0.x, fmaf(u2.y, xb0.y, fmaf(u3.x, xb0.z, fmaf(u3.y, xb0.w, au0))));
-                        if (cnt > 1u) {
-                            const float4 xb1 = s_xt[1][f4_b];
-                            au1 = fmaf(u2.x, xb1.x, fmaf(u2.y, xb1.y, fmaf(u3.x, xb1.z, fmaf(u3.y, xb1.w, au1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xb2 = s_xt[2][f4_b];
-                            au2 = fmaf(u2.x, xb2.x, fmaf(u2.y, xb2.y, fmaf(u3.x, xb2.z, fmaf(u3.y, xb2.w, au2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xb3 = s_xt[3][f4_b];
-                            au3 = fmaf(u2.x, xb3.x, fmaf(u2.y, xb3.y, fmaf(u3.x, xb3.z, fmaf(u3.y, xb3.w, au3))));
+                }
+                __syncthreads();
+                if (row_ok) {
+                    if (lane < nu3)       *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v3_0;
+                    if (lane + 32u < nu3) *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v3_1;
+                    if (lane == 0u)       s_w[warp][pre3 + W] = 0u;
+                    __syncwarp();
+
+                    #pragma unroll 4
+                    for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                        const uint32_t q = q0 + lane;
+                        if (q < Q_in) {
+                            const uint32_t bit0 = q * step_bits;
+                            const uint32_t wi   = (bit0 >> 5u) + pre3;
+                            const uint32_t sh   = bit0 & 31u;
+                            const uint32_t lo3  = s_w[warp][wi];
+                            const uint32_t hi3  = s_w[warp][wi + 1u];
+                            const uint32_t k3   = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+                            const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                            const float4 xa = x_smem.s_x1[f4_a];
+                            const float4 xb = x_smem.s_x1[f4_a ^ 1u];
+                            const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                            const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                            const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                            const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                            au0 = fmaf(u0.x, xa.x, fmaf(u0.y, xa.y, fmaf(u1.x, xa.z, fmaf(u1.y, xa.w, au0))));
+                            au0 = fmaf(u2.x, xb.x, fmaf(u2.y, xb.y, fmaf(u3.x, xb.z, fmaf(u3.y, xb.w, au0))));
                         }
                     }
                 }
             }
-            __syncthreads();
+        } else {
+            /* Batched cnt in {2,3,4} (or K_in > 4096 / W > 235): exact same k31_jangt_decode_norm_f2 for Law-7 0-ULP! */
+            const uint32_t load_s   = tid >> 6u;
+            const uint32_t load_f4  = tid & 63u;
+            const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
+            const float*   my_x     = (load_s < cnt)
+                ? (x_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_in)
+                : nullptr;
+
+            const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
+            const uint32_t f4_b     = f4_a ^ 1u;
+            const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+
+            for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+                if (load_s < cnt) {
+                    const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
+                    if (col < K_in) {
+                        x_smem.s_xt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_x + col);
+                    }
+                }
+                const uint32_t w_base = (q0 * step_bits) >> 5u;
+                uint32_t rw1 = 0u;
+                uint32_t rw3 = 0u;
+                if (row_ok) {
+                    const uint32_t wi_load = w_base + lane;
+                    if ((lane <= max_span) && (wi_load < W)) {
+                        rw1 = k31_ld_stream_u32(w1r + wi_load);
+                        rw3 = k31_ld_stream_u32(w3r + wi_load);
+                    }
+                }
+                __syncthreads();
+
+                if (row_ok) {
+                    const uint32_t q     = q0 + lane;
+                    const uint32_t bit0  = q * step_bits;
+                    const uint32_t w_rel = (bit0 >> 5u) - w_base;
+                    const uint32_t sh    = bit0 & 31u;
+
+                    const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel));
+                    const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel + 1u));
+                    const uint32_t lo3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel));
+                    const uint32_t hi3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel + 1u));
+
+                    if (q < Q_in) {
+                        const uint32_t k1 = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                        const uint32_t k3 = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+                        {
+                            const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                            const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                            const float4 xa0 = x_smem.s_xt[0][f4_a];
+                            ag0 = fmaf(g0.x, xa0.x, fmaf(g0.y, xa0.y, fmaf(g1.x, xa0.z, fmaf(g1.y, xa0.w, ag0))));
+                            if (cnt > 1u) {
+                                const float4 xa1 = x_smem.s_xt[1][f4_a];
+                                ag1 = fmaf(g0.x, xa1.x, fmaf(g0.y, xa1.y, fmaf(g1.x, xa1.z, fmaf(g1.y, xa1.w, ag1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xa2 = x_smem.s_xt[2][f4_a];
+                                ag2 = fmaf(g0.x, xa2.x, fmaf(g0.y, xa2.y, fmaf(g1.x, xa2.z, fmaf(g1.y, xa2.w, ag2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xa3 = x_smem.s_xt[3][f4_a];
+                                ag3 = fmaf(g0.x, xa3.x, fmaf(g0.y, xa3.y, fmaf(g1.x, xa3.z, fmaf(g1.y, xa3.w, ag3))));
+                            }
+                        }
+                        {
+                            const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                            const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                            const float4 xb0 = x_smem.s_xt[0][f4_b];
+                            ag0 = fmaf(g2.x, xb0.x, fmaf(g2.y, xb0.y, fmaf(g3.x, xb0.z, fmaf(g3.y, xb0.w, ag0))));
+                            if (cnt > 1u) {
+                                const float4 xb1 = x_smem.s_xt[1][f4_b];
+                                ag1 = fmaf(g2.x, xb1.x, fmaf(g2.y, xb1.y, fmaf(g3.x, xb1.z, fmaf(g3.y, xb1.w, ag1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xb2 = x_smem.s_xt[2][f4_b];
+                                ag2 = fmaf(g2.x, xb2.x, fmaf(g2.y, xb2.y, fmaf(g3.x, xb2.z, fmaf(g3.y, xb2.w, ag2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xb3 = x_smem.s_xt[3][f4_b];
+                                ag3 = fmaf(g2.x, xb3.x, fmaf(g2.y, xb3.y, fmaf(g3.x, xb3.z, fmaf(g3.y, xb3.w, ag3))));
+                            }
+                        }
+                        {
+                            const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                            const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                            const float4 xa0 = x_smem.s_xt[0][f4_a];
+                            au0 = fmaf(u0.x, xa0.x, fmaf(u0.y, xa0.y, fmaf(u1.x, xa0.z, fmaf(u1.y, xa0.w, au0))));
+                            if (cnt > 1u) {
+                                const float4 xa1 = x_smem.s_xt[1][f4_a];
+                                au1 = fmaf(u0.x, xa1.x, fmaf(u0.y, xa1.y, fmaf(u1.x, xa1.z, fmaf(u1.y, xa1.w, au1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xa2 = x_smem.s_xt[2][f4_a];
+                                au2 = fmaf(u0.x, xa2.x, fmaf(u0.y, xa2.y, fmaf(u1.x, xa2.z, fmaf(u1.y, xa2.w, au2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xa3 = x_smem.s_xt[3][f4_a];
+                                au3 = fmaf(u0.x, xa3.x, fmaf(u0.y, xa3.y, fmaf(u1.x, xa3.z, fmaf(u1.y, xa3.w, au3))));
+                            }
+                        }
+                        {
+                            const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                            const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                            const float4 xb0 = x_smem.s_xt[0][f4_b];
+                            au0 = fmaf(u2.x, xb0.x, fmaf(u2.y, xb0.y, fmaf(u3.x, xb0.z, fmaf(u3.y, xb0.w, au0))));
+                            if (cnt > 1u) {
+                                const float4 xb1 = x_smem.s_xt[1][f4_b];
+                                au1 = fmaf(u2.x, xb1.x, fmaf(u2.y, xb1.y, fmaf(u3.x, xb1.z, fmaf(u3.y, xb1.w, au1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xb2 = x_smem.s_xt[2][f4_b];
+                                au2 = fmaf(u2.x, xb2.x, fmaf(u2.y, xb2.y, fmaf(u3.x, xb2.z, fmaf(u3.y, xb2.w, au2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xb3 = x_smem.s_xt[3][f4_b];
+                                au3 = fmaf(u2.x, xb3.x, fmaf(u2.y, xb3.y, fmaf(u3.x, xb3.z, fmaf(u3.y, xb3.w, au3))));
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         if (row_ok) {
@@ -3023,10 +3696,10 @@ void k_k31_ragged_jangt_w13_situ_grp4(
     BE_PDL_TAIL();
 }
 
-/* 4H3. Tiled-SMEM Expert-Deduplicated Ragged JANGT W2 Projection (G <= 4 slots/group).
- *      Uses 4 KiB bank-conflict-free tiled SMEM (s_mt[4][64] float4), decodes w2 ONCE per q0
- *      tile, and accumulates acc0..3 in exact baseline FP32 fmaf order -> 0-ULP Law-7 exact!
- *      Remote slots are skipped directly in k_k31_moe_weighted_reduce (no zero-fill needed).
+/* 4H3. Streaming LDG.128 Expert-Deduplicated Ragged JANGT W2 Projection (G <= 4 slots/group).
+ *      - cnt == 1 fast path (K_ff <= 4096, W <= 235): 16 KiB XOR-swizzled s_m1 + 7.5 KiB
+ *        per-warp s_w loaded in 1-2 LDG.128s -> 1 barrier total for the entire kernel, 0 SHFL.IDX!
+ *      - cnt > 1 path: s_mt + full-row LDG.128 in s_w (W <= 235) -> Law-7 0-ULP!
  *      Grid: dim3((N_lat + 7) / 8, max_groups), Block: 256 (8 warps = 8 rows/CTA). */
 __global__ __launch_bounds__(256, 4)
 void k_k31_ragged_jangt_w2_grp4(
@@ -3055,28 +3728,21 @@ void k_k31_ragged_jangt_w2_grp4(
         const uint32_t le       = static_cast<uint32_t>(__ldg(&grp_le[g]));
         const uint32_t cnt      = __ldg(&grp_cnt[g]);
 
-        /* 4 KiB bank-conflict-free tiled SMEM: 4 slots x 64 float4 (256 floats/tile) */
-        __shared__ float4 s_mt[4][64];
+        __shared__ __align__(16) union {
+            float4 s_m1[1024];    /* 16 KiB: full XOR-swizzled mid_rot for cnt == 1 */
+            float4 s_mt[4][64];   /*  4 KiB: 4 slots x 64 float4 (256 floats/tile) for cnt > 1 */
+        } m_smem;
+        __shared__ __align__(16) uint32_t s_w[8][240]; /* 7.5 KiB: per-warp weight row buffer */
 
-        const uint32_t load_s   = tid >> 6u;
-        const uint32_t load_f4  = tid & 63u;
-        const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
-        const float*   my_m     = (load_s < cnt)
-            ? (mid_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_ff)
-            : nullptr;
-
-        const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
-        const uint32_t f4_b     = f4_a ^ 1u;
-
-        const uint32_t W        = static_cast<uint32_t>(__ldg(&w2_W[le]));
-        const uint32_t p0       = static_cast<uint32_t>(__ldg(&p0_arr[le]));
-        const uint32_t p1       = static_cast<uint32_t>(__ldg(&p1_arr[le]));
+        const uint32_t W         = static_cast<uint32_t>(__ldg(&w2_W[le]));
+        const uint32_t p0        = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+        const uint32_t p1        = static_cast<uint32_t>(__ldg(&p1_arr[le]));
         const uint32_t step_bits = 2u * (p0 + p1);
-        const uint32_t sh1      = p1;
-        const uint32_t sh2      = p0 + p1;
-        const uint32_t sh3      = p0 + 2u * p1;
-        const uint32_t Q_ff     = K_ff >> 3u;
-        const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+        const uint32_t sh1       = p1;
+        const uint32_t sh2       = p0 + p1;
+        const uint32_t sh3       = p0 + 2u * p1;
+        const uint32_t Q_ff      = K_ff >> 3u;
+        const uint32_t k4        = K_ff >> 2u;
 
         const uint32_t* w2r = row_ok
             ? (reinterpret_cast<const uint32_t*>(__ldg(&w2_ptrs[le])) + static_cast<size_t>(row) * W)
@@ -3084,73 +3750,159 @@ void k_k31_ragged_jangt_w2_grp4(
 
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-        for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
-            if (load_s < cnt) {
-                const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
-                if (col < K_ff) {
-                    s_mt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_m + col);
-                }
-            }
-            const uint32_t w_base = (q0 * step_bits) >> 5u;
-            uint32_t rw2 = 0u;
-            if (row_ok) {
-                const uint32_t wi_load = w_base + lane;
-                if ((lane <= max_span) && (wi_load < W)) {
-                    rw2 = k31_ld_stream_u32(w2r + wi_load);
-                }
+        if (cnt == 1u && K_ff <= 4096u && W <= 235u) {
+            const uint32_t s0 = __ldg(&grp_slots[g * 4u + 0u]);
+            const float4*  ms = reinterpret_cast<const float4*>(mid_rot + static_cast<size_t>(s0) * K_ff);
+            for (uint32_t i = tid; i < k4; i += 256u) {
+                const uint32_t swz = i ^ ((i >> 3u) & 1u);
+                m_smem.s_m1[swz] = ms[i];
             }
             __syncthreads();
 
             if (row_ok) {
-                const uint32_t q     = q0 + lane;
-                const uint32_t bit0  = q * step_bits;
-                const uint32_t w_rel = (bit0 >> 5u) - w_base;
-                const uint32_t sh    = bit0 & 31u;
+                const uintptr_t a2   = reinterpret_cast<uintptr_t>(w2r);
+                const uint32_t  pre2 = static_cast<uint32_t>((a2 >> 2u) & 3u);
+                const uint4*    b2   = reinterpret_cast<const uint4*>(a2 & ~15ULL);
+                const uint32_t  tot2 = pre2 + W;
+                const uint32_t  nu2  = (tot2 + 3u) >> 2u;
+                const bool      sf2  = (row > 0u || pre2 == 0u);
+                const bool      sl2  = (row + 1u < N_lat) || ((tot2 & 3u) == 0u);
 
-                const uint32_t lo2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel));
-                const uint32_t hi2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel + 1u));
+                const uint4 v2_0 = (lane < nu2)       ? k31_load_jangt_row_u4(w2r, b2, lane,       nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v2_1 = (lane + 32u < nu2) ? k31_load_jangt_row_u4(w2r, b2, lane + 32u, nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                if (lane < nu2)       *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v2_0;
+                if (lane + 32u < nu2) *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v2_1;
+                if (lane == 0u)       s_w[warp][pre2 + W] = 0u;
+                __syncwarp();
 
-                if (q < Q_ff) {
-                    const uint32_t k2 = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
-                    {
+                #pragma unroll 4
+                for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
+                    const uint32_t q = q0 + lane;
+                    if (q < Q_ff) {
+                        const uint32_t bit0 = q * step_bits;
+                        const uint32_t wi   = (bit0 >> 5u) + pre2;
+                        const uint32_t sh   = bit0 & 31u;
+                        const uint32_t lo2  = s_w[warp][wi];
+                        const uint32_t hi2  = s_w[warp][wi + 1u];
+                        const uint32_t k2   = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
+                        const uint32_t f4_a = (q << 1u) ^ ((q >> 2u) & 1u);
+                        const float4 xa = m_smem.s_m1[f4_a];
+                        const float4 xb = m_smem.s_m1[f4_a ^ 1u];
                         const float2 d0 = k31_jangt_decode_norm_f2(k2);
                         const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
-                        const float4 xa0 = s_mt[0][f4_a];
-                        acc0 = fmaf(d0.x, xa0.x, fmaf(d0.y, xa0.y, fmaf(d1.x, xa0.z, fmaf(d1.y, xa0.w, acc0))));
-                        if (cnt > 1u) {
-                            const float4 xa1 = s_mt[1][f4_a];
-                            acc1 = fmaf(d0.x, xa1.x, fmaf(d0.y, xa1.y, fmaf(d1.x, xa1.z, fmaf(d1.y, xa1.w, acc1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xa2 = s_mt[2][f4_a];
-                            acc2 = fmaf(d0.x, xa2.x, fmaf(d0.y, xa2.y, fmaf(d1.x, xa2.z, fmaf(d1.y, xa2.w, acc2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xa3 = s_mt[3][f4_a];
-                            acc3 = fmaf(d0.x, xa3.x, fmaf(d0.y, xa3.y, fmaf(d1.x, xa3.z, fmaf(d1.y, xa3.w, acc3))));
-                        }
-                    }
-                    {
                         const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
                         const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
-                        const float4 xb0 = s_mt[0][f4_b];
-                        acc0 = fmaf(d2.x, xb0.x, fmaf(d2.y, xb0.y, fmaf(d3.x, xb0.z, fmaf(d3.y, xb0.w, acc0))));
-                        if (cnt > 1u) {
-                            const float4 xb1 = s_mt[1][f4_b];
-                            acc1 = fmaf(d2.x, xb1.x, fmaf(d2.y, xb1.y, fmaf(d3.x, xb1.z, fmaf(d3.y, xb1.w, acc1))));
-                        }
-                        if (cnt > 2u) {
-                            const float4 xb2 = s_mt[2][f4_b];
-                            acc2 = fmaf(d2.x, xb2.x, fmaf(d2.y, xb2.y, fmaf(d3.x, xb2.z, fmaf(d3.y, xb2.w, acc2))));
-                        }
-                        if (cnt > 3u) {
-                            const float4 xb3 = s_mt[3][f4_b];
-                            acc3 = fmaf(d2.x, xb3.x, fmaf(d2.y, xb3.y, fmaf(d3.x, xb3.z, fmaf(d3.y, xb3.w, acc3))));
-                        }
+                        acc0 = fmaf(d0.x, xa.x, fmaf(d0.y, xa.y, fmaf(d1.x, xa.z, fmaf(d1.y, xa.w, acc0))));
+                        acc0 = fmaf(d2.x, xb.x, fmaf(d2.y, xb.y, fmaf(d3.x, xb.z, fmaf(d3.y, xb.w, acc0))));
                     }
                 }
             }
+        } else {
+            const bool cached_w = (W <= 235u);
+            uint32_t pre2 = 0u;
+            if (cached_w && row_ok) {
+                const uintptr_t a2 = reinterpret_cast<uintptr_t>(w2r);
+                pre2 = static_cast<uint32_t>((a2 >> 2u) & 3u);
+                const uint4*    b2   = reinterpret_cast<const uint4*>(a2 & ~15ULL);
+                const uint32_t  tot2 = pre2 + W;
+                const uint32_t  nu2  = (tot2 + 3u) >> 2u;
+                const bool      sf2  = (row > 0u || pre2 == 0u);
+                const bool      sl2  = (row + 1u < N_lat) || ((tot2 & 3u) == 0u);
+                const uint4 v2_0 = (lane < nu2)       ? k31_load_jangt_row_u4(w2r, b2, lane,       nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v2_1 = (lane + 32u < nu2) ? k31_load_jangt_row_u4(w2r, b2, lane + 32u, nu2, pre2, W, sf2, sl2) : make_uint4(0u, 0u, 0u, 0u);
+                if (lane < nu2)       *reinterpret_cast<uint4*>(&s_w[warp][lane * 4u])         = v2_0;
+                if (lane + 32u < nu2) *reinterpret_cast<uint4*>(&s_w[warp][(lane + 32u) * 4u]) = v2_1;
+                if (lane == 0u)       s_w[warp][pre2 + W] = 0u;
+            }
             __syncthreads();
+
+            const uint32_t load_s   = tid >> 6u;
+            const uint32_t load_f4  = tid & 63u;
+            const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
+            const float*   my_m     = (load_s < cnt)
+                ? (mid_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_ff)
+                : nullptr;
+
+            const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
+            const uint32_t f4_b     = f4_a ^ 1u;
+            const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+
+            for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
+                if (load_s < cnt) {
+                    const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
+                    if (col < K_ff) {
+                        m_smem.s_mt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_m + col);
+                    }
+                }
+                const uint32_t w_base = (q0 * step_bits) >> 5u;
+                uint32_t rw2 = 0u;
+                if (!cached_w && row_ok) {
+                    const uint32_t wi_load = w_base + lane;
+                    if ((lane <= max_span) && (wi_load < W)) {
+                        rw2 = k31_ld_stream_u32(w2r + wi_load);
+                    }
+                }
+                __syncthreads();
+
+                if (row_ok) {
+                    const uint32_t q    = q0 + lane;
+                    const uint32_t bit0 = q * step_bits;
+                    const uint32_t sh   = bit0 & 31u;
+                    uint32_t lo2 = 0u, hi2 = 0u;
+                    if (cached_w) {
+                        if (q < Q_ff) {
+                            const uint32_t wi = (bit0 >> 5u) + pre2;
+                            lo2 = s_w[warp][wi];
+                            hi2 = s_w[warp][wi + 1u];
+                        }
+                    } else {
+                        const uint32_t w_rel = (bit0 >> 5u) - w_base;
+                        lo2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel));
+                        hi2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel + 1u));
+                    }
+
+                    if (q < Q_ff) {
+                        const uint32_t k2 = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
+                        {
+                            const float2 d0 = k31_jangt_decode_norm_f2(k2);
+                            const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
+                            const float4 xa0 = m_smem.s_mt[0][f4_a];
+                            acc0 = fmaf(d0.x, xa0.x, fmaf(d0.y, xa0.y, fmaf(d1.x, xa0.z, fmaf(d1.y, xa0.w, acc0))));
+                            if (cnt > 1u) {
+                                const float4 xa1 = m_smem.s_mt[1][f4_a];
+                                acc1 = fmaf(d0.x, xa1.x, fmaf(d0.y, xa1.y, fmaf(d1.x, xa1.z, fmaf(d1.y, xa1.w, acc1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xa2 = m_smem.s_mt[2][f4_a];
+                                acc2 = fmaf(d0.x, xa2.x, fmaf(d0.y, xa2.y, fmaf(d1.x, xa2.z, fmaf(d1.y, xa2.w, acc2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xa3 = m_smem.s_mt[3][f4_a];
+                                acc3 = fmaf(d0.x, xa3.x, fmaf(d0.y, xa3.y, fmaf(d1.x, xa3.z, fmaf(d1.y, xa3.w, acc3))));
+                            }
+                        }
+                        {
+                            const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
+                            const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
+                            const float4 xb0 = m_smem.s_mt[0][f4_b];
+                            acc0 = fmaf(d2.x, xb0.x, fmaf(d2.y, xb0.y, fmaf(d3.x, xb0.z, fmaf(d3.y, xb0.w, acc0))));
+                            if (cnt > 1u) {
+                                const float4 xb1 = m_smem.s_mt[1][f4_b];
+                                acc1 = fmaf(d2.x, xb1.x, fmaf(d2.y, xb1.y, fmaf(d3.x, xb1.z, fmaf(d3.y, xb1.w, acc1))));
+                            }
+                            if (cnt > 2u) {
+                                const float4 xb2 = m_smem.s_mt[2][f4_b];
+                                acc2 = fmaf(d2.x, xb2.x, fmaf(d2.y, xb2.y, fmaf(d3.x, xb2.z, fmaf(d3.y, xb2.w, acc2))));
+                            }
+                            if (cnt > 3u) {
+                                const float4 xb3 = m_smem.s_mt[3][f4_b];
+                                acc3 = fmaf(d2.x, xb3.x, fmaf(d2.y, xb3.y, fmaf(d3.x, xb3.z, fmaf(d3.y, xb3.w, acc3))));
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         if (row_ok) {

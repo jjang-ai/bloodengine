@@ -1375,7 +1375,7 @@ public:
             ptrs[i] = static_cast<uint8_t*>([slot_bufs_[i] contents]);
         }
         num_slots_ = n;
-        int rc = ring_.init_slots(n, aligned, ptrs);
+        int rc = ring_.init_slots(aligned, n, ptrs);
         if (rc != 0) {
             destroy();
             return rc;

@@ -41,6 +41,17 @@ priv fn verify_penalty_group_policy(backend: str, path: str, min_p: f32, presenc
         let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
         std.Vec.push_linear(mut client_fds, move c)
         client_rx.push(std.bytes.Bytes.with_capacity(8192u64))
+        let want_peers = srv.peers.len() + 1u64
+        let sync_dl = std.perf.now_ns() + 1_000_000_000u64
+        while srv.peers.len() < want_peers && std.perf.now_ns() < sync_dl {
+            let _ = srv.accept_pending()
+        }
+        if srv.peers.len() >= want_peers {
+            let pi = srv.peers.len() - 1u64
+            while srv.peers[pi].rx_buf.len() < wire.len() && std.perf.now_ns() < sync_dl {
+                let _ = w21e_recv_nb(srv.peer_fds.view_linear()[pi], mut srv.peers[pi].rx_buf)
+            }
+        }
     }
     let groups: u32 = 0u32
     let wrong_groups: u32 = 0u32

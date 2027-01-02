@@ -1,0 +1,105 @@
+#version 450
+// Gated DeltaNet recurrent linear attention: one workgroup per value head. Each row L2-normalizes q and k
+// (sum, not mean), decays the state, and applies a rank-1 delta update. The 64 threads split the value
+// columns so any D_v works while D_k lives in shared memory.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQKV { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer InA { float a_proj[]; };
+layout(set = 0, binding = 2) readonly buffer InB { float b_proj[]; };
+layout(set = 0, binding = 3) readonly buffer InALog { float A_log[]; };
+layout(set = 0, binding = 4) readonly buffer InDtBias { float dt_bias[]; };
+layout(set = 0, binding = 5) buffer State { float state[]; };
+layout(set = 0, binding = 6) writeonly buffer OutY { float out_y[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint H_k;
+    uint H_v;
+    uint D_k;     // <= 256
+    uint D_v;
+    uint tiled_v; // 0: hk = hv / (H_v / H_k) (Safetensors/HF); 1: hk = hv % H_k (GGUF)
+    float l2_eps;
+} p;
+
+shared float s_q[256];
+shared float s_k[256];
+shared float s_red[64];
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (hv >= p.H_v || p.M == 0u || p.H_k == 0u || p.H_v < p.H_k || (p.H_v % p.H_k) != 0u || p.D_k == 0u || p.D_k > 256u || p.D_v == 0u) return;
+
+    uint hk = (p.tiled_v != 0u) ? (hv % p.H_k) : (hv / (p.H_v / p.H_k));
+    uint q_dim = p.H_k * p.D_k;
+    uint v_dim = p.H_v * p.D_v;
+    uint conv_dim = 2u * q_dim + v_dim;
+    float neg_exp_a = -exp(A_log[hv]);
+    float dtb = dt_bias[hv];
+    float inv_sqrt_dk = inversesqrt(float(p.D_k));
+
+    for (uint m = 0u; m < p.M; ++m) {
+        uint row = m * conv_dim;
+        uint q_row = row + hk * p.D_k;
+        uint k_row = row + q_dim + hk * p.D_k;
+
+        float q_ss = 0.0;
+        float k_ss = 0.0;
+        for (uint j = tid; j < p.D_k; j += 64u) {
+            float qj = qkv[q_row + j];
+            float kj = qkv[k_row + j];
+            s_q[j] = qj;
+            s_k[j] = kj;
+            q_ss = fma(qj, qj, q_ss);
+            k_ss = fma(kj, kj, k_ss);
+        }
+
+        s_red[tid] = q_ss;
+        barrier();
+        float q_tot = 0.0;
+        for (uint i = 0u; i < 64u; ++i) q_tot += s_red[i];
+        barrier();
+        s_red[tid] = k_ss;
+        barrier();
+        float k_tot = 0.0;
+        for (uint i = 0u; i < 64u; ++i) k_tot += s_red[i];
+        barrier();
+
+        float qn = inversesqrt(q_tot + p.l2_eps) * inv_sqrt_dk;
+        float kn = inversesqrt(k_tot + p.l2_eps);
+        for (uint j = tid; j < p.D_k; j += 64u) {
+            s_q[j] *= qn;
+            s_k[j] *= kn;
+        }
+        barrier();
+
+        float a_val = a_proj[m * p.H_v + hv] + dtb;
+        float sp = (a_val > 20.0) ? a_val : ((a_val < -20.0) ? exp(a_val) : log(1.0 + exp(a_val)));
+        float dec = exp(neg_exp_a * sp);
+        float bv = b_proj[m * p.H_v + hv];
+        float beta = (bv >= 0.0) ? (1.0 / (1.0 + exp(-bv))) : (exp(bv) / (1.0 + exp(bv)));
+
+        for (uint col = tid; col < p.D_v; col += 64u) {
+            uint s_base = hv * p.D_k * p.D_v + col;
+            float pred = 0.0;
+            for (uint j = 0u; j < p.D_k; ++j) {
+                uint idx = s_base + j * p.D_v;
+                float sj = state[idx] * dec;
+                state[idx] = sj;
+                pred = fma(s_k[j], sj, pred);
+            }
+            float vv = qkv[row + 2u * q_dim + hv * p.D_v + col];
+            float bdel = beta * (vv - pred);
+            float yv = 0.0;
+            for (uint j = 0u; j < p.D_k; ++j) {
+                uint idx = s_base + j * p.D_v;
+                float sj = fma(s_k[j], bdel, state[idx]);
+                state[idx] = sj;
+                yv = fma(s_q[j], sj, yv);
+            }
+            out_y[m * v_dim + hv * p.D_v + col] = yv;
+        }
+        barrier();
+    }
+}

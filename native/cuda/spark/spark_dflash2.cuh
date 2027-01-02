@@ -96,6 +96,29 @@ __global__ __launch_bounds__(256, 4) void k_df2_capture_tap_bf16(
     BE_PDL_TAIL();
 }
 
+/* Collapse 4-stream (or hc-stream) mHC residual `d_h [M, hc, H]` -> mean `[M, H]` directly into `d_taps` */
+__global__ __launch_bounds__(256, 4) void k_df2_capture_tap_hc_mean_f32(
+    const float* __restrict__ d_h,
+    float*       __restrict__ d_taps,
+    uint32_t M, uint32_t H, uint32_t hc, uint32_t tap_idx, uint32_t col_lo, uint32_t fc_k_loc)
+{
+    BE_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(M) * H;
+    if (idx < tot && hc > 0u) {
+        const uint32_t row  = static_cast<uint32_t>(idx / H);
+        const uint32_t col  = static_cast<uint32_t>(idx - static_cast<size_t>(row) * H);
+        const uint32_t gcol = tap_idx * H + col;
+        if (gcol >= col_lo && gcol < col_lo + fc_k_loc) {
+            const size_t base = static_cast<size_t>(row) * hc * H + col;
+            float sum = 0.0f;
+            for (uint32_t s = 0u; s < hc; ++s) sum += d_h[base + static_cast<size_t>(s) * H];
+            d_taps[static_cast<size_t>(row) * fc_k_loc + (gcol - col_lo)] = sum * (1.0f / static_cast<float>(hc));
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 /* Grouped Dynamic Conv (side = 0: pre-sublayer input conditioning) */
 __global__ __launch_bounds__(256, 4) void k_df2_grouped_conv0_f32(
     const float*         __restrict__ x,      /* [rows, H] */
@@ -287,18 +310,22 @@ __global__ __launch_bounds__(256, 2) void k_df2_noncausal_splitkv_part_d128(
 
     const uint32_t sp  = blockIdx.x;
     const uint32_t kh  = blockIdx.y;
-    const uint32_t m0  = blockIdx.z * 2u; /* 2 query tokens x 4 Q-heads = 8 warps/CTA! */
+    const uint32_t gqa = q_heads / kv_heads; /* 4 for 32/8 (Muse), 8 for 16/2 (Qwen4)! */
+    const uint32_t rows_per_cta = (gqa <= 4u) ? (8u / gqa) : 1u;
+    const uint32_t h_groups     = (gqa > 8u) ? ((gqa + 7u) >> 3u) : 1u;
+    const uint32_t m_blk        = blockIdx.z / h_groups;
+    const uint32_t hg           = blockIdx.z - m_blk * h_groups;
+    const uint32_t m0           = m_blk * rows_per_cta;
     if (sp >= num_splits || kh >= kv_heads || m0 >= M) { BE_PDL_TAIL(); return; }
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
-    const uint32_t gqa  = q_heads / kv_heads; /* 32 / 8 = 4 */
 
-    const uint32_t r_sub = warp / gqa;
-    const uint32_t h_sub = warp - r_sub * gqa;
+    const uint32_t r_sub = (gqa <= 8u) ? (warp / gqa) : 0u;
+    const uint32_t h_sub = (gqa <= 8u) ? (warp - r_sub * gqa) : (hg * 8u + warp);
     const uint32_t row   = m0 + r_sub;
-    const bool valid_w   = (r_sub < 2u) && (row < M) && (h_sub < gqa);
+    const bool valid_w   = (r_sub < rows_per_cta) && (row < M) && (h_sub < gqa);
     const uint32_t qh    = kh * gqa + h_sub;
 
     const int bcl      = static_cast<int>(d_block_ctx_len ? *d_block_ctx_len : block_ctx_len);

@@ -4903,4 +4903,298 @@ inline cudaError_t launch_spark_gdn_wy64_prefill(
     return cudaSuccess;
 }
 
+/* ============================================================================
+ * Wave 30A: Tiled GDN Depthwise Conv1D+SiLU Prefill & Multi-Slot Continuous
+ *           Batching Kernels (ShortConv + GDN Conv1D + GDN Recurrence, 0-ULP!)
+ * ============================================================================ */
+
+/* Block-Y Tiled Depthwise Causal Conv1D + SiLU (`M >= 64`, `2 <= K <= 8`):
+ *   - Saturates all SMs with grid `(ceil(C/256), ceil(M/64))` instead of `(ceil(C/256), 1)`
+ *   - Keeps `w[0..K-1]` and rolling state `reg_st[0..K-2]` 100% in registers (zero DRAM state
+ *     writes per token!)
+ *   - `conv_state` is strictly READ-ONLY here; `k_hybrid_depthwise_conv1d_tail_state` writes
+ *     the final `K-1` inputs ONCE afterwards -> 100% race-free & 0-ULP bit-identical! */
+__global__ __launch_bounds__(256, 4) void k_hybrid_depthwise_conv1d_silu_tiled(
+    const float* __restrict__ x_in,       /* [M, C] */
+    const float* __restrict__ conv_w,     /* [C, K] */
+    const float* __restrict__ conv_state, /* [C, K-1] read-only prior state */
+    float*       __restrict__ out,        /* [M, C] */
+    uint32_t M, uint32_t C, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    constexpr uint32_t kTileM = 64u;
+    const uint32_t c  = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t m0 = blockIdx.y * kTileM;
+    if (c < C && m0 < M && K >= 2u && K <= 8u) {
+        const uint32_t km1   = K - 1u;
+        const uint32_t m_end = (m0 + kTileM < M) ? (m0 + kTileM) : M;
+        const float*   w     = conv_w + static_cast<size_t>(c) * K;
+        const float*   st_in = conv_state + static_cast<size_t>(c) * km1;
+
+        float rw[8];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            rw[k] = (k < K) ? __ldg(&w[k]) : 0.0f;
+        }
+        float rs[7];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 7u; ++k) {
+            if (k < km1) {
+                const int src_m = static_cast<int>(m0) - static_cast<int>(km1) + static_cast<int>(k);
+                rs[k] = (src_m < 0)
+                    ? __ldg(&st_in[static_cast<uint32_t>(static_cast<int>(km1) + src_m)])
+                    : __ldg(&x_in[static_cast<size_t>(src_m) * C + c]);
+            } else {
+                rs[k] = 0.0f;
+            }
+        }
+
+        for (uint32_t m = m0; m < m_end; ++m) {
+            const float x = __ldg(&x_in[static_cast<size_t>(m) * C + c]);
+            float acc = 0.0f;
+            if (km1 == 3u) {
+                acc = fmaf(rs[0], rw[0], acc); rs[0] = rs[1];
+                acc = fmaf(rs[1], rw[1], acc); rs[1] = rs[2];
+                acc = fmaf(rs[2], rw[2], acc); rs[2] = x;
+                acc = fmaf(x,     rw[3], acc);
+            } else {
+                for (uint32_t k = 0u; k < km1; ++k) {
+                    acc = fmaf(rs[k], rw[k], acc);
+                    if (k + 1u < km1) rs[k] = rs[k + 1u];
+                }
+                acc = fmaf(x, rw[km1], acc);
+                rs[km1 - 1u] = x;
+            }
+            out[static_cast<size_t>(m) * C + c] = silu_f32(acc);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Tail-state commit for `k_hybrid_depthwise_conv1d_silu_tiled` (writes final K-1 tokens ONCE). */
+__global__ __launch_bounds__(256, 4) void k_hybrid_depthwise_conv1d_tail_state(
+    const float* __restrict__ x_in,       /* [M, C] */
+    float*       __restrict__ conv_state, /* [C, K-1] updated in-place */
+    uint32_t M, uint32_t C, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c < C && K >= 2u && K <= 8u && M > 0u) {
+        const uint32_t km1 = K - 1u;
+        float* st = conv_state + static_cast<size_t>(c) * km1;
+        if (M >= km1) {
+            const uint32_t base = M - km1;
+            for (uint32_t k = 0u; k < km1; ++k) {
+                st[k] = __ldg(&x_in[static_cast<size_t>(base + k) * C + c]);
+            }
+        } else {
+            const uint32_t keep = km1 - M;
+            for (uint32_t k = 0u; k < keep; ++k) st[k] = st[k + M];
+            for (uint32_t k = 0u; k < M; ++k)    st[keep + k] = __ldg(&x_in[static_cast<size_t>(k) * C + c]);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+inline cudaError_t launch_hybrid_depthwise_conv1d_silu_tiled(
+    const float* x_in,
+    const float* conv_w,
+    float* conv_state,
+    float* out,
+    uint32_t M, uint32_t C, uint32_t K,
+    cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    if (M == 0u || C == 0u || K < 2u || K > 8u || !x_in || !conv_w || !conv_state || !out) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 g_conv((C + 255u) / 256u, (M + 63u) / 64u, 1u);
+    cudaError_t err = be_launch_pdl(
+        stream, g_conv, dim3(256u), 0u, enable_pdl,
+        k_hybrid_depthwise_conv1d_silu_tiled,
+        x_in, conv_w, conv_state, out, M, C, K);
+    if (err != cudaSuccess) return err;
+    return be_launch_pdl(
+        stream, dim3((C + 255u) / 256u), dim3(256u), 0u, enable_pdl,
+        k_hybrid_depthwise_conv1d_tail_state,
+        x_in, conv_state, M, C, K);
+}
+
+/* Wave descriptor for up to 32 concurrent slots in Continuous Batching (`B = 1..64` in <=32 waves) */
+struct SparkHybridSlotWaveDesc {
+    uint32_t slot[32];
+};
+
+/* Multi-Slot Batched ShortConv Decode (`M = 1` per slot, 0-ULP identical to `k_eng_shortconv_rows`!)
+ * Grid: (ceil(H / 256), wb), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_hybrid_shortconv_batched_slots(
+    const float* __restrict__ in_proj_out,    /* [wb, 3*H] */
+    const float* __restrict__ conv_w,         /* [H, K] */
+    float*       __restrict__ conv_state_pool,/* [num_slots, H, K-1] */
+    float*       __restrict__ out,            /* [wb, H] */
+    const __grid_constant__ SparkHybridSlotWaveDesc sdesc,
+    uint32_t wb, uint32_t H, uint32_t K, uint32_t layout_bcx)
+{
+    BE_PDL_ENTRY();
+    const uint32_t c  = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t bi = blockIdx.y;
+    if (c < H && bi < wb && K >= 2u) {
+        const uint32_t km1  = K - 1u;
+        const uint32_t slot = sdesc.slot[bi];
+        const float*   w    = conv_w + static_cast<size_t>(c) * K;
+        const size_t   slot_elems = static_cast<size_t>(H) * km1;
+        float*         st   = conv_state_pool + static_cast<size_t>(slot) * slot_elems + static_cast<size_t>(c) * km1;
+        const float*   row  = in_proj_out + static_cast<size_t>(bi) * (3u * H);
+        const float Bv = layout_bcx ? row[c]           : row[H + c];
+        const float Cv = layout_bcx ? row[H + c]       : row[2u * H + c];
+        const float xv = layout_bcx ? row[2u * H + c]  : row[c];
+        const float gx = Bv * xv;
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < km1; ++k) {
+            acc = fmaf(st[k], w[k], acc);
+            if (k + 1u < km1) st[k] = st[k + 1u];
+        }
+        acc = fmaf(gx, w[km1], acc);
+        st[km1 - 1u] = gx;
+        out[static_cast<size_t>(bi) * H + c] = Cv * acc;
+    }
+    BE_PDL_TAIL();
+}
+
+/* Multi-Slot Batched Depthwise Conv1D + SiLU Decode (`M = 1` per slot, 0-ULP identical to `k_eng_depthwise_conv1d_silu`!)
+ * Grid: (ceil(C / 256), wb), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_hybrid_depthwise_conv1d_silu_batched_slots(
+    const float* __restrict__ x_in,           /* [wb, C] */
+    const float* __restrict__ conv_w,         /* [C, K] */
+    float*       __restrict__ conv_state_pool,/* [num_slots, C, K-1] */
+    float*       __restrict__ out,            /* [wb, C] */
+    const __grid_constant__ SparkHybridSlotWaveDesc sdesc,
+    uint32_t wb, uint32_t C, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t c  = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t bi = blockIdx.y;
+    if (c < C && bi < wb && K >= 2u) {
+        const uint32_t km1  = K - 1u;
+        const uint32_t slot = sdesc.slot[bi];
+        const float*   w    = conv_w + static_cast<size_t>(c) * K;
+        const size_t   slot_elems = static_cast<size_t>(C) * km1;
+        float*         st   = conv_state_pool + static_cast<size_t>(slot) * slot_elems + static_cast<size_t>(c) * km1;
+        const float    x    = x_in[static_cast<size_t>(bi) * C + c];
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < km1; ++k) {
+            acc = fmaf(st[k], w[k], acc);
+            if (k + 1u < km1) st[k] = st[k + 1u];
+        }
+        acc = fmaf(x, w[km1], acc);
+        st[km1 - 1u] = x;
+        out[static_cast<size_t>(bi) * C + c] = silu_f32(acc);
+    }
+    BE_PDL_TAIL();
+}
+
+/* Multi-Slot Batched GDN SSM Recurrence (`M = 1` per slot, ZERO dynamic SMEM, 0-ULP identical to `k_eng_gdn_rows`!)
+ * Each CTA handles `(hv, bi)` across all `D_v <= 128` columns; each thread streams column `col` of `S[D_k, D_v]`
+ * directly (no 64 KiB SMEM copy -> 4x CTA occupancy!). Grid: (H_v, wb), Block: D_v. */
+__global__ __launch_bounds__(128, 4) void k_hybrid_gdn_batched_slots(
+    const float* __restrict__ qkv,       /* [wb, conv_dim] post-conv SiLU */
+    const float* __restrict__ a_proj,    /* [wb, H_v] */
+    const float* __restrict__ b_proj,    /* [wb, H_v] */
+    const float* __restrict__ z_gate,    /* [wb, H_v * D_v] */
+    const float* __restrict__ A_log,     /* [H_v] */
+    const float* __restrict__ dt_bias,   /* [H_v] */
+    const float* __restrict__ norm_w,    /* [D_v] */
+    float*       __restrict__ state_pool,/* [num_slots, H_v, D_k, D_v] */
+    float*       __restrict__ out,       /* [wb, H_v * D_v] */
+    const __grid_constant__ SparkHybridSlotWaveDesc sdesc,
+    uint32_t wb, uint32_t H_k, uint32_t H_v, uint32_t D_k, uint32_t D_v, float norm_eps)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_wsum[4];
+    const uint32_t hv  = blockIdx.x;
+    const uint32_t bi  = blockIdx.y;
+    const uint32_t col = threadIdx.x;
+    if (hv < H_v && bi < wb && col < D_v && H_k > 0u && H_v >= H_k && D_k > 0u && D_v > 0u && D_k <= 128u && D_v <= 128u) {
+        const uint32_t n_act   = (blockDim.x < D_v) ? blockDim.x : D_v;
+        const uint32_t n_warps = (n_act + 31u) >> 5u;
+        if (col < 4u) s_wsum[col] = 0.0f;
+        const uint32_t hk       = hv / (H_v / H_k);
+        const uint32_t q_dim    = H_k * D_k;
+        const uint32_t k_dim    = H_k * D_k;
+        const uint32_t v_dim    = H_v * D_v;
+        const uint32_t conv_dim = q_dim + k_dim + v_dim;
+        const uint32_t slot     = sdesc.slot[bi];
+        const float a_exp       = -expf(__ldg(&A_log[hv]));
+        const float dtb         = __ldg(&dt_bias[hv]);
+        const float nw          = norm_w ? __ldg(&norm_w[col]) : 1.0f;
+        const float inv_sqrt_d  = rsqrtf(static_cast<float>(D_k));
+
+        const float* row   = qkv + static_cast<size_t>(bi) * conv_dim;
+        const float* q_row = row + hk * D_k;
+        const float* k_row = row + q_dim + hk * D_k;
+        const float  vv    = row[q_dim + k_dim + hv * D_v + col];
+
+        float q_ss = 0.0f, k_ss = 0.0f;
+        for (uint32_t j = col; j < D_k; j += n_act) {
+            const float qj = q_row[j];
+            const float kj = k_row[j];
+            s_q[j] = qj;
+            s_k[j] = kj;
+            q_ss = fmaf(qj, qj, q_ss);
+            k_ss = fmaf(kj, kj, k_ss);
+        }
+        const float qsq = warp_reduce_sum(q_ss);
+        if ((col & 31u) == 0u) s_wsum[col >> 5u] = qsq;
+        __syncthreads();
+        const float qn = rsqrtf((s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) + 1e-6f);
+        __syncthreads();
+        const float ksq = warp_reduce_sum(k_ss);
+        if ((col & 31u) == 0u) s_wsum[col >> 5u] = ksq;
+        __syncthreads();
+        const float kn = rsqrtf((s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) + 1e-6f);
+        __syncthreads();
+        for (uint32_t j = col; j < D_k; j += n_act) {
+            s_q[j] = (s_q[j] * qn) * inv_sqrt_d;
+            s_k[j] = s_k[j] * kn;
+        }
+        __syncthreads();
+
+        const float a_val = a_proj[static_cast<size_t>(bi) * H_v + hv] + dtb;
+        const float sp    = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
+        const float dec   = expf(a_exp * sp);
+        const float beta  = sigmoid_f32(b_proj[static_cast<size_t>(bi) * H_v + hv]);
+
+        const size_t slot_stride = static_cast<size_t>(H_v) * D_k * D_v;
+        float* g_S = state_pool + static_cast<size_t>(slot) * slot_stride + static_cast<size_t>(hv) * D_k * D_v;
+
+        /* Pass 1: decay + pred = k^T (dec * S) (reads g_S once, matches k_eng_gdn_rows exact FP32!) */
+        float pred = 0.0f;
+        for (uint32_t j = 0u; j < D_k; ++j) {
+            const float sj = g_S[j * D_v + col] * dec;
+            pred = fmaf(s_k[j], sj, pred);
+        }
+        const float bdel = beta * (vv - pred);
+
+        /* Pass 2: update g_S in-place + accumulate y = q^T S_new (exact same FMA order as k_eng_gdn_rows!) */
+        float y = 0.0f;
+        for (uint32_t j = 0u; j < D_k; ++j) {
+            const float sj_dec = g_S[j * D_v + col] * dec;
+            const float sj_new = fmaf(s_k[j], bdel, sj_dec);
+            g_S[j * D_v + col] = sj_new;
+            y = fmaf(s_q[j], sj_new, y);
+        }
+
+        const float ysq = warp_reduce_sum(y * y);
+        if ((col & 31u) == 0u) s_wsum[col >> 5u] = ysq;
+        __syncthreads();
+        float y_tot = 0.0f;
+        for (uint32_t w = 0u; w < n_warps; ++w) y_tot += s_wsum[w];
+        const float inv_rms = rsqrtf(y_tot / static_cast<float>(D_v) + norm_eps);
+        const float zv      = z_gate[static_cast<size_t>(bi) * v_dim + hv * D_v + col];
+        out[static_cast<size_t>(bi) * v_dim + hv * D_v + col] = (y * inv_rms * nw) * silu_f32(zv);
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::hybrids

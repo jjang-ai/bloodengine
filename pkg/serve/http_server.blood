@@ -962,6 +962,12 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
         || m_low == "mistral"
         || m_low == "gemma"
 
+    // SentencePiece files have a `pre` of "default", or none; the names only speak of BPE vocabularies.
+    let pre = bloodengine.core.gguf_pre_tokenizer(if is_metaspace { "" } else { tok_pre })
+    if add_bos.is_none() {
+        add_bos = pre.add_bos
+    }
+
     let has_byte_fallback = false
     let resolved_unk = unk_id
     let ti: u64 = 0u64
@@ -1042,25 +1048,22 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
     } else {
         let add_sp = add_space_prefix ?? false
         w.key("pre_tokenizer")
-        let pre_kind = std.text.ascii_lower_str(tok_pre.trim())
-        if pre_kind == "qwen2" || pre_kind == "inkling2" {
+        if !pre.splits.is_empty() {
             w.begin_object()
             w.field_str("type", "Sequence")
             w.key("pretokenizers")
             w.begin_array()
-            w.begin_object()
-            w.field_str("type", "Split")
-            w.key("pattern")
-            w.begin_object()
-            if pre_kind == "inkling2" {
-                w.field_str("Regex", "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
-            } else {
-                w.field_str("Regex", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+            for rx in pre.splits {
+                w.begin_object()
+                w.field_str("type", "Split")
+                w.key("pattern")
+                w.begin_object()
+                w.field_str("Regex", rx)
+                w.end_object()
+                w.field_str("behavior", "Isolated")
+                w.field_bool("invert", false)
+                w.end_object()
             }
-            w.end_object()
-            w.field_str("behavior", "Isolated")
-            w.field_bool("invert", false)
-            w.end_object()
             w.begin_object()
             w.field_str("type", "ByteLevel")
             w.field_bool("add_prefix_space", false)
@@ -1192,7 +1195,7 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
         w.field_str("end_of_word_suffix", "")
         w.field_bool("fuse_unk", false)
         w.field_bool("byte_fallback", has_byte_fallback)
-        w.field_bool("ignore_merges", std.text.ascii_lower_str(tok_pre.trim()) == "inkling2")
+        w.field_bool("ignore_merges", pre.ignore_merges)
         w.key("vocab")
         w.begin_object()
         let seen_v: Set<str> = Set.new()

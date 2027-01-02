@@ -4497,6 +4497,40 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert m2_1 == ("deep thought", "Lead to the pathVisible reply")
     assert m2_7 == m2_1 && m2_1000 == m2_1
 
+    // White space that opens a reply without a header stays in front of it, however the text is cut.
+    let muse_ws = "\n\n       {\n\"capital\": \"Tokyo\", \"to\": 1}"
+    let w1: u64 = 1u64
+    while w1 < 12u64 {
+        assert run_reasoning_chunk_size(.MuseGlimmer, w1, muse_ws) == ("", muse_ws.clone())
+        w1 += 1u64
+    }
+    // Also when its end was held back until the reply was over, here as the start of a marker.
+    for tail in ["\n\n<", "\n\nHi <", " \n"] {
+        assert run_reasoning_chunk_size(.MuseGlimmer, 1u64, tail) == ("", tail.clone())
+        assert run_reasoning_chunk_size(.MuseGlimmer, 2u64, tail) == ("", tail.clone())
+        assert run_reasoning_chunk_size(.MuseGlimmer, 1000u64, tail) == ("", tail.clone())
+        let held = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
+        let shown = held.feed(tail).visible_delta
+        shown.push(held.finish_with_stop_reason("stop").visible_delta)
+        assert shown == tail
+    }
+    // And when a stop word comes before any visible character.
+    for cut in [1u64, 2u64, 1000u64] {
+        let stopped = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", ["STOP"])
+        let raw = std.bytes.of_str("\n\nSTOP more")
+        let shown = ""
+        let at: u64 = 0u64
+        while at < raw.len() {
+            let end = if at + cut < raw.len() { at + cut } else { raw.len() }
+            shown.push(stopped.feed_bytes(raw[at..end]).visible_delta)
+            at = end
+        }
+        shown.push(stopped.finish_with_stop_reason("stop").visible_delta)
+        assert shown == "\n\n" && stopped.state == .StoppedBySequence
+    }
+    assert run_reasoning_chunk_size(.MuseGlimmer, 1u64, "\n\n to=self<|message|>deep to=user<|message|>\n Hi") == ("deep", "\n Hi")
+    assert run_reasoning_chunk_size(.MuseGlimmer, 2u64, "\n\n to=self<|message|>deep to=user<|message|>\n Hi") == ("deep", "\n Hi")
+
     // Explicit `<|message|` trailing-`>` hold under 1-byte streaming (never leaks `>` as content)!
     let mp_hold = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
     let hd1 = mp_hold.feed(" to=user<|message|")
@@ -5631,6 +5665,32 @@ test "inkling2 GGUF embedded tokenizer preserves O200k code and digit boundaries
         .Post, "/tokenize", "{\"content\":\"(a)\\n20\",\"add_special_tokens\":false}", [], true))
     assert resp.status == 200u16
     assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,8]")
+}
+
+/// Merges alone can't tell: the name in `tokenizer.ggml.pre` decides which ones may run.
+test "GGUF tokenizer names other than qwen2 cut text as their models do" {
+    let cases: Vec<(str, Vec<i32>)> = [
+        ("llama-bpe", [2i32, 5i32, 8i32]),
+        ("minicpm5", [2i32, 5i32, 8i32]),
+        ("deepseek-v3", [2i32, 5i32, 8i32]),
+        ("gpt-4o", [2i32, 5i32, 8i32]),
+        ("qwen35", [2i32, 5i32, 6i32, 7i32]),
+        ("qwen4", [2i32, 5i32, 6i32, 7i32]),
+        ("Tekken", [2i32, 5i32, 6i32, 7i32]),
+        ("smollm", [0i32, 1i32, 3i32, 4i32, 6i32, 7i32]),
+    ]
+    for c in cases {
+        let st = HttpServerState.new(HttpServerConfig {
+            model_id: "synthetic-gguf", model_arch: "generic", prefix_cache_mode: "off",
+        })
+        assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf(c.0)) == .Ok(())
+        assert st.tokenizers[0].encode("(a)\n20") == c.1
+    }
+    // Llama 3 takes a whole word that is a token, and has a start token unless the file says no.
+    let llama3 = bloodengine.core.gguf_pre_tokenizer("llama-bpe")
+    assert llama3.ignore_merges && llama3.add_bos == .Some(true)
+    let qwen2 = bloodengine.core.gguf_pre_tokenizer("qwen2")
+    assert !qwen2.ignore_merges && qwen2.add_bos.is_none()
 }
 
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
